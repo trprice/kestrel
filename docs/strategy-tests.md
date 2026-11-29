@@ -259,8 +259,11 @@ held cash.
 
 - **`trend_ensemble`, default: passes.** It is ahead of BTC and cash in
   both periods at both costs, and ahead of the coins held equally too.
-  On the eleven pairs, A is 2.71 (+56.3%), still ahead of 2.04. It stays
-  in paper trading (run 49).
+  On the eleven pairs, A is 2.71 (+56.3%), still ahead of 2.04. By a
+  paired 20-day circular block bootstrap against BTC and cash (checked
+  Nov 28 2026), A8 at 10 bps has p = 0.04 (0.06 without wrapping; 0.05
+  at 35 bps), B has p = 0.30 (0.38 at 35 bps), and A8 and B chained have
+  p = 0.13 (0.19 at 35 bps). It stays in paper trading (run 49).
   - **Its gains are spread over the coins, not one** (the plan's per-pair
     report for period A). Shares of the profit, fees included:
     - A8, +74,183 USD: BTC 27%, ETH 23%, LTC 12%, ETC 10%, XMR 9%, ZEC
@@ -388,6 +391,15 @@ day and price.
   database, not from Schwab, and made 12 more trades; the cause was not
   looked into. On ETFs, the entry's gain over random entries does little
   more than make up for what the exit loses to drift.
+- **At the open's measured spreads** (checked Nov 28 2026; see
+  [Stock spreads at the open](#stock-spreads-at-the-open)): replacing
+  the flat 5 bps a side on the 20 stocks (1,297 trades) with each
+  stock's 09:30–09:31 half-spread (trade-weighted mean 6.6 bps) lowers
+  their average over drift from +0.239% to +0.207% a trade (clustered
+  t = 1.4; +0.164% in the first 15 seconds). Half the trades are in
+  large stocks whose open half-spread is under 5 bps (NVDA, AAPL, GOOGL,
+  AMZN, MSFT: 1.9–4.0 bps), which offsets MMM (34.6 bps, turned
+  negative) and BA (13.9 bps).
 
 Next: the two checks below, both run Nov 25 2026. The bad prints change
 no verdict. As one account the breakout fails at 35 bps in 2018–2021 but
@@ -770,6 +782,12 @@ block resamples, that the strategy's Sharpe is not above the benchmark's.
   DKI's Oct 7 2026, but in the 21 one share was bought at the next open
   (68.54) on that day's close and sold the day after at 30.98, as DKI
   fell 95% in a week: about −38 USD.
+- **Cash yield and dividends** (checked Nov 28 2026; see [On 13
+  ETFs](#on-13-etfs-schwab-daily-bars-20192026)): crediting 3-month
+  T-bill rates to idle cash and each stock's dividends to what is held
+  widens period B's gap (+32.9% against +45.9% for the 18 with cash,
+  Sharpe 1.57 against 2.08; excess Sharpe 0.64 against 1.15) and leaves
+  period A's lead insignificant (+25.1% against +15.5%, p = 0.15).
 
 **Found while running (Nov 27 2026):**
 - **Period A starts Aug 12 2019,** the first bar after the 1,081-bar
@@ -791,8 +809,9 @@ block resamples, that the strategy's Sharpe is not above the benchmark's.
   the next open as planned. The fixed build fills them at the open.
   Every Sharpe fell by 0.07–0.12 (the default 1.09 →
   1.00 and 0.87 → 0.80), and the verdict is the same: it fails on period
-  B. A run on SPY alone is the same on both builds, so single-symbol
-  stock tests are not affected. The benchmark returns and p-values are
+  B. Runs on SPY alone, BTC alone and the market maker are the same on
+  both builds, so single-symbol tests and quote replays are not affected.
+  The benchmark returns and p-values are
   from a rebuilt script (the first was not kept), which reproduces the
   first ones on the old build to within 0.3 points and 0.03; the
   benchmarks' own Sharpes and the shares of profit are as first
@@ -909,6 +928,12 @@ single-stock test.
   verdict is the same.
 - **Turnover:** about 6.5 million USD traded in each six-year period, so
   15 bps a side took about 6 points off each.
+- **Cash yield and dividends** (checked Nov 28 2026; see [On 13
+  ETFs](#on-13-etfs-schwab-daily-bars-20192026)): crediting 3-month
+  T-bills and dividends on both sides leaves period B behind (+23.2%
+  against +35.8% for SPY and cash, Sharpe 0.65 against 0.94) and shrinks
+  period A's lead (+30.8% against +18.5%, Sharpe 0.86 against 0.55,
+  p = 0.22; level with the 13 held equally at +29.6% and 0.83, p = 0.52).
 
 **Found while running (Nov 27 2026):**
 - **The import** stored 7,000 bars each for SPY, DIA, XLE, XLF, XLK, XLU
@@ -1056,6 +1081,17 @@ run's volatility and rebalanced daily, so its Sharpe is BTC's own.
   84% on Binance.US, with NEAR 36% and 26%. ADA, DOGE, BTC and SOL lost
   on both. This is the ZEC lesson again: the holdout's lead over BTC and
   cash is one coin's rally, on either venue's bars.
+- **Bootstrap p-values against BTC and cash** (paired 20-day circular
+  block bootstrap, 10,000 resamples, checked Nov 28 2026): on Kraken's
+  bars, p = 0.21 in 2022–2024 and 0.20 in 2025 – Sep 2026 (0.38 without
+  ZEC, Sharpe 0.29 against 0.06; Binance.US over the same days, p =
+  0.20). None of the 2–4 year slices after 2015–2017 is significant on
+  its own; chaining the non-overlapping runs from Jan 2015 to Nov 14
+  2026 (Kraken A8 and B at 10 bps, then Binance.US, 4,332 days) gives a
+  Sharpe of 1.38 (+232.9%, −13.8% fall) against 1.00 (+136.1%, −14.9%
+  fall) for BTC and cash at 11.2% BTC, with p = 0.09 (0.12 at 35 bps on
+  Kraken, 0.12 without ZEC on Binance.US, and 0.08 on Kraken's bars
+  throughout to Sep 30 2026: 1.44 against 1.04).
 
 **2a. Settings** (A8 and B at 10 bps a side, Kraken; Binance.US at its
 own costs):
@@ -1173,7 +1209,7 @@ own costs):
 | `trend_ensemble` on 13 ETFs, 2003–2014 (pre-registered) | Schwab daily, Jan 2003 – Dec 2014 | Fails: ahead of SPY and cash in 2003–2008 (Sharpe 0.44 against 0.10, p = 0.15; −8.0% against −16.0% in the 2007–2008 fall), behind in 2009–2014 (0.48 against 0.82). `[20, 55]` no better; with 2019–2026, closed on ETFs |
 | `trend_ensemble`: Kraken's bars, settings and timing (pre-registered) | 11 coins, Kraken and Binance.US; Kraken A8 and B | Stands up: Sharpe 1.18 and 0.65 on Kraken's bars against 0.68 and 0.06 for BTC and cash (Binance.US 1.21 and 0.66, correlation 0.98). All 6 settings and 3 fill delays (1, 4 and 12 hours) keep the verdict in every period; midday fills cost 0.05–0.10 of Sharpe. The 2025–2026 lead is ZEC's on both venues |
 | Published ideas screened: crypto trend ensemble, volatility-adjusted rotation, turn of the month, dual momentum, GTAA, IBS | 11 crypto pairs and ETFs, daily, development and holdout periods | None worth building: each loses to holding in the holdout. The crypto ensemble halves the drawdown, but without ZEC did no better than 60% BTC and 40% cash |
-| `trend_ensemble` (Zarattini, Pagani and Barbon's rules) | 11 USDT pairs, daily, 2022–2026 | +32% in 2022–2024 and +3% in the 2025–2026 holdout, at 7–8% volatility; beat 20% BTC with 80% cash in both, without ZEC too, by a few points. Paper-trading |
+| `trend_ensemble` (Zarattini, Pagani and Barbon's rules) | 11 USDT pairs, daily, 2022–2026 | +32% in 2022–2024 and +3% in the 2025–2026 holdout, at 7–8% volatility; beat volatility-matched BTC and cash (+16% and −4%) in both, without ZEC too (−1.6% against −3.8%), with a little over half the fall. Paper-trading |
 | Daily stock setups against holding | 35 stocks, daily, 2016–2026 | None beats holding the same stock over the same bars with confidence: most of each trade is drift. Closest: Connors RSI(2) with the 200-day filter, +0.14% a trade over drift (t = 1.9); its entry beats random entries in an uptrend with the same exit (95th percentile +0.05%), but not in either half once they keep its same-day clusters |
 | Turtle breakout (20/10 and 55/20, 2 ATR stop) | 10 macro ETFs + BTC (2016–2026), and 11 USDT pairs (2022–2026) | No timing edge on ETFs (+1.90 to −1.91 bps/day against exposure-matched holding, \|t\| < 2); the published 5-asset result comes from up to 5.8× CFD leverage and BTC. Likely edge on BTC (t = 2.33, `breakout` PF 4.32). On 11 coins at the same ~7.8% volatility, Turtle led `trend_ensemble` in the holdout but not significantly (p ≥ 0.085), and `trend_ensemble` with `lookbacks = [20, 55]` covers it |
 
@@ -1756,10 +1792,10 @@ for:
 | 1,000 USDT | Jan 2022 – Dec 2024 | Holdout, Jan 2025 – Nov 14 2026 |
 |---|---|---|
 | `trend_ensemble` | +31.8%, 7.2% fall, Sharpe 1.21 | +3.4%, 5.8% fall, Sharpe 0.30 |
-| ... without ZEC | +35.4%, 7.6% fall, Sharpe 1.28 | −1.6%, 8.1% fall |
+| ... without ZEC | +35.4%, 7.6% fall, Sharpe 1.28 | −1.6%, 8.1% fall, Sharpe −0.09 |
 | The same rules in the daily screen | +35% | +4%; −2% without ZEC |
-| 20% BTC, 80% cash (the same risk) | +26%, 15% fall | −6%, 13% fall |
-| Hold BTC | +130%, 67% fall | −28%, 53% fall |
+| BTC and cash, same vol (14.5% / 15.7% BTC) | +16.4%, 13.2% fall, Sharpe 0.68 | −3.7%, 10.2% fall, Sharpe −0.26 |
+| Hold BTC | +96%, 67% fall | −32%, 53% fall |
 
 - **The backtest matches the screen** within 3.2 points in each period,
   so the strategy does what the screen did.
@@ -1778,11 +1814,19 @@ for:
   its models); the totals moved by under half a point. Another model's
   review found it.
 - **It runs at about 7–8% volatility**, a quarter of the variant above, so
-  it is compared with 20% BTC and 80% cash. It beat that in both periods,
-  without ZEC too (−1.6% against −6% in the holdout), with about half the
-  fall. That is the first holdout in this file to beat a benchmark of the
-  same risk without ZEC, though only by about 4 points over two years of
-  falling prices.
+  it is compared with BTC and cash mixed daily to its volatility (14.5%
+  and 15.7% BTC). It beat that in both periods (paired 20-day circular
+  block bootstrap p = 0.20 and 0.21; combined 2022–2026, Sharpe 0.89
+  against 0.37, p = 0.13), and without ZEC too (+35.4% against +17.1% at
+  15.1% BTC in 2022–2024, p = 0.17; −1.6% against −3.8% at 15.9% BTC in
+  the holdout, p = 0.42), with a little over half the fall. That is the
+  first holdout in this file to beat a benchmark of the same risk
+  without ZEC, though only by about 2 points over two years of falling
+  prices. *Corrected Nov 28 2026:* this table first used a fixed 20% BTC
+  mix (10.8% and 8.7% volatility, not the same risk) and holding-BTC
+  figures (+130% and −28%) copied from the screen's shorter window above.
+  Holding BTC is measured over the same days as the rows above it, from
+  the first day's close (+102% and −31% from each period's first open).
 - **It made about 10% a year in 2022–2024 and 1.8% a year since,**
   against the paper's 18% over 2015–2025. Its weight per coin is small at
   25% volatility: on average 10% of equity was in coins, at most 40%.
@@ -1833,6 +1877,32 @@ strategy, which was about half in cash.
 - **Turnover** was about 10 times equity a year (7.1 million USD traded in
   seven years), most of it small resizes; free at Schwab, but each fill
   pays the spread.
+- **Cash yield and dividends** (checked Nov 28 2026 across all six
+  stock and ETF periods): crediting 3-month T-bill rates (Federal Reserve
+  H.15 `TB3MS` / `DTB3`: averaging 0.89% a year in 2019–2022, 4.48% in
+  2023–2026, 2.66% in 2003–2008 and 0.09% in 2009–2014) to each day's
+  idle cash on both sides, and historical annual dividend yields to each
+  held ETF or stock and to the benchmark, changes no verdict and widens
+  the benchmarks' leads in rising markets. At ~5% volatility, SPY and
+  cash holds more idle cash (64.5–78.0%) than the 13-ETF strategy
+  (51.9–59.1%), as do the 18 stocks and cash (74.0–79.5% against
+  70.6–71.4%):
+  - 13 ETFs, Sep 2019 – Dec 2022: +12.8% against +11.8% for SPY and
+    cash (Sharpe 0.71 against 0.66, excess Sharpe 0.54 against 0.49,
+    p = 0.52; cash yield alone, +10.1% against +10.5%).
+  - 13 ETFs, Jan 2023 – Nov 2026: +31.8% against +44.8% (Sharpe 1.38
+    against 1.84, excess Sharpe 0.54 against 1.00; cash yield alone,
+    +27.8% against +42.3%).
+  - 13 ETFs, Jan 2003 – Dec 2008: +30.8% against +18.5% (Sharpe 0.86
+    against 0.55, excess Sharpe 0.36 against 0.06, p = 0.22; level
+    with the 13 held equally at +29.6% and Sharpe 0.83, p = 0.52).
+  - 13 ETFs, Jan 2009 – Dec 2014: +23.2% against +35.8% (Sharpe 0.65
+    against 0.94, excess Sharpe 0.64 against 0.93).
+  - 18 stocks, Aug 2019 – Dec 2022: +25.1% against +15.5% for the 18
+    held equally with cash (Sharpe 1.22 against 0.79, excess Sharpe
+    1.05 against 0.63, p = 0.15).
+  - 18 stocks, Jan 2023 – Nov 2026: +32.9% against +45.9% (Sharpe 1.57
+    against 2.08, excess Sharpe 0.64 against 1.15).
 
 ### Falls, the rest, and a slice beside SPY (Nov 27 2026)
 
@@ -2121,7 +2191,10 @@ first look:
   open (their whole mid-day spreads are 3–8 bps), and the small caps
   (AKAN, CLRO, FCUV) pay 60–290.
 - **For the daily stock tests,** 5 bps a side stays fair for the ETFs and
-  the largest stocks. A strategy that trades mid-caps at the open should
+  the largest stocks (applied to the 20-stock Connors RSI(2) trades above,
+  the 09:30–09:31 half-spreads lower +0.239% over drift only to +0.207% a
+  trade, +0.164% in the first 15 s, as half the trades fall in those large
+  names). A strategy that trades mid-caps at the open should
   use each symbol's open spread, or fill a few minutes later
   (09:35–10:00 spreads are a quarter to four fifths of the first
   minute's, about half on the stocks). Pre-market
@@ -2138,7 +2211,7 @@ Each records its fills and P&L to the database (`runs`, `fills`,
 
 | Runs | Strategy | Started | Account | Judged against |
 |---|---|---|---|---|
-| 49 | `trend_ensemble`, the paper's defaults, 11 USDT pairs | Nov 23 03:03 UTC | 1,000 USDT | 20% BTC and 80% cash |
+| 49 | `trend_ensemble`, the paper's defaults, 11 USDT pairs | Nov 23 03:03 UTC | 1,000 USDT | BTC and cash at the backtests' volatility (about 15% BTC) |
 | 51 | `trend_ensemble`, `lookbacks = [20, 55]`, the same pairs | Nov 23 03:03 UTC | 1,000 USDT | the same, and run 49 |
 | 50 | `breakout` BTC/USDT, long-only 20/10 Turtle | Nov 23 03:03 UTC | 100 USDT | holding BTC |
 | 52–58 | `breakout` 10-day high, sold after a day: BTC/USDT, SOL/USDT, ZEC/USDT, ETH/USD, ADA/USD, XRP/USD, HYPE/USD, one process each | Nov 28 07:10 UTC | 100 USDT or USD each | holding each pair, and the seven as one account |
@@ -2147,10 +2220,22 @@ Each records its fills and P&L to the database (`runs`, `fills`,
   close. In the first five days run 49 went from cash to six coins, each
   with one or two of its nine models long (2.7% invested), and was down
   0.28 USDT; run 51 found no trends and held cash. With BTC down about
-  2.8% since the start, both were about 5 USDT ahead of 20% BTC and 80%
-  cash, from holding cash. Run 51 is the forward test of `[20, 55]`
-  against the default: the Kraken test and the sensitivity checks left
-  the default in place, and no setting is changed on these results.
+  2.8% since the start, both were about 4 USDT ahead of BTC and cash at
+  the backtests' volatility (about 15% BTC), from holding cash.
+  - **Against a backtest** (checked Nov 28 2026): from 00:00 UTC Nov 23
+    to Nov 28, with `--bars-from-database --fill-at-close` (the bar after
+    the Nov 27 rebalance was not yet stored), the backtest placed the
+    same six buys as run 49: LINK on Nov 24, LTC and NEAR on Nov 26, and
+    ADA, DOGE and XRP on Nov 27, in the same lot-rounded quantities. Run
+    49's fills, at live quotes, were 4–20 bps above the closes the orders
+    were placed on, and NEAR's was 112. For the three whose next daily
+    bar is stored, the fills were 12–35 bps from that bar's open.
+  - **Started at 03:03 UTC**, as run 49 was, the same backtest does not
+    act on Nov 23's close and buys LINK on Nov 26, not Nov 24; see
+    TODO.md, "Backtesting".
+  - **Run 51 is the forward test of `[20, 55]`** against the default:
+    the Kraken test and the sensitivity checks left the default in place,
+    and no setting is changed on these results.
 - **The 20/10 Turtle (run 50):** `range_bars = 20`, stop entry, 2-ATR stop
   over 20 bars, `trail_bars = 10`, `risk_per_trade` 2 USDT capped at
   0.0015 BTC, with `max_loss_per_position` 15, `max_daily_loss` 15 and

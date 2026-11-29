@@ -245,8 +245,9 @@ Sections in priority order: safety first, then what is in use.
 
 ### Backtesting and research
 - [ ] Review the paper runs (docs/strategy-tests.md, "Paper runs") once each
-      has a few weeks of trades: `trend_ensemble` runs 49 and 51 against 20%
-      BTC and 80% cash and each other; the 10-day breakout runs 52–58 per
+      has a few weeks of trades: `trend_ensemble` runs 49 and 51 against
+      BTC and cash at the backtests' volatility (about 15% BTC) and each
+      other; the 10-day breakout runs 52–58 per
       pair against holding it and as one account, and each fill against a
       backtest over the same days (fills, prices and the trades taken);
       the 20/10 Turtle, run 50, once it has entered. Restart runs 49–51 on
@@ -763,6 +764,16 @@ the header of the code concerned.
   (normally the next open), and a resting stop or limit at its own price
   inside a bar. Which extreme came first is a guess unless
   `--fill-timeframe` supplies finer bars.
+- A backtest whose `--from` falls inside a strategy bar can decide
+  differently from a live run started at the same moment. Run 49
+  (`trend_ensemble`, 11 Binance.US USDT pairs) started at 03:03 UTC Nov
+  23 and bought LINK/USDT on Nov 24, on Nov 23's close, a 5-day breakout
+  (9.014 over 8.985). A backtest from 00:00 UTC Nov 23 does the same. A
+  backtest from 03:03 UTC loads the same bars (Nov 23's among them) but
+  finds no trend on Nov 24 or 25, and buys LINK on Nov 26. The cause is
+  not found yet. Until it is, start a backtest that is checked against a
+  paper run at the start of the run's first bar (docs/strategy-tests.md,
+  "Paper runs").
 - An order placed in `OnStart` is rejected because no quote exists yet.
 - The summary has no annualized figures (Sharpe and the like); one day of
   data is too little for them. Its realized P&L gives the starting holding
