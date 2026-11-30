@@ -179,6 +179,34 @@ CREATE TABLE databento_imports (
     PRIMARY KEY (venue, dataset, symbol, target, slice_start, slice_end)
 );
 )sql"},
+        // Known bad bars and gaps in `bars`, kept beside them rather than
+        // deleted: a flag covers the bars of one series with
+        // start_time <= open_time < end_time. "bad" marks bars a backtest
+        // drops (a bad print, an impossible shape, a misdated copy);
+        // "missing" records a known range with no bars, which nothing drops.
+        {12, "create bar flags table", R"sql(
+CREATE TABLE bar_flags (
+    venue      TEXT        NOT NULL,
+    symbol     TEXT        NOT NULL,
+    timeframe  TEXT        NOT NULL,
+    start_time TIMESTAMPTZ NOT NULL,
+    end_time   TIMESTAMPTZ NOT NULL,
+    kind       TEXT        NOT NULL CHECK (kind IN ('bad', 'missing')),
+    reason     TEXT        NOT NULL,
+    flagged_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    PRIMARY KEY (venue, symbol, timeframe, start_time),
+    CHECK (end_time > start_time)
+);
+)sql"},
+        // A wick-only print (high 138,070 on BTC/USDT, Kraken's Feb 22 2021
+        // lows) has a valid open and close: "wick" cuts high and low to the
+        // body instead of dropping the bar, so close-only strategies keep it.
+        {13, "add wick bar flag kind", R"sql(
+ALTER TABLE bar_flags
+    DROP CONSTRAINT bar_flags_kind_check,
+    ADD CONSTRAINT bar_flags_kind_check
+        CHECK (kind IN ('bad', 'wick', 'missing'));
+)sql"},
     };
     return kMigrations;
 }

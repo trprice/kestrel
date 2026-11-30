@@ -126,6 +126,86 @@ Result<bool> BarStore::Any(const std::string& venue,
     return !rows->empty();
 }
 
+Result<void> BarStore::SaveFlag(const std::string& venue,
+                                const types::Symbol& symbol,
+                                types::Timeframe timeframe,
+                                const BarFlag& flag) {
+    if (flag.end <= flag.start) {
+        return MakeError(types::ErrorCategory::kInvalidArgument,
+                         "bar flag: end must be after start");
+    }
+    const char* kind = "missing";
+    if (flag.kind == BarFlag::Kind::kBad) {
+        kind = "bad";
+    } else if (flag.kind == BarFlag::Kind::kWick) {
+        kind = "wick";
+    }
+    auto result = mDatabase->Query(
+        "INSERT INTO bar_flags (venue, symbol, timeframe, start_time, "
+        "end_time, kind, reason) VALUES ($1, $2, $3, $4, $5, $6, $7) "
+        "ON CONFLICT (venue, symbol, timeframe, start_time) DO UPDATE SET "
+        "end_time = EXCLUDED.end_time, kind = EXCLUDED.kind, "
+        "reason = EXCLUDED.reason, flagged_at = now() "
+        "WHERE (bar_flags.end_time, bar_flags.kind, bar_flags.reason) "
+        "IS DISTINCT FROM (EXCLUDED.end_time, EXCLUDED.kind, EXCLUDED.reason)",
+        {venue, symbol, std::string(types::ToString(timeframe)),
+         types::FormatIso8601(flag.start), types::FormatIso8601(flag.end),
+         std::string(kind), flag.reason});
+    if (!result) {
+        return std::unexpected(result.error());
+    }
+    return {};
+}
+
+Result<std::vector<BarFlag>> BarStore::LoadFlags(const std::string& venue,
+                                                 const types::Symbol& symbol,
+                                                 types::Timeframe timeframe,
+                                                 types::Timestamp start,
+                                                 types::Timestamp end) {
+    auto rows = mDatabase->Query(
+        "SELECT (extract(epoch FROM start_time) * 1000)::bigint, "
+        "(extract(epoch FROM end_time) * 1000)::bigint, kind, reason "
+        "FROM bar_flags WHERE venue = $1 AND symbol = $2 AND timeframe = $3 "
+        "AND start_time < $5 AND end_time > $4 ORDER BY start_time",
+        {venue, symbol, std::string(types::ToString(timeframe)),
+         types::FormatIso8601(start), types::FormatIso8601(end)});
+    if (!rows) {
+        return std::unexpected(rows.error());
+    }
+    std::vector<BarFlag> flags;
+    flags.reserve(rows->size());
+    for (const auto& row : *rows) {
+        if (row.size() < 4 || !row[2] || !row[3]) {
+            return MakeError(types::ErrorCategory::kParse,
+                             "bar_flags: short row or NULL column");
+        }
+        BarFlag flag;
+        auto first = sql::ParseMillis(row[0], "bar_flags: start_time");
+        if (!first) {
+            return std::unexpected(first.error());
+        }
+        auto last = sql::ParseMillis(row[1], "bar_flags: end_time");
+        if (!last) {
+            return std::unexpected(last.error());
+        }
+        flag.start = *first;
+        flag.end = *last;
+        if (*row[2] == "bad") {
+            flag.kind = BarFlag::Kind::kBad;
+        } else if (*row[2] == "wick") {
+            flag.kind = BarFlag::Kind::kWick;
+        } else if (*row[2] == "missing") {
+            flag.kind = BarFlag::Kind::kMissing;
+        } else {
+            return MakeError(types::ErrorCategory::kParse,
+                             "bar_flags: unknown kind " + *row[2]);
+        }
+        flag.reason = *row[3];
+        flags.push_back(std::move(flag));
+    }
+    return flags;
+}
+
 data::BarCallback BarStore::MakeStreamSink(std::string venue) {
     return [this, venue = std::move(venue)](const types::Symbol& symbol,
                                             types::Timeframe timeframe,

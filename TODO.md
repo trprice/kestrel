@@ -20,19 +20,24 @@ under Projects; the live checks are under In progress.
 1. Alerts (Operations): the heartbeat that catches a dead process (the
    Discord alerts for error lines, notices and outages are done). Before
    any live run is left unattended.
-2. The real-account checks for Kraken and Schwab, then `live_trading` on by
+2. Checks on what the venue answers (Risk), added Nov 30 2026: the
+   acknowledgement against the request, fills with impossible values,
+   strategies' holdings against the account, an overdue fill for an order
+   acknowledged as filled, and fills from another run. Before more live
+   trading.
+3. The real-account checks for Kraken and Schwab, then `live_trading` on by
    default (In progress), when live trading there is planned.
-3. Binance.US pushed executions: its user-data stream (Venues), on a
+4. Binance.US pushed executions: its user-data stream (Venues), on a
    WebSocket host shared by its bar, quote and user-data streams, built
    first.
-4. Schwab pushed executions: `ACCT_ACTIVITY` (Venues).
-5. Kraken pushed executions: the v2 `executions` channel (In progress).
-6. The small engineering items (Engineering), each on its own.
-7. Kestrel's order IDs recorded per run (Operations).
-8. The `Migrate()` failure tests (Engineering), then quote retention by venue
+5. Schwab pushed executions: `ACCT_ACTIVITY` (Venues).
+6. Kraken pushed executions: the v2 `executions` channel (In progress).
+7. The small engineering items (Engineering), each on its own.
+8. Kestrel's order IDs recorded per run (Operations).
+9. The `Migrate()` failure tests (Engineering), then quote retention by venue
    (Operations).
-9. Continuous crypto recording (Operations), once retention is in.
-10. Research: backtest-against-live checks, `backtest --sweep`, the pair
+10. Continuous crypto recording (Operations), once retention is in.
+11. Research: backtest-against-live checks, `backtest --sweep`, the pair
     scanner (Backtesting and research).
 
 Not now: new strategies, the indicator backlog, MSVC, paper shorting fees.
@@ -105,6 +110,38 @@ for `order --test`, `CancelOrder`, symbol-scoped `CancelAll`, `OpenOrders`,
 Sections in priority order: safety first, then what is in use.
 
 ### Risk
+- [ ] Check what the venue answers (found in the Nov 30 2026 review of the
+      order path). An acknowledgement is already never taken for a fill, and
+      a send that may have taken effect is looked up rather than retried
+      (`trading/order_recovery.cpp`); what is not checked:
+      - The acknowledgement against the request: nothing compares the
+        symbol, side, quantity or client order ID the venue returns with
+        what was sent (Binance.US `ParseOrder`, Kraken `AddOrder`'s `txid`,
+        Schwab's `Location` ID are taken on trust). A mismatch should fail
+        loudly, cancel the order if it is active and halt the symbol.
+      - Fills with impossible values: no parser rejects a price or quantity
+        at or under zero, or a fill that takes an order's fills past its
+        quantity. `SingleOrderPosition::OnFill` reads a quantity at or
+        under zero as "the rest of the order" on purpose (for a venue that
+        reports none); keep that, but reject a negative one and log an
+        overfill.
+      - Holdings against the account: only the market maker
+        (`VenueBaseTotal`) and the breakout before a sell compare what the
+        strategy thinks it holds with `GetBalances()`. A periodic check in
+        the runner (or `SpotBook` and `SingleOrderPosition`) that warns,
+        then alerts, when they drift apart past a lot and the fees.
+      - An overdue fill: an order acknowledged as already filled (a
+        Binance.US market order) is not tracked by `OrderTracker`, so no
+        order update follows and the strategy waits on its fills alone.
+        Warn, and look the order up, when its fills have not arrived after
+        a few polls.
+      - Fills from another run: `GetFills` returns every fill on the account
+        for the symbols, and the runner hands them all to the strategy, so
+        two live runs on one account and symbol would count each other's
+        fills. Match fills to this run's orders (the `kst-` client ID
+        prefix and its random tag), or refuse a second run on the same
+        account and symbol. Paper runs each have their own venue and are
+        not affected.
 - [ ] FIFO and specific-lot P&L options in `PnlTracker`, for venues and tax
       reports that use them
 
@@ -250,20 +287,38 @@ Sections in priority order: safety first, then what is in use.
       other; the 10-day breakout runs 62–68 per
       pair against holding it and as one account, and each fill against a
       backtest over the same days (fills, prices and the trades taken);
-      the 20/10 Turtle, run 61, once it has entered.
+      the 20/10 Turtle, run 61, once it has entered. Pass
+      `--keep-flagged-bars` when checking wick- or bar-sensitive runs
+      (runs 61–68) against `backtest`, since `run` reads venue bars
+      directly without `bar_flags`.
 - [ ] Schwab `pricehistory` refuses a start before a symbol's listing
       (HTTP 400, "StartDate must be miliseconds from epoch"), so `bars`
       with a large count fails for a younger symbol instead of returning
       its bars from the listing. Clip the start, or retry from a later
       one.
 - [ ] Bad prints (docs/strategy-tests.md, "Bad prints in the stored
-      bars" and the Nov 27 Kraken import check): remove or mark the bad bars
-      the scans found (BTC/USDT Jun 21 2023, ZEC/USDT, ADA/USD Sep 18 2026,
-      Kraken LTC 2015 and Jan 13 2018, plus Kraken DOGE/USD Dec 19 2019 and
-      Oct 10 2025, and ADA/USD and LINK/USD Feb 22 2021, Schwab Jun 5 2023
-      and others), and add an outlier check at import or in `backtest`.
-      Rerun the Binance.US breakout once they are gone: a bad high blocks
-      entries for ten days, which dropping the trade does not undo.
+      bars" and the Nov 27 Kraken import check). Stored `bars` stay as the
+      venue sent them and `bar_flags` (migrations 12–13),
+      `scripts/bar_flags.sql` and `scripts/scan_bad_bars.sh` mark 121
+      ranges from the Nov 30 2026 scan (47 `bad`, 66 `wick`, 8 `missing`):
+      by default `backtest` drops `bad` bars, cuts `wick` highs and lows to
+      `[min(open, close), max(open, close)]` (keeping valid closes for
+      close-only strategies) and logs `missing` gaps, while
+      `--keep-flagged-bars` replays raw bars (docs/database.md, "Bad
+      bars"). Still to do:
+      - Apply migrations 12–13 (`init-db`) and load `scripts/bar_flags.sql`
+        (`psql -X -v ON_ERROR_STOP=1 ... -f scripts/bar_flags.sql`) into
+        cpp-dev's database once its build is updated; neither locks `bars`,
+        `quotes` or `runs`, so running paper processes can stay up.
+      - Check bars at import (`bars --store`, the Kraken archive, Schwab
+        history) by `scripts/scan_bad_bars.sh`'s rules, flagging what
+        fails, so new bad prints do not wait for a scan.
+      - Rerun the Binance.US breakout with `bar_flags` active: a fake high
+        blocks entries for ten days, which dropping the trade after the
+        fact did not undo.
+      - Refetch the gaps the flags record as missing (XLE Jan 2–3 and May
+        1–12 2008, XLF Aug 22 2008, SPYM 2015) and the Schwab bars flagged
+        for their shape, and clear the flags that a refetch fixes.
 - [ ] Check the backtest against more live runs. Only run 12 (Oct 29,
       30 min) has stored quotes for its window (see Known limitations under
       Backtesting for the result); runs 7 to 11 have only public trades, which

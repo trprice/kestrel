@@ -7,6 +7,7 @@
 
 #include <cstdlib>
 
+#include "db_fixture.hpp"
 #include "test_helpers.hpp"
 
 namespace {
@@ -14,26 +15,15 @@ namespace {
 using namespace kestrel;
 using kestrel::testing::D;
 
-std::string Env(const char* name) {
-    const char* v = std::getenv(name);
-    return v ? v : "";
-}
-
 class BarStoreTest : public ::testing::Test {
    protected:
     void SetUp() override {
-        if (Env("KESTREL_TEST_DBNAME").empty()) {
+        if (!kestrel::testing::DatabaseConfigured()) {
             GTEST_SKIP() << "KESTREL_TEST_DBNAME not set";
         }
-        db::ConnectionOptions options;
-        options.dbname = Env("KESTREL_TEST_DBNAME");
-        options.host = Env("KESTREL_TEST_DBHOST");
-        options.user = Env("KESTREL_TEST_DBUSER");
-        options.password = Env("KESTREL_TEST_DBPASSWORD");
-        if (const auto port = Env("KESTREL_TEST_DBPORT"); !port.empty()) {
-            options.port = std::stoi(port);
-        }
-        auto database = db::Database::Connect(options);
+        auto options = kestrel::testing::TestConnectionOptions();
+        ASSERT_OK(options);
+        auto database = db::Database::Connect(*options);
         ASSERT_OK(database);
         mDatabase = std::move(*database);
         ASSERT_OK(mDatabase->Migrate());
@@ -41,10 +31,14 @@ class BarStoreTest : public ::testing::Test {
         mStore = std::make_unique<db::BarStore>(mDatabase);
         ASSERT_OK(
             mDatabase->Query("DELETE FROM bars WHERE venue = $1", {kVenue}));
+        ASSERT_OK(mDatabase->Query("DELETE FROM bar_flags WHERE venue = $1",
+                                   {kVenue}));
     }
     void TearDown() override {
         if (mDatabase) {
             (void)mDatabase->Query("DELETE FROM bars WHERE venue = $1",
+                                   {kVenue});
+            (void)mDatabase->Query("DELETE FROM bar_flags WHERE venue = $1",
                                    {kVenue});
         }
     }
@@ -68,16 +62,10 @@ class BarStoreTest : public ::testing::Test {
 
 // Not about bars: the connection's statement timeout, on the same database.
 TEST_F(BarStoreTest, TheStatementTimeoutCancelsALongStatement) {
-    db::ConnectionOptions options;
-    options.dbname = Env("KESTREL_TEST_DBNAME");
-    options.host = Env("KESTREL_TEST_DBHOST");
-    options.user = Env("KESTREL_TEST_DBUSER");
-    options.password = Env("KESTREL_TEST_DBPASSWORD");
-    if (const auto port = Env("KESTREL_TEST_DBPORT"); !port.empty()) {
-        options.port = std::stoi(port);
-    }
-    options.statement_timeout = std::chrono::milliseconds(200);
-    auto database = db::Database::Connect(options);
+    auto options = kestrel::testing::TestConnectionOptions();
+    ASSERT_OK(options);
+    options->statement_timeout = std::chrono::milliseconds(200);
+    auto database = db::Database::Connect(*options);
     ASSERT_OK(database);
     auto shown = (*database)->Query("SHOW statement_timeout");
     ASSERT_OK(shown);
@@ -171,6 +159,133 @@ TEST_F(BarStoreTest, BarsTableIsAHypertable) {
         "WHERE hypertable_name = 'bars'");
     ASSERT_OK(rows);
     EXPECT_EQ(rows->size(), 1U);
+}
+
+TEST_F(BarStoreTest, FlagsRoundTripAndLoadWhereTheyOverlap) {
+    const auto t = [](std::int64_t minute) {
+        return MakeBar(minute, "1").open_time;
+    };
+    ASSERT_OK(mStore->SaveFlag(kVenue, "BTC/USD", types::Timeframe::kM1,
+                               {t(2), t(4), db::BarFlag::Kind::kBad,
+                                "open 0.01, over 2x from the close"}));
+    ASSERT_OK(mStore->SaveFlag(kVenue, "BTC/USD", types::Timeframe::kM1,
+                               {t(5), t(6), db::BarFlag::Kind::kWick,
+                                "high 138070, over twice the close"}));
+    ASSERT_OK(mStore->SaveFlag(kVenue, "BTC/USD", types::Timeframe::kM1,
+                               {t(10), t(20), db::BarFlag::Kind::kMissing,
+                                "the venue was down"}));
+    auto all = mStore->LoadFlags(kVenue, "BTC/USD", types::Timeframe::kM1,
+                                 t(0), t(30));
+    ASSERT_OK(all);
+    ASSERT_EQ(all->size(), 3U);
+    EXPECT_EQ((*all)[0].start, t(2));
+    EXPECT_EQ((*all)[0].end, t(4));
+    EXPECT_EQ((*all)[0].kind, db::BarFlag::Kind::kBad);
+    EXPECT_EQ((*all)[0].reason, "open 0.01, over 2x from the close");
+    EXPECT_EQ((*all)[1].kind, db::BarFlag::Kind::kWick);
+    EXPECT_EQ((*all)[2].kind, db::BarFlag::Kind::kMissing);
+
+    // A window that only overlaps the gap's middle still finds it; one that
+    // ends where the bad flag starts does not.
+    auto middle = mStore->LoadFlags(kVenue, "BTC/USD", types::Timeframe::kM1,
+                                    t(12), t(13));
+    ASSERT_OK(middle);
+    ASSERT_EQ(middle->size(), 1U);
+    EXPECT_EQ((*middle)[0].start, t(10));
+    auto before = mStore->LoadFlags(kVenue, "BTC/USD", types::Timeframe::kM1,
+                                    t(0), t(2));
+    ASSERT_OK(before);
+    EXPECT_TRUE(before->empty());
+
+    // Other timeframes and symbols have their own flags.
+    auto other = mStore->LoadFlags(kVenue, "BTC/USD", types::Timeframe::kH1,
+                                   t(0), t(30));
+    ASSERT_OK(other);
+    EXPECT_TRUE(other->empty());
+    other = mStore->LoadFlags(kVenue, "ETH/USD", types::Timeframe::kM1, t(0),
+                              t(30));
+    ASSERT_OK(other);
+    EXPECT_TRUE(other->empty());
+}
+
+TEST_F(BarStoreTest, SavingAFlagAgainReplacesItOnlyWhenChanged) {
+    const auto t0 = MakeBar(0, "1").open_time;
+    const auto t1 = MakeBar(1, "1").open_time;
+    const auto stamp = [&] {
+        auto rows = mDatabase->Query(
+            "SELECT flagged_at::text FROM bar_flags WHERE venue = $1",
+            {kVenue});
+        EXPECT_TRUE(rows.has_value());
+        return *(*rows)[0][0];
+    };
+    ASSERT_OK(mStore->SaveFlag(kVenue, "BTC/USD", types::Timeframe::kM1,
+                               {t0, t1, db::BarFlag::Kind::kBad, "first"}));
+    const std::string t_first = stamp();
+    // Saving the exact same flag again leaves flagged_at untouched.
+    ASSERT_OK(mStore->SaveFlag(kVenue, "BTC/USD", types::Timeframe::kM1,
+                               {t0, t1, db::BarFlag::Kind::kBad, "first"}));
+    EXPECT_EQ(stamp(), t_first);
+
+    ASSERT_OK(mStore->SaveFlag(kVenue, "BTC/USD", types::Timeframe::kM1,
+                               {t0, t1, db::BarFlag::Kind::kMissing, "second"}));
+    auto flags = mStore->LoadFlags(kVenue, "BTC/USD", types::Timeframe::kM1,
+                                   t0, t1);
+    ASSERT_OK(flags);
+    ASSERT_EQ(flags->size(), 1U);
+    EXPECT_EQ((*flags)[0].kind, db::BarFlag::Kind::kMissing);
+    EXPECT_EQ((*flags)[0].reason, "second");
+}
+
+TEST_F(BarStoreTest, AFlagMustEndAfterItStarts) {
+    const auto t0 = MakeBar(0, "1").open_time;
+    auto saved = mStore->SaveFlag(kVenue, "BTC/USD", types::Timeframe::kM1,
+                                  {t0, t0, db::BarFlag::Kind::kBad, "empty"});
+    ASSERT_FALSE(saved.has_value());
+    EXPECT_EQ(saved.error().category, types::ErrorCategory::kInvalidArgument);
+}
+
+class ScopedEnv {
+   public:
+    ScopedEnv(const char* name, const char* value) : mName(name) {
+        if (const char* old = std::getenv(name)) {
+            mOld = old;
+        }
+        Set(value);
+    }
+    ~ScopedEnv() { Set(mOld ? mOld->c_str() : nullptr); }
+
+    void Set(const char* value) {
+        if (value) {
+            setenv(mName, value, 1);
+        } else {
+            unsetenv(mName);
+        }
+    }
+
+   private:
+    const char* mName;
+    std::optional<std::string> mOld;
+};
+
+TEST(TestDatabaseGuardTest, RefusesADatabaseWithoutTestSuffixUnlessAllowed) {
+    ScopedEnv dbname("KESTREL_TEST_DBNAME", "kestrel");
+    ScopedEnv allow("KESTREL_TEST_ALLOW_ANY_DB", nullptr);
+
+    auto refused = kestrel::testing::TestConnectionOptions();
+    ASSERT_FALSE(refused.has_value());
+    EXPECT_EQ(refused.error().category, types::ErrorCategory::kInvalidArgument);
+    EXPECT_NE(refused.error().message.find("_test"), std::string::npos);
+
+    dbname.Set("kestrel_test");
+    auto test_db = kestrel::testing::TestConnectionOptions();
+    ASSERT_OK(test_db);
+    EXPECT_EQ(test_db->dbname, "kestrel_test");
+
+    dbname.Set("kestrel");
+    allow.Set("1");
+    auto allowed = kestrel::testing::TestConnectionOptions();
+    ASSERT_OK(allowed);
+    EXPECT_EQ(allowed->dbname, "kestrel");
 }
 
 }  // namespace

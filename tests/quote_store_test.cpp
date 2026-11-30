@@ -7,6 +7,7 @@
 #include <string>
 #include <vector>
 
+#include "db_fixture.hpp"
 #include "error_lines.hpp"
 #include "kestrel/db/bar_store.hpp"
 #include "test_helpers.hpp"
@@ -17,26 +18,15 @@ using namespace kestrel;
 using kestrel::testing::D;
 using kestrel::testing::ErrorLines;
 
-std::string Env(const char* name) {
-    const char* v = std::getenv(name);
-    return v ? v : "";
-}
-
 class QuoteStoreTest : public ::testing::Test {
    protected:
     void SetUp() override {
-        if (Env("KESTREL_TEST_DBNAME").empty()) {
+        if (!kestrel::testing::DatabaseConfigured()) {
             GTEST_SKIP() << "KESTREL_TEST_DBNAME not set";
         }
-        db::ConnectionOptions options;
-        options.dbname = Env("KESTREL_TEST_DBNAME");
-        options.host = Env("KESTREL_TEST_DBHOST");
-        options.user = Env("KESTREL_TEST_DBUSER");
-        options.password = Env("KESTREL_TEST_DBPASSWORD");
-        if (const auto port = Env("KESTREL_TEST_DBPORT"); !port.empty()) {
-            options.port = std::stoi(port);
-        }
-        auto database = db::Database::Connect(options);
+        auto options = kestrel::testing::TestConnectionOptions();
+        ASSERT_OK(options);
+        auto database = db::Database::Connect(*options);
         ASSERT_OK(database);
         mDatabase = std::move(*database);
         ASSERT_OK(mDatabase->Migrate());

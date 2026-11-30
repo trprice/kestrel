@@ -1,6 +1,8 @@
 // Backtests that read bars and quotes from the database. Integration tests;
 // they run only when KESTREL_TEST_DBNAME is set (see bar_store_test.cpp).
 
+#include <algorithm>
+
 #include "db_fixture.hpp"
 #include "kestrel/backtest/backtest.hpp"
 #include "kestrel/strategy/ma_crossover.hpp"
@@ -69,8 +71,12 @@ class DuplicateBarSource : public CountingSource {
 // A connection to the test database that cannot see its tables, so every
 // BarStore or QuoteStore query on it fails.
 std::shared_ptr<db::Database> ConnectWithoutTables() {
-    auto database =
-        db::Database::Connect(kestrel::testing::TestConnectionOptions());
+    auto options = kestrel::testing::TestConnectionOptions();
+    EXPECT_TRUE(options.has_value()) << options.error().ToString();
+    if (!options) {
+        return nullptr;
+    }
+    auto database = db::Database::Connect(*options);
     EXPECT_TRUE(database.has_value());
     std::shared_ptr<db::Database> shared = std::move(*database);
     EXPECT_TRUE(shared->Query("SET search_path TO pg_catalog").has_value());
@@ -124,7 +130,7 @@ class BacktestDbTest : public ::testing::Test {
         }
     }
     void Clear() {
-        for (const char* table : {"bars", "quotes"}) {
+        for (const char* table : {"bars", "quotes", "bar_flags"}) {
             (void)mDatabase->Query(
                 std::string("DELETE FROM ") + table + " WHERE venue = $1",
                 {kVenue});
@@ -236,15 +242,23 @@ TEST_F(BacktestDbTest, FallsBackWhenTheDatabaseEndsTooEarly) {
     EXPECT_EQ(source.bar_requests, 1);
 }
 
-TEST_F(BacktestDbTest, FallsBackToTheVenueWhenTheDatabaseCannotBeRead) {
+TEST_F(BacktestDbTest, FallsBackToTheVenueOnlyWhenFlagFilteringIsOff) {
     db::BarStore unreadable(ConnectWithoutTables());
     ASSERT_FALSE(unreadable.Load(kVenue, kSymbol, Timeframe::kH1, Hour(0),
                                  Hour(8)));
     CountingSource source;
-    auto loaded = backtest::LoadReplayData(source, Sma()->Needs(), Hour(6),
-                                           Hour(8), {&unreadable, nullptr});
+    // By default, unreadable bar_flags is an error rather than a silent
+    // unfiltered replay.
+    auto refused = backtest::LoadReplayData(source, Sma()->Needs(), Hour(6),
+                                            Hour(8), {&unreadable, nullptr});
+    ASSERT_FALSE(refused);
+
+    backtest::StoredData kept{&unreadable, nullptr};
+    kept.keep_flagged_bars = true;
+    auto loaded =
+        backtest::LoadReplayData(source, Sma()->Needs(), Hour(6), Hour(8), kept);
     ASSERT_OK(loaded);
-    EXPECT_EQ(source.bar_requests, 1);
+    EXPECT_EQ(source.bar_requests, 2);
     EXPECT_EQ((*loaded)->Series(kSymbol, Timeframe::kH1).size(), 7u);
 }
 
@@ -400,6 +414,121 @@ TEST_F(BacktestDbTest, BarsOnlyReplaysAnEarlyEndAndAGapAsTheyAre) {
     auto saved = mBars->Load(kVenue, kSymbol, Timeframe::kH1, Hour(0), Hour(8));
     ASSERT_OK(saved);
     EXPECT_EQ(saved->size(), 5u);  // still only what was stored
+}
+
+TEST_F(BacktestDbTest, BarsOnlyLeavesOutFlaggedBarsUnlessKept) {
+    ASSERT_OK(mBars->Save(kVenue, kSymbol, Timeframe::kH1, Bars(1, 7, "5")));
+    ASSERT_OK(mBars->SaveFlag(kVenue, kSymbol, Timeframe::kH1,
+                              {Hour(3), Hour(5), db::BarFlag::Kind::kBad,
+                               "a bad print"}));
+    ASSERT_OK(mBars->SaveFlag(kVenue, kSymbol, Timeframe::kH1,
+                              {Hour(6), Hour(7), db::BarFlag::Kind::kMissing,
+                               "a gap, recorded only"}));
+    CountingSource source;
+    auto stored = Stored();
+    stored.bars_only = true;
+    auto loaded = backtest::LoadReplayData(source, Sma()->Needs(), Hour(6),
+                                           Hour(8), stored);
+    ASSERT_OK(loaded);
+    const auto& bars = (*loaded)->Series(kSymbol, Timeframe::kH1);
+    ASSERT_EQ(bars.size(), 5u);  // hours 1, 2, 5, 6 and 7
+    EXPECT_EQ(bars[1].open_time, Hour(2));
+    EXPECT_EQ(bars[2].open_time, Hour(5));
+
+    stored.keep_flagged_bars = true;
+    auto kept = backtest::LoadReplayData(source, Sma()->Needs(), Hour(6),
+                                         Hour(8), stored);
+    ASSERT_OK(kept);
+    EXPECT_EQ((*kept)->Series(kSymbol, Timeframe::kH1).size(), 7u);
+    // Flags never change what is stored.
+    auto saved = mBars->Load(kVenue, kSymbol, Timeframe::kH1, Hour(0), Hour(8));
+    ASSERT_OK(saved);
+    EXPECT_EQ(saved->size(), 7u);
+}
+
+TEST_F(BacktestDbTest, FlagsApplyToBarsFromTheVenueTooButAllAreSaved) {
+    ASSERT_OK(mBars->SaveFlag(kVenue, kSymbol, Timeframe::kH1,
+                              {Hour(4), Hour(5), db::BarFlag::Kind::kBad,
+                               "the venue's bad print"}));
+    CountingSource source;  // serves hours 0-7
+    auto loaded = backtest::LoadReplayData(source, Sma()->Needs(), Hour(6),
+                                           Hour(8), Stored());
+    ASSERT_OK(loaded);
+    EXPECT_EQ(source.bar_requests, 1);
+    const auto& bars = (*loaded)->Series(kSymbol, Timeframe::kH1);
+    EXPECT_TRUE(std::ranges::none_of(
+        bars, [](const types::Bar& b) { return b.open_time == Hour(4); }));
+    auto saved = mBars->Load(kVenue, kSymbol, Timeframe::kH1, Hour(0), Hour(8));
+    ASSERT_OK(saved);
+    EXPECT_TRUE(std::ranges::any_of(
+        *saved, [](const types::Bar& b) { return b.open_time == Hour(4); }));
+}
+
+TEST_F(BacktestDbTest, WickFlagsClampToTheBodyAndKeepTheBar) {
+    auto series = Bars(1, 7, "10");
+    series[2].open = D("10");
+    series[2].high = D("50");
+    series[2].low = D("2");
+    series[2].close = D("12");
+    series[2].volume = D("7");
+    ASSERT_OK(mBars->Save(kVenue, kSymbol, Timeframe::kH1, series));
+    ASSERT_OK(mBars->SaveFlag(kVenue, kSymbol, Timeframe::kH1,
+                              {Hour(3), Hour(4), db::BarFlag::Kind::kWick,
+                               "high 50, over twice the close"}));
+    CountingSource source;
+    auto stored = Stored();
+    stored.bars_only = true;
+    auto loaded = backtest::LoadReplayData(source, Sma()->Needs(), Hour(6),
+                                           Hour(8), stored);
+    ASSERT_OK(loaded);
+    const auto& bars = (*loaded)->Series(kSymbol, Timeframe::kH1);
+    ASSERT_EQ(bars.size(), 7u);
+    EXPECT_EQ(bars[2].open_time, Hour(3));
+    EXPECT_EQ(bars[2].open, D("10"));
+    EXPECT_EQ(bars[2].high, D("12"));
+    EXPECT_EQ(bars[2].low, D("10"));
+    EXPECT_EQ(bars[2].close, D("12"));
+    EXPECT_EQ(bars[2].volume, D("7"));
+}
+
+TEST_F(BacktestDbTest, FillTimeframeBarsAreFilteredByTheirOwnFlags) {
+    ASSERT_OK(mBars->Save(kVenue, kSymbol, Timeframe::kH1, Bars(1, 7, "10")));
+    std::vector<types::Bar> quarters;
+    for (int q = 0; q < 8; ++q) {
+        types::Bar b;
+        b.open_time = Hour(6) + std::chrono::minutes(q * 15);
+        b.open = D("10");
+        b.high = q == 2 ? D("40") : D("11");
+        b.low = D("9");
+        b.close = D("11");
+        b.volume = D("1");
+        quarters.push_back(b);
+    }
+    ASSERT_OK(mBars->Save(kVenue, kSymbol, Timeframe::kM15, quarters));
+    ASSERT_OK(mBars->SaveFlag(
+        kVenue, kSymbol, Timeframe::kM15,
+        {Hour(6) + std::chrono::minutes(15), Hour(6) + std::chrono::minutes(30),
+         db::BarFlag::Kind::kBad, "bad 15m bar"}));
+    ASSERT_OK(mBars->SaveFlag(
+        kVenue, kSymbol, Timeframe::kM15,
+        {Hour(6) + std::chrono::minutes(30), Hour(6) + std::chrono::minutes(45),
+         db::BarFlag::Kind::kWick, "wick on 15m bar"}));
+
+    auto needs = Sma()->Needs();
+    needs.bar_timeframes.push_back(Timeframe::kM15);
+    CountingSource source;
+    auto stored = Stored();
+    stored.bars_only = true;
+    auto loaded =
+        backtest::LoadReplayData(source, needs, Hour(6), Hour(8), stored);
+    ASSERT_OK(loaded);
+    EXPECT_EQ((*loaded)->Series(kSymbol, Timeframe::kH1).size(), 7u);
+    const auto& m15 = (*loaded)->Series(kSymbol, Timeframe::kM15);
+    ASSERT_EQ(m15.size(), 7u);
+    EXPECT_EQ(m15[0].open_time, Hour(6));
+    EXPECT_EQ(m15[1].open_time, Hour(6) + std::chrono::minutes(30));
+    EXPECT_EQ(m15[1].high, D("11"));
+    EXPECT_EQ(m15[1].low, D("10"));
 }
 
 // Bars for one symbol and none for another the venue knows (not listed yet

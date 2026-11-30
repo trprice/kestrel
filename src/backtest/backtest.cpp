@@ -132,6 +132,38 @@ types::Timestamp WarmupStart(types::Timestamp from, std::chrono::seconds length,
 
 }  // namespace
 
+FlagCounts ApplyFlags(std::vector<types::Bar>& bars,
+                      std::span<const db::BarFlag> flags) {
+    FlagCounts counts;
+    std::size_t out = 0;
+    for (std::size_t i = 0; i < bars.size(); ++i) {
+        types::Bar& bar = bars[i];
+        bool bad = false;
+        bool wick = false;
+        for (const db::BarFlag& flag : flags) {
+            if (flag.start <= bar.open_time && bar.open_time < flag.end) {
+                bad = bad || flag.kind == db::BarFlag::Kind::kBad;
+                wick = wick || flag.kind == db::BarFlag::Kind::kWick;
+            }
+        }
+        if (bad) {
+            ++counts.dropped;
+            continue;
+        }
+        if (wick) {
+            bar.high = std::max(bar.open, bar.close);
+            bar.low = std::min(bar.open, bar.close);
+            ++counts.clamped;
+        }
+        if (out != i) {
+            bars[out] = std::move(bar);
+        }
+        ++out;
+    }
+    bars.resize(out);
+    return counts;
+}
+
 types::Result<std::shared_ptr<ReplayDataSource>> LoadReplayData(
     data::DataSource& source, const strategy::Requirements& needs,
     types::Timestamp from, types::Timestamp to, StoredData stored) {
@@ -157,6 +189,58 @@ types::Result<std::shared_ptr<ReplayDataSource>> LoadReplayData(
         return MakeError(ErrorCategory::kInvalidArgument,
                          "bars only from the database need a database");
     }
+    // Logs a series' flags in the window, drops its bad bars and cuts its bad
+    // wicks to the body, unless told to keep them. When filtering is active,
+    // a flag table that cannot be read is an error rather than a silent
+    // unfiltered replay; with keep_flagged_bars it only warns.
+    const auto apply_flags =
+        [&](const types::Symbol& symbol, types::Timeframe timeframe,
+            types::Timestamp first,
+            std::vector<types::Bar>& bars) -> types::Result<void> {
+        if (!stored.bars) {
+            return {};
+        }
+        const std::string name(types::ToString(timeframe));
+        auto flags = stored.bars->LoadFlags(std::string(source.Name()), symbol,
+                                            timeframe, first, to);
+        if (!flags) {
+            if (!stored.keep_flagged_bars) {
+                return std::unexpected(flags.error());
+            }
+            spdlog::warn("{} {}: bar flags could not be read ({}); every bar "
+                         "is replayed",
+                         symbol, name, flags.error().ToString());
+            return {};
+        }
+        for (const db::BarFlag& flag : *flags) {
+            if (flag.kind == db::BarFlag::Kind::kMissing) {
+                spdlog::info("{} {}: no bars from {} to {}, a known gap: {}",
+                             symbol, name, types::FormatIso8601(flag.start),
+                             types::FormatIso8601(flag.end), flag.reason);
+            } else if (flag.kind == db::BarFlag::Kind::kWick) {
+                spdlog::warn(
+                    "{} {}: bars from {} to {} flagged wick: {}; {}", symbol,
+                    name, types::FormatIso8601(flag.start),
+                    types::FormatIso8601(flag.end), flag.reason,
+                    stored.keep_flagged_bars ? "kept"
+                                             : "wicks cut to the body");
+            } else {
+                spdlog::warn("{} {}: bars from {} to {} flagged bad: {}; {}",
+                             symbol, name, types::FormatIso8601(flag.start),
+                             types::FormatIso8601(flag.end), flag.reason,
+                             stored.keep_flagged_bars ? "kept" : "left out");
+            }
+        }
+        if (!stored.keep_flagged_bars) {
+            const auto [dropped, clamped] = ApplyFlags(bars, *flags);
+            if (dropped || clamped) {
+                spdlog::info("{} {}: {} left out, {} wick{} cut to the body",
+                             symbol, name, dropped, clamped,
+                             clamped == 1 ? "" : "s");
+            }
+        }
+        return {};
+    };
     for (const types::Symbol& symbol : needs.symbols) {
         auto info = source.GetSymbolInfo(symbol);
         // A pair the venue says it does not know, in its own answer (a
@@ -194,6 +278,10 @@ types::Result<std::shared_ptr<ReplayDataSource>> LoadReplayData(
                         types::FormatIso8601(saved->front().open_time),
                         types::FormatIso8601(saved->back().open_time));
                 }
+                if (auto ok = apply_flags(symbol, timeframe, first, *saved);
+                    !ok) {
+                    return std::unexpected(ok.error());
+                }
                 replay->AddBars(symbol, timeframe, std::move(*saved));
                 continue;
             }
@@ -208,6 +296,11 @@ types::Result<std::shared_ptr<ReplayDataSource>> LoadReplayData(
                                   replay->Hours().get())) {
                     spdlog::info("{} {}: {} bars loaded from the database",
                                  symbol, name, saved->size());
+                    if (auto ok =
+                            apply_flags(symbol, timeframe, first, *saved);
+                        !ok) {
+                        return std::unexpected(ok.error());
+                    }
                     replay->AddBars(symbol, timeframe, std::move(*saved));
                     continue;
                 } else {
@@ -232,6 +325,9 @@ types::Result<std::shared_ptr<ReplayDataSource>> LoadReplayData(
                         "{} {}: could not save bars to the database: {}",
                         symbol, name, saved.error().ToString());
                 }
+            }
+            if (auto ok = apply_flags(symbol, timeframe, first, *bars); !ok) {
+                return std::unexpected(ok.error());
             }
             replay->AddBars(symbol, timeframe, std::move(*bars));
         }

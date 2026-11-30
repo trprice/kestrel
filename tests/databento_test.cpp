@@ -5,6 +5,7 @@
 #include <string>
 #include <vector>
 
+#include "db_fixture.hpp"
 #include "kestrel/backtest/backtest.hpp"
 #include "kestrel/data/databento_client.hpp"
 #include "kestrel/data/databento_data_source.hpp"
@@ -652,28 +653,17 @@ TEST(DatabentoCsvTest, RejectsMalformedAndMultiPublisherInputs) {
                                        std::vector<Timeframe>{Timeframe::kH2}));
 }
 
-std::string Env(const char* name) {
-    const char* v = std::getenv(name);
-    return v ? v : "";
-}
-
 class DatabentoDbTest : public ::testing::Test {
    protected:
     static constexpr const char* kTestVenue = "databento_test_venue";
 
     void SetUp() override {
-        if (Env("KESTREL_TEST_DBNAME").empty()) {
+        if (!kestrel::testing::DatabaseConfigured()) {
             GTEST_SKIP() << "KESTREL_TEST_DBNAME not set";
         }
-        db::ConnectionOptions options;
-        options.dbname = Env("KESTREL_TEST_DBNAME");
-        options.host = Env("KESTREL_TEST_DBHOST");
-        options.user = Env("KESTREL_TEST_DBUSER");
-        options.password = Env("KESTREL_TEST_DBPASSWORD");
-        if (const auto port = Env("KESTREL_TEST_DBPORT"); !port.empty()) {
-            options.port = std::stoi(port);
-        }
-        auto database = db::Database::Connect(options);
+        auto options = kestrel::testing::TestConnectionOptions();
+        ASSERT_OK(options);
+        auto database = db::Database::Connect(*options);
         ASSERT_OK(database);
         mDatabase = std::move(*database);
         ASSERT_OK(mDatabase->Migrate());

@@ -206,6 +206,7 @@ if(KESTREL_BUILD_APP)
       "backtest_fill_delay_not_shorter|${_good}|2|shorter than the strategy|backtest,ma_crossover,--from,2026-01-01,--to,2026-02-01,--fill-timeframe,30m,--fill-delay,1h"
       "backtest_fill_timeframe_quotes|${_mm}|2|strategy that takes quotes|backtest,market_maker,--from,2026-01-01,--to,2026-02-01,--fill-timeframe,1m"
       "backtest_bars_from_database_needs_one|${_good}|1|--bars-from-database: no database|backtest,ma_crossover,--from,2026-01-01,--to,2026-02-01,--bars-from-database"
+      "backtest_keep_flagged_bars_accepted|${_good}|1|--bars-from-database: no database|backtest,ma_crossover,--from,2026-01-01,--to,2026-02-01,--bars-from-database,--keep-flagged-bars"
       "run_live_without_risk|${_live}|1|live mode needs a [risk]|run,ma_crossover"
       "databento_wrong_provider|${_good}|2|provider = \"databento\"|databento,--schema,ohlcv-1m,--file,/tmp/x.csv"
       "databento_bad_schema|${_databento}|105|unknown Databento schema|databento,--schema,mbo,--file,/tmp/x.csv"

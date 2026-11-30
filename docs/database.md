@@ -84,6 +84,7 @@ FROM show_chunks('quotes', older_than => INTERVAL '2 days') c;
 | Table / view | Written by | Contents |
 |---|---|---|
 | `bars` | `bars --store`, `stream-bars --store`, `databento --store` (OHLCV schemas and rollups), and `backtest` (the bars it had to fetch) | hypertable keyed by venue, symbol, timeframe, open_time |
+| `bar_flags` | `scripts/bar_flags.sql`, by hand (checked by `scripts/scan_bad_bars.sh`) | known bad bars, wick spikes and gaps in `bars`, kept beside them: one row per range of one series (venue, symbol, timeframe, start and end), `bad`, `wick` or `missing`, with the reason; see [Bad bars](#bad-bars) |
 | `quotes` | `stream --store`, `databento --store` (`bbo-1s`, `bbo-1m`, `tbbo`, `mbp-1`) | hypertable chunked per day: one row per delivered quote |
 | `runs`, `fills`, `pnl_snapshots`, `pnl_totals`, `venue_latency` | `run` with `[recording]` | one run's record; see below |
 | `account_fills` | `account --store`, and live spot `run` with `[recording]` (synced, then read, at startup) | the account's whole trade history; see below |
@@ -131,6 +132,52 @@ millisecond; reads are ordered by it. `bookTicker` updates are frequent:
 expect many rows per symbol per minute. Quotes are the one table that grows
 fast (about 10 MB a session per stock symbol uncompressed, more on busy crypto
 pairs); see the retention item in [TODO.md](../TODO.md).
+
+### Bad bars
+
+Bars are stored as the venue sent them, bad prints included: a high of
+138,070 on BTC/USDT (Binance.US, Jun 21 2023), Kraken's opens of 0.01 on
+Jan 13 2018, Schwab daily bars whose open is above their high, or dated on
+a Saturday. Rather than delete or edit them, `bar_flags` marks them, one
+row per range of one series (`venue`, `symbol`, `timeframe`,
+`start_time <= open_time < end_time`):
+
+- `bad`: `backtest` leaves these bars out altogether, from the database and
+  from the provider alike (impossible OHLC shapes, weekend stock bars, and
+  bogus opens or closes), so the strategy sees no bar for that slot.
+- `wick`: `backtest` keeps the bar, its `open`, `close` and `volume`, and
+  cuts `high` to `max(open, close)` and `low` to `min(open, close)`. That
+  strips fake high/low spikes while keeping valid closes intact; any genuine
+  wick on the other side of the same bar is cut to the body too.
+- `missing`: a known range with no bars (XLE, May 1–12 2008). Logged when a
+  backtest's window covers it; nothing is dropped or filled.
+
+`backtest` logs every flag its window covers, with the reason.
+`--keep-flagged-bars` leaves both `bad` and `wick` bars untouched (to
+reproduce an earlier unfiltered run, or to check a live or paper `run`
+against a `backtest`, since `run` takes its warm-up and live bars straight
+from the venue without reading `bar_flags`). Flags are keyed per
+`(venue, symbol, timeframe)`: a flag on `1d` does not filter `1h` or `1m`
+`--fill-timeframe` bars, which carry their own rows.
+
+`scripts/bar_flags.sql` holds the flags found so far, with the rules and
+real-event exceptions in its header, and `scripts/scan_bad_bars.sh` runs
+the same read-only scan over `bars` (`./scripts/scan_bad_bars.sh` lists
+unflagged hits; `--all` lists every hit, flagged or not). Load the file
+after `init-db` has applied migrations 12 and 13:
+
+```sh
+psql -X -v ON_ERROR_STOP=1 -h localhost -U kestrel -d kestrel -f scripts/bar_flags.sql
+```
+
+Loading it uses `ON CONFLICT (venue, symbol, timeframe, start_time) DO
+UPDATE` when `end_time`, `kind` or `reason` changed, so re-running updates
+changed flags in place without churning `flagged_at`. It is additive:
+removing a flag from the file or changing its `start_time` needs an
+explicit `DELETE` in SQL. Neither migrations 12–13 nor `bar_flags.sql`
+locks `bars`, `quotes` or `runs`, so both can be applied on a host (such as
+`cpp-dev`) while `kestrel_app run` processes are live. Kestrel does not yet
+check new bars as they are imported (see [TODO.md](../TODO.md)).
 
 ### Trade history, for backtests without recorded quotes
 
@@ -265,7 +312,9 @@ Before upgrading a database that holds data you care about:
    after the migration. An older binary may not match the new schema.
 3. Check the release's commits and `src/db/migrations.cpp` for what each new
    migration does. Some rewrite whole tables, which takes time, disk space and
-   locks.
+   locks; migrations that only create or alter a standalone table unused by
+   `run` (such as migrations 12–13 for `bar_flags`) do not lock `bars`,
+   `quotes` or `runs`.
 4. Run `init-db`, then confirm with
    `SELECT * FROM schema_migrations ORDER BY version;`.
 

@@ -50,7 +50,7 @@ for the config file.
 | `stream <seconds> [--store]` | live quotes for that many seconds; Ctrl-C or SIGTERM stops it early, with the quotes stored; with `--store` and a Discord webhook, posts its error lines and a notice when it starts and stops |
 | `stream-bars <timeframe> <seconds> [--store]` | completed bars as they close, for that many seconds (providers that offer it) |
 | `init-db` | creates or updates the database schema |
-| `backtest <strategy> --from <date> --to <date> [--quotes-from-trades] [--bars-from-database] [--fill-at-close] [--fill-timeframe TF [--fill-delay TF]] [--equity-csv FILE [--equity-interval TF]]` | replays a strategy over stored bars and quotes (or quotes rebuilt from stored trades) and prints a P&L summary; `--bars-from-database` never fetches bars from the provider; `--fill-at-close` fills orders placed on a bar's close at that close; `--fill-timeframe` fills on finer bars (e.g. `1m`) than the strategy's; `--fill-delay` holds the orders placed on a close for that fixed timeframe (e.g. `4h`, a whole number of `--fill-timeframe` bars and shorter than the strategy's; not with `--fill-at-close` or daily bars on a closing market) before they fill; `--equity-csv` also writes the equity curve, sampled every `--equity-interval` (default `1m`; use `1h` or `1d` for a backtest of years); without it only the curve's ends are kept |
+| `backtest <strategy> --from <date> --to <date> [--quotes-from-trades] [--bars-from-database] [--keep-flagged-bars] [--fill-at-close] [--fill-timeframe TF [--fill-delay TF]] [--equity-csv FILE [--equity-interval TF]]` | replays a strategy over stored bars and quotes (or quotes rebuilt from stored trades) and prints a P&L summary; `--bars-from-database` never fetches bars from the provider; `--keep-flagged-bars` leaves bars marked `bad` or `wick` in `bar_flags` untouched instead of dropping or clamping them; `--fill-at-close` fills orders placed on a bar's close at that close; `--fill-timeframe` fills on finer bars (e.g. `1m`) than the strategy's; `--fill-delay` holds the orders placed on a close for that fixed timeframe (e.g. `4h`, a whole number of `--fill-timeframe` bars and shorter than the strategy's; not with `--fill-at-close` or daily bars on a closing market) before they fill; `--equity-csv` also writes the equity curve, sampled every `--equity-interval` (default `1m`; use `1h` or `1d` for a backtest of years); without it only the curve's ends are kept |
 | `trades --from <date> --to <date> [--store]` | the venue's public trades per symbol, a day at a time (Binance.US); `--store` saves them for `backtest --quotes-from-trades` |
 | `run <strategy>` | trades a strategy on live data, through the paper or live venue; with a Discord webhook configured, posts its error lines and a notice when it starts and stops (see [configuration.md](configuration.md#alerts)) |
 | `alert [message]` | posts a test message to the Discord webhook, to check it before a run |
@@ -103,6 +103,18 @@ refresh token had expired or been refused); there is no need to restart them.
   `YYYY-MM-DD` or ISO 8601 UTC with the `Z` (`2026-10-19T17:00:00Z`).
   `backtest` records no run, fills or P&L. With a `[database]`, it does save
   the bars it had to fetch from the provider, so the next backtest finds them.
+- **Flagged bars.** With a `[database]`, `backtest` applies `bar_flags`
+  (see [database.md](database.md#bad-bars)) to the bars it replays, whether
+  from the database or the provider: `bad` bars are left out, `wick` bars
+  are kept with `high` and `low` cut to `[min(open, close), max(open,
+  close)]` (leaving `open`, `close` and `volume` intact), and every
+  overlapped flag is logged, `missing` gaps included. Flags match per
+  `(venue, symbol, timeframe)`, so `--fill-timeframe` bars are filtered by
+  their own timeframe's flags, not inherited from `1d`.
+  `--keep-flagged-bars` replays both `bad` and `wick` bars unchanged; pass
+  it when checking a live or paper `run` against a `backtest` on a wick- or
+  bar-sensitive strategy, since `run` reads venue bars directly without
+  `bar_flags`. Stored bars are never changed.
 - **`--bars-from-database`** replays only the bars the database holds, for
   history the provider no longer serves: Kraken's API keeps only the newest
   720 bars of each pair, so older years come from its downloadable archive.

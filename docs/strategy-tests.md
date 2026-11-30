@@ -540,8 +540,18 @@ rule as Kraken's.
   close on the 11 USDT pairs in 2022–2026. The flagged opens are ZEC
   hours other than 00:00, when it fills. No bar since Nov 1 2026 is
   flagged.
-- **Not done:** the bad bars are not yet removed from the database.
-  Kestrel has no check for them at import or in a backtest.
+- **Flagged in `backtest` (Nov 30 2026):** `bar_flags`
+  (`scripts/bar_flags.sql`, scanned by `scripts/scan_bad_bars.sh`; see
+  [database.md](database.md#bad-bars)) marks these series without editing
+  stored `bars`, leaving verified real moves unflagged (ZEC's Oct 2016
+  launch, DOGE's Oct 10 2025 crash, and DKI's Oct 7 2026 squeeze). By
+  default `backtest` drops `bad` bars (broken shapes, weekend stock bars,
+  bogus opens or closes) and clamps `wick`-only spikes (`high` and `low` cut
+  to `[min(open, close), max(open, close)]`), keeping valid daily closes
+  intact so close-only runs like `trend_ensemble` reproduce their figures
+  here by default, while `--keep-flagged-bars` replays the raw stored bars.
+- **Still open:** Kestrel does not yet check or flag bars at import
+  (see [TODO.md](../TODO.md)).
 
 ### The 10-day breakout as one account (planned Nov 25 2026)
 

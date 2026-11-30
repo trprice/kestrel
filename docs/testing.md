@@ -43,8 +43,18 @@ The script wraps `scripts/setup_database.sh` (see its `--help`, e.g.
 `--admin-cmd` if `sudo -u postgres psql` doesn't work on your machine). The
 tests run the migrations, then replace the rows of two venues named
 `fixture-kraken` and `fixture-binanceus`; the other store tests only touch rows
-under their own venue or strategy names. Use a separate database from your real
-one anyway.
+under their own venue or strategy names.
+
+**Warning: never point `KESTREL_TEST_DBNAME` at a real database.**
+`ConnectTestDatabase` (`tests/db_fixture.hpp`) disables every TimescaleDB
+`policy_compression` job and decompresses every compressed chunk in its
+target schema so the tests can rewrite old rows; running it against a live
+database unpacks its compressed `bars`, `quotes` and `market_trades` chunks.
+`TestConnectionOptions` therefore fails unless `KESTREL_TEST_DBNAME` ends in
+`_test` (or `KESTREL_TEST_ALLOW_ANY_DB=1` is set). A scratch schema in a
+real database is no substitute: `Database::Connect` sets its own `options`
+in the connection string, which libpq lets override `PGOPTIONS`, so
+`PGOPTIONS='-c search_path=...'` is ignored and the tests use `public`.
 
 `tests/db_fixture.hpp` has the shared helpers (`ConnectTestDatabase`,
 `ReadFixtureData`, `LoadFixtureData`); `tests/fixture_data_test.cpp` is the

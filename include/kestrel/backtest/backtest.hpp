@@ -101,7 +101,24 @@ struct StoredData {
     // so a stock it no longer knows stays an error (1e-8 lots would be wrong
     // for shares).
     bool bars_only = false;
+    // Replay the bars `bars` flags (BarStore::LoadFlags) unchanged instead of
+    // dropping bad bars and clamping bad wicks to the body. Every flag in a
+    // series' window is logged either way, gaps included. Flags apply to bars
+    // from the venue too, since the bad prints are the venue's.
+    bool keep_flagged_bars = false;
 };
+
+struct FlagCounts {
+    std::size_t dropped = 0;  // removed under kBad
+    std::size_t clamped = 0;  // high/low cut to the body under kWick
+    bool operator==(const FlagCounts&) const = default;
+};
+
+// Applies `flags` (start <= open_time < end) to `bars`: kBad removes the bar,
+// kWick clamps high to max(open, close) and low to min(open, close) (keeping
+// open, close and volume), and kMissing changes nothing. kBad wins over kWick.
+FlagCounts ApplyFlags(std::vector<types::Bar>& bars,
+                      std::span<const db::BarFlag> flags);
 
 // For a symbol with no venue metadata under StoredData::bars_only: lots and
 // ticks of 1e-8 and no minimum size or value, so nothing is refused or

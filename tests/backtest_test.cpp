@@ -1301,6 +1301,52 @@ TEST(BacktestTest, FallbackWalkDoesNotCreateAPhantomSummaryDrawdown) {
     EXPECT_EQ(result->summary->max_drawdown, D("0"));
 }
 
+TEST(BacktestTest, ADroppedMiddleBarOnOneSymbolLeavesOrdersAndSummaryClean) {
+    auto data = PairData({"10", "11", "10", "11"}, {"100", "100", "100", "100"});
+    std::vector<types::Bar> btc_hours;
+    for (int h : {0, 1, 2, 3, 4}) {
+        btc_hours.push_back(Ohlc(Hour(h), {"10", "10", "10", "10"}));
+    }
+    btc_hours.push_back(Ohlc(Hour(5), {"10", "11", "10", "11"}));
+    btc_hours.push_back(Ohlc(Hour(6), {"11", "12", "11", "12"}));
+    data->AddBars(kSymbol, Timeframe::kH1, std::move(btc_hours));
+
+    // Drop ETH/USD's hour-5 bar while keeping hours 0-4 (at 100) and giving
+    // hour 6 a lower open (50) and higher close (60), so valuing the hour-6
+    // fill at ETH's stale hour-4 mark (100) would create a phantom spike and
+    // drawdown.
+    std::vector<types::Bar> eth_hours;
+    for (int h : {0, 1, 2, 3, 4}) {
+        eth_hours.push_back(Ohlc(Hour(h), {"100", "100", "100", "100"}));
+    }
+    eth_hours.push_back(Ohlc(Hour(6), {"50", "60", "50", "60"}));
+    data->AddBars(kOther, Timeframe::kH1, std::move(eth_hours));
+
+    auto options = PairOptions();
+    options.end = Hour(7);
+    options.paper.initial_balances = {{"USD", D("10000")}};
+    auto buy_btc = Market(kSymbol, types::Side::kBuy);
+    buy_btc.quantity = D("10");  // fills at 05:00 @ 10; worth 120 from 06:00
+    auto buy_eth = Market(kOther, types::Side::kBuy);
+    buy_eth.quantity = D("80");  // fills at 06:00 @ 50; worth 4,800 at 07:00
+    auto result = RunBacktest(
+        data, std::make_unique<PairOrders>(std::vector{buy_btc, buy_eth}),
+        options);
+    ASSERT_OK(result);
+    const auto* btc = FillOf(*result, kSymbol);
+    const auto* eth = FillOf(*result, kOther);
+    ASSERT_NE(btc, nullptr);
+    ASSERT_NE(eth, nullptr);
+    EXPECT_EQ(btc->time, Hour(5));
+    EXPECT_EQ(btc->price, D("10"));
+    EXPECT_EQ(eth->time, Hour(6));  // waited cleanly for ETH's next bar
+    EXPECT_EQ(eth->price, D("50"));
+    ASSERT_OK(result->summary);
+    EXPECT_EQ(result->summary->start_equity, D("10000"));
+    EXPECT_EQ(result->summary->end_equity, D("10820"));
+    EXPECT_EQ(result->summary->max_drawdown, D("0"));
+}
+
 // A mid-leg fill on a later symbol that places a resting stop on an earlier
 // symbol still triggers on the earlier symbol's same leg at its stop price.
 TEST(BacktestTest, MidLegFillOnLaterSymbolTriggersStopOnEarlierSymbol) {
@@ -1723,6 +1769,53 @@ TEST(LoadReplayDataTest, ReportsWhatCannotBeLoaded) {
         backtest::LoadReplayData(*bare, Sma()->Needs(), Hour(1), Hour(5));
     ASSERT_FALSE(missing);
     EXPECT_EQ(missing.error().category, ErrorCategory::kNotFound);
+}
+
+}  // namespace
+
+namespace {
+
+TEST(ApplyFlagsTest, DropsBadBarsClampsWicksToTheBodyAndIgnoresMissing) {
+    auto bars = Series({"10", "10", "10", "10", "10", "10", "10"});
+    bars[0] = Ohlc(Hour(0), {"10", "15", "8", "12"});
+    bars[3] = Ohlc(Hour(3), {"10", "40", "2", "12"});
+    bars[3].volume = D("5");
+    bars[4] = Ohlc(Hour(4), {"14", "50", "3", "9"});
+    bars[4].volume = D("6");
+    const std::vector<db::BarFlag> flags = {
+        {Hour(1), Hour(3), db::BarFlag::Kind::kBad, "two bad hours"},
+        {Hour(3), Hour(6), db::BarFlag::Kind::kWick, "three wicked hours"},
+        {Hour(5), Hour(6), db::BarFlag::Kind::kBad, "bad wins over wick"},
+        {Hour(6), Hour(7), db::BarFlag::Kind::kMissing, "a gap"},
+    };
+    EXPECT_EQ(backtest::ApplyFlags(bars, flags),
+              (backtest::FlagCounts{3u, 2u}));
+    ASSERT_EQ(bars.size(), 4u);
+    EXPECT_EQ(bars[0].open_time, Hour(0));
+    EXPECT_EQ(bars[0].high, D("15"));
+    EXPECT_EQ(bars[0].low, D("8"));
+
+    EXPECT_EQ(bars[1].open_time, Hour(3));
+    EXPECT_EQ(bars[1].open, D("10"));
+    EXPECT_EQ(bars[1].high, D("12"));
+    EXPECT_EQ(bars[1].low, D("10"));
+    EXPECT_EQ(bars[1].close, D("12"));
+    EXPECT_EQ(bars[1].volume, D("5"));
+
+    EXPECT_EQ(bars[2].open_time, Hour(4));
+    EXPECT_EQ(bars[2].open, D("14"));
+    EXPECT_EQ(bars[2].high, D("14"));
+    EXPECT_EQ(bars[2].low, D("9"));
+    EXPECT_EQ(bars[2].close, D("9"));
+    EXPECT_EQ(bars[2].volume, D("6"));
+
+    EXPECT_EQ(bars[3].open_time, Hour(6));  // a missing flag changes nothing
+}
+
+TEST(ApplyFlagsTest, WithoutFlagsEveryBarStays) {
+    auto bars = Series({"1", "2"});
+    EXPECT_EQ(backtest::ApplyFlags(bars, {}), (backtest::FlagCounts{0u, 0u}));
+    EXPECT_EQ(bars.size(), 2u);
 }
 
 }  // namespace

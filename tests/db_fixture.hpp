@@ -31,9 +31,18 @@ inline std::string Env(const char* name) {
 
 inline bool DatabaseConfigured() { return !Env("KESTREL_TEST_DBNAME").empty(); }
 
-inline db::ConnectionOptions TestConnectionOptions() {
+inline types::Result<db::ConnectionOptions> TestConnectionOptions() {
+    const std::string dbname = Env("KESTREL_TEST_DBNAME");
+    if (!dbname.ends_with("_test") &&
+        Env("KESTREL_TEST_ALLOW_ANY_DB") != "1") {
+        return types::MakeError(
+            types::ErrorCategory::kInvalidArgument,
+            "KESTREL_TEST_DBNAME must end in _test (or set "
+            "KESTREL_TEST_ALLOW_ANY_DB=1): " +
+                dbname);
+    }
     db::ConnectionOptions options;
-    options.dbname = Env("KESTREL_TEST_DBNAME");
+    options.dbname = dbname;
     options.host = Env("KESTREL_TEST_DBHOST");
     options.user = Env("KESTREL_TEST_DBUSER");
     options.password = Env("KESTREL_TEST_DBPASSWORD");
@@ -47,7 +56,11 @@ inline db::ConnectionOptions TestConnectionOptions() {
 // timescaledb extension enabled (scripts/setup_test_database.sh does both),
 // and applies the migrations.
 inline types::Result<std::shared_ptr<db::Database>> ConnectTestDatabase() {
-    auto database = db::Database::Connect(TestConnectionOptions());
+    auto options = TestConnectionOptions();
+    if (!options) {
+        return std::unexpected(options.error());
+    }
+    auto database = db::Database::Connect(*options);
     if (!database) {
         return std::unexpected(database.error());
     }

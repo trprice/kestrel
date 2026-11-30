@@ -18,7 +18,8 @@ class BacktestCommand : public Command {
    public:
     BacktestCommand(std::string strategy_name, types::Timestamp from,
                     types::Timestamp to, bool quotes_from_trades,
-                    bool bars_from_database, bool fill_at_close,
+                    bool bars_from_database, bool keep_flagged_bars,
+                    bool fill_at_close,
                     std::optional<types::Timeframe> fill_timeframe,
                     std::chrono::milliseconds fill_delay,
                     std::string equity_csv,
@@ -28,6 +29,7 @@ class BacktestCommand : public Command {
           mTo(to),
           mQuotesFromTrades(quotes_from_trades),
           mBarsFromDatabase(bars_from_database),
+          mKeepFlaggedBars(keep_flagged_bars),
           mFillAtClose(fill_at_close),
           mFillTimeframe(fill_timeframe),
           mFillDelay(fill_delay),
@@ -74,6 +76,7 @@ class BacktestCommand : public Command {
         backtest::StoredData stored;
         stored.quotes_from_trades = mQuotesFromTrades;
         stored.bars_only = mBarsFromDatabase;
+        stored.keep_flagged_bars = mKeepFlaggedBars;
         auto database = OpenDatabase(config);
         if (database) {
             bar_store = std::make_unique<db::BarStore>(*database);
@@ -282,6 +285,7 @@ class BacktestCommand : public Command {
     types::Timestamp mTo;
     bool mQuotesFromTrades;
     bool mBarsFromDatabase;
+    bool mKeepFlaggedBars;
     bool mFillAtClose;
     std::optional<types::Timeframe> mFillTimeframe;
     std::chrono::milliseconds mFillDelay;
@@ -295,6 +299,7 @@ struct Args {
     std::string to;
     bool quotes_from_trades = false;
     bool bars_from_database = false;
+    bool keep_flagged_bars = false;
     bool fill_at_close = false;
     std::string fill_timeframe;
     std::string fill_delay;
@@ -331,6 +336,10 @@ void AddBacktestCommand(CLI::App& app, CommandSlot& slot) {
                   "longer serves (Kraken keeps its newest 720 bars); a pair "
                   "it no longer lists, with stored bars, gets 1e-8 lots and "
                   "no minimum");
+    sub->add_flag("--keep-flagged-bars", args->keep_flagged_bars,
+                  "Replay the bars the database flags (bar_flags: bad bars "
+                  "left out, bad wicks cut to the body) unchanged; each flag "
+                  "is logged either way");
     sub->add_flag("--fill-at-close", args->fill_at_close,
                   "Fill an order placed on a bar's close at that close, not "
                   "at the next price replayed (the next bar's open); "
@@ -364,7 +373,8 @@ void AddBacktestCommand(CLI::App& app, CommandSlot& slot) {
         slot = std::make_unique<BacktestCommand>(
             args->strategy, *types::ParseTimestamp(args->from),
             *types::ParseTimestamp(args->to), args->quotes_from_trades,
-            args->bars_from_database, args->fill_at_close,
+            args->bars_from_database, args->keep_flagged_bars,
+            args->fill_at_close,
             args->fill_timeframe.empty()
                 ? std::nullopt
                 : std::optional(*types::ParseTimeframe(args->fill_timeframe)),

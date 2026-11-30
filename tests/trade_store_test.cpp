@@ -218,15 +218,16 @@ TEST_F(TradeStoreTest, FinishSetsTheEndTime) {
 
 TEST_F(TradeStoreTest, OpenTradeLogStartsARunFromTheConfiguration) {
     const auto options = kestrel::testing::TestConnectionOptions();
+    ASSERT_OK(options);
     config::LoadOptions load;
     load.getenv = [&](const std::string& name) -> std::optional<std::string> {
-        if (name == "KESTREL_DATABASE_PASSWORD") return options.password;
+        if (name == "KESTREL_DATABASE_PASSWORD") return options->password;
         return std::nullopt;
     };
     auto cfg = config::BinanceUSConfiguration::Parse(
         "[general]\nmode='paper'\nsymbols=['BTC/USD']\n[database]\ndbname='" +
-            options.dbname + "'\nhost='" + options.host + "'\nuser='" +
-            options.user + "'\n",
+            options->dbname + "'\nhost='" + options->host + "'\nuser='" +
+            options->user + "'\n",
         load);
     ASSERT_OK(cfg);
     auto log = OpenTradeLog(*cfg, kStrategy, "a-venue");
