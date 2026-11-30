@@ -245,15 +245,12 @@ Sections in priority order: safety first, then what is in use.
 
 ### Backtesting and research
 - [ ] Review the paper runs (docs/strategy-tests.md, "Paper runs") once each
-      has a few weeks of trades: `trend_ensemble` runs 49 and 51 against
+      has a few weeks of trades: `trend_ensemble` runs 59 and 60 against
       BTC and cash at the backtests' volatility (about 15% BTC) and each
-      other; the 10-day breakout runs 52–58 per
+      other; the 10-day breakout runs 62–68 per
       pair against holding it and as one account, and each fill against a
       backtest over the same days (fills, prices and the trades taken);
-      the 20/10 Turtle, run 50, once it has entered. Restart runs 49–51 on
-      the current build for its alerts (late daily bars, feeds down, the
-      risk gate) when a restart costs least: run 49 holds coins, so it
-      would start again from cash under a new run ID.
+      the 20/10 Turtle, run 61, once it has entered.
 - [ ] Schwab `pricehistory` refuses a start before a symbol's listing
       (HTTP 400, "StartDate must be miliseconds from epoch"), so `bars`
       with a large count fails for a younger symbol instead of returning

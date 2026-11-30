@@ -2207,21 +2207,29 @@ All on Binance.US market data, in paper mode, from
 Each records its fills and P&L to the database (`runs`, `fills`,
 `pnl_snapshots`).
 
-**Running now** (status at 14:07 UTC Nov 28 2026):
+**Running now** (restarted 16:50–16:51 UTC Nov 30 2026, after the
+machine restarted for updates; all on the build of 0c9e077, a copy named
+`kestrel_app-0c9e077`):
 
-| Runs | Strategy | Started | Account | Judged against |
-|---|---|---|---|---|
-| 49 | `trend_ensemble`, the paper's defaults, 11 USDT pairs | Nov 23 03:03 UTC | 1,000 USDT | BTC and cash at the backtests' volatility (about 15% BTC) |
-| 51 | `trend_ensemble`, `lookbacks = [20, 55]`, the same pairs | Nov 23 03:03 UTC | 1,000 USDT | the same, and run 49 |
-| 50 | `breakout` BTC/USDT, long-only 20/10 Turtle | Nov 23 03:03 UTC | 100 USDT | holding BTC |
-| 52–58 | `breakout` 10-day high, sold after a day: BTC/USDT, SOL/USDT, ZEC/USDT, ETH/USD, ADA/USD, XRP/USD, HYPE/USD, one process each | Nov 28 07:10 UTC | 100 USDT or USD each | holding each pair, and the seven as one account |
+| Runs | Strategy | Account | Judged against |
+|---|---|---|---|
+| 59 | `trend_ensemble`, the paper's defaults, 11 USDT pairs | 1,000 USDT | BTC and cash at the backtests' volatility (about 15% BTC) |
+| 60 | `trend_ensemble`, `lookbacks = [20, 55]`, the same pairs | 1,000 USDT | the same, and run 59 |
+| 61 | `breakout` BTC/USDT, long-only 20/10 Turtle | 100 USDT | holding BTC |
+| 62–68 | `breakout` 10-day high, sold after a day: BTC/USDT, SOL/USDT, ZEC/USDT, ETH/USD, ADA/USD, XRP/USD, HYPE/USD, one process each | 100 USDT or USD each | holding each pair, and the seven as one account |
 
-- **`trend_ensemble` (runs 49 and 51):** they rebalance at each 00:00 UTC
-  close. In the first five days run 49 went from cash to six coins, each
-  with one or two of its nine models long (2.7% invested), and was down
-  0.28 USDT; run 51 found no trends and held cash. With BTC down about
-  2.8% since the start, both were about 4 USDT ahead of BTC and cash at
-  the backtests' volatility (about 15% BTC), from holding cash.
+They are runs 49–58 with the same settings, started again on fresh paper
+accounts, so run 59 starts from cash; only ZEC's quantity changed (below).
+On this build every run also posts a daily bar 30 minutes late, a feed
+down for 5 minutes and the risk gate's actions to Discord.
+
+- **`trend_ensemble` (runs 59 and 60, and 49 and 51 before them):** they
+  rebalance at each 00:00 UTC close. Over Nov 23–30 run 49 went from
+  cash to as many as six coins, each with one or two of its nine models
+  long (at most 2.7% invested), made 9 fills and ended down 0.41 USDT
+  (999.59). Run 51 found no trends and held cash. With BTC down about
+  3.2% over the week, they ended about 4.3 and 4.9 USDT ahead of BTC and
+  cash at the backtests' volatility (about 15% BTC), from holding cash.
   - **Against a backtest** (checked Nov 28 2026): from 00:00 UTC Nov 23
     to Nov 28, with `--bars-from-database --fill-at-close` (the bar after
     the Nov 27 rebalance was not yet stored), the backtest placed the
@@ -2233,34 +2241,39 @@ Each records its fills and P&L to the database (`runs`, `fills`,
   - **Started at 03:03 UTC**, as run 49 was, the same backtest does not
     act on Nov 23's close and buys LINK on Nov 26, not Nov 24; see
     TODO.md, "Backtesting".
-  - **Run 51 is the forward test of `[20, 55]`** against the default:
+  - **Run 60 is the forward test of `[20, 55]`** against the default:
     the Kraken test and the sensitivity checks left the default in place,
     and no setting is changed on these results.
-- **The 20/10 Turtle (run 50):** `range_bars = 20`, stop entry, 2-ATR stop
-  over 20 bars, `trail_bars = 10`, `risk_per_trade` 2 USDT capped at
-  0.0015 BTC, with `max_loss_per_position` 15, `max_daily_loss` 15 and
+- **The 20/10 Turtle (run 61, and 50 and 48 before it):** `range_bars =
+  20`, stop entry, 2-ATR stop over 20 bars, `trail_bars = 10`,
+  `risk_per_trade` 2 USDT capped at 0.0015 BTC, with
+  `max_loss_per_position` 15, `max_daily_loss` 15 and
   `max_consecutive_losses` 3. It arms a stop at the 20-day high each day
-  (76,198 on Nov 28, 28% above BTC), so it has made no entry; run 48 (Nov
-  19–23) did the same.
-- **The 10-day breakout (runs 52–58),** the pre-registered next step of
-  its pass in the Kraken test, at that test's settings (`range_bars = 10`,
-  stop entry, `confirm = "none"`, `arm_bars = 1`, `max_hold_bars = 1`,
-  `stop_buffer_bps = 10`, no target or trend filter):
+  (75,437 on Nov 30, 28% above BTC), so none of the three has entered.
+- **The 10-day breakout (runs 62–68, and 52–58 before them),** the
+  pre-registered next step of its pass in the Kraken test, at that test's
+  settings (`range_bars = 10`, stop entry, `confirm = "none"`,
+  `arm_bars = 1`, `max_hold_bars = 1`, `stop_buffer_bps = 10`, no target
+  or trend filter):
   - One process per pair on its own 100, the separate-balances view of
     [The 10-day breakout as one account](#the-10-day-breakout-as-one-account-planned-nov-25-2026).
-  - Each buys a fixed quantity worth about 90 at the Nov 27 close (0.0015
-    BTC, 1.256 SOL, 0.122 ZEC, 0.0541 ETH, 607 ADA, 94.9 XRP, 1.416 HYPE),
-    as the backtests sized it. It does not compound, and a coin up more
-    than about 11% may have an entry refused for want of cash; such a
-    refusal is in its log.
+  - Each buys a fixed quantity, as the backtests sized it: 0.0015 BTC,
+    1.256 SOL, 0.0541 ETH, 607 ADA, 94.9 XRP and 1.416 HYPE, about 90 at
+    the Nov 27 close, and 0.088 ZEC. It does not compound.
+  - **The entry is a stop at the 10-day high, so its cost is the quantity
+    at that high, not at the close it was sized on.** Runs 52–58 armed on
+    Nov 29 and 30 with no fills, except ZEC: at its 10-day high (about
+    960, then 903, 23–30% above the Nov 27 close) 0.122 ZEC cost 117 and
+    110, over its 100 balance and the 105 cap, and both entries were
+    refused. Run 64 buys 0.088 ZEC, about 80 at a trigger of 903, which
+    fits until ZEC's 10-day high passes about 1,190. ETH and HYPE cost
+    99.7 and 99.3 at their Nov 30 triggers, so one that fills above its
+    trigger can still be refused for want of cash; such a refusal is in
+    its log.
   - `[risk]` is only a guard that does not bind on the tested rule
     (orders up to 105, 4 open). Run 43's loss limits are left out:
     `max_consecutive_losses = 3` would halt a rule that wins about half
     its trades.
-  - On the build of 0c9e077, a copy named `kestrel_app-0c9e077`, so they
-    also post a late daily bar, a feed down for 5 minutes and the risk
-    gate's actions to Discord; runs 49–51 are on c10ad1a, which posts
-    error lines and start and stop notices only.
   - What to expect, from the one-account test on Binance.US 2022–2026: a
     trade on a pair every few weeks, in the market about 41% of the time
     as seven pairs; its worst day was −6.0% and its worst 7 days −6.3%.
@@ -2269,6 +2282,12 @@ Each records its fills and P&L to the database (`runs`, `fills`,
     two strategies would suggest.
 
 **Stopped:**
+- **Runs 49–58 (Nov 23–30 and Nov 28–30):** stopped cleanly at 16:45 UTC
+  Nov 30, each with its end time in `runs`, for the machine's restart,
+  and started again as runs 59–68. PostgreSQL restarted a minute before
+  the stop, as the updates began, so each logged one "cannot write a P&L
+  snapshot" error and reconnected; those alerts were not posted before
+  the processes exited.
 - **Runs 46, 47 and 48 (Nov 19–23):** `trend_ensemble` default, `[20,
   55]` and the 20/10 Turtle, stopped flat with no trades and restarted as
   runs 49–51 on the build with Discord alerts (c10ad1a).
