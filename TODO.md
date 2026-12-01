@@ -200,6 +200,20 @@ Sections in priority order: safety first, then what is in use.
         recorded crypto quotes is enough.
       - `bars`, `runs`, `fills`, `pnl_snapshots`: keep forever (small).
         `venue_latency`: keep 1 year, then review (about 1 MB a day live).
+- [ ] A daily P&L report on Discord: `kestrel_app report [--post]`, run once
+      a day by a timer on the server, reading the database rather than the
+      processes (so a dead process cannot leave a gap, and ten runs give one
+      message, not ten). One line per run still going (`runs.ended_at` is
+      NULL, which a crashed run also leaves, so a run with no
+      `pnl_snapshots` row in the last hour is listed as stale instead):
+      strategy and pair, P&L for the day and since the start (realized and
+      unrealized, from `pnl_totals`), the day's fills, the position, and for
+      a paper run the same pair held over the same days. Posts to its own
+      webhook (`report_webhook_url` in the secrets file's `[alerts]`), so
+      reports do not bury the error alerts; without `--post` it prints.
+      P&L passes `RedactAlert` as alerts do, and equity stays masked: the
+      report shows P&L, not the account's size. Needs `[recording]` on the
+      runs. Not Healthchecks.io, which only tracks liveness.
 - [ ] Sync `account_fills` now and then during a live run (it is synced at the
       start of a recorded live spot run), and compare a run's `fills` against
       it afterwards to catch fills the runner missed.
