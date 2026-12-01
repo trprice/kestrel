@@ -56,6 +56,11 @@ class RunRecorder {
     // Takes `positions` as the cost basis and zeroes the realized P&L.
     void Start(const std::vector<types::Position>& positions,
                types::Timestamp now);
+    void SetDefaultQuoteAsset(std::string quote_asset);
+    void SetPriceLookup(
+        trading::PnlTracker::PriceLookup lookup,
+        std::shared_ptr<trading::PnlTracker::UnpricedFeeNotices> notices =
+            nullptr);
     void NotePrice(const types::Symbol& symbol, const types::Decimal& price);
     // Applies the fill to the P&L and queues it for writing.
     void NoteFill(const types::Fill& fill);

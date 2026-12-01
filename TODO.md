@@ -14,9 +14,9 @@ the reference sections, Known limitations and Done.
 
 From the Nov 20 2026 reviews of this list (GLM-5.3, then Gemini, checked
 against the code by Claude), renumbered on Nov 22 once the first three and
-half of the sixth were done, and on Nov 30 once the alerts heartbeat was done
-(see Done). Each step's details are in its item under Projects; the live
-checks are under In progress.
+half of the sixth were done, and on Nov 30 once the alerts heartbeat and the
+small engineering items were done (see Done). Each step's details are in its
+item under Projects; the live checks are under In progress.
 
 1. Checks on what the venue answers (Risk), added Nov 30 2026: the
    acknowledgement against the request, fills with impossible values,
@@ -30,13 +30,12 @@ checks are under In progress.
    first.
 4. Schwab pushed executions: `ACCT_ACTIVITY` (Venues).
 5. Kraken pushed executions: the v2 `executions` channel (In progress).
-6. The small engineering items (Engineering), each on its own.
-7. Kestrel's order IDs recorded per run (Operations).
-8. The `Migrate()` failure tests (Engineering), then quote retention by venue
+6. Kestrel's order IDs recorded per run (Operations).
+7. The `Migrate()` failure tests (Engineering), then quote retention by venue
    (Operations).
-9. Continuous crypto recording (Operations), once retention is in.
-10. Research: backtest-against-live checks, `backtest --sweep`, the pair
-    scanner (Backtesting and research).
+8. Continuous crypto recording (Operations), once retention is in.
+9. Research: backtest-against-live checks, `backtest --sweep`, the pair
+   scanner (Backtesting and research).
 
 Not now: new strategies, the indicator backlog, MSVC, paper shorting fees.
 
@@ -440,32 +439,11 @@ four recorded days. Check a change's markouts, not only "vs hold".
 
 ### Engineering
 From the Nov 2026 project review:
-- [ ] Value BNB (and other third-asset) fees at their price, not 1:1 with
-      the quote asset.
-- [ ] Paper venue: a buy-stop reserves `stop_price` × (1 + slippage) but
-      fills at the ask, so one that gaps through its trigger by more than
-      the free balance covers is cancelled at fill time ("insufficient
-      funds at fill time") rather than filled: an entry is lost, or a
-      short's protective stop is dropped. `breakout` with `risk_fraction`
-      spends up to 99% of the balance, so a gap of about 1% is enough
-      (likely on equity opens, rare on crypto quotes). Reserve for the gap,
-      or fill what the balance covers.
-- [ ] Paper venue: a helper for the lock / `ProcessPending` /
-      `ExpireDayOrders` prologue its public methods repeat.
 - [ ] Stream callbacks: every dispatch site calls `data::CallGuarded`, but
       nothing makes a new stream do so. The Binance.US WebSocket host
       (Venues) can call it for its streams, or `QuoteCallback` /
       `BarCallback` / `ExecutionCallback` could become a type whose call
       cannot throw.
-- [ ] Kraken's quote stream: a silence watchdog like Schwab's.
-- [ ] `MakeTimedHttpClient` builds a connection pool per call.
-- [ ] `Secrets()` reads the secrets file three times per load (the
-      database, `[alerts]`, the provider), and warns about its permissions
-      each time: read it once in `Common()` and pass it down.
-- [ ] `Base64Decode` accepts some malformed input `EVP_DecodeBlock` lets
-      through.
-- [ ] `RunBacktest`: build the timeline in a function of its own.
-- [ ] Tests: `types/time.cpp` round trips.
 - [ ] Tests: `Migrate()`'s failure paths, before quote retention
       (Operations) deletes anything.
 
@@ -473,14 +451,6 @@ Other engineering:
 - [ ] Exercise the cpr FetchContent fallback in `cmake/KestrelDependencies.cmake`
       (build on a machine with no system cpr or libcurl). It is written but has
       only ever used the system cpr.
-- [ ] CI: it builds and runs the tests on every push, plain and under
-      ASan/UBSan and TSan; add a clang-tidy job (`.clang-tidy`; the whole
-      tree takes about 12 minutes on 4 cores, so perhaps changed files only).
-- [ ] The database tests share fixture rows, so they cannot run in parallel
-      (`ctest -j` fails them); give each test its own venue name or schema.
-      Without `KESTREL_TEST_DBNAME` they skip, so a local `ctest` looks green
-      while testing nothing in the database (CI sets it in Docker): say so
-      loudly
 - [ ] Sanitize the Docker image's build as well, and run TSan against a long
       paper run (`kestrel_app run`), which the unit tests do not cover
 - [ ] Integration tests against venue sandboxes or recorded responses
@@ -488,14 +458,6 @@ Other engineering:
       when a short rises past its collateral; neither is modelled.
 - [ ] MSVC: `Decimal` uses `__int128`, which MSVC lacks; it needs a small
       wide-integer fallback (the TODO in `src/types/decimal.cpp`).
-- [ ] `PaperTradingVenue::Deliver` calls the execution callbacks under the
-      listeners' lock. The `ExecutionCallback` contract forbids calling back
-      into the venue, so nothing deadlocks today; calling them outside the
-      lock would make a contract breach harmless.
-- [ ] Refuse a `limit_price` on a `kStop` (stop-market) request instead of
-      ignoring it.
-- [ ] Push an instant fill-or-kill expiry in the paper venue to
-      `StreamExecutions` listeners (the acknowledgement already says it).
 
 ## Known limitations
 
@@ -581,8 +543,10 @@ the header of the code concerned.
   venue's and the gate's clocks roughly agreeing. A fill landing between the
   positions snapshot and the baseline time is missed.
 - A fee in an asset that is neither the quote nor the base (e.g. BNB) is
-  treated as if it were quote currency; `PnlTracker` logs each such asset
-  the first time it sees one.
+  valued from `<FEE>/<QUOTE>` (or `<QUOTE>/<FEE>`, with a 1m/1h bar fallback
+  from the runner when the pair is outside the strategy's symbols); if neither
+  mark is available, `PnlTracker` raises a notice once per `(symbol, fee_asset)`
+  pair and omits the fee rather than counting it 1:1 as quote currency.
 - Market orders are valued at the last reference price (bar close or quote
   mid). `max_price_age` is unset by default, so a price never goes stale.
 - Spot only, unless `RiskLimits::shorts` (set for a paper venue with
@@ -911,8 +875,9 @@ the header of the code concerned.
   set in `[kraken]` or `[schwab]` (`ValidateForRun` / `NoLiveVenue` in
   `factory.cpp`).
 - Stream liveness: every WebSocket pings every 20 s, and IXWebSocket closes
-  and reconnects one whose pong has not come back by the next ping; Schwab's
-  streamer also reconnects after 60 s without a message. `run` logs a symbol's
+  and reconnects one whose pong has not come back by the next ping; Kraken's
+  quote stream and Schwab's streamer also reconnect after 60 s without a
+  message. `run` logs a symbol's
   quote feed quiet for 2 minutes of open market time (and with `[risk]
   max_quote_age_ms` the gate refuses new positions in it until quotes return),
   `run` and `stream` log an error when no symbol has had a quote for 5 minutes
@@ -1505,6 +1470,51 @@ the header of the code concerned.
       (`sql::ParseNumber`, `sql::ParseDecimal`).
 
 ### Engineering
+- [x] Third-asset fees (e.g. BNB) valued at market price in `PnlTracker`,
+      `RiskGatedVenue` and `RunRecorder` (`<fee_asset>/<quote>` or inverse
+      `<quote>/<fee_asset>`, with a cached 1m/1h bar lookup from `Runner` when
+      outside the strategy's subscribed symbols; raises `util::Notice` once per
+      `(symbol, fee_asset)` pair and omits when unpriced instead of counting
+      1:1 as quote currency) (Nov 30 2026)
+- [x] Paper venue: gapped buy-stops (`OrderType::kStop`) whose execution price
+      plus fee exceeds the reserved plus free quote balance now fill as many
+      whole lots as cash covers (when `>= min_order_size` and `>= min_notional`)
+      and cancel the unfillable remainder (`"insufficient funds at fill time"`),
+      rather than dropping the whole entry or cover; instant `TimeInForce::kFok`
+      expiries are pushed to `StreamExecutions`; execution listeners are invoked
+      outside `mListeners->mutex` (`ExecutionSubscription::Stop()` waits for
+      in-flight callbacks on other threads via `done_cv`, re-entrant venue calls
+      defer per thread, and cross-thread `Deliver()` serializes in FIFO order);
+      and the repeated public-method prologue is factored into
+      `PaperTradingVenue::Prologue` (Nov 30 2026)
+- [x] `ApplySymbolRules` refuses `limit_price` on `OrderType::kStop`
+      (`kInvalidArgument`, `"stop order is a stop-market and takes no limit
+      price"`) instead of ignoring it (Nov 30 2026)
+- [x] `KrakenQuoteStream` silence watchdog (`silence_timeout`, default 60 s,
+      matching `SchwabStreamer`): closes and reconnects an open WebSocket that
+      receives neither quotes nor heartbeats within the timeout (Nov 30 2026)
+- [x] `MakeTimedHttpClient` (and `databento`) shares one process-wide
+      `SharedHttpClient()` `CprHttpClient` connection pool (held via `weak_ptr`
+      so curl handles close when the last owner drops its `shared_ptr` before
+      static teardown) with per-request `HttpRequest::timeout` overrides and
+      per-wrapper slow thresholds (Nov 30 2026)
+- [x] `ConfigParser::Common()` reads and permission-checks `secrets.toml` once
+      per `LoadConfiguration` / `*Configuration::Parse` instead of three times
+      (`[database]`, `[alerts]`, provider), emitting at most one permission
+      warning per load; `util::Base64Decode` enforces strict RFC 4648 length,
+      alphabet, padding position and zero padding bits; `RunBacktest` extracts
+      `BuildTimeline`; and `tests/time_test.cpp` covers `types/time.cpp`
+      round-trips, leap years, pre-epoch floor toward `-infinity`, sub-ms
+      truncation, UTC offsets, leap seconds and invalid dates (Nov 30 2026)
+- [x] Database tests isolate venues, scopes and strategy names per GTest case
+      (`CurrentTestPrefix`, `ScopeFixtureData`) and carry `RUN_SERIAL` under
+      `ctest -j` (`docker/entrypoint.sh`, `KESTREL_JOBS=4` in CI) so unit and
+      CLI tests run in parallel while TimescaleDB chunk operations never race;
+      both `ctest` (`CTestCustom.cmake`) and `kestrel_tests`
+      (`DatabaseSkipNoticeListener`) print a loud warning banner when
+      `KESTREL_TEST_DBNAME` is unset; and `scripts/ci_clang_tidy.sh` runs
+      `clang-tidy` locally and in `.github/workflows/ci.yml` on changed C++
+      translation units (Nov 30 2026)
 - [x] Sanitizer builds: `-DKESTREL_SANITIZE=address,undefined` and `=thread`;
       the whole suite passes under both
 - [x] CI runs the suite under ASan/UBSan and TSan on every push (the

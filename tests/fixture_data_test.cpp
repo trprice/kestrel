@@ -19,49 +19,83 @@ class FixtureDataTest : public ::testing::Test {
         if (!kestrel::testing::DatabaseConfigured()) {
             return;
         }
-        sData = std::make_unique<kestrel::testing::FixtureData>(
+        sRawData = std::make_unique<kestrel::testing::FixtureData>(
             kestrel::testing::ReadFixtureData());
     }
-    static void TearDownTestSuite() { sData.reset(); }
+    static void TearDownTestSuite() { sRawData.reset(); }
 
     void SetUp() override {
         if (!kestrel::testing::DatabaseConfigured()) {
             GTEST_SKIP() << "KESTREL_TEST_DBNAME not set";
         }
+        auto [scoped, venues] = kestrel::testing::ScopeFixtureData(
+            *sRawData, kestrel::testing::CurrentTestPrefix("fixture"));
+        mData = std::make_unique<kestrel::testing::FixtureData>(
+            std::move(scoped));
+        mVenues = std::move(venues);
         auto database = kestrel::testing::ConnectTestDatabase();
         ASSERT_OK(database);
         mDatabase = std::move(*database);
-        ASSERT_OK(kestrel::testing::LoadFixtureData(mDatabase, *sData));
+        ASSERT_OK(
+            kestrel::testing::LoadFixtureData(mDatabase, *mData, mVenues));
         mBars = std::make_unique<db::BarStore>(mDatabase);
         mQuotes = std::make_unique<db::QuoteStore>(mDatabase);
+    }
+
+    void TearDown() override {
+        if (mDatabase && !mVenues.empty()) {
+            (void)kestrel::testing::DeleteFixtureVenues(mDatabase, mVenues);
+        }
     }
 
     static constexpr auto kForever = std::chrono::years(100);
     static types::Timestamp Epoch() { return types::FromEpochMillis(0); }
 
-    static std::unique_ptr<kestrel::testing::FixtureData> sData;
+    static std::unique_ptr<kestrel::testing::FixtureData> sRawData;
+    std::unique_ptr<kestrel::testing::FixtureData> mData;
+    std::vector<std::string> mVenues;
     std::shared_ptr<db::Database> mDatabase;
     std::unique_ptr<db::BarStore> mBars;
     std::unique_ptr<db::QuoteStore> mQuotes;
 };
 
-std::unique_ptr<kestrel::testing::FixtureData> FixtureDataTest::sData;
+std::unique_ptr<kestrel::testing::FixtureData> FixtureDataTest::sRawData;
+
+TEST(FixtureDataIsolation, ScopesVenuesUniquelyPerTest) {
+    const auto raw = kestrel::testing::ReadFixtureData();
+    const auto prefix = kestrel::testing::CurrentTestPrefix("fixture");
+    EXPECT_NE(prefix.find("FixtureDataIsolation"), std::string::npos);
+    EXPECT_NE(prefix.find("ScopesVenuesUniquelyPerTest"), std::string::npos);
+
+    const auto [scoped_a, venues_a] =
+        kestrel::testing::ScopeFixtureData(raw, prefix + "-a");
+    const auto [scoped_b, venues_b] =
+        kestrel::testing::ScopeFixtureData(raw, prefix + "-b");
+    ASSERT_EQ(venues_a.size(), 2u);
+    EXPECT_NE(venues_a, venues_b);
+    EXPECT_NE(scoped_a.bars.front().venue, scoped_b.bars.front().venue);
+    EXPECT_TRUE(scoped_a.bars.front().venue == venues_a[0] ||
+                scoped_a.bars.front().venue == venues_a[1]);
+    EXPECT_TRUE(scoped_b.bars.front().venue == venues_b[0] ||
+                scoped_b.bars.front().venue == venues_b[1]);
+    EXPECT_NE(scoped_a.quotes.front().venue, scoped_b.quotes.front().venue);
+}
 
 TEST_F(FixtureDataTest, CheckedInDataCoversBothVenuesAndAllTimeframes) {
     std::map<std::string, std::size_t> sets_per_venue;
-    for (const auto& set : sData->bars) {
+    for (const auto& set : mData->bars) {
         EXPECT_GE(set.bars.size(), 29U) << set.venue << ' ' << set.symbol;
         ++sets_per_venue[set.venue];
     }
     // 2 symbols x {1m, 1h, 1d} per venue.
-    for (const char* venue : kestrel::testing::kFixtureVenues) {
+    for (const std::string& venue : mVenues) {
         EXPECT_EQ(sets_per_venue[venue], 6U) << venue;
     }
-    EXPECT_GT(sData->quotes.size(), 100U);
+    EXPECT_GT(mData->quotes.size(), 100U);
 }
 
 TEST_F(FixtureDataTest, BarsRoundTripThroughTheDatabase) {
-    for (const auto& set : sData->bars) {
+    for (const auto& set : mData->bars) {
         auto loaded = mBars->Load(set.venue, set.symbol, set.timeframe,
                                   Epoch(), Epoch() + kForever);
         ASSERT_OK(loaded);
@@ -82,7 +116,7 @@ TEST_F(FixtureDataTest, BarsRoundTripThroughTheDatabase) {
 }
 
 TEST_F(FixtureDataTest, BarsAreSaneAndEvenlySpaced) {
-    for (const auto& set : sData->bars) {
+    for (const auto& set : mData->bars) {
         const auto length = *types::FixedDuration(set.timeframe);
         for (std::size_t i = 0; i < set.bars.size(); ++i) {
             const auto& b = set.bars[i];
@@ -103,7 +137,7 @@ TEST_F(FixtureDataTest, BarsAreSaneAndEvenlySpaced) {
 
 TEST_F(FixtureDataTest, BarLoadRangeIsHalfOpen) {
     const FixtureBars* set = nullptr;
-    for (const auto& s : sData->bars) {
+    for (const auto& s : mData->bars) {
         if (s.timeframe == types::Timeframe::kH1) {
             set = &s;
             break;
@@ -116,13 +150,13 @@ TEST_F(FixtureDataTest, BarLoadRangeIsHalfOpen) {
     auto loaded = mBars->Load(set->venue, set->symbol, set->timeframe, start,
                               end);
     ASSERT_OK(loaded);
-    ASSERT_EQ(loaded->size(), 5U);  // bars 3..7; the bar opening at `end` is out
+    ASSERT_EQ(loaded->size(), 5U);  // bars 3..7; bar at `end` is out
     EXPECT_EQ(loaded->front().open_time, start);
     EXPECT_LT(loaded->back().open_time, end);
 }
 
 TEST_F(FixtureDataTest, ReSavingBarsReplacesInsteadOfDuplicating) {
-    const auto& set = sData->bars.front();
+    const auto& set = mData->bars.front();
     auto again = mBars->Save(set.venue, set.symbol, set.timeframe, set.bars);
     ASSERT_OK(again);
     auto loaded = mBars->Load(set.venue, set.symbol, set.timeframe, Epoch(),
@@ -132,7 +166,7 @@ TEST_F(FixtureDataTest, ReSavingBarsReplacesInsteadOfDuplicating) {
 }
 
 TEST_F(FixtureDataTest, VenuesAndSymbolsAreKeptApart) {
-    auto missing = mBars->Load("fixture-kraken", "DOGE/USD",
+    auto missing = mBars->Load(mVenues[0], "DOGE/USD",
                                types::Timeframe::kH1, Epoch(),
                                Epoch() + kForever);
     ASSERT_OK(missing);
@@ -143,7 +177,7 @@ TEST_F(FixtureDataTest, QuotesRoundTripInArrivalOrder) {
     std::map<std::pair<std::string, types::Symbol>,
              std::vector<const types::Quote*>>
         expected;
-    for (const auto& q : sData->quotes) {
+    for (const auto& q : mData->quotes) {
         expected[{q.venue, q.symbol}].push_back(&q);
     }
     ASSERT_GE(expected.size(), 4U);
@@ -151,7 +185,8 @@ TEST_F(FixtureDataTest, QuotesRoundTripInArrivalOrder) {
         auto loaded =
             mQuotes->Load(key.first, key.second, Epoch(), Epoch() + kForever);
         ASSERT_OK(loaded);
-        ASSERT_EQ(loaded->size(), want.size()) << key.first << ' ' << key.second;
+        ASSERT_EQ(loaded->size(), want.size())
+            << key.first << ' ' << key.second;
         for (std::size_t i = 0; i < loaded->size(); ++i) {
             const auto& got = (*loaded)[i];
             EXPECT_EQ(got.seq, want[i]->seq);
@@ -174,7 +209,7 @@ TEST_F(FixtureDataTest, QuotesRoundTripInArrivalOrder) {
 }
 
 TEST_F(FixtureDataTest, QuoteWriterContinuesNumberingAfterStoredQuotes) {
-    const auto& first = sData->quotes.front();
+    const auto& first = mData->quotes.front();
     auto before = mQuotes->LastSeq(first.venue, first.symbol);
     ASSERT_OK(before);
     ASSERT_GT(*before, 0);

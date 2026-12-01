@@ -43,6 +43,11 @@ types::Result<types::OrderRequest> ApplySymbolRules(
         }
     }
     if (request.type == OrderType::kStop) {
+        if (request.limit_price) {
+            return MakeError(
+                ErrorCategory::kInvalidArgument,
+                "stop order is a stop-market and takes no limit price");
+        }
         if (!request.stop_price || request.stop_price->Sign() <= 0) {
             return MakeError(ErrorCategory::kInvalidArgument,
                              "stop order needs a positive stop price");

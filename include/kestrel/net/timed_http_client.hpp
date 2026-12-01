@@ -6,6 +6,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -74,7 +75,9 @@ class TimedHttpClient : public HttpClient {
     TimedHttpClient(
         std::shared_ptr<HttpClient> inner, std::shared_ptr<LatencyStats> stats,
         std::chrono::milliseconds slow_threshold = kDefaultSlowRequest,
-        Clock clock = std::chrono::steady_clock::now);
+        Clock clock = std::chrono::steady_clock::now,
+        std::optional<std::chrono::milliseconds> request_timeout =
+            std::nullopt);
 
     types::Result<HttpResponse> Send(const HttpRequest& request) override;
 
@@ -83,15 +86,18 @@ class TimedHttpClient : public HttpClient {
     std::shared_ptr<LatencyStats> mStats;
     std::chrono::milliseconds mSlow;
     Clock mClock;
+    std::optional<std::chrono::milliseconds> mRequestTimeout;
 };
 
 // The process-wide statistics the factory's HTTP clients report to, so a
 // command can print them when it ends.
 LatencyStats& HttpLatency();
 
-// A CprHttpClient wrapped in a TimedHttpClient that reports to HttpLatency()
-// and warns about calls that take `slow_threshold` or longer.
+// A TimedHttpClient backed by SharedHttpClient() that reports to HttpLatency(),
+// warns about calls that take `slow_threshold` or longer, and optionally sets
+// `request_timeout` on requests that do not carry their own.
 std::shared_ptr<HttpClient> MakeTimedHttpClient(
-    std::chrono::milliseconds slow_threshold = kDefaultSlowRequest);
+    std::chrono::milliseconds slow_threshold = kDefaultSlowRequest,
+    std::optional<std::chrono::milliseconds> request_timeout = std::nullopt);
 
 }  // namespace kestrel::net

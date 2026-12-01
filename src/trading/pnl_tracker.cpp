@@ -4,6 +4,8 @@
 
 #include <algorithm>
 
+#include "kestrel/util/notice.hpp"
+
 namespace kestrel::trading {
 
 using types::Decimal;
@@ -22,16 +24,71 @@ Decimal Round(const Decimal& d) {
     return d.Rescale(kScale, Rounding::kNearest);
 }
 
-// The fee in the quote asset.
-Decimal FeeInQuote(const types::Fill& fill) {
-    auto parts = types::SplitSymbol(fill.symbol);
-    if (parts && !fill.fee_asset.empty() && fill.fee_asset == parts->base) {
-        return fill.fee * fill.price;
+}  // namespace
+
+void PnlTracker::NotePrice(const types::Symbol& symbol, const Decimal& price) {
+    if (price.Sign() <= 0) {
+        return;
     }
-    return fill.fee;
+    const types::Symbol norm = types::NormalizeSymbol(symbol).value_or(symbol);
+    mPrices[norm] = price;
 }
 
-}  // namespace
+std::optional<Decimal> PnlTracker::MarkFor(const types::Symbol& symbol) const {
+    const types::Symbol norm = types::NormalizeSymbol(symbol).value_or(symbol);
+    if (const auto it = mPrices.find(norm);
+        it != mPrices.end() && it->second.Sign() > 0) {
+        return it->second;
+    }
+    if (mPriceLookup) {
+        if (const auto looked = mPriceLookup(norm);
+            looked && looked->Sign() > 0) {
+            return *looked;
+        }
+    }
+    return std::nullopt;
+}
+
+Decimal PnlTracker::FeeInQuote(const types::Fill& fill) {
+    if (fill.fee.IsZero() || fill.fee_asset.empty()) {
+        return fill.fee;
+    }
+    const types::Symbol norm =
+        types::NormalizeSymbol(fill.symbol).value_or(fill.symbol);
+    const auto parts = types::SplitSymbol(norm);
+    if (!parts) {
+        return fill.fee;
+    }
+    if (fill.fee_asset == parts->base) {
+        return fill.fee * fill.price;
+    }
+    const std::string quote =
+        parts->quote.value_or(mDefaultQuoteAsset);
+    if (fill.fee_asset == quote) {
+        return fill.fee;
+    }
+    const types::Symbol direct = fill.fee_asset + "/" + quote;
+    if (const auto mark = MarkFor(direct)) {
+        return fill.fee * *mark;
+    }
+    // Only bare equity symbols (`!parts->quote`) probe a bare ticker; slash
+    // pairs never ask a crypto data source for an unquoted asset name.
+    if (!parts->quote) {
+        if (const auto equity_mark = MarkFor(fill.fee_asset)) {
+            return fill.fee * *equity_mark;
+        }
+    }
+    const types::Symbol inverse = quote + "/" + fill.fee_asset;
+    if (const auto inv = MarkFor(inverse)) {
+        return Decimal::Divide(fill.fee, *inv, kScale, Rounding::kNearest);
+    }
+    if (mUnpricedFees->Claim(norm, fill.fee_asset)) {
+        util::Notice("pnl: no price for " + direct + " to value " +
+                     fill.fee_asset + " fee on " + fill.symbol +
+                     "; leaving fee out of " + quote + " P&L");
+    }
+    return Decimal();
+}
 
 void PnlTracker::Reset(const std::vector<types::Position>& positions) {
     mHoldings.clear();
@@ -48,17 +105,9 @@ void PnlTracker::ResetRealized() {
 }
 
 void PnlTracker::Apply(const types::Fill& fill) {
-    const auto parts = types::SplitSymbol(fill.symbol);
-    if (parts && parts->quote && !fill.fee_asset.empty() &&
-        fill.fee_asset != parts->base && fill.fee_asset != *parts->quote &&
-        mOtherFeeAssets.insert(fill.fee_asset).second) {
-        // Valued 1:1 with the quote asset, which is wrong (a BNB fee on
-        // Binance.US): the P&L and the risk gate's loss count are off by it.
-        spdlog::warn(
-            "pnl: fees in {} (on {}) are counted as if in {}; P&L is off by "
-            "the difference",
-            fill.fee_asset, fill.symbol, *parts->quote);
-    }
+    const types::Symbol norm =
+        types::NormalizeSymbol(fill.symbol).value_or(fill.symbol);
+    const auto parts = types::SplitSymbol(norm);
     Holding& holding = mHoldings[fill.symbol];
     const Decimal fee = FeeInQuote(fill);
 
@@ -199,10 +248,22 @@ std::vector<types::Position> ReconcileStartingPositions(
     const auto apply_fill = [&](const types::Fill& fill) {
         const types::Symbol norm =
             types::NormalizeSymbol(fill.symbol).value_or(fill.symbol);
+        const auto parts = types::SplitSymbol(norm);
         types::Fill normalized = fill;
         normalized.symbol = norm;
+        if (parts && !normalized.fee_asset.empty() &&
+            normalized.fee_asset != parts->base) {
+            // Non-base fees only affect realized P&L, which is reset below.
+            normalized.fee = Decimal();
+        }
         tracker.Apply(normalized);
-        const auto parts = types::SplitSymbol(norm);
+        if (!fill.fee_asset.empty() && fill.fee.Sign() > 0 &&
+            (!parts ||
+             (fill.fee_asset != parts->base &&
+              (!parts->quote || fill.fee_asset != *parts->quote))) &&
+            run_bases.contains(fill.fee_asset)) {
+            spend_quote(fill.fee_asset, fill.fee, fill.time);
+        }
         if (!parts || !parts->quote || *parts->quote == parts->base ||
             !run_bases.contains(*parts->quote)) {
             return;

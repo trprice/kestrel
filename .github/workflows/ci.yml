@@ -36,11 +36,47 @@ jobs:
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
-      # The entrypoint starts PostgreSQL, builds /src and runs ctest serially
-      # (the database tests share fixture rows). Hosted runners have 16 GB,
-      # enough for 4 compile jobs.
+      # The entrypoint starts PostgreSQL, builds /src and runs ctest with
+      # -j "$KESTREL_JOBS": non-DB unit and CLI tests run in parallel while DB
+      # suites carry RUN_SERIAL so TimescaleDB chunk operations never race.
+      # Hosted runners have 16 GB, enough for 4 jobs.
       - name: Build and run the tests
         run: docker run --rm --network none -e KESTREL_JOBS=4 kestrel-test
+
+  clang-tidy:
+    name: clang-tidy (changed files)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+
+      - name: Collect changed C++ translation units
+        id: changed
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PUSH_BEFORE_SHA: ${{ github.event.before }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: ./scripts/ci_clang_tidy.sh --list-only --output /tmp/tidy-files.txt
+
+      - uses: docker/setup-buildx-action@v4
+        if: steps.changed.outputs.count != '0'
+
+      - name: Build the test image
+        if: steps.changed.outputs.count != '0'
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          load: true
+          tags: kestrel-test
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Run clang-tidy on changed files
+        if: steps.changed.outputs.count != '0'
+        run: ./scripts/ci_clang_tidy.sh --docker kestrel-test --input /tmp/tidy-files.txt
 
   # The same suite under AddressSanitizer with UndefinedBehaviorSanitizer,
   # and under ThreadSanitizer: the runner, the venues, the streams and

@@ -1373,4 +1373,22 @@ TEST_F(RiskGateTest,
     ASSERT_EQ(venue->orders.size(), 2u);
 }
 
+TEST_F(RiskGateTest, DailyLossValuesThirdAssetFeeAtReferencePrice) {
+    limits.max_daily_loss = D("10");
+    Build();
+    ASSERT_OK(gate->ResetDailyBaseline());
+    gate->NoteReferencePrice("BNB/USD", D("600"));
+
+    // 0.02 BNB @ 600 USD/BNB = 12 USD fee >= 10 USD daily loss limit
+    // (valuing 1:1 as 0.02 USD would wrongly let new entries pass).
+    now += std::chrono::seconds(1);
+    types::Fill f = FillOf("f1", Side::kBuy, "0.1", "50000", now, "0.02");
+    f.fee_asset = "BNB";
+    venue->fills = {f};
+    venue->positions = {HoldingOf("0.1", "50000")};
+
+    ExpectRejected(Market(Side::kBuy, "0.1"));
+    ASSERT_OK(gate->PlaceOrder(Market(Side::kSell, "0.1")));  // exit allowed
+}
+
 }  // namespace

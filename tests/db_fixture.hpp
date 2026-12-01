@@ -7,8 +7,10 @@
 #include <cstdlib>
 #include <fstream>
 #include <memory>
+#include <span>
 #include <sstream>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "kestrel/db/bar_store.hpp"
@@ -30,6 +32,26 @@ inline std::string Env(const char* name) {
 }
 
 inline bool DatabaseConfigured() { return !Env("KESTREL_TEST_DBNAME").empty(); }
+
+// A prefix unique to the currently running GTest case so parallel `ctest -j`
+// processes never collide on shared venue, scope, or strategy rows.
+inline std::string CurrentTestPrefix(std::string_view tag = "test") {
+    std::string out(tag);
+    if (const auto* info =
+            ::testing::UnitTest::GetInstance()->current_test_info()) {
+        out += '-';
+        out += info->test_suite_name();
+        out += '-';
+        out += info->name();
+    }
+    for (char& c : out) {
+        if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+              (c >= '0' && c <= '9') || c == '-' || c == '_')) {
+            c = '_';
+        }
+    }
+    return out;
+}
 
 inline types::Result<db::ConnectionOptions> TestConnectionOptions() {
     const std::string dbname = Env("KESTREL_TEST_DBNAME");
@@ -65,7 +87,18 @@ inline types::Result<std::shared_ptr<db::Database>> ConnectTestDatabase() {
         return std::unexpected(database.error());
     }
     std::shared_ptr<db::Database> shared = std::move(*database);
+    // Serialize schema migration + compression-job unscheduling across
+    // parallel `ctest -j` processes so no test starts inserting while the
+    // first connection is still disabling background compression.
+    if (auto locked = shared->Query("SELECT pg_advisory_lock(7452135902)");
+        !locked) {
+        return std::unexpected(locked.error());
+    }
+    const auto unlock = [&] {
+        (void)shared->Query("SELECT pg_advisory_unlock(7452135902)");
+    };
     if (auto migrated = shared->Migrate(); !migrated) {
+        unlock();
         return std::unexpected(migrated.error());
     }
     // Migrate's background compression policy would compress the test data's
@@ -79,11 +112,17 @@ inline types::Result<std::shared_ptr<db::Database>> ConnectTestDatabase() {
         "FROM timescaledb_information.jobs "
         "WHERE proc_name = 'policy_compression' AND scheduled "
         "AND hypertable_schema = current_schema()");
+    // CompressedQuoteStoreTest uses dedicated chunks in [2015, 2017); leave
+    // those alone so a parallel test connecting here does not decompress a
+    // chunk mid-assertion.
     (void)shared->Query(
         "SELECT decompress_chunk(format('%I.%I', chunk_schema, chunk_name)"
         "::regclass, if_compressed => true) "
         "FROM timescaledb_information.chunks "
-        "WHERE is_compressed AND hypertable_schema = current_schema()");
+        "WHERE is_compressed AND hypertable_schema = current_schema() "
+        "AND (range_end <= TIMESTAMPTZ '2015-01-01T00:00:00Z' "
+        "     OR range_start >= TIMESTAMPTZ '2017-01-01T00:00:00Z')");
+    unlock();
     return shared;
 }
 
@@ -186,10 +225,34 @@ inline FixtureData ReadFixtureData() {
     return data;
 }
 
-// Replaces the fixture venues' rows in `database` with the checked-in data.
-inline types::Result<void> LoadFixtureData(
-    const std::shared_ptr<db::Database>& database, const FixtureData& data) {
-    for (const char* venue : kFixtureVenues) {
+// Rewrites fixture venue names ("fixture-kraken", "fixture-binanceus") under
+// `prefix` so each parallel test owns isolated rows.
+inline std::pair<FixtureData, std::vector<std::string>> ScopeFixtureData(
+    FixtureData data, std::string_view prefix) {
+    const auto remap = [&](std::string_view venue) {
+        if (venue == "fixture-kraken") {
+            return std::string(prefix) + "-kraken";
+        }
+        if (venue == "fixture-binanceus") {
+            return std::string(prefix) + "-binanceus";
+        }
+        return std::string(prefix) + "-" + std::string(venue);
+    };
+    for (auto& set : data.bars) {
+        set.venue = remap(set.venue);
+    }
+    for (auto& q : data.quotes) {
+        q.venue = remap(q.venue);
+    }
+    std::vector<std::string> venues = {std::string(prefix) + "-kraken",
+                                       std::string(prefix) + "-binanceus"};
+    return {std::move(data), std::move(venues)};
+}
+
+inline types::Result<void> DeleteFixtureVenues(
+    const std::shared_ptr<db::Database>& database,
+    std::span<const std::string> venues) {
+    for (const auto& venue : venues) {
         for (const char* table : {"bars", "quotes"}) {
             if (auto r = database->Query(
                     std::string("DELETE FROM ") + table + " WHERE venue = $1",
@@ -198,6 +261,23 @@ inline types::Result<void> LoadFixtureData(
                 return std::unexpected(r.error());
             }
         }
+    }
+    return {};
+}
+
+// Replaces `venues`' rows in `database` with `data`.
+inline types::Result<void> LoadFixtureData(
+    const std::shared_ptr<db::Database>& database, const FixtureData& data,
+    std::span<const std::string> venues = {}) {
+    std::vector<std::string> defaults;
+    if (venues.empty()) {
+        for (const char* v : kFixtureVenues) {
+            defaults.emplace_back(v);
+        }
+        venues = defaults;
+    }
+    if (auto cleared = DeleteFixtureVenues(database, venues); !cleared) {
+        return cleared;
     }
     db::BarStore bar_store(database);
     for (const auto& set : data.bars) {

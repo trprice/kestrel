@@ -5,6 +5,8 @@
 #include <unistd.h>
 
 #include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <cstdlib>
 #include <mutex>
 #include <string>
@@ -12,6 +14,7 @@
 #include <vector>
 
 #include "kestrel/net/http_client.hpp"
+#include "kestrel/net/timed_http_client.hpp"
 #include "test_helpers.hpp"
 
 namespace kestrel::net {
@@ -46,14 +49,22 @@ class LoopbackServer {
         ::shutdown(mListen, SHUT_RDWR);
         ::close(mListen);
         mAccepter.join();
-        std::lock_guard lock(mMutex);
-        for (int fd : mConnections) {
+        std::vector<int> fds;
+        std::vector<std::thread> servers;
+        {
+            std::lock_guard lock(mMutex);
+            mStopping = true;
+            fds = mConnections;
+            servers = std::move(mServers);
+        }
+        mCv.notify_all();
+        for (int fd : fds) {
             ::shutdown(fd, SHUT_RDWR);
         }
-        for (auto& t : mServers) {
+        for (auto& t : servers) {
             t.join();
         }
-        for (int fd : mConnections) {
+        for (int fd : fds) {
             ::close(fd);
         }
     }
@@ -64,6 +75,10 @@ class LoopbackServer {
     void RedirectTo(std::string location) {
         std::lock_guard lock(mMutex);
         mRedirect = std::move(location);
+    }
+    void SetDelay(std::chrono::milliseconds delay) {
+        std::lock_guard lock(mMutex);
+        mDelay = delay;
     }
     int Accepted() const { return mAccepted; }
     std::vector<Seen> Requests() {
@@ -118,9 +133,16 @@ class LoopbackServer {
             buffer.erase(0, length);
             std::string redirect;
             {
-                std::lock_guard lock(mMutex);
+                std::unique_lock lock(mMutex);
                 mSeen.push_back(std::move(seen));
                 redirect = mRedirect;
+                if (mDelay.count() > 0 && !mStopping) {
+                    const auto d = mDelay;
+                    mCv.wait_for(lock, d, [this] { return mStopping; });
+                    if (mStopping) {
+                        return;
+                    }
+                }
             }
             const std::string reply =
                 redirect.empty()
@@ -136,6 +158,9 @@ class LoopbackServer {
     std::atomic<int> mAccepted{0};
     std::thread mAccepter;
     std::mutex mMutex;  // guards the members below
+    std::condition_variable mCv;
+    bool mStopping = false;
+    std::chrono::milliseconds mDelay{0};
     std::vector<int> mConnections;
     std::vector<std::thread> mServers;
     std::vector<Seen> mSeen;
@@ -248,6 +273,79 @@ TEST(CprHttpClient, RefusesRedirectsRatherThanForwardingSignedHeaders) {
     EXPECT_EQ(r.error().http_status, 302);
     EXPECT_EQ(target.Accepted(), 0);
     EXPECT_TRUE(target.Requests().empty());
+}
+
+TEST(CprHttpClient, PerRequestTimeoutOverridesDefaultWithoutLeakingOnReuse) {
+    LoopbackServer server;
+    CprHttpClient client(std::chrono::milliseconds(80));
+
+    // A longer per-request timeout overrides the 80 ms client default.
+    server.SetDelay(std::chrono::milliseconds(160));
+    HttpRequest extended = Get(server.Url("/slow"));
+    extended.timeout = std::chrono::milliseconds(500);
+    ASSERT_OK(client.Send(extended));
+    EXPECT_EQ(server.Accepted(), 1);
+
+    // Reusing that idle session with no per-request timeout restores the 80 ms
+    // client default rather than keeping the 500 ms override.
+    auto timed_out = client.Send(Get(server.Url("/default")));
+    ASSERT_FALSE(timed_out);
+    EXPECT_EQ(timed_out.error().category, types::ErrorCategory::kTimeout);
+    EXPECT_EQ(server.Accepted(), 1);
+
+    // A shorter per-request timeout also overrides a generous client default.
+    CprHttpClient generous(std::chrono::milliseconds(2000));
+    HttpRequest tight = Get(server.Url("/tight"));
+    tight.timeout = std::chrono::milliseconds(40);
+    auto short_fail = generous.Send(tight);
+    ASSERT_FALSE(short_fail);
+    EXPECT_EQ(short_fail.error().category, types::ErrorCategory::kTimeout);
+}
+
+TEST(CprHttpClient, MakeTimedHttpClientSharesOneConnectionPoolAcrossWrappers) {
+    LoopbackServer server;
+    HttpLatency().Summarize(true);
+
+    auto a = MakeTimedHttpClient(std::chrono::milliseconds(500));
+    auto b = MakeTimedHttpClient(std::chrono::milliseconds(5000),
+                                 std::chrono::milliseconds(3000));
+
+    ASSERT_OK(a->Send(Get(server.Url("/one"))));
+    ASSERT_OK(b->Send(Get(server.Url("/two"))));
+    EXPECT_EQ(server.Accepted(), 1);
+    EXPECT_EQ(server.Requests().size(), 2u);
+    EXPECT_EQ(HttpLatency().Summarize(true).size(), 2u);
+}
+
+TEST(CprHttpClient, SharedHttpClientReleasesPoolWhenLastOwnerDrops) {
+    LoopbackServer server;
+    std::weak_ptr<HttpClient> first_pool;
+    {
+        auto raw = SharedHttpClient();
+        ASSERT_NE(raw, nullptr);
+        first_pool = raw;
+
+        auto timed_a = MakeTimedHttpClient(std::chrono::milliseconds(500));
+        auto timed_b = MakeTimedHttpClient(std::chrono::milliseconds(1000));
+        EXPECT_EQ(SharedHttpClient().get(), raw.get());
+
+        ASSERT_OK(timed_a->Send(Get(server.Url("/first"))));
+        ASSERT_OK(timed_b->Send(Get(server.Url("/second"))));
+        EXPECT_EQ(server.Accepted(), 1);
+
+        raw.reset();
+        timed_a.reset();
+        EXPECT_FALSE(first_pool.expired());
+        timed_b.reset();
+    }
+    // Once all live owners drop their shared_ptr, the pool destroys before
+    // static teardown rather than lingering until process exit.
+    EXPECT_TRUE(first_pool.expired());
+
+    auto recreated = SharedHttpClient();
+    ASSERT_NE(recreated, nullptr);
+    ASSERT_OK(recreated->Send(Get(server.Url("/recreated"))));
+    EXPECT_EQ(server.Accepted(), 2);
 }
 
 }  // namespace

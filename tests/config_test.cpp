@@ -2,6 +2,7 @@
 #include <spdlog/spdlog.h>
 
 #include <atomic>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <thread>
@@ -335,6 +336,130 @@ TEST(Config, CredentialsFromSecretsFile) {
         "[general]\nsymbols=['BTC/USD']\nsecrets_file='nope.toml'", o);
     EXPECT_FALSE(missing.has_value());
     std::filesystem::remove_all(dir);
+}
+
+TEST(Config, SecretsFileIsReadAndPermissionCheckedOncePerLoad) {
+    struct ScopedUnsetEnv {
+        std::vector<std::pair<std::string, std::optional<std::string>>> saved;
+        ScopedUnsetEnv(std::initializer_list<const char*> names) {
+            for (const char* name : names) {
+                const char* cur = std::getenv(name);
+                saved.emplace_back(
+                    name, cur ? std::optional<std::string>(cur) : std::nullopt);
+                unsetenv(name);
+            }
+        }
+        ~ScopedUnsetEnv() {
+            for (const auto& [name, val] : saved) {
+                if (val) {
+                    setenv(name.c_str(), val->c_str(), 1);
+                } else {
+                    unsetenv(name.c_str());
+                }
+            }
+        }
+    } clean_env{"KESTREL_SECRETS_FILE",
+                "KESTREL_DATABASE_PASSWORD",
+                "KESTREL_ALERTS_DISCORD_WEBHOOK_URL",
+                "KESTREL_ALERTS_HEARTBEAT_PING_KEY",
+                "KESTREL_KRAKEN_API_KEY",
+                "KESTREL_KRAKEN_API_SECRET"};
+
+    struct TempDir {
+        std::filesystem::path path =
+            std::filesystem::temp_directory_path() / "kestrel-secrets-once";
+        TempDir() {
+            std::filesystem::remove_all(path);
+            std::filesystem::create_directories(path);
+        }
+        ~TempDir() { std::filesystem::remove_all(path); }
+    } dir;
+
+    struct ScopedSink {
+        std::shared_ptr<spdlog::sinks::ringbuffer_sink_mt> sink =
+            std::make_shared<spdlog::sinks::ringbuffer_sink_mt>(16);
+        ScopedSink() {
+            sink->set_level(spdlog::level::warn);
+            spdlog::default_logger()->sinks().push_back(sink);
+        }
+        ~ScopedSink() { std::erase(spdlog::default_logger()->sinks(), sink); }
+        std::size_t Count(std::string_view needle) const {
+            std::size_t hits = 0;
+            for (const auto& line : sink->last_formatted()) {
+                if (line.find(needle) != std::string::npos) {
+                    ++hits;
+                }
+            }
+            return hits;
+        }
+    };
+
+    const std::string webhook = "https://discord.com/api/webhooks/123/tok-en_1";
+    const auto secrets_path = dir.path / "secrets.toml";
+    {
+        std::ofstream(secrets_path)
+            << "[database]\npassword = 'db-pw'\n"
+            << "[alerts]\ndiscord_webhook_url = '" << webhook << "'\n"
+            << "heartbeat_ping_key = 'hb-key_1'\n"
+            << "[kraken]\napi_key = 'kr-k'\napi_secret = 'c2VjcmV0'\n"
+            << "[databento]\napi_key = 'db-api'\n";
+    }
+    std::filesystem::permissions(secrets_path,
+                                 std::filesystem::perms::owner_read |
+                                     std::filesystem::perms::owner_write |
+                                     std::filesystem::perms::others_read);
+    const auto cfg_path = dir.path / "kraken.toml";
+    const std::string kraken_toml =
+        "[general]\nprovider = 'kraken'\nsymbols = ['BTC/USD']\n"
+        "[database]\ndbname = 'kestrel_test'\n"
+        "[alerts]\nheartbeat_slug = 'btc'\n";
+    {
+        std::ofstream(cfg_path) << kraken_toml;
+    }
+
+    {
+        ScopedSink warnings;
+        auto loaded = config::LoadConfiguration(cfg_path);
+        ASSERT_OK(loaded);
+        const auto* kraken =
+            dynamic_cast<const config::KrakenConfiguration*>(loaded->get());
+        ASSERT_NE(kraken, nullptr);
+        ASSERT_TRUE(kraken->GetDatabase().has_value());
+        EXPECT_EQ(kraken->GetDatabase()->password, "db-pw");
+        ASSERT_TRUE(kraken->GetAlerts().credentials.has_value());
+        EXPECT_EQ(kraken->GetAlerts().credentials->discord_webhook_url,
+                  webhook);
+        EXPECT_EQ(kraken->GetAlerts().credentials->heartbeat_ping_key,
+                  "hb-key_1");
+        ASSERT_TRUE(kraken->Credentials().has_value());
+        EXPECT_EQ(kraken->Credentials()->api_key, "kr-k");
+        EXPECT_EQ(warnings.Count("accessible to other users"), 1u);
+    }
+
+    {
+        ScopedSink warnings;
+        auto o = NoEnv();
+        o.base_dir = dir.path;
+        auto db_cfg = config::DatabentoConfiguration::Parse(
+            "[general]\nprovider = 'databento'\nsymbols = ['SPY']\n"
+            "[database]\ndbname = 'kestrel_test'\n"
+            "[alerts]\nheartbeat_slug = 'spy'\n",
+            o);
+        ASSERT_OK(db_cfg);
+        EXPECT_EQ(db_cfg->GetDatabase()->password, "db-pw");
+        ASSERT_TRUE(db_cfg->Credentials().has_value());
+        EXPECT_EQ(db_cfg->Credentials()->api_key, "db-api");
+        EXPECT_EQ(warnings.Count("accessible to other users"), 1u);
+    }
+
+    std::filesystem::permissions(secrets_path,
+                                 std::filesystem::perms::owner_read |
+                                     std::filesystem::perms::owner_write);
+    {
+        ScopedSink warnings;
+        ASSERT_OK(config::LoadConfiguration(cfg_path));
+        EXPECT_EQ(warnings.Count("accessible to other users"), 0u);
+    }
 }
 
 TEST(Config, RefusesCredentialsInTheMainFile) {

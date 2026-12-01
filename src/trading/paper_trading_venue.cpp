@@ -189,23 +189,71 @@ Decimal PaperTradingVenue::Reserve(const Order& order,
     return ToBookScale(order.reserve_unit * remaining, Rounding::kUp);
 }
 
+namespace {
+
+// Venues currently delivering ExecutionUpdates on this thread, so re-entrant
+// venue calls inside a callback defer their own Deliver() to the outer loop on
+// the same thread while calls on other threads wait for synchronous delivery.
+thread_local std::vector<const PaperTradingVenue*> gDeliveringOnThread;
+
+struct ScopedThreadDelivery {
+    explicit ScopedThreadDelivery(const PaperTradingVenue* v) {
+        gDeliveringOnThread.push_back(v);
+    }
+    ~ScopedThreadDelivery() { gDeliveringOnThread.pop_back(); }
+    ScopedThreadDelivery(const ScopedThreadDelivery&) = delete;
+    ScopedThreadDelivery& operator=(const ScopedThreadDelivery&) = delete;
+};
+
+bool IsDeliveringOnThisThread(const PaperTradingVenue* venue) {
+    return std::find(gDeliveringOnThread.begin(), gDeliveringOnThread.end(),
+                     venue) != gDeliveringOnThread.end();
+}
+
+}  // namespace
+
 class PaperTradingVenue::ExecutionSubscription final
     : public data::Subscription {
    public:
-    ExecutionSubscription(std::weak_ptr<Listeners> listeners, std::uint64_t id)
-        : mListeners(std::move(listeners)), mId(id) {}
+    ExecutionSubscription(std::weak_ptr<Listeners> listeners,
+                          std::weak_ptr<Listener> entry, std::uint64_t id)
+        : mListeners(std::move(listeners)),
+          mEntry(std::move(entry)),
+          mId(id) {}
     ~ExecutionSubscription() override { Stop(); }
     void Stop() override {
-        if (auto listeners = mListeners.lock()) {
-            std::lock_guard lock(listeners->mutex);
-            if (listeners->callbacks.erase(mId) > 0) {
+        auto listeners = mListeners.lock();
+        if (!listeners) {
+            return;
+        }
+        ExecutionCallback stale;
+        {
+            std::unique_lock lock(listeners->mutex);
+            auto entry = mEntry.lock();
+            if (!entry) {
+                return;
+            }
+            if (entry->active) {
+                entry->active = false;
                 --listeners->count;
+            }
+            const auto self = std::this_thread::get_id();
+            listeners->done_cv.wait(lock, [&] {
+                return std::find(entry->active_threads.begin(),
+                                 entry->active_threads.end(),
+                                 self) != entry->active_threads.end() ||
+                       entry->active_calls == 0;
+            });
+            if (!entry->active && entry->active_calls == 0) {
+                stale = std::move(entry->callback);
+                listeners->entries.erase(mId);
             }
         }
     }
 
    private:
     std::weak_ptr<Listeners> mListeners;
+    std::weak_ptr<Listener> mEntry;
     std::uint64_t mId;
 };
 
@@ -213,10 +261,12 @@ Result<std::unique_ptr<data::Subscription>> PaperTradingVenue::StreamExecutions(
     ExecutionCallback callback) {
     std::lock_guard lock(mListeners->mutex);
     const std::uint64_t id = mListeners->next++;
-    mListeners->callbacks.emplace(id, std::move(callback));
+    auto entry = std::make_shared<Listener>();
+    entry->callback = std::move(callback);
+    mListeners->entries.emplace(id, entry);
     ++mListeners->count;
     return std::unique_ptr<data::Subscription>(
-        std::make_unique<ExecutionSubscription>(mListeners, id));
+        std::make_unique<ExecutionSubscription>(mListeners, entry, id));
 }
 
 void PaperTradingVenue::Notice(const Order& order,
@@ -226,25 +276,96 @@ void PaperTradingVenue::Notice(const Order& order,
     }
     mNotices.emplace_back(mClock() + mOptions.report_latency,
                           ExecutionUpdate{fill, order.status});
+    mUndeliveredNotices.fetch_add(1, std::memory_order_release);
 }
 
 void PaperTradingVenue::Deliver() {
-    if (mListeners->count == 0) {
+    if (mUndeliveredNotices.load(std::memory_order_acquire) == 0) {
         return;
     }
-    std::lock_guard deliver(mListeners->mutex);
-    std::vector<ExecutionUpdate> batch;
-    {
-        std::lock_guard lock(mMutex);
-        const auto now = mClock();
-        while (!mNotices.empty() && mNotices.front().first <= now) {
-            batch.push_back(std::move(mNotices.front().second));
-            mNotices.pop_front();
-        }
+    if (IsDeliveringOnThisThread(this)) {
+        return;  // outer Deliver() on this thread drains re-entrant notices
     }
-    for (const ExecutionUpdate& update : batch) {
-        for (const auto& [id, callback] : mListeners->callbacks) {
-            data::CallGuarded("paper: execution callback", callback, update);
+
+    std::lock_guard delivery(mDeliveryMutex);
+    ScopedThreadDelivery on_thread(this);
+
+    const auto self = std::this_thread::get_id();
+    for (;;) {
+        std::vector<ExecutionUpdate> batch;
+        {
+            std::lock_guard lock(mMutex);
+            const auto now = mClock();
+            while (!mNotices.empty() && mNotices.front().first <= now) {
+                batch.push_back(std::move(mNotices.front().second));
+                mNotices.pop_front();
+            }
+            if (batch.empty()) {
+                return;
+            }
+        }
+
+        // Decrements mUndeliveredNotices only after every callback for `batch`
+        // finishes, so no caller on another thread can observe 0 and return
+        // before its own notice has been delivered.
+        struct BatchDone {
+            std::atomic<std::size_t>& undelivered;
+            std::size_t count;
+            ~BatchDone() {
+                undelivered.fetch_sub(count, std::memory_order_release);
+            }
+        } batch_done{mUndeliveredNotices, batch.size()};
+
+        for (const ExecutionUpdate& update : batch) {
+            std::vector<std::pair<std::uint64_t, std::shared_ptr<Listener>>>
+                snapshot;
+            {
+                std::lock_guard lock(mListeners->mutex);
+                snapshot.reserve(mListeners->entries.size());
+                for (const auto& [id, entry] : mListeners->entries) {
+                    if (entry->active) {
+                        snapshot.emplace_back(id, entry);
+                    }
+                }
+            }
+            for (const auto& [id, entry] : snapshot) {
+                {
+                    std::lock_guard lock(mListeners->mutex);
+                    if (!entry->active) {
+                        continue;
+                    }
+                    ++entry->active_calls;
+                    entry->active_threads.push_back(self);
+                }
+                struct CallFinish {
+                    Listeners& listeners;
+                    std::uint64_t id;
+                    std::shared_ptr<Listener> entry;
+                    std::thread::id self;
+                    ~CallFinish() {
+                        ExecutionCallback stale;
+                        {
+                            std::lock_guard lock(listeners.mutex);
+                            const auto it = std::find(
+                                entry->active_threads.begin(),
+                                entry->active_threads.end(), self);
+                            if (it != entry->active_threads.end()) {
+                                entry->active_threads.erase(it);
+                            }
+                            --entry->active_calls;
+                            if (entry->active_calls == 0) {
+                                if (!entry->active) {
+                                    stale = std::move(entry->callback);
+                                    listeners.entries.erase(id);
+                                }
+                                listeners.done_cv.notify_all();
+                            }
+                        }
+                    }
+                } call_finish{*mListeners, id, entry, self};
+                data::CallGuarded("paper: execution callback", entry->callback,
+                                  update);
+            }
         }
     }
 }
@@ -412,20 +533,32 @@ std::optional<PaperTradingVenue::Candidate> PaperTradingVenue::EvaluateQueued(
     return c;
 }
 
-bool PaperTradingVenue::Execute(Order& order, const Candidate& c,
+bool PaperTradingVenue::Execute(Order& order, const Candidate& candidate,
                                 Liquidity liquidity) {
+    Candidate c = candidate;
+    bool gap_partial = false;
     const Side side = order.status.side;
     const Decimal& rate = liquidity == Liquidity::kMaker
                               ? mOptions.maker_fee_rate
                               : mOptions.taker_fee_rate;
-    const Decimal notional = c.price * c.quantity;
-    const Decimal fee = ToBookScale(notional * rate, Rounding::kUp);
 
     // Shorting: the collateral a sale adds to the short (if it opens or
     // deepens one), and what a buy releases (if it covers one), pro rata.
     const Decimal held = mTotal[order.base_asset];
     const Decimal short_before = std::max(-held, Decimal());
     Decimal& collateral = mCollateral[order.base_asset];
+    const auto release_for = [&](const Decimal& qty) -> Decimal {
+        if (short_before.Sign() <= 0) {
+            return Decimal();
+        }
+        const Decimal covered = std::min(qty, short_before);
+        return covered == short_before
+                   ? collateral
+                   : ToBookScale(
+                         Decimal::Divide(collateral * covered, short_before,
+                                         kBookScale, Rounding::kDown),
+                         Rounding::kDown);
+    };
     Decimal margin_added;
     Decimal margin_released;
     if (side == Side::kSell) {
@@ -436,43 +569,151 @@ bool PaperTradingVenue::Execute(Order& order, const Candidate& c,
                                        Rounding::kUp);
         }
     } else if (short_before.Sign() > 0) {
-        const Decimal covered = std::min(c.quantity, short_before);
-        margin_released =
-            covered == short_before
-                ? collateral
-                : ToBookScale(
-                      Decimal::Divide(collateral * covered, short_before,
-                                      kBookScale, Rounding::kDown),
-                      Rounding::kDown);
+        margin_released = release_for(c.quantity);
     }
 
     // Funds already set aside for this order (or held for it by its
     // one-cancels-other partner) count towards what it may spend.
-    Decimal spendable = mTotal[order.quote_asset] - mLocked[order.quote_asset] +
-                        margin_released;
+    Decimal base_spendable =
+        mTotal[order.quote_asset] - mLocked[order.quote_asset];
     // (A plain sell's reserve and a cover's are in the base asset.)
     if (order.reserve_asset == order.quote_asset && !order.cover) {
         // A buy may spend all of its own; a short sale what this fill frees.
-        spendable += side == Side::kBuy
-                         ? Reserve(order, order.Remaining())
-                         : Reserve(order, order.Remaining()) -
-                               Reserve(order, order.Remaining() - c.quantity);
+        base_spendable +=
+            side == Side::kBuy
+                ? Reserve(order, order.Remaining())
+                : Reserve(order, order.Remaining()) -
+                      Reserve(order, order.Remaining() - c.quantity);
         if (const auto partner = mOrders.find(order.linked);
             !order.linked.empty() && partner != mOrders.end() &&
             types::IsActive(partner->second.status.state) &&
             partner->second.reserve_asset == order.quote_asset &&
             !partner->second.cover) {
-            spendable += Reserve(partner->second, partner->second.Remaining());
+            base_spendable +=
+                Reserve(partner->second, partner->second.Remaining());
         }
     }
+    Decimal spendable = base_spendable + margin_released;
+    Decimal notional = c.price * c.quantity;
+    Decimal fee = ToBookScale(notional * rate, Rounding::kUp);
     // A cover that fills past the short (another buy covered some first)
     // buys the rest as an ordinary buy: it is checked like one.
     if (side == Side::kBuy && (!order.cover || c.quantity > short_before)) {
         const Decimal cost = ToBookScale(notional, Rounding::kUp) + fee;
         if (cost > spendable) {
-            Close(order, OrderState::kCancelled,
-                  "insufficient funds at fill time");
-            return false;
+            // When a buy-stop gaps above its reserved stop*(1+slippage) so
+            // free cash cannot cover the full quantity, fill as many whole
+            // lots as cash covers (provided >= min_order_size and
+            // >= min_notional) and close the unfillable remainder.
+            bool resized = false;
+            if (order.status.type == OrderType::kStop) {
+                const Decimal raw_reserved =
+                    *order.status.stop_price *
+                    (Decimal(1, 0) + mOptions.slippage);
+                const Decimal reserved_price =
+                    order.info.tick_size.Sign() > 0
+                        ? raw_reserved.RoundToIncrement(order.info.tick_size,
+                                                        Rounding::kUp)
+                        : raw_reserved;
+                if (c.price > reserved_price) {
+                    const Decimal lot = order.info.lot_size.Sign() > 0
+                                            ? order.info.lot_size
+                                            : Decimal(1, kBookScale);
+                    const auto deficit_for = [&](const Decimal& q) {
+                        if (order.cover && q <= short_before) {
+                            return Decimal();
+                        }
+                        const Decimal n = c.price * q;
+                        const Decimal q_cost =
+                            ToBookScale(n, Rounding::kUp) +
+                            ToBookScale(n * rate, Rounding::kUp);
+                        return q_cost - (base_spendable + release_for(q));
+                    };
+                    const auto floor_lots = [&](const Decimal& cash,
+                                                const Decimal& per_unit,
+                                                const Decimal& cap) {
+                        if (cap.Sign() <= 0) {
+                            return Decimal();
+                        }
+                        if (per_unit.Sign() <= 0) {
+                            return cash.Sign() >= 0
+                                       ? cap.RoundToIncrement(lot,
+                                                              Rounding::kDown)
+                                       : Decimal();
+                        }
+                        if (cash.Sign() <= 0) {
+                            return Decimal();
+                        }
+                        if (cash >= cap * per_unit) {
+                            return cap.RoundToIncrement(lot, Rounding::kDown);
+                        }
+                        return Decimal::Divide(cash, per_unit, lot.Scale(),
+                                               Rounding::kDown)
+                            .RoundToIncrement(lot, Rounding::kDown);
+                    };
+                    const Decimal unit_cost = c.price * (Decimal(1, 0) + rate);
+                    Decimal qty =
+                        floor_lots(spendable, unit_cost, c.quantity);
+                    if (short_before.Sign() > 0 && qty < short_before) {
+                        const Decimal short_cap =
+                            std::min(c.quantity, short_before);
+                        qty = order.cover
+                                  ? short_cap.RoundToIncrement(lot,
+                                                               Rounding::kDown)
+                                  : floor_lots(
+                                        base_spendable,
+                                        unit_cost -
+                                            Decimal::Divide(collateral,
+                                                            short_before,
+                                                            kBookScale,
+                                                            Rounding::kDown),
+                                        short_cap);
+                    }
+                    for (Decimal deficit = deficit_for(qty);
+                         qty.Sign() > 0 && deficit.Sign() > 0;
+                         deficit = deficit_for(qty)) {
+                        const Decimal step_unit =
+                            short_before.Sign() > 0 && qty <= short_before
+                                ? unit_cost -
+                                      Decimal::Divide(collateral, short_before,
+                                                      kBookScale,
+                                                      Rounding::kUp)
+                                : unit_cost;
+                        Decimal drop = lot;
+                        if (step_unit.Sign() > 0) {
+                            if (deficit >= qty * step_unit) {
+                                qty = Decimal();
+                                break;
+                            }
+                            drop = std::max(
+                                lot, Decimal::Divide(deficit, step_unit,
+                                                     lot.Scale(),
+                                                     Rounding::kUp)
+                                         .RoundToIncrement(lot, Rounding::kUp));
+                        } else if (deficit > Decimal(2, kBookScale)) {
+                            qty = Decimal();
+                            break;
+                        }
+                        qty = qty > drop ? qty - drop : Decimal();
+                    }
+                    if (qty.Sign() > 0 && qty >= order.info.min_order_size &&
+                        (order.info.min_notional.Sign() <= 0 ||
+                         c.price * qty >= order.info.min_notional)) {
+                        c.quantity = qty;
+                        margin_released = release_for(c.quantity);
+                        spendable = base_spendable + margin_released;
+                        notional = c.price * c.quantity;
+                        fee = ToBookScale(notional * rate, Rounding::kUp);
+                        gap_partial = c.quantity < order.Remaining();
+                        resized = true;
+                    }
+                }
+            }
+            if (!resized) {
+                Close(order, OrderState::kCancelled,
+                      "insufficient funds at fill time");
+                return false;
+            }
         }
     } else if (side == Side::kSell && margin_added.Sign() > 0 &&
                margin_added >
@@ -545,6 +786,9 @@ bool PaperTradingVenue::Execute(Order& order, const Candidate& c,
     mFills.push_back(std::move(fill));
     if (mOptions.max_fills > 0 && mFills.size() > mOptions.max_fills) {
         mFills.pop_front();
+    }
+    if (gap_partial && types::IsActive(order.status.state)) {
+        Close(order, OrderState::kCancelled, "insufficient funds at fill time");
     }
     return true;
 }
@@ -1015,6 +1259,23 @@ void PaperTradingVenue::Schedule(InFlight action) {
     mInFlight.insert(at, std::move(action));
 }
 
+// Acquires mMutex, settles due in-flight actions and expired day orders, and
+// delivers queued execution notices once mMutex is released.
+class PaperTradingVenue::Prologue {
+   public:
+    explicit Prologue(PaperTradingVenue& venue)
+        : mDeliver{venue}, mLock(venue.mMutex) {
+        venue.ProcessPending();
+        venue.ExpireDayOrders();
+    }
+    Prologue(const Prologue&) = delete;
+    Prologue& operator=(const Prologue&) = delete;
+
+   private:
+    DeliverOnExit mDeliver;  // declared before mLock so it runs after unlock
+    std::lock_guard<std::mutex> mLock;
+};
+
 Result<types::OrderAcknowledgement> PaperTradingVenue::PlaceOrder(
     const types::OrderRequest& raw) {
     auto prepared = Prepare(raw);
@@ -1022,10 +1283,7 @@ Result<types::OrderAcknowledgement> PaperTradingVenue::PlaceOrder(
         return std::unexpected(prepared.error());
     }
 
-    DeliverOnExit deliver{*this};
-    std::lock_guard lock(mMutex);
-    ProcessPending();
-    ExpireDayOrders();
+    Prologue prologue(*this);
     const auto now = mClock();
     const bool delayed = mOptions.order_latency.count() > 0 ||
                          (mDeferMatching &&
@@ -1066,6 +1324,7 @@ Result<types::OrderAcknowledgement> PaperTradingVenue::PlaceOrder(
             if (mOptions.max_closed_orders > 0) {
                 mClosed.push_back(it->first);  // closed already
             }
+            Notice(it->second, std::nullopt);
             return types::OrderAcknowledgement{
                 it->first, it->second.status.client_order_id,
                 it->second.status.state, now};
@@ -1116,10 +1375,7 @@ Result<types::OcoAcknowledgement> PaperTradingVenue::PlaceOco(
         return std::unexpected(stop_prepared.error());
     }
 
-    DeliverOnExit deliver{*this};
-    std::lock_guard lock(mMutex);
-    ProcessPending();
-    ExpireDayOrders();
+    Prologue prologue(*this);
     const auto now = mClock();
     const bool delayed = mOptions.order_latency.count() > 0 ||
                          (mDeferMatching &&
@@ -1177,10 +1433,7 @@ Result<types::OcoAcknowledgement> PaperTradingVenue::PlaceOco(
 
 Result<CancelOutcome> PaperTradingVenue::CancelOrder(
     const std::string& order_id) {
-    DeliverOnExit deliver{*this};
-    std::lock_guard lock(mMutex);
-    ProcessPending();
-    ExpireDayOrders();
+    Prologue prologue(*this);
     const auto it = mOrders.find(order_id);
     if (it == mOrders.end()) {
         return MakeError(ErrorCategory::kNotFound, "unknown order " + order_id);
@@ -1207,10 +1460,7 @@ void PaperTradingVenue::Cancel(Order& order) {
 }
 
 Result<std::vector<std::string>> PaperTradingVenue::CancelAll() {
-    DeliverOnExit deliver{*this};
-    std::lock_guard lock(mMutex);
-    ProcessPending();
-    ExpireDayOrders();
+    Prologue prologue(*this);
     std::vector<std::string> cancelled;
     for (Order* order : mActive) {
         if (!types::IsActive(order->status.state)) {
@@ -1223,10 +1473,7 @@ Result<std::vector<std::string>> PaperTradingVenue::CancelAll() {
 }
 
 Result<std::vector<types::OrderStatus>> PaperTradingVenue::GetOpenOrders() {
-    DeliverOnExit deliver{*this};
-    std::lock_guard lock(mMutex);
-    ProcessPending();
-    ExpireDayOrders();
+    Prologue prologue(*this);
     std::vector<types::OrderStatus> out;
     for (const Order* order : mActive) {
         // An order whose cancel was acknowledged is not listed, as a live
@@ -1241,10 +1488,7 @@ Result<std::vector<types::OrderStatus>> PaperTradingVenue::GetOpenOrders() {
 
 Result<types::OrderStatus> PaperTradingVenue::GetOrder(
     const std::string& order_id) {
-    DeliverOnExit deliver{*this};
-    std::lock_guard lock(mMutex);
-    ProcessPending();
-    ExpireDayOrders();
+    Prologue prologue(*this);
     auto it = mOrders.find(order_id);
     if (it == mOrders.end()) {
         return MakeError(ErrorCategory::kNotFound, "unknown order " + order_id);
@@ -1254,10 +1498,7 @@ Result<types::OrderStatus> PaperTradingVenue::GetOrder(
 
 Result<std::vector<types::Fill>> PaperTradingVenue::GetFills(
     types::Timestamp since) {
-    DeliverOnExit deliver{*this};
-    std::lock_guard lock(mMutex);
-    ProcessPending();
-    ExpireDayOrders();
+    Prologue prologue(*this);
     // Fills are appended as they happen, so they are sorted by time.
     const auto first =
         std::ranges::lower_bound(mFills, since, {}, &types::Fill::time);
@@ -1265,10 +1506,7 @@ Result<std::vector<types::Fill>> PaperTradingVenue::GetFills(
 }
 
 Result<std::vector<types::Position>> PaperTradingVenue::GetPositions() {
-    DeliverOnExit deliver{*this};
-    std::lock_guard lock(mMutex);
-    ProcessPending();
-    ExpireDayOrders();
+    Prologue prologue(*this);
     std::vector<types::Position> out;
     for (auto& position : mPnl.Positions()) {
         // Flat positions are not reported, and their realized P&L goes with
@@ -1281,10 +1519,7 @@ Result<std::vector<types::Position>> PaperTradingVenue::GetPositions() {
 }
 
 Result<std::vector<types::Balance>> PaperTradingVenue::GetBalances() {
-    DeliverOnExit deliver{*this};
-    std::lock_guard lock(mMutex);
-    ProcessPending();
-    ExpireDayOrders();
+    Prologue prologue(*this);
     std::vector<types::Balance> out;
     for (const auto& [asset, total] : mTotal) {
         const Decimal locked =

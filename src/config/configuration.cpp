@@ -54,6 +54,11 @@ Result<std::string> ReadFile(const std::filesystem::path& path) {
 
 class ConfigParser {
    public:
+    struct ParsedCommon {
+        CommonSettings settings;
+        std::optional<toml::table> secrets;
+    };
+
     static Result<toml::table> ParseToml(std::string_view text,
                                          std::string_view what) {
         try {
@@ -106,9 +111,9 @@ class ConfigParser {
         return *bps * Decimal(1, 4);
     }
 
-    static Result<CommonSettings> Common(const toml::table& root,
-                                         Provider expected,
-                                         const LoadOptions& options) {
+    static Result<ParsedCommon> Common(const toml::table& root,
+                                       Provider expected,
+                                       const LoadOptions& options) {
         CommonSettings c;
         if (auto ok = RejectUnknownTables(root); !ok) {
             return std::unexpected(ok.error());
@@ -166,8 +171,13 @@ class ConfigParser {
             c.symbols.push_back(*sym);
         }
 
+        auto secrets = Secrets(root, options);
+        if (!secrets) {
+            return std::unexpected(secrets.error());
+        }
+
         if (const auto* database = root["database"].as_table()) {
-            auto db = Database(root, *database, options);
+            auto db = Database(*database, options, *secrets);
             if (!db) {
                 return std::unexpected(db.error());
             }
@@ -276,7 +286,7 @@ class ConfigParser {
             }
         }
 
-        auto alerts = Alerts(root, options);
+        auto alerts = Alerts(root, options, *secrets);
         if (!alerts) {
             return std::unexpected(alerts.error());
         }
@@ -392,7 +402,7 @@ class ConfigParser {
                 }
             }
         }
-        return c;
+        return ParsedCommon{std::move(c), std::move(*secrets)};
     }
 
     // A scalar TOML value as the text a strategy parses; an array of whole
@@ -582,9 +592,9 @@ class ConfigParser {
         return std::optional<trading::RiskLimits>(std::move(limits));
     }
 
-    static Result<db::ConnectionOptions> Database(const toml::table& root,
-                                                  const toml::table& section,
-                                                  const LoadOptions& o) {
+    static Result<db::ConnectionOptions> Database(
+        const toml::table& section, const LoadOptions& o,
+        const std::optional<toml::table>& secrets) {
         if (auto ok = RejectSecrets(&section, "database"); !ok) {
             return std::unexpected(ok.error());
         }
@@ -636,11 +646,7 @@ class ConfigParser {
             // On this machine: most likely on the root disk.
             d.disk_path = "/";
         }
-        auto secrets = Secrets(root, o);
-        if (!secrets) {
-            return std::unexpected(secrets.error());
-        }
-        d.password = Secret(o, *secrets, "database", "password",
+        d.password = Secret(o, secrets, "database", "password",
                             "KESTREL_DATABASE_PASSWORD")
                          .value_or("");
         return d;
@@ -678,8 +684,9 @@ class ConfigParser {
 
     // The [alerts] table, with the webhook and ping key from the environment
     // or the secrets file. Secrets are checked for form and never echoed.
-    static Result<AlertSettings> Alerts(const toml::table& root,
-                                        const LoadOptions& o) {
+    static Result<AlertSettings> Alerts(
+        const toml::table& root, const LoadOptions& o,
+        const std::optional<toml::table>& secrets) {
         AlertSettings a;
         a.name = o.config_name;
         if (root.contains("alerts") && !root["alerts"].is_table()) {
@@ -773,13 +780,9 @@ class ConfigParser {
                 a.heartbeat_base_url = *normalized;
             }
         }
-        auto secrets = Secrets(root, o);
-        if (!secrets) {
-            return std::unexpected(secrets.error());
-        }
-        if (*secrets) {
+        if (secrets) {
             // A misspelt key would leave alerts silently off.
-            const auto node = (**secrets)["alerts"];
+            const auto node = (*secrets)["alerts"];
             if (node && !node.is_table()) {
                 return MakeError(ErrorCategory::kInvalidArgument,
                                  "the secrets file's [alerts] must be a table");
@@ -802,7 +805,7 @@ class ConfigParser {
                 }
             }
         }
-        const auto url = Secret(o, *secrets, "alerts", "discord_webhook_url",
+        const auto url = Secret(o, secrets, "alerts", "discord_webhook_url",
                                 "KESTREL_ALERTS_DISCORD_WEBHOOK_URL");
         if (url && !net::IsDiscordWebhookUrl(*url)) {
             return MakeError(
@@ -811,7 +814,7 @@ class ConfigParser {
                 "URL (https://discord.com/api/webhooks/<id>/<token>)");
         }
         const auto ping_key =
-            Secret(o, *secrets, "alerts", "heartbeat_ping_key",
+            Secret(o, secrets, "alerts", "heartbeat_ping_key",
                    "KESTREL_ALERTS_HEARTBEAT_PING_KEY");
         if (ping_key && !IsHeartbeatPingKey(*ping_key)) {
             return MakeError(
@@ -1004,17 +1007,14 @@ class ConfigParser {
 
     template <typename Cred, typename Make>
     static Result<std::optional<Cred>> Credentials(
-        const toml::table& root, const LoadOptions& o, const char* section,
-        const char* upper, const char* f1, const char* f2, Make make) {
-        auto secrets = Secrets(root, o);
-        if (!secrets) {
-            return std::unexpected(secrets.error());
-        }
+        const LoadOptions& o, const std::optional<toml::table>& secrets,
+        const char* section, const char* upper, const char* f1, const char* f2,
+        Make make) {
         const auto a =
-            Secret(o, *secrets, section, f1,
+            Secret(o, secrets, section, f1,
                    std::string("KESTREL_") + upper + "_" + ToUpper(f1));
         const auto b =
-            Secret(o, *secrets, section, f2,
+            Secret(o, secrets, section, f2,
                    std::string("KESTREL_") + upper + "_" + ToUpper(f2));
         if (a && b) {
             return std::optional<Cred>(make(*a, *b));
@@ -1115,7 +1115,7 @@ Result<KrakenConfiguration> KrakenConfiguration::Parse(std::string_view text,
         return std::unexpected(ok.error());
     }
     auto creds = ConfigParser::Credentials<KrakenCredentials>(
-        *root, options, "kraken", "KRAKEN", "api_key", "api_secret",
+        options, common->secrets, "kraken", "KRAKEN", "api_key", "api_secret",
         [](std::string k, std::string s) {
             return KrakenCredentials{std::move(k), std::move(s)};
         });
@@ -1140,9 +1140,9 @@ Result<KrakenConfiguration> KrakenConfiguration::Parse(std::string_view text,
         }
         live_trading = node->value_or(false);
     }
-    return KrakenConfiguration(std::move(*common), std::move(*rest_url),
-                               std::move(*ws_url), std::move(*creds),
-                               live_trading);
+    return KrakenConfiguration(std::move(common->settings),
+                               std::move(*rest_url), std::move(*ws_url),
+                               std::move(*creds), live_trading);
 }
 
 Result<KrakenConfiguration> KrakenConfiguration::Load(
@@ -1175,8 +1175,8 @@ Result<BinanceUSConfiguration> BinanceUSConfiguration::Parse(
         return std::unexpected(ok.error());
     }
     auto creds = ConfigParser::Credentials<BinanceUSCredentials>(
-        *root, options, "binanceus", "BINANCEUS", "api_key", "api_secret",
-        [](std::string k, std::string s) {
+        options, common->secrets, "binanceus", "BINANCEUS", "api_key",
+        "api_secret", [](std::string k, std::string s) {
             return BinanceUSCredentials{std::move(k), std::move(s)};
         });
     if (!creds) {
@@ -1192,8 +1192,9 @@ Result<BinanceUSConfiguration> BinanceUSConfiguration::Parse(
     if (!ws_url) {
         return std::unexpected(ws_url.error());
     }
-    return BinanceUSConfiguration(std::move(*common), std::move(*rest_url),
-                                  std::move(*ws_url), std::move(*creds));
+    return BinanceUSConfiguration(std::move(common->settings),
+                                  std::move(*rest_url), std::move(*ws_url),
+                                  std::move(*creds));
 }
 
 Result<BinanceUSConfiguration> BinanceUSConfiguration::Load(
@@ -1228,7 +1229,7 @@ Result<SchwabConfiguration> SchwabConfiguration::Parse(std::string_view text,
         return std::unexpected(ok.error());
     }
     auto creds = ConfigParser::Credentials<SchwabCredentials>(
-        *root, options, "schwab", "SCHWAB", "app_key", "app_secret",
+        options, common->secrets, "schwab", "SCHWAB", "app_key", "app_secret",
         [](std::string k, std::string s) {
             return SchwabCredentials{std::move(k), std::move(s)};
         });
@@ -1286,10 +1287,11 @@ Result<SchwabConfiguration> SchwabConfiguration::Parse(std::string_view text,
     if (!account_number) {
         return std::unexpected(account_number.error());
     }
-    return SchwabConfiguration(std::move(*common), std::move(*redirect_uri),
-                               std::move(token_file), std::move(*creds),
-                               *extended_hours, takeover_reconnect,
-                               std::move(*account_number), *live_trading);
+    return SchwabConfiguration(std::move(common->settings),
+                               std::move(*redirect_uri), std::move(token_file),
+                               std::move(*creds), *extended_hours,
+                               takeover_reconnect, std::move(*account_number),
+                               *live_trading);
 }
 
 Result<SchwabConfiguration> SchwabConfiguration::Load(
@@ -1321,14 +1323,10 @@ Result<DatabentoConfiguration> DatabentoConfiguration::Parse(
         !ok) {
         return std::unexpected(ok.error());
     }
-    auto secrets = ConfigParser::Secrets(*root, options);
-    if (!secrets) {
-        return std::unexpected(secrets.error());
-    }
     std::optional<DatabentoCredentials> creds;
-    if (auto key =
-            ConfigParser::Secret(options, *secrets, "databento", "api_key",
-                                 "KESTREL_DATABENTO_API_KEY")) {
+    if (auto key = ConfigParser::Secret(options, common->secrets, "databento",
+                                        "api_key",
+                                        "KESTREL_DATABENTO_API_KEY")) {
         creds = DatabentoCredentials{std::move(*key)};
     }
     auto rest_url = ConfigParser::Str(section, "databento", "rest_url",
@@ -1354,9 +1352,9 @@ Result<DatabentoConfiguration> DatabentoConfiguration::Parse(
         }
         extended_hours = node->value_or(false);
     }
-    return DatabentoConfiguration(std::move(*common), std::move(*rest_url),
-                                  std::move(*dataset), extended_hours,
-                                  std::move(creds));
+    return DatabentoConfiguration(std::move(common->settings),
+                                  std::move(*rest_url), std::move(*dataset),
+                                  extended_hours, std::move(creds));
 }
 
 Result<DatabentoConfiguration> DatabentoConfiguration::Load(

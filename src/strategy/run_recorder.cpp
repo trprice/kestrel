@@ -34,8 +34,19 @@ void RunRecorder::Start(const std::vector<types::Position>& positions,
     }
 }
 
+void RunRecorder::SetDefaultQuoteAsset(std::string quote_asset) {
+    mPnl.SetDefaultQuoteAsset(std::move(quote_asset));
+}
+
+void RunRecorder::SetPriceLookup(
+    trading::PnlTracker::PriceLookup lookup,
+    std::shared_ptr<trading::PnlTracker::UnpricedFeeNotices> notices) {
+    mPnl.SetPriceLookup(std::move(lookup), std::move(notices));
+}
+
 void RunRecorder::NotePrice(const types::Symbol& symbol, const Decimal& price) {
     mMarks[symbol] = price;
+    mPnl.NotePrice(symbol, price);
 }
 
 void RunRecorder::NoteFill(const types::Fill& fill) {

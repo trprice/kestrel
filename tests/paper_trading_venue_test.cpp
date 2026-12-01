@@ -1,9 +1,12 @@
 #include "kestrel/trading/paper_trading_venue.hpp"
 
 #include <atomic>
+#include <condition_variable>
 #include <mutex>
+#include <set>
 #include <thread>
 
+#include "kestrel/trading/order_rules.hpp"
 #include "test_helpers.hpp"
 
 namespace {
@@ -45,13 +48,15 @@ class FakeDataSource : public data::DataSource {
         if (s != "BTC/USD") {
             return types::MakeError(ErrorCategory::kNotFound, "unknown " + s);
         }
-        return types::SymbolInfo{s, D("0.1"), D("0.00000001"), D("0.0001"), {}};
+        return info;
     }
 
     std::shared_ptr<const types::MarketHours> Hours() const override {
         return hours;
     }
 
+    types::SymbolInfo info{"BTC/USD", D("0.1"), D("0.00000001"), D("0.0001"),
+                           {}};
     data::QuoteCallback callback;
     Sub* mSub = nullptr;
     std::shared_ptr<const types::MarketHours> hours =
@@ -441,6 +446,18 @@ TEST(PaperRules, RoundsPriceAndQuantityAndEnforcesMinimum) {
     auto no_price =
         venue->PlaceOrder(Order(Side::kBuy, OrderType::kLimit, "0.1"));
     EXPECT_EQ(no_price.error().category, ErrorCategory::kInvalidArgument);
+    auto stop_with_limit = venue->PlaceOrder(
+        Order(Side::kBuy, OrderType::kStop, "0.1", "51500.0", "51000.0"));
+    ASSERT_FALSE(stop_with_limit.has_value());
+    EXPECT_EQ(stop_with_limit.error().category,
+              ErrorCategory::kInvalidArgument);
+    const types::SymbolInfo info{"BTC/USD", D("0.1"), D("0.00000001"),
+                                 D("0.0001"), {}};
+    auto stop_zero_limit = trading::ApplySymbolRules(
+        Order(Side::kSell, OrderType::kStop, "0.1", "0", "48000.0"), info);
+    ASSERT_FALSE(stop_zero_limit.has_value());
+    EXPECT_EQ(stop_zero_limit.error().category,
+              ErrorCategory::kInvalidArgument);
     auto bad_symbol = Order(Side::kBuy, OrderType::kMarket, "1");
     bad_symbol.symbol = "NOPE/USD";
     EXPECT_EQ(venue->PlaceOrder(bad_symbol).error().category,
@@ -1005,6 +1022,43 @@ TEST(PaperPush, AFillOnArrivalIsPushedBeforePlaceOrderReturns) {
     ASSERT_EQ(pushed.updates.size(), 1u);
     EXPECT_TRUE(pushed.updates[0].fill.has_value());
     EXPECT_EQ(pushed.updates[0].order->order_id, ack->order_id);
+}
+
+TEST(PaperPush, InstantFillOrKillExpiryIsPushedToStreamExecutions) {
+    Fixture f;
+    f.options.cap_limit_fills_at_quote_size = true;
+    auto venue = f.Make();
+    Pushed pushed;
+    auto sub = venue->StreamExecutions(pushed.Callback());
+    ASSERT_OK(sub);
+
+    // No quote yet -> FOK expires immediately and pushes kExpired.
+    auto req = Order(Side::kBuy, OrderType::kLimit, "0.1", "50100.0");
+    req.time_in_force = TimeInForce::kFok;
+    req.client_order_id = "fok-no-quote";
+    auto ack1 = venue->PlaceOrder(req);
+    ASSERT_OK(ack1);
+    EXPECT_EQ(ack1->state, OrderState::kExpired);
+    ASSERT_EQ(pushed.updates.size(), 1u);
+    EXPECT_FALSE(pushed.updates[0].fill.has_value());
+    ASSERT_TRUE(pushed.updates[0].order.has_value());
+    EXPECT_EQ(pushed.updates[0].order->order_id, ack1->order_id);
+    EXPECT_EQ(pushed.updates[0].order->client_order_id, "fok-no-quote");
+    EXPECT_EQ(pushed.updates[0].order->state, OrderState::kExpired);
+    EXPECT_EQ(pushed.updates[0].order->filled_quantity, D("0"));
+
+    // Quote size smaller than FOK quantity -> expires immediately and pushes.
+    venue->OnQuote(Q("49990.0", "50000.0", "1", "0.05"));
+    req.client_order_id = "fok-short-size";
+    auto ack2 = venue->PlaceOrder(req);
+    ASSERT_OK(ack2);
+    EXPECT_EQ(ack2->state, OrderState::kExpired);
+    ASSERT_EQ(pushed.updates.size(), 2u);
+    EXPECT_FALSE(pushed.updates[1].fill.has_value());
+    ASSERT_TRUE(pushed.updates[1].order.has_value());
+    EXPECT_EQ(pushed.updates[1].order->order_id, ack2->order_id);
+    EXPECT_EQ(pushed.updates[1].order->state, OrderState::kExpired);
+    EXPECT_EQ(Bal(*venue, "USD").locked, D("0"));
 }
 
 TEST(PaperPush, PartialFillsAndACancelArePushedInOrder) {
@@ -1964,6 +2018,414 @@ TEST(PaperVenue, ThrowingExecutionCallbackDoesNotStopOtherListeners) {
     ASSERT_TRUE(
         venue->PlaceOrder(Order(Side::kBuy, OrderType::kMarket, "0.01")));
     EXPECT_EQ(seen, 1);
+}
+
+TEST(PaperPush, ReentrantListenerCallsBackIntoVenueWithoutDeadlock) {
+    Fixture f;
+    auto venue = f.Make();
+    venue->OnQuote(Q("49990.0", "50000.0"));
+
+    std::vector<OrderState> sub1_states;
+    std::vector<OrderState> sub2_states;
+    std::unique_ptr<data::Subscription> sub1;
+    std::unique_ptr<data::Subscription> sub2;
+
+    auto s1 = venue->StreamExecutions([&](const trading::ExecutionUpdate& u) {
+        ASSERT_TRUE(u.order.has_value());
+        sub1_states.push_back(u.order->state);
+        if (sub1_states.size() == 1u) {
+            // Re-enter venue queries, order placement, cancel, and
+            // StreamExecutions.
+            EXPECT_TRUE(venue->GetBalances().has_value());
+            EXPECT_TRUE(venue->GetOpenOrders().has_value());
+            auto s2 = venue->StreamExecutions(
+                [&](const trading::ExecutionUpdate& u2) {
+                    if (u2.order) {
+                        sub2_states.push_back(u2.order->state);
+                    }
+                });
+            ASSERT_OK(s2);
+            sub2 = std::move(*s2);
+
+            auto sell = venue->PlaceOrder(
+                Order(Side::kSell, OrderType::kMarket, "0.1"));
+            ASSERT_OK(sell);
+            auto rest = venue->PlaceOrder(
+                Order(Side::kBuy, OrderType::kLimit, "0.05", "48000.0"));
+            ASSERT_OK(rest);
+            ASSERT_OK(venue->CancelOrder(rest->order_id));
+        } else if (sub1_states.size() == 2u) {
+            // Unsubscribe self mid-stream without deadlocking on
+            // mListeners->mutex.
+            sub1->Stop();
+        }
+    });
+    ASSERT_OK(s1);
+    sub1 = std::move(*s1);
+
+    auto buy = venue->PlaceOrder(Order(Side::kBuy, OrderType::kMarket, "0.1"));
+    ASSERT_OK(buy);
+
+    // sub1 saw initial buy fill and follow-up sell fill, then unsubscribed
+    // before the resting limit cancel was delivered.
+    EXPECT_EQ(sub1_states,
+              (std::vector<OrderState>{OrderState::kFilled,
+                                       OrderState::kFilled}));
+    // sub2 was added during update 1, so it saw the follow-up sell fill and
+    // the resting limit cancel in FIFO order.
+    EXPECT_EQ(sub2_states,
+              (std::vector<OrderState>{OrderState::kFilled,
+                                       OrderState::kCancelled}));
+    EXPECT_EQ(Bal(*venue, "BTC").total, D("0"));
+    EXPECT_EQ(Bal(*venue, "USD").locked, D("0"));
+}
+
+TEST(PaperPush, StopBlocksUntilInFlightCallbackOnAnotherThreadFinishes) {
+    Fixture f;
+    auto venue = f.Make();
+    venue->OnQuote(Q("49990.0", "50000.0"));
+
+    std::mutex sync;
+    std::condition_variable cv;
+    bool callback_entered = false;
+    bool release_callback = false;
+    std::atomic<bool> callback_finished{false};
+    std::atomic<bool> stop_returned{false};
+    std::atomic<int> calls{0};
+
+    auto sub = venue->StreamExecutions([&](const trading::ExecutionUpdate&) {
+        ++calls;
+        {
+            std::unique_lock lock(sync);
+            callback_entered = true;
+            cv.notify_all();
+            cv.wait_for(lock, std::chrono::seconds(5),
+                        [&] { return release_callback; });
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(15));
+        callback_finished.store(true, std::memory_order_release);
+    });
+    ASSERT_OK(sub);
+
+    std::thread order_thread([&] {
+        ASSERT_OK(
+            venue->PlaceOrder(Order(Side::kBuy, OrderType::kMarket, "0.01")));
+    });
+
+    {
+        std::unique_lock lock(sync);
+        ASSERT_TRUE(cv.wait_for(lock, std::chrono::seconds(5),
+                                [&] { return callback_entered; }));
+    }
+
+    std::thread stop_thread([&] {
+        (*sub)->Stop();
+        EXPECT_TRUE(callback_finished.load(std::memory_order_acquire));
+        stop_returned.store(true, std::memory_order_release);
+    });
+
+    std::this_thread::sleep_for(std::chrono::milliseconds(30));
+    EXPECT_FALSE(stop_returned.load(std::memory_order_acquire));
+
+    {
+        std::lock_guard lock(sync);
+        release_callback = true;
+    }
+    cv.notify_all();
+
+    stop_thread.join();
+    order_thread.join();
+    EXPECT_TRUE(stop_returned.load(std::memory_order_acquire));
+    EXPECT_EQ(calls.load(), 1);
+
+    // Subsequent fills do not reach the stopped listener.
+    ASSERT_OK(venue->PlaceOrder(Order(Side::kBuy, OrderType::kMarket, "0.01")));
+    EXPECT_EQ(calls.load(), 1);
+}
+
+TEST(PaperPush, ConcurrentThreadsEachDeliverBeforeReturning) {
+    Fixture f;
+    f.options.initial_balances = {{"USD", D("100000")}};
+    auto venue = f.Make();
+    venue->OnQuote(Q("49990.0", "50000.0"));
+
+    std::mutex mutex;
+    std::condition_variable cv;
+    bool first_entered = false;
+    std::set<std::string> delivered_ids;
+    std::vector<std::string> delivered_order;
+
+    auto sub = venue->StreamExecutions([&](const trading::ExecutionUpdate& u) {
+        ASSERT_TRUE(u.order.has_value());
+        {
+            std::lock_guard lock(mutex);
+            if (!first_entered) {
+                first_entered = true;
+                cv.notify_all();
+            }
+        }
+        // Hold delivery open briefly so thread B places and exits Prologue
+        // while thread A is mid-callback.
+        std::this_thread::sleep_for(std::chrono::milliseconds(25));
+        std::lock_guard lock(mutex);
+        delivered_ids.insert(u.order->order_id);
+        delivered_order.push_back(u.order->order_id);
+    });
+    ASSERT_OK(sub);
+
+    std::string id_a;
+    std::string id_b;
+    std::thread thread_a([&] {
+        auto ack =
+            venue->PlaceOrder(Order(Side::kBuy, OrderType::kMarket, "0.01"));
+        ASSERT_OK(ack);
+        id_a = ack->order_id;
+        std::lock_guard lock(mutex);
+        EXPECT_TRUE(delivered_ids.contains(ack->order_id));
+    });
+
+    {
+        std::unique_lock lock(mutex);
+        ASSERT_TRUE(cv.wait_for(lock, std::chrono::seconds(5),
+                                [&] { return first_entered; }));
+    }
+
+    std::thread thread_b([&] {
+        auto ack =
+            venue->PlaceOrder(Order(Side::kBuy, OrderType::kMarket, "0.01"));
+        ASSERT_OK(ack);
+        id_b = ack->order_id;
+        std::lock_guard lock(mutex);
+        EXPECT_TRUE(delivered_ids.contains(ack->order_id));
+    });
+
+    thread_a.join();
+    thread_b.join();
+
+    std::lock_guard lock(mutex);
+    ASSERT_EQ(delivered_order.size(), 2u);
+    EXPECT_EQ(delivered_order[0], id_a);
+    EXPECT_EQ(delivered_order[1], id_b);
+}
+
+TEST(PaperStop, BuyStopGapPartiallyFillsWhatFreeCashCoversAndClosesRemainder) {
+    Fixture f;
+    f.data->info = {"BTC/USD", D("0.1"), D("0.01"), D("0.01"), D("100")};
+    f.options.initial_balances = {{"USD", D("10000")}};
+    f.options.slippage = D("0.0005");
+    f.options.taker_fee_rate = D("0.004");
+    auto venue = f.Make();
+
+    std::vector<trading::ExecutionUpdate> updates;
+    auto sub = venue->StreamExecutions(
+        [&](const trading::ExecutionUpdate& u) { updates.push_back(u); });
+    ASSERT_OK(sub);
+
+    venue->OnQuote(Q("48990.0", "49000.0"));
+    auto ack = venue->PlaceOrder(
+        Order(Side::kBuy, OrderType::kStop, "0.19", nullptr, "50000.0"));
+    ASSERT_OK(ack);
+    EXPECT_EQ(Bal(*venue, "USD").locked, D("9542.769"));
+
+    // Ask gaps to 60,000 -> fill price 60,030.0; 0.16 BTC costs 9,643.2192
+    // while 0.17 BTC would cost 10,245.9204 > 10,000.
+    venue->OnQuote(Q("59990.0", "60000.0"));
+
+    ASSERT_EQ(updates.size(), 2u);
+    ASSERT_TRUE(updates[0].fill.has_value());
+    EXPECT_EQ(updates[0].fill->quantity, D("0.16"));
+    EXPECT_EQ(updates[0].fill->price, D("60030.0"));
+    EXPECT_EQ(updates[0].fill->fee, D("38.4192"));
+    ASSERT_TRUE(updates[0].order.has_value());
+    EXPECT_EQ(updates[0].order->state, OrderState::kPartiallyFilled);
+    EXPECT_EQ(updates[0].order->filled_quantity, D("0.16"));
+
+    EXPECT_FALSE(updates[1].fill.has_value());
+    ASSERT_TRUE(updates[1].order.has_value());
+    EXPECT_EQ(updates[1].order->state, OrderState::kCancelled);
+    EXPECT_EQ(updates[1].order->filled_quantity, D("0.16"));
+    EXPECT_EQ(updates[1].order->reason, "insufficient funds at fill time");
+
+    auto status = venue->GetOrder(ack->order_id);
+    ASSERT_OK(status);
+    EXPECT_EQ(status->state, OrderState::kCancelled);
+    EXPECT_EQ(status->filled_quantity, D("0.16"));
+    EXPECT_EQ(status->average_fill_price, D("60030.0"));
+    EXPECT_TRUE(venue->GetOpenOrders()->empty());
+    EXPECT_EQ(Bal(*venue, "BTC").total, D("0.16"));
+    EXPECT_EQ(Bal(*venue, "USD").total, D("356.7808"));
+    EXPECT_EQ(Bal(*venue, "USD").locked, D("0"));
+    EXPECT_EQ(Bal(*venue, "USD").available, D("356.7808"));
+
+    // Closed remainder never fills if price later retreats.
+    venue->OnQuote(Q("48990.0", "49000.0"));
+    EXPECT_EQ(updates.size(), 2u);
+    EXPECT_EQ(Bal(*venue, "BTC").total, D("0.16"));
+}
+
+TEST(PaperStop, BuyStopGapCancelsWhenAffordableLotsFallBelowMinimums) {
+    // Sub-min_order_size: cash covers 0.08 BTC, below min_order_size 0.10.
+    {
+        Fixture f;
+        f.data->info = {"BTC/USD", D("0.1"), D("0.01"), D("0.10"), {}};
+        f.options.initial_balances = {{"USD", D("5100")}};
+        f.options.slippage = D("0");
+        f.options.taker_fee_rate = D("0");
+        auto venue = f.Make();
+
+        std::vector<trading::ExecutionUpdate> updates;
+        auto sub = venue->StreamExecutions(
+            [&](const trading::ExecutionUpdate& u) { updates.push_back(u); });
+        ASSERT_OK(sub);
+
+        venue->OnQuote(Q("48990.0", "49000.0"));
+        auto ack = venue->PlaceOrder(
+            Order(Side::kBuy, OrderType::kStop, "0.10", nullptr, "50000.0"));
+        ASSERT_OK(ack);
+
+        venue->OnQuote(Q("59990.0", "60000.0"));
+        ASSERT_EQ(updates.size(), 1u);
+        EXPECT_FALSE(updates[0].fill.has_value());
+        ASSERT_TRUE(updates[0].order.has_value());
+        EXPECT_EQ(updates[0].order->state, OrderState::kCancelled);
+        EXPECT_EQ(updates[0].order->filled_quantity, D("0"));
+        EXPECT_EQ(updates[0].order->reason, "insufficient funds at fill time");
+        EXPECT_TRUE(venue->GetFills(types::FromEpochSeconds(0))->empty());
+        EXPECT_EQ(Bal(*venue, "USD").total, D("5100"));
+        EXPECT_EQ(Bal(*venue, "USD").locked, D("0"));
+    }
+
+    // Sub-min_notional: cash covers 1 lot (0.005 >= min_order_size), but
+    // 0.005 * 60,000 = 300 < min_notional 510.
+    {
+        Fixture f;
+        f.data->info =
+            {"BTC/USD", D("0.1"), D("0.005"), D("0.005"), D("510")};
+        f.options.initial_balances = {{"USD", D("520")}};
+        f.options.slippage = D("0");
+        f.options.taker_fee_rate = D("0");
+        auto venue = f.Make();
+
+        std::vector<trading::ExecutionUpdate> updates;
+        auto sub = venue->StreamExecutions(
+            [&](const trading::ExecutionUpdate& u) { updates.push_back(u); });
+        ASSERT_OK(sub);
+
+        venue->OnQuote(Q("48990.0", "49000.0"));
+        auto ack = venue->PlaceOrder(
+            Order(Side::kBuy, OrderType::kStop, "0.010", nullptr, "51500.0"));
+        ASSERT_OK(ack);
+
+        venue->OnQuote(Q("59990.0", "60000.0"));
+        ASSERT_EQ(updates.size(), 1u);
+        EXPECT_FALSE(updates[0].fill.has_value());
+        ASSERT_TRUE(updates[0].order.has_value());
+        EXPECT_EQ(updates[0].order->state, OrderState::kCancelled);
+        EXPECT_EQ(updates[0].order->filled_quantity, D("0"));
+        EXPECT_EQ(updates[0].order->reason, "insufficient funds at fill time");
+        EXPECT_TRUE(venue->GetFills(types::FromEpochSeconds(0))->empty());
+        EXPECT_EQ(Bal(*venue, "USD").total, D("520"));
+        EXPECT_EQ(Bal(*venue, "USD").locked, D("0"));
+    }
+}
+
+TEST(PaperStop, BuyStopGapAgainstOpenShortAndTinyLotConvergesWithoutOverflow) {
+    // Non-cover buy-stop larger than a non-lot-multiple short (`short_before =
+    // 0.105`, `lot = 0.01`): when the gap fill price equals collateral/unit
+    // (`net_unit <= 0`), the partial fill still buys `0.10` instead of falsely
+    // cancelling.
+    {
+        Fixture f;
+        f.data->info = {"BTC/USD", D("0.1"), D("0.01"), D("0.01"), {}};
+        f.options.allow_short = true;
+        f.options.short_margin = D("1.5");
+        f.options.initial_balances = {{"BTC", D("0.005")}, {"USD", D("2750")}};
+        f.options.slippage = D("0");
+        f.options.taker_fee_rate = D("0");
+        auto venue = f.Make();
+
+        venue->OnQuote(Q("50000.0", "50010.0"));
+        ASSERT_OK(
+            venue->PlaceOrder(Order(Side::kSell, OrderType::kMarket, "0.11")));
+        EXPECT_EQ(Bal(*venue, "BTC").total, D("-0.105"));
+        // Lock 100 USD in a resting limit so free cash is 275 (`spendable =
+        // 8150 < 0.11 * 75000 = 8250`).
+        ASSERT_OK(venue->PlaceOrder(
+            Order(Side::kBuy, OrderType::kLimit, "0.01", "10000.0")));
+
+        venue->OnQuote(Q("2190.0", "2200.0"));
+        auto ack = venue->PlaceOrder(
+            Order(Side::kBuy, OrderType::kStop, "0.11", nullptr, "2400.0"));
+        ASSERT_OK(ack);
+
+        venue->OnQuote(Q("74990.0", "75000.0"));
+        auto status = venue->GetOrder(ack->order_id);
+        ASSERT_OK(status);
+        EXPECT_EQ(status->state, OrderState::kCancelled);
+        EXPECT_EQ(status->filled_quantity, D("0.10"));
+        EXPECT_EQ(status->reason, "insufficient funds at fill time");
+    }
+
+    // Tiny positive `net_unit` (`1e-8`) with high-precision `lot` (`1e-8`)
+    // where `collateral / short_before` rounds down (`3.33333333`) and price
+    // gaps to `3.33333334`: `floor_lots` divides within `short_before` without
+    // overflowing `Decimal::Divide`.
+    {
+        Fixture f;
+        f.data->info = {"BTC/USD", D("0.00000001"), D("0.00000001"),
+                        D("0.00000001"), {}};
+        f.options.allow_short = true;
+        f.options.short_margin = D("1.5");
+        f.options.initial_balances = {{"USD", D("3500000")}};
+        f.options.slippage = D("0");
+        f.options.taker_fee_rate = D("0");
+        auto venue = f.Make();
+
+        venue->OnQuote(Q("2.22222222", "2.22222223"));
+        ASSERT_OK(venue->PlaceOrder(
+            Order(Side::kSell, OrderType::kMarket, "3000000")));
+        // Collateral = 9,999,999.99 (`Divide(..., 8, kDown) = 3.33333333`),
+        // total USD = 10,166,666.66 -> free = 166,666.67. Lock 166,666.66 so
+        // `base_spendable = 0.01`, leaving `net_unit = 1e-8` inside the gap.
+        ASSERT_OK(venue->PlaceOrder(
+            Order(Side::kBuy, OrderType::kLimit, "166666.66", "1.0")));
+        venue->OnQuote(Q("0.00000001", "0.00000001"));
+        auto ack = venue->PlaceOrder(Order(Side::kBuy, OrderType::kStop,
+                                           "3000001", nullptr, "0.00000002"));
+        ASSERT_OK(ack);
+
+        venue->OnQuote(Q("3.33333334", "3.33333334"));
+        auto status = venue->GetOrder(ack->order_id);
+        ASSERT_OK(status);
+        EXPECT_EQ(status->state, OrderState::kCancelled);
+        EXPECT_GT(status->filled_quantity, D("0"));
+        EXPECT_LT(status->filled_quantity, D("3000000"));
+        EXPECT_EQ(status->reason, "insufficient funds at fill time");
+    }
+
+    // Sub-satoshi price where `lot * unit_cost << 1e-8`: step-down converges
+    // in O(1) instead of spinning one lot at a time across book-scale ceiling.
+    {
+        Fixture f;
+        f.data->info = {"BTC/USD", D("0.000000000001"), D("0.01"), D("0.01"),
+                        {}};
+        f.options.initial_balances = {{"USD", D("0.00000002")}};
+        f.options.slippage = D("0");
+        f.options.taker_fee_rate = D("0");
+        auto venue = f.Make();
+
+        venue->OnQuote(Q("0.000000000010", "0.000000000010"));
+        auto ack = venue->PlaceOrder(Order(Side::kBuy, OrderType::kStop, "500",
+                                           nullptr, "0.000000000020"));
+        ASSERT_OK(ack);
+
+        venue->OnQuote(Q("0.000000000100", "0.000000000100"));
+        auto status = venue->GetOrder(ack->order_id);
+        ASSERT_OK(status);
+        EXPECT_EQ(status->state, OrderState::kCancelled);
+        EXPECT_EQ(status->filled_quantity, D("200"));
+        EXPECT_EQ(status->reason, "insufficient funds at fill time");
+    }
 }
 
 }  // namespace

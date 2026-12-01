@@ -4,6 +4,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -31,6 +32,8 @@ struct HttpRequest {
     // What logs, errors and timing call the request instead of `url`, for a
     // URL that holds an account or order ID; empty: `url`.
     std::string label;
+    // Per-request timeout override; unset uses the client's default timeout.
+    std::optional<std::chrono::milliseconds> timeout;
 
     const std::string& Label() const { return label.empty() ? url : label; }
 };
@@ -85,5 +88,10 @@ class CprHttpClient : public HttpClient {
     std::mutex mMutex;  // guards mIdle
     std::vector<std::unique_ptr<cpr::Session>> mIdle;
 };
+
+// Process-wide CprHttpClient connection pool shared across live callers (such
+// as MakeTimedHttpClient()), held via weak_ptr so its curl handles close when
+// the last owner drops its shared_ptr rather than during static exit.
+std::shared_ptr<HttpClient> SharedHttpClient();
 
 }  // namespace kestrel::net

@@ -271,8 +271,8 @@ refresh token had expired or been refused); there is no need to restart them.
   and the heartbeat beforehand with `kestrel_app -c config/kestrel.toml alert`
   and `kestrel_app -c config/kestrel.toml alert --heartbeat`. Every stream
   pings its WebSocket every 20 s and reconnects one whose reply does not come
-  back by the next ping; Schwab's streamer also reconnects a connection that
-  has sent nothing, not even a heartbeat, for 60 s.
+  back by the next ping; Kraken's quote stream and Schwab's streamer also
+  reconnect a connection that has sent nothing, not even a heartbeat, for 60 s.
 
 The strategies, with their parameters, are described in
 [strategies/](strategies/README.md), and the risk limits in

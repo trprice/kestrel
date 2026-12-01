@@ -10,10 +10,6 @@ namespace {
 using namespace kestrel;
 using kestrel::testing::D;
 
-// Only rows under these venues are touched.
-constexpr const char* kVenue = "market-trade-test";
-constexpr const char* kOtherVenue = "market-trade-test-other";
-
 types::Timestamp At(int seconds) {
     return types::FromEpochSeconds(1'700'000'000 + seconds);
 }
@@ -35,6 +31,8 @@ class MarketTradeStoreTest : public ::testing::Test {
         if (!kestrel::testing::DatabaseConfigured()) {
             GTEST_SKIP() << "KESTREL_TEST_DBNAME not set";
         }
+        kVenue = kestrel::testing::CurrentTestPrefix("mkt-trade");
+        kOtherVenue = kVenue + "-other";
         auto database = kestrel::testing::ConnectTestDatabase();
         ASSERT_OK(database);
         mDatabase = *database;
@@ -52,6 +50,8 @@ class MarketTradeStoreTest : public ::testing::Test {
             {kVenue, kOtherVenue});
     }
 
+    std::string kVenue;
+    std::string kOtherVenue;
     std::shared_ptr<db::Database> mDatabase;
     std::unique_ptr<db::MarketTradeStore> mStore;
 };
@@ -84,7 +84,8 @@ TEST_F(MarketTradeStoreTest, LoadAndNewestKeepToTheRangeSymbolAndVenue) {
     ASSERT_OK(mStore->Save(kVenue, "ZEC/USDT",
                            std::vector{TradeOf(1, 10), TradeOf(2, 50)}));
     ASSERT_OK(mStore->Save(kVenue, "BTC/USDT", std::vector{TradeOf(3, 30)}));
-    ASSERT_OK(mStore->Save(kOtherVenue, "ZEC/USDT", std::vector{TradeOf(4, 30)}));
+    ASSERT_OK(
+        mStore->Save(kOtherVenue, "ZEC/USDT", std::vector{TradeOf(4, 30)}));
 
     auto loaded = mStore->Load(kVenue, "ZEC/USDT", At(10), At(50));
     ASSERT_OK(loaded);

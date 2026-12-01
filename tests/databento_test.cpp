@@ -655,18 +655,14 @@ TEST(DatabentoCsvTest, RejectsMalformedAndMultiPublisherInputs) {
 
 class DatabentoDbTest : public ::testing::Test {
    protected:
-    static constexpr const char* kTestVenue = "databento_test_venue";
-
     void SetUp() override {
         if (!kestrel::testing::DatabaseConfigured()) {
             GTEST_SKIP() << "KESTREL_TEST_DBNAME not set";
         }
-        auto options = kestrel::testing::TestConnectionOptions();
-        ASSERT_OK(options);
-        auto database = db::Database::Connect(*options);
+        kTestVenue = kestrel::testing::CurrentTestPrefix("databento");
+        auto database = kestrel::testing::ConnectTestDatabase();
         ASSERT_OK(database);
         mDatabase = std::move(*database);
-        ASSERT_OK(mDatabase->Migrate());
         Clean();
     }
 
@@ -685,6 +681,7 @@ class DatabentoDbTest : public ::testing::Test {
         }
     }
 
+    std::string kTestVenue;
     std::shared_ptr<db::Database> mDatabase;
 };
 

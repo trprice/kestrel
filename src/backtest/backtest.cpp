@@ -529,29 +529,26 @@ types::Result<void> CheckFillOptions(
     return {};
 }
 
-types::Result<BacktestResult> RunBacktest(
-    const std::shared_ptr<ReplayDataSource>& data,
-    std::unique_ptr<strategy::Strategy> strategy,
-    const BacktestOptions& options) {
-    if (options.end <= options.start) {
-        return MakeError(ErrorCategory::kInvalidArgument,
-                         "the end of a backtest must be after its start");
-    }
-    const strategy::Requirements needs = strategy->Needs();
-    if (auto checked = CheckFillOptions(
-            needs, options.fill_timeframe, options.fill_delay,
-            options.fill_at_close, data->Hours().get());
-        !checked) {
-        return std::unexpected(checked.error());
-    }
+namespace {
 
-    // Every bar and quote to replay, ordered by when it closes / arrived; ties
-    // put quotes first, then fill-timeframe bars (so the venue has walked up
-    // to a strategy bar's close before the strategy sees it), then the
-    // strategy's bars, finer timeframes first (the finest is the one walked,
-    // so a coarser bar is seen once the venue has walked up to its close),
-    // each timeframe's in the order of the strategy's symbols.
-    std::vector<Replayed> timeline;
+struct Timeline {
+    std::vector<Replayed> events;
+    std::size_t bar_count = 0;
+    std::size_t fill_bar_count = 0;
+    bool fill_bars = false;
+};
+
+// Every bar and quote to replay in [options.start, options.end), ordered by
+// when it closes / arrived; ties put quotes first, then fill-timeframe bars
+// (so the venue has walked up to a strategy bar's close before the strategy
+// sees it), then the strategy's bars, finer timeframes first (the finest is
+// the one walked, so a coarser bar is seen once the venue has walked up to its
+// close), each timeframe's in the order of `needs.symbols`. Each item's
+// `symbol` points into `needs.symbols` and `quote` into `data`.
+types::Result<Timeline> BuildTimeline(const ReplayDataSource& data,
+                                      const strategy::Requirements& needs,
+                                      const BacktestOptions& options) {
+    Timeline out;
     for (types::Timeframe timeframe : needs.bar_timeframes) {
         const auto step = types::FixedDuration(timeframe);
         if (!step) {
@@ -560,7 +557,7 @@ types::Result<BacktestResult> RunBacktest(
                                  std::string(types::ToString(timeframe)));
         }
         for (const types::Symbol& symbol : needs.symbols) {
-            for (const types::Bar& bar : data->Series(symbol, timeframe)) {
+            for (const types::Bar& bar : data.Series(symbol, timeframe)) {
                 if (bar.open_time >= options.start &&
                     bar.open_time < options.end) {
                     Replayed item;
@@ -568,22 +565,22 @@ types::Result<BacktestResult> RunBacktest(
                     item.symbol = &symbol;
                     item.timeframe = timeframe;
                     item.bar = bar;
-                    timeline.push_back(item);
+                    out.events.push_back(item);
                 }
             }
         }
     }
-    const std::size_t bar_count = timeline.size();
+    out.bar_count = out.events.size();
     // A fill timeframe the strategy also takes already drives the venue.
-    const bool fill_bars =
-        options.fill_timeframe &&
-        std::ranges::find(needs.bar_timeframes, *options.fill_timeframe) ==
-            needs.bar_timeframes.end();
-    if (fill_bars) {
+    out.fill_bars = options.fill_timeframe &&
+                    std::ranges::find(needs.bar_timeframes,
+                                      *options.fill_timeframe) ==
+                        needs.bar_timeframes.end();
+    if (out.fill_bars) {
         const auto step = *types::FixedDuration(*options.fill_timeframe);
         for (const types::Symbol& symbol : needs.symbols) {
             for (const types::Bar& bar :
-                 data->Series(symbol, *options.fill_timeframe)) {
+                 data.Series(symbol, *options.fill_timeframe)) {
                 if (bar.open_time >= options.start &&
                     bar.open_time < options.end) {
                     Replayed item;
@@ -592,15 +589,15 @@ types::Result<BacktestResult> RunBacktest(
                     item.symbol = &symbol;
                     item.timeframe = *options.fill_timeframe;
                     item.bar = bar;
-                    timeline.push_back(item);
+                    out.events.push_back(item);
                 }
             }
         }
     }
-    const std::size_t fill_bar_count = timeline.size() - bar_count;
+    out.fill_bar_count = out.events.size() - out.bar_count;
     if (needs.quotes) {
         for (const types::Symbol& symbol : needs.symbols) {
-            for (const types::Quote& quote : data->QuotesFor(symbol)) {
+            for (const types::Quote& quote : data.QuotesFor(symbol)) {
                 if (quote.received_time >= options.start &&
                     quote.received_time < options.end) {
                     Replayed item;
@@ -608,12 +605,12 @@ types::Result<BacktestResult> RunBacktest(
                     item.is_quote = true;
                     item.symbol = &symbol;
                     item.quote = &quote;
-                    timeline.push_back(item);
+                    out.events.push_back(item);
                 }
             }
         }
     }
-    std::stable_sort(timeline.begin(), timeline.end(),
+    std::stable_sort(out.events.begin(), out.events.end(),
                      [](const Replayed& a, const Replayed& b) {
                          const auto rank = [](const Replayed& r) {
                              return r.is_quote ? 0 : r.fill_only ? 1 : 2;
@@ -630,6 +627,32 @@ types::Result<BacktestResult> RunBacktest(
                                 *types::FixedDuration(a.timeframe) <
                                     *types::FixedDuration(b.timeframe);
                      });
+    return out;
+}
+
+}  // namespace
+
+types::Result<BacktestResult> RunBacktest(
+    const std::shared_ptr<ReplayDataSource>& data,
+    std::unique_ptr<strategy::Strategy> strategy,
+    const BacktestOptions& options) {
+    if (options.end <= options.start) {
+        return MakeError(ErrorCategory::kInvalidArgument,
+                         "the end of a backtest must be after its start");
+    }
+    const strategy::Requirements needs = strategy->Needs();
+    if (auto checked = CheckFillOptions(
+            needs, options.fill_timeframe, options.fill_delay,
+            options.fill_at_close, data->Hours().get());
+        !checked) {
+        return std::unexpected(checked.error());
+    }
+    auto built_timeline = BuildTimeline(*data, needs, options);
+    if (!built_timeline) {
+        return std::unexpected(built_timeline.error());
+    }
+    const auto& [timeline, bar_count, fill_bar_count, fill_bars] =
+        *built_timeline;
 
     types::Timestamp now = options.start;
     data->SetTime(now);

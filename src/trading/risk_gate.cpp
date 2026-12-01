@@ -60,7 +60,11 @@ RiskGatedVenue::RiskGatedVenue(std::shared_ptr<TradingVenue> venue,
       // The closes are market orders, which a live venue holds for the
       // regular session.
       mHours((hours ? hours : types::MarketHours::AlwaysOpen())->Regular()),
-      mPnl(mLimits.shorts) {}
+      mPnl(mLimits.shorts, mLimits.default_quote_asset) {
+    mPnl.SetPriceLookup([this](const types::Symbol& symbol) {
+        return FeePriceFor(symbol, mCatchUpNow);
+    });
+}
 
 void RiskGatedVenue::NoteReferencePrice(const types::Symbol& symbol,
                                         const Decimal& price) {
@@ -132,6 +136,17 @@ void RiskGatedVenue::SetSymbolInfo(
         info) {
     std::lock_guard lock(mPriceMutex);
     mSymbolInfo = std::move(info);
+}
+
+void RiskGatedVenue::SetFeePriceLookup(
+    std::function<std::optional<types::Decimal>(const types::Symbol&)> lookup,
+    std::shared_ptr<PnlTracker::UnpricedFeeNotices> notices) {
+    if (notices) {
+        std::lock_guard lock(mMutex);
+        mPnl.ShareUnpricedFeeNotices(std::move(notices));
+    }
+    std::lock_guard lock(mPriceMutex);
+    mFeePriceLookup = std::move(lookup);
 }
 
 void RiskGatedVenue::ResetBaseline(
@@ -221,6 +236,7 @@ std::optional<Decimal> RiskGatedVenue::Unrealized(types::Timestamp now) const {
 }
 
 types::Result<void> RiskGatedVenue::CatchUpFills(types::Timestamp now) {
+    mCatchUpNow = now;
     if (!mCounting) {
         if (auto started = StartLossCount(); !started) {
             return std::unexpected(started.error());
@@ -595,6 +611,22 @@ std::optional<Decimal> RiskGatedVenue::ReferencePriceFor(
         return std::nullopt;
     }
     return it->second.price;
+}
+
+std::optional<Decimal> RiskGatedVenue::FeePriceFor(const types::Symbol& symbol,
+                                                   types::Timestamp now) const {
+    if (const auto price = ReferencePriceFor(symbol, now)) {
+        return price;
+    }
+    std::function<std::optional<Decimal>(const types::Symbol&)> lookup;
+    {
+        std::lock_guard lock(mPriceMutex);
+        lookup = mFeePriceLookup;
+    }
+    // Called from CatchUpFills -> mPnl.Apply while mMutex is held; in Runner,
+    // FeePriceCache caches positive and negative bar lookups so HTTP calls
+    // happen only on cache misses.
+    return lookup ? lookup(symbol) : std::nullopt;
 }
 
 bool RiskGatedVenue::HasOpenMarketPrice(const types::Symbol& symbol,

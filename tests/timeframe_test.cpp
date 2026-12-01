@@ -59,41 +59,4 @@ TEST(SchwabFrequencies, SupportedAndNot) {
     }
 }
 
-TEST(Time, Iso8601RoundTripAndFractions) {
-    auto t = types::ParseIso8601("2023-09-25T10:00:00.123456Z");
-    ASSERT_OK(t);
-    EXPECT_EQ(types::FormatIso8601(*t), "2023-09-25T10:00:00.123Z");
-    EXPECT_EQ(
-        types::ToEpochSeconds(*types::ParseIso8601("1970-01-02T00:00:00Z")),
-        86400);
-    EXPECT_EQ(
-        types::ToEpochMillis(*types::ParseIso8601("2024-02-29T12:34:56.5Z")),
-        1709210096500);
-    // Offsets from UTC, as Schwab's /markets writes its times.
-    EXPECT_EQ(*types::ParseIso8601("2026-11-05T09:30:00-05:00"),
-              *types::ParseIso8601("2026-11-05T14:30:00Z"));
-    EXPECT_EQ(*types::ParseIso8601("2026-11-05T20:00:00+0530"),
-              *types::ParseIso8601("2026-11-05T14:30:00Z"));
-    EXPECT_EQ(*types::ParseIso8601("2026-11-05T14:30:00+00:00"),
-              *types::ParseIso8601("2026-11-05T14:30:00Z"));
-    for (const char* bad :
-         {"", "2023-09-25", "2023-13-01T00:00:00Z", "2023-09-25T10:00:00",
-          "garbage", "2026-11-05T09:30:00-5:00", "2026-11-05T09:30:00-05",
-          "2026-11-05T09:30:00-24:00", "2026-11-05T09:30:00*05:00",
-          "2026-11-05T09:30:00-05:00x"}) {
-        EXPECT_FALSE(types::ParseIso8601(bad).has_value()) << bad;
-    }
-}
-
-TEST(Time, ParseTimestampTakesADateOrAFullTime) {
-    EXPECT_EQ(types::ToEpochSeconds(*types::ParseTimestamp("1970-01-02")),
-              86400);
-    EXPECT_EQ(*types::ParseTimestamp("2024-02-29T12:34:56.5Z"),
-              *types::ParseIso8601("2024-02-29T12:34:56.5Z"));
-    for (const char* bad :
-         {"", "2023-13-01", "20230925", "2023-09-25T10", "garbage!!!"}) {
-        EXPECT_FALSE(types::ParseTimestamp(bad).has_value()) << bad;
-    }
-}
-
 }  // namespace

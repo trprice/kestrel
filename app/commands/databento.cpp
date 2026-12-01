@@ -462,8 +462,9 @@ class DatabentoCommand : public Command {
         }
 
         auto http = std::make_shared<net::TimedHttpClient>(
-            std::make_shared<net::CprHttpClient>(kHttpTimeout),
-            std::make_shared<net::LatencyStats>(), cfg.GetHttp().slow_request);
+            net::SharedHttpClient(), std::make_shared<net::LatencyStats>(),
+            cfg.GetHttp().slow_request, std::chrono::steady_clock::now,
+            kHttpTimeout);
         data::DatabentoClient::Options client_opts;
         client_opts.rest_base_url = cfg.RestUrl();
         data::DatabentoClient client(cfg.Credentials()->api_key, http,

@@ -1,21 +1,24 @@
 # Testing
 
 ```sh
-ctest --test-dir build --output-on-failure     # or ./build/kestrel_tests
+ctest --test-dir build -j --output-on-failure     # or ./build/kestrel_tests
 ```
 
 `ctest` runs the unit tests (`kestrel_tests`, GoogleTest) and the `cli_*`
 tests, which run the built `kestrel_app` with bad arguments and check how it
-refuses them (`tests/cli_check.cmake`, cases in `CMakeLists.txt`). Run it
-serially, not with `-j`, when the database tests are enabled: they share the
-fixture venues' rows, so parallel runs collide.
+refuses them (`tests/cli_check.cmake`, cases in `CMakeLists.txt`). `ctest -j`
+runs the non-database unit tests and `cli_*` tests in parallel while running
+the database suites serially (`RUN_SERIAL` in `CMakeLists.txt`, so TimescaleDB
+chunk operations never race); each database test case also scopes its venue,
+strategy and state-key names with `CurrentTestPrefix` (`tests/db_fixture.hpp`).
 
 For sanitizer builds (ASan, UBSan, TSan) see [building.md](building.md#sanitizers).
 
 ## Database integration tests
 
 The database tests run only when `KESTREL_TEST_DBNAME` is set (plus optional
-`KESTREL_TEST_DB{HOST,PORT,USER,PASSWORD}`); otherwise they are skipped. **No
+`KESTREL_TEST_DB{HOST,PORT,USER,PASSWORD}`); otherwise they are skipped and
+both `ctest` and `kestrel_tests` print a warning banner saying so. **No
 venue API keys are needed**: real Kraken and Binance.US bars and quotes are
 checked in under `tests/data/market/`, and the tests load them into the
 database themselves. What you need to do:
@@ -41,9 +44,11 @@ ctest --test-dir build --output-on-failure
 
 The script wraps `scripts/setup_database.sh` (see its `--help`, e.g.
 `--admin-cmd` if `sudo -u postgres psql` doesn't work on your machine). The
-tests run the migrations, then replace the rows of two venues named
-`fixture-kraken` and `fixture-binanceus`; the other store tests only touch rows
-under their own venue or strategy names.
+tests run the migrations, then rewrite the checked-in `fixture-kraken` and
+`fixture-binanceus` rows under a per-test prefix (`ScopeFixtureData` in
+`tests/db_fixture.hpp`) and delete them on teardown; the other store tests
+likewise touch only rows under their own per-test venue, scope or strategy
+names.
 
 **Warning: never point `KESTREL_TEST_DBNAME` at a real database.**
 `ConnectTestDatabase` (`tests/db_fixture.hpp`) disables every TimescaleDB
@@ -91,9 +96,9 @@ Arguments after the image name go to `ctest`. Mount your working tree over
 docker run --rm --network none -v "$PWD":/src kestrel-test -R fixture
 ```
 
-The build runs 2 compile jobs by default because parallel C++23 compiles can
-run a small container out of memory (the compiler is killed); change it with
-`-e KESTREL_JOBS=N`. The source is compiled on every run.
+Both the build and `ctest` run 2 jobs by default because parallel C++23
+compiles can run a small container out of memory (the compiler is killed);
+change it with `-e KESTREL_JOBS=N`. The source is compiled on every run.
 
 To skip the entrypoint and get a shell (to run a single test, use `perf`,
 or poke at the database), override it. PostgreSQL is not started for you in

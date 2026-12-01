@@ -12,6 +12,7 @@
 
 #include "error_lines.hpp"
 #include "kestrel/trading/paper_trading_venue.hpp"
+#include "kestrel/util/notice.hpp"
 #include "strategy_fakes.hpp"
 #include "test_helpers.hpp"
 
@@ -55,15 +56,23 @@ class FakeDataSource : public data::DataSource {
     std::string_view Name() const override { return "fake"; }
 
     types::Result<std::vector<types::Bar>> GetBars(
-        const types::Symbol&, Timeframe tf, types::Timestamp start,
+        const types::Symbol& sym, Timeframe tf, types::Timestamp start,
         types::Timestamp end) override {
+        get_bars_calls.emplace_back(sym, tf);
         if (fail_get_bars) {
             return types::MakeError(ErrorCategory::kNetwork, "down");
         }
+        if (not_found_bar_symbols.contains(sym)) {
+            return types::MakeError(ErrorCategory::kNotFound, "unknown pair");
+        }
         get_bars_ranges.emplace_back(start, end);
+        const auto by_sym = bars_by_symbol.find({sym, tf});
         const auto by_tf = bars_by_timeframe.find(tf);
-        const auto& source =
-            by_tf != bars_by_timeframe.end() ? by_tf->second : history;
+        const auto& source = by_sym != bars_by_symbol.end()
+                                 ? by_sym->second
+                                 : by_tf != bars_by_timeframe.end()
+                                       ? by_tf->second
+                                       : history;
         std::vector<types::Bar> out;
         for (const auto& bar : source) {
             if (bar.open_time >= start && bar.open_time < end) {
@@ -115,6 +124,10 @@ class FakeDataSource : public data::DataSource {
     bool unknown_symbol = false;
     std::vector<types::Bar> history;
     std::map<Timeframe, std::vector<types::Bar>> bars_by_timeframe;
+    std::map<std::pair<types::Symbol, Timeframe>, std::vector<types::Bar>>
+        bars_by_symbol;
+    std::set<types::Symbol> not_found_bar_symbols;
+    std::vector<std::pair<types::Symbol, Timeframe>> get_bars_calls;
     std::optional<types::Quote> quote_on_subscribe;
     std::shared_ptr<const types::MarketHours> hours =
         types::MarketHours::AlwaysOpen();
@@ -2806,6 +2819,129 @@ TEST_F(RunnerTest, RunStampsLoopCallbackWhileIdleOn24x7Market) {
     }
     Finish();
     EXPECT_GE(turns.load(), 4);
+}
+
+TEST_F(RunnerTest, ValuesThirdAssetFeeUsingDataSourceBarsForGateAndRecorder) {
+    auto trade_log = std::make_shared<kestrel::testing::FakeTradeLog>();
+    options.trade_log = trade_log;
+    options.pnl_interval = std::chrono::seconds(60);
+    options.risk = trading::RiskLimits{};
+    options.risk->max_daily_loss = kestrel::testing::D("10");
+
+    types::Bar bnb_bar;
+    bnb_bar.open_time = Hour(5) - std::chrono::minutes(1);
+    bnb_bar.open = bnb_bar.high = bnb_bar.low = bnb_bar.close =
+        kestrel::testing::D("600");
+    data->bars_by_symbol[{"BNB/USD", Timeframe::kM1}] = {bnb_bar};
+    data->bars_by_symbol[{kSymbol, Timeframe::kH1}] = data->history;
+
+    Build();
+    ASSERT_OK(runner->Begin());
+
+    // 0.02 BNB fee @ 600 USD/BNB = 12 USD realized loss, tripping the 10 USD
+    // daily loss gate and recording -12 in the P&L snapshot.
+    types::Fill fill;
+    fill.fill_id = "bnb-fee-1";
+    fill.order_id = "ord-1";
+    fill.symbol = kSymbol;
+    fill.side = types::Side::kBuy;
+    fill.quantity = kestrel::testing::D("1");
+    fill.price = kestrel::testing::D("100");
+    fill.fee = kestrel::testing::D("0.02");
+    fill.fee_asset = "BNB";
+    fill.time = Hour(5) + std::chrono::seconds(5);
+    venue->fills = {fill};
+
+    types::Position pos;
+    pos.symbol = kSymbol;
+    pos.quantity = kestrel::testing::D("1");
+    pos.average_price = kestrel::testing::D("100");
+    venue->positions = {pos};
+
+    EXPECT_TRUE(runner->Drain());
+
+    types::OrderRequest entry;
+    entry.symbol = kSymbol;
+    entry.side = types::Side::kBuy;
+    entry.type = types::OrderType::kMarket;
+    entry.quantity = kestrel::testing::D("0.5");
+    auto rejected = runner->RiskGate()->PlaceOrder(entry);
+    ASSERT_FALSE(rejected.has_value());
+    EXPECT_EQ(rejected.error().category, ErrorCategory::kRejected);
+
+    runner->End();
+    ASSERT_FALSE(trade_log->snapshots.empty());
+    ASSERT_EQ(trade_log->snapshots.back().second.size(), 1u);
+    EXPECT_EQ(trade_log->snapshots.back().second[0].symbol, kSymbol);
+    EXPECT_EQ(trade_log->snapshots.back().second[0].realized,
+              kestrel::testing::D("-12"));
+}
+
+TEST_F(RunnerTest,
+       UnpricedThirdAssetFeeSkipsBareTickerAndHourlyFallbackOnNotFound) {
+    auto trade_log = std::make_shared<kestrel::testing::FakeTradeLog>();
+    options.trade_log = trade_log;
+    options.pnl_interval = std::chrono::seconds(60);
+    options.risk = trading::RiskLimits{};
+    options.risk->max_daily_loss = kestrel::testing::D("10");
+
+    data->bars_by_symbol[{kSymbol, Timeframe::kH1}] = data->history;
+    data->not_found_bar_symbols = {"SHIB/USD", "USD/SHIB"};
+
+    std::vector<std::string> notices;
+    struct ScopedNotice {
+        explicit ScopedNotice(std::vector<std::string>& out) {
+            util::SetNoticeHandler(
+                [&out](std::string_view text) { out.emplace_back(text); });
+        }
+        ~ScopedNotice() { util::SetNoticeHandler({}); }
+    } capture_notices(notices);
+
+    Build();
+    ASSERT_OK(runner->Begin());
+    data->get_bars_calls.clear();
+
+    types::Fill fill;
+    fill.fill_id = "shib-fee-1";
+    fill.order_id = "ord-1";
+    fill.symbol = kSymbol;  // "BTC/USD"
+    fill.side = types::Side::kBuy;
+    fill.quantity = kestrel::testing::D("1");
+    fill.price = kestrel::testing::D("100");
+    fill.fee = kestrel::testing::D("500");
+    fill.fee_asset = "SHIB";
+    fill.time = Hour(5) + std::chrono::seconds(5);
+    venue->fills = {fill};
+
+    types::Position pos;
+    pos.symbol = kSymbol;
+    pos.quantity = kestrel::testing::D("1");
+    pos.average_price = kestrel::testing::D("100");
+    venue->positions = {pos};
+
+    EXPECT_TRUE(runner->Drain());
+    // Also exercise RiskGate's CatchUpFills on the same fill: the shared
+    // UnpricedFeeNotices ensures only one Notice goes out across recorder and
+    // gate.
+    types::OrderRequest entry;
+    entry.symbol = kSymbol;
+    entry.side = types::Side::kBuy;
+    entry.type = types::OrderType::kMarket;
+    entry.quantity = kestrel::testing::D("0.5");
+    ASSERT_OK(runner->RiskGate()->PlaceOrder(entry));
+    runner->End();
+
+    // Only 1m SHIB/USD and 1m USD/SHIB are queried once (shared across gate
+    // and recorder): no bare "SHIB" probe, no 1h fallback on kNotFound, and
+    // exactly one util::Notice emitted.
+    const std::vector<std::pair<types::Symbol, Timeframe>> expected = {
+        {"SHIB/USD", Timeframe::kM1},
+        {"USD/SHIB", Timeframe::kM1},
+    };
+    EXPECT_EQ(data->get_bars_calls, expected);
+    ASSERT_EQ(notices.size(), 1u);
+    EXPECT_NE(notices[0].find("SHIB/USD"), std::string::npos);
+    EXPECT_NE(notices[0].find(kSymbol), std::string::npos);
 }
 
 }  // namespace

@@ -2,6 +2,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <deque>
 #include <functional>
 #include <map>
@@ -9,6 +10,7 @@
 #include <mutex>
 #include <optional>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "kestrel/data/data_source.hpp"
@@ -136,11 +138,13 @@ struct PaperOptions {
 // negative position.
 //
 // The reserve is a placement-time estimate: a stop's is priced at its stop
-// plus slippage, and a wide spread or a gap can fill it higher. A buy that
-// costs more at its fill than the account has free (or a short sale whose
-// collateral is not free) is then cancelled with "insufficient funds (or
-// margin) at fill time", whole, where a live venue might fill part of it;
-// strategies see the cancel through StreamExecutions.
+// plus slippage, and a wide spread or a gap can fill it higher. When a
+// buy-stop gaps above its reserved price so free cash cannot cover the full
+// quantity, it fills as many whole lots as free cash covers (if at least
+// min_order_size and min_notional) and cancels the unfillable remainder with
+// "insufficient funds at fill time"; any other buy whose fill exceeds free
+// cash (or a short sale whose collateral is not free) is cancelled whole, and
+// strategies see the updates through StreamExecutions.
 //
 // Thread-safe. Quotes typically arrive on the data source's WebSocket thread
 // while strategies call the TradingVenue API from other threads; one mutex
@@ -215,11 +219,19 @@ class PaperTradingVenue : public TradingVenue {
 
    private:
     struct Order;
+    struct Listener {
+        ExecutionCallback callback;
+        bool active = true;
+        std::size_t active_calls = 0;
+        std::vector<std::thread::id> active_threads;
+    };
     // The StreamExecutions callbacks, shared with their subscriptions so one
     // can outlive the venue.
     struct Listeners {
-        std::mutex mutex;  // held while delivering, so updates stay in order
-        std::map<std::uint64_t, ExecutionCallback> callbacks;
+        // Guards entries, next and active_*; never held in callbacks.
+        std::mutex mutex;
+        std::condition_variable done_cv;
+        std::map<std::uint64_t, std::shared_ptr<Listener>> entries;
         std::uint64_t next = 1;
         std::atomic<std::size_t> count{0};
     };
@@ -230,6 +242,7 @@ class PaperTradingVenue : public TradingVenue {
         PaperTradingVenue& venue;
         ~DeliverOnExit() { venue.Deliver(); }
     };
+    class Prologue;
     struct Candidate;
     // An order request rounded to its symbol's rules, with the symbol's
     // assets.
@@ -316,7 +329,9 @@ class PaperTradingVenue : public TradingVenue {
     const std::function<types::Timestamp()> mClock;
 
     mutable std::mutex mMutex;
+    std::mutex mDeliveryMutex;    // serializes cross-thread Deliver()
     bool mDeferMatching = false;  // under mMutex
+    std::atomic<std::size_t> mUndeliveredNotices{0};
     std::map<std::string, Order>
         mOrders;  // by order id; ids sort in creation order
     // The orders in mOrders that may still be active, in creation order

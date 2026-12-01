@@ -113,18 +113,28 @@ void LogLatency(const std::vector<types::EndpointLatency>& summary) {
     }
 }
 
-TimedHttpClient::TimedHttpClient(std::shared_ptr<HttpClient> inner,
-                                 std::shared_ptr<LatencyStats> stats,
-                                 std::chrono::milliseconds slow_threshold,
-                                 Clock clock)
+TimedHttpClient::TimedHttpClient(
+    std::shared_ptr<HttpClient> inner, std::shared_ptr<LatencyStats> stats,
+    std::chrono::milliseconds slow_threshold, Clock clock,
+    std::optional<std::chrono::milliseconds> request_timeout)
     : mInner(std::move(inner)),
       mStats(std::move(stats)),
       mSlow(slow_threshold),
-      mClock(std::move(clock)) {}
+      mClock(std::move(clock)),
+      mRequestTimeout(request_timeout) {}
 
 types::Result<HttpResponse> TimedHttpClient::Send(const HttpRequest& request) {
+    std::optional<HttpRequest> overridden;
+    const HttpRequest& effective = [&]() -> const HttpRequest& {
+        if (!request.timeout && mRequestTimeout) {
+            overridden = request;
+            overridden->timeout = mRequestTimeout;
+            return *overridden;
+        }
+        return request;
+    }();
     const auto start = mClock();
-    auto response = mInner->Send(request);
+    auto response = mInner->Send(effective);
     const auto elapsed =
         std::chrono::duration_cast<std::chrono::microseconds>(mClock() - start);
 
@@ -150,12 +160,13 @@ LatencyStats& HttpLatency() {
 }
 
 std::shared_ptr<HttpClient> MakeTimedHttpClient(
-    std::chrono::milliseconds slow_threshold) {
+    std::chrono::milliseconds slow_threshold,
+    std::optional<std::chrono::milliseconds> request_timeout) {
     // A non-owning shared_ptr: the statistics live for the whole process.
     return std::make_shared<TimedHttpClient>(
-        std::make_shared<CprHttpClient>(),
+        SharedHttpClient(),
         std::shared_ptr<LatencyStats>(&HttpLatency(), [](LatencyStats*) {}),
-        slow_threshold);
+        slow_threshold, std::chrono::steady_clock::now, request_timeout);
 }
 
 }  // namespace kestrel::net

@@ -13,14 +13,13 @@ using namespace kestrel;
 using kestrel::OpenTradeLog;
 using kestrel::testing::D;
 
-constexpr const char* kStrategy = "trade-store-test";
-
 class TradeStoreTest : public ::testing::Test {
    protected:
     void SetUp() override {
         if (!kestrel::testing::DatabaseConfigured()) {
             GTEST_SKIP() << "KESTREL_TEST_DBNAME not set";
         }
+        kStrategy = kestrel::testing::CurrentTestPrefix("trade-store");
         auto database = kestrel::testing::ConnectTestDatabase();
         ASSERT_OK(database);
         mDatabase = *database;
@@ -66,6 +65,7 @@ class TradeStoreTest : public ::testing::Test {
         return f;
     }
 
+    std::string kStrategy;
     std::shared_ptr<db::Database> mDatabase;
     std::unique_ptr<db::TradeStore> mStore;
 };

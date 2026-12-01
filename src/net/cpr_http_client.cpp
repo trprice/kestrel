@@ -100,8 +100,9 @@ types::Result<HttpResponse> CprHttpClient::Send(const HttpRequest& request) {
     // (API-Key, API-Sign, X-MBX-APIKEY) across redirects to other hosts: refuse
     // 3xx redirects rather than follow them.
     session->SetRedirect(cpr::Redirect{false});
+    const auto timeout = request.timeout.value_or(mTimeout);
     session->SetTimeout(
-        cpr::Timeout{static_cast<std::int32_t>(mTimeout.count())});
+        cpr::Timeout{static_cast<std::int32_t>(timeout.count())});
     if (request.body.empty()) {
         session->RemoveContent();
     } else {
@@ -139,6 +140,21 @@ types::Result<HttpResponse> CprHttpClient::Send(const HttpRequest& request) {
         return std::unexpected(ErrorFromHttpStatus(out));
     }
     return out;
+}
+
+std::shared_ptr<HttpClient> SharedHttpClient() {
+    static std::once_flag curl_init;
+    std::call_once(curl_init, [] { (void)cpr::Session{}; });
+
+    static std::mutex mutex;
+    static std::weak_ptr<HttpClient> weak;
+    std::lock_guard lock(mutex);
+    if (auto shared = weak.lock()) {
+        return shared;
+    }
+    auto shared = std::make_shared<CprHttpClient>();
+    weak = shared;
+    return shared;
 }
 
 }  // namespace kestrel::net

@@ -201,6 +201,15 @@ class RiskGatedVenue : public TradingVenue {
         std::function<types::Result<types::SymbolInfo>(const types::Symbol&)>
             info);
 
+    // Optional fallback price lookup for valuing third-asset fees (e.g.
+    // "BNB/USDT") when the pair is not already in NoteReferencePrice(). Note:
+    // invoked from CatchUpFills -> PnlTracker::Apply while mMutex is held, so
+    // an HTTP-backed lookup (Runner's FeePriceCache) should cache its answers.
+    void SetFeePriceLookup(
+        std::function<std::optional<types::Decimal>(const types::Symbol&)>
+            lookup,
+        std::shared_ptr<PnlTracker::UnpricedFeeNotices> notices = nullptr);
+
     // Starts the loss count: takes the venue's current positions as the cost
     // basis and counts fills from now on. The gate does this by itself at the
     // first order if it has not been done, but a loss realized before then
@@ -341,6 +350,8 @@ class RiskGatedVenue : public TradingVenue {
     void NewDay(std::chrono::sys_days day);
     std::optional<types::Decimal> ReferencePriceFor(const types::Symbol& symbol,
                                                     types::Timestamp now) const;
+    std::optional<types::Decimal> FeePriceFor(const types::Symbol& symbol,
+                                              types::Timestamp now) const;
     // Whether `symbol`'s reference price was noted in the session that is
     // open now (false while the market is shut).
     bool HasOpenMarketPrice(const types::Symbol& symbol,
@@ -363,6 +374,8 @@ class RiskGatedVenue : public TradingVenue {
     std::set<types::Symbol> mStaleQuotes;
     std::function<types::Result<types::SymbolInfo>(const types::Symbol&)>
         mSymbolInfo;  // set before trading starts
+    std::function<std::optional<types::Decimal>(const types::Symbol&)>
+        mFeePriceLookup;  // guarded by mPriceMutex
 
     std::mutex mMutex;  // serializes checking and placing orders
     std::deque<types::Timestamp> mRecentOrders;
@@ -370,6 +383,7 @@ class RiskGatedVenue : public TradingVenue {
     // hour before the last read if later; fills at or after it come back on
     // every poll, so mSeenFills (pruned to the cursor) filters them out.
     bool mCounting = false;
+    types::Timestamp mCatchUpNow{};
     PnlTracker mPnl;
     std::chrono::sys_days mDay{};
     std::size_t mConsecutiveLosses = 0;

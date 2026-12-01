@@ -15,7 +15,6 @@ using kestrel::testing::D;
 using types::ErrorCategory;
 using types::Timeframe;
 
-constexpr const char* kVenue = "kestrel-test-backtest";
 constexpr const char* kSymbol = "BTC/USD";
 
 types::Timestamp Hour(int h) { return types::FromEpochSeconds(h * 3600); }
@@ -39,17 +38,19 @@ std::vector<types::Bar> Bars(int first, int last, const char* close) {
 // asked for them, under the name the stored rows use.
 class CountingSource : public ReplayDataSource {
    public:
-    CountingSource() {
+    CountingSource()
+        : venue(kestrel::testing::CurrentTestPrefix("backtest-db")) {
         AddBars(kSymbol, Timeframe::kH1, Bars(0, 7, "1"));
         SetSymbolInfo({kSymbol, D("0.01"), D("0.00000001"), D("0.0001"), {}});
     }
-    std::string_view Name() const override { return kVenue; }
+    std::string_view Name() const override { return venue; }
     types::Result<std::vector<types::Bar>> GetBars(
         const types::Symbol& symbol, Timeframe timeframe,
         types::Timestamp start, types::Timestamp end) override {
         ++bar_requests;
         return ReplayDataSource::GetBars(symbol, timeframe, start, end);
     }
+    std::string venue;
     int bar_requests = 0;
 };
 
@@ -117,6 +118,7 @@ class BacktestDbTest : public ::testing::Test {
         if (!kestrel::testing::DatabaseConfigured()) {
             GTEST_SKIP() << "KESTREL_TEST_DBNAME not set";
         }
+        kVenue = kestrel::testing::CurrentTestPrefix("backtest-db");
         auto database = kestrel::testing::ConnectTestDatabase();
         ASSERT_OK(database);
         mDatabase = std::move(*database);
@@ -132,12 +134,14 @@ class BacktestDbTest : public ::testing::Test {
     void Clear() {
         for (const char* table : {"bars", "quotes", "bar_flags"}) {
             (void)mDatabase->Query(
-                std::string("DELETE FROM ") + table + " WHERE venue = $1",
-                {kVenue});
+                std::string("DELETE FROM ") + table +
+                    " WHERE venue = $1 OR venue = $2",
+                {kVenue, kVenue + "-other"});
         }
     }
     backtest::StoredData Stored() { return {mBars.get(), mQuotes.get()}; }
 
+    std::string kVenue;
     std::shared_ptr<db::Database> mDatabase;
     std::unique_ptr<db::BarStore> mBars;
     std::unique_ptr<db::QuoteStore> mQuotes;
@@ -255,8 +259,8 @@ TEST_F(BacktestDbTest, FallsBackToTheVenueOnlyWhenFlagFilteringIsOff) {
 
     backtest::StoredData kept{&unreadable, nullptr};
     kept.keep_flagged_bars = true;
-    auto loaded =
-        backtest::LoadReplayData(source, Sma()->Needs(), Hour(6), Hour(8), kept);
+    auto loaded = backtest::LoadReplayData(source, Sma()->Needs(), Hour(6),
+                                           Hour(8), kept);
     ASSERT_OK(loaded);
     EXPECT_EQ(source.bar_requests, 2);
     EXPECT_EQ((*loaded)->Series(kSymbol, Timeframe::kH1).size(), 7u);
@@ -600,13 +604,11 @@ TEST_F(BacktestDbTest, BarsOnlyReportsADatabaseThatCannotBeRead) {
 }
 
 TEST_F(BacktestDbTest, IgnoresStoredBarsOfOtherVenues) {
-    ASSERT_OK(mBars->Save("kestrel-test-other", kSymbol, Timeframe::kH1,
+    ASSERT_OK(mBars->Save(kVenue + "-other", kSymbol, Timeframe::kH1,
                           Bars(1, 7, "5")));
     CountingSource source;
     auto loaded = backtest::LoadReplayData(source, Sma()->Needs(), Hour(6),
                                            Hour(8), Stored());
-    (void)mDatabase->Query("DELETE FROM bars WHERE venue = $1",
-                           {"kestrel-test-other"});
     ASSERT_OK(loaded);
     EXPECT_EQ(source.bar_requests, 1);
 }

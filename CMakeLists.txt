@@ -242,6 +242,7 @@ if(KESTREL_BUILD_TESTS)
   add_executable(kestrel_tests
     tests/decimal_test.cpp
     tests/symbol_test.cpp
+    tests/time_test.cpp
     tests/timeframe_test.cpp
     tests/market_hours_test.cpp
     tests/recent_bars_test.cpp
@@ -297,5 +298,23 @@ if(KESTREL_BUILD_TESTS)
   target_compile_definitions(kestrel_tests PRIVATE
     KESTREL_TEST_DATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/data")
   include(GoogleTest)
-  gtest_discover_tests(kestrel_tests DISCOVERY_MODE PRE_TEST)
+  set(_kestrel_db_test_filter
+    "AccountFillStoreTest.*:BacktestDbTest.*:BarStoreTest.*:CompressedQuoteStoreTest.*:DatabentoDbTest.*:FixtureDataTest.*:MarketTradeStoreTest.*:QuoteStoreTest.*:StrategyStateStoreTest.*:TradeStoreTest.*")
+  gtest_discover_tests(kestrel_tests
+    DISCOVERY_MODE PRE_TEST
+    TEST_FILTER "-${_kestrel_db_test_filter}"
+    TEST_LIST kestrel_unit_TESTS)
+  # Database suites carry RUN_SERIAL so TimescaleDB chunk compression/
+  # decompression and DDL never race under `ctest -j`, while non-DB unit and
+  # CLI tests run in parallel.
+  gtest_discover_tests(kestrel_tests
+    DISCOVERY_MODE PRE_TEST
+    TEST_FILTER "${_kestrel_db_test_filter}"
+    TEST_LIST kestrel_db_TESTS
+    PROPERTIES RUN_SERIAL TRUE)
+  file(WRITE "${CMAKE_BINARY_DIR}/CTestCustom.cmake"
+    "if(\"\$ENV{KESTREL_TEST_DBNAME}\" STREQUAL \"\")\n"
+    "  message(WARNING \"KESTREL_TEST_DBNAME is not set: PostgreSQL / \"\n"
+    "    \"TimescaleDB integration tests will be SKIPPED (see docs/testing.md).\")\n"
+    "endif()\n")
 endif()

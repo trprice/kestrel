@@ -7,6 +7,7 @@
 
 #include "kestrel/backtest/replay_data_source.hpp"
 #include "kestrel/trading/paper_trading_venue.hpp"
+#include "kestrel/util/notice.hpp"
 #include "test_helpers.hpp"
 
 namespace {
@@ -294,6 +295,7 @@ class WarnCapture {
                     sinks.end());
     }
     bool Empty() const { return mSink->last_formatted().empty(); }
+    std::size_t Count() const { return mSink->last_formatted().size(); }
     bool Saw(const std::string& text) const {
         for (const auto& line : mSink->last_formatted()) {
             if (line.find(text) != std::string::npos) {
@@ -661,6 +663,114 @@ TEST(ReconcileStartingPositionsTest, DustDifferencesLogAtInfoNotAsWarnings) {
         EXPECT_EQ(positions[0].quantity, D("0.999999"));
         EXPECT_TRUE(warns.Empty());
     }
+}
+
+TEST(PnlTrackerTest,
+     ThirdAssetFeeIsConvertedAtMarketPriceAndWarnsOnceWhenUnpriced) {
+    // Priced via NotePrice on <fee_asset>/<quote>, then updated on next fill.
+    {
+        WarnCapture warns;
+        PnlTracker t;
+        t.NotePrice("BNB/USDT", D("600"));
+        t.Apply(F(Side::kBuy, "1", "100", "0.005", "BNB", "ZEC/USDT"));
+        EXPECT_EQ(t.Realized("ZEC/USDT"), D("-3"));  // 0.005 * 600 = 3 USDT
+        EXPECT_EQ(t.Held("ZEC/USDT"), D("1"));
+
+        t.NotePrice("BNB/USDT", D("700"));
+        t.Apply(F(Side::kSell, "1", "110", "0.005", "BNB", "ZEC/USDT"));
+        // +10 on sale - 3 buy fee - 3.5 sell fee = +3.5
+        EXPECT_EQ(t.Realized("ZEC/USDT"), D("3.5"));
+        EXPECT_TRUE(warns.Empty());
+    }
+
+    // Priced via inverse pair (<quote>/<fee_asset>) and SetPriceLookup.
+    {
+        WarnCapture warns;
+        PnlTracker t;
+        t.SetPriceLookup([](const types::Symbol& sym)
+                             -> std::optional<types::Decimal> {
+            if (sym == "USDT/EUR") {
+                return D("1.25");
+            }
+            return std::nullopt;
+        });
+        t.Apply(F(Side::kBuy, "1", "100", "5", "EUR", "ZEC/USDT"));
+        EXPECT_EQ(t.Realized("ZEC/USDT"), D("-4"));  // 5 / 1.25 = 4 USDT
+        EXPECT_TRUE(warns.Empty());
+    }
+
+    // Unpriced third-asset fee raises util::Notice once per (symbol, fee_asset)
+    // pair and is left out cleanly rather than counted 1:1 as quote currency.
+    // On a slash-quoted /USD pair matching mDefaultQuoteAsset ("USD"), only
+    // SHIB/USD and USD/SHIB are queried — never bare "SHIB".
+    {
+        WarnCapture warns;
+        std::vector<std::string> notices;
+        struct ScopedNotice {
+            explicit ScopedNotice(std::vector<std::string>& out) {
+                util::SetNoticeHandler(
+                    [&out](std::string_view text) { out.emplace_back(text); });
+            }
+            ~ScopedNotice() { util::SetNoticeHandler({}); }
+        } capture_notices(notices);
+
+        PnlTracker t;
+        std::vector<types::Symbol> queried;
+        t.SetPriceLookup([&](const types::Symbol& sym)
+                             -> std::optional<types::Decimal> {
+            queried.push_back(sym);
+            return std::nullopt;
+        });
+        t.Apply(F(Side::kBuy, "1", "100", "100", "SHIB", "BTC/USD"));
+        t.Apply(F(Side::kSell, "1", "105", "200", "SHIB", "BTC/USD"));
+        EXPECT_EQ(t.Realized("BTC/USD"), D("5"));
+        EXPECT_EQ(warns.Count(), 1u);
+        EXPECT_TRUE(warns.Saw("SHIB/USD"));
+        ASSERT_EQ(notices.size(), 1u);
+        EXPECT_NE(notices[0].find("SHIB/USD"), std::string::npos);
+        EXPECT_NE(notices[0].find("BTC/USD"), std::string::npos);
+        const std::vector<types::Symbol> expected = {"SHIB/USD", "USD/SHIB",
+                                                     "SHIB/USD", "USD/SHIB"};
+        EXPECT_EQ(queried, expected);
+
+        // A second trading symbol with the same unpriced fee asset gets its
+        // own once-per-(symbol, fee_asset) notice.
+        t.Apply(F(Side::kBuy, "1", "2000", "50", "SHIB", "ETH/USD"));
+        ASSERT_EQ(notices.size(), 2u);
+        EXPECT_NE(notices[1].find("ETH/USD"), std::string::npos);
+    }
+
+    // On a bare equity symbol (`!parts->quote`), a bare fee ticker is probed.
+    {
+        WarnCapture warns;
+        PnlTracker t;
+        t.NotePrice("SPY", D("500"));
+        t.Apply(F(Side::kBuy, "10", "200", "0.01", "SPY", "AAPL"));
+        EXPECT_EQ(t.Realized("AAPL"), D("-5"));  // 0.01 * 500 = 5 USD
+        EXPECT_TRUE(warns.Empty());
+    }
+}
+
+TEST(ReconcileStartingPositionsTest,
+     ThirdAssetFeeDeductsFeeCoinWhenTradedWithoutSpuriousUnpricedWarning) {
+    WarnCapture warns;
+    const std::vector<types::Fill> fills = {
+        TimedFill("b1", 10, Side::kBuy, "1", "600", "0", "USDT", "BNB/USDT"),
+        TimedFill("z1", 20, Side::kBuy, "2", "100", "0.01", "BNB", "ZEC/USDT"),
+    };
+    const std::vector<types::Symbol> symbols = {"BNB/USDT", "ZEC/USDT"};
+    const std::vector<types::Balance> balances = {Bal("BNB", "0.99"),
+                                                  Bal("ZEC", "2")};
+    const auto positions =
+        trading::ReconcileStartingPositions(symbols, fills, balances);
+    EXPECT_TRUE(warns.Empty());
+    ASSERT_EQ(positions.size(), 2u);
+    EXPECT_EQ(positions[0].symbol, "BNB/USDT");
+    EXPECT_EQ(positions[0].quantity, D("0.99"));
+    EXPECT_EQ(positions[0].average_price, D("600"));
+    EXPECT_EQ(positions[1].symbol, "ZEC/USDT");
+    EXPECT_EQ(positions[1].quantity, D("2"));
+    EXPECT_EQ(positions[1].average_price, D("100"));
 }
 
 }  // namespace

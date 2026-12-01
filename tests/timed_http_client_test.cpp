@@ -222,8 +222,29 @@ TEST(TimedHttpClient, ASlowCallIsStillRecordedAndReturned) {
     EXPECT_DOUBLE_EQ(f.stats->Summarize(false)[0].max_ms, 900);
 }
 
+TEST(TimedHttpClient, AppliesConfiguredTimeoutUnlessRequestSpecifiesItsOwn) {
+    auto inner = std::make_shared<FakeInner>();
+    auto stats = std::make_shared<LatencyStats>();
+    TimedHttpClient client(
+        inner, stats, milliseconds(500), [inner] { return inner->now; },
+        milliseconds(3000));
+
+    ASSERT_TRUE(client.Send(Get("https://x.test/default")).has_value());
+    EXPECT_EQ(inner->last.timeout, milliseconds(3000));
+
+    HttpRequest custom = Get("https://x.test/custom");
+    custom.timeout = milliseconds(750);
+    ASSERT_TRUE(client.Send(custom).has_value());
+    EXPECT_EQ(inner->last.timeout, milliseconds(750));
+}
+
 TEST(HttpLatency, IsOneProcessWideInstance) {
     EXPECT_EQ(&HttpLatency(), &HttpLatency());
+    auto shared = SharedHttpClient();
+    std::weak_ptr<HttpClient> weak = shared;
+    EXPECT_EQ(shared, SharedHttpClient());
+    shared.reset();
+    EXPECT_TRUE(weak.expired());
     EXPECT_NE(MakeTimedHttpClient(), nullptr);
 }
 

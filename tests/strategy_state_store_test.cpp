@@ -9,16 +9,15 @@ namespace {
 
 using namespace kestrel;
 
-// Only keys under these scopes are touched.
-constexpr const char* kScope = "state-test/paper/";
-constexpr const char* kOtherScope = "state-test/live/";
-
 class StrategyStateStoreTest : public ::testing::Test {
    protected:
     void SetUp() override {
         if (!kestrel::testing::DatabaseConfigured()) {
             GTEST_SKIP() << "KESTREL_TEST_DBNAME not set";
         }
+        mPrefix = kestrel::testing::CurrentTestPrefix("state") + "/";
+        kScope = mPrefix + "paper/";
+        kOtherScope = mPrefix + "live/";
         auto database = kestrel::testing::ConnectTestDatabase();
         ASSERT_OK(database);
         mDatabase = *database;
@@ -31,9 +30,13 @@ class StrategyStateStoreTest : public ::testing::Test {
     }
     void Clean() {
         (void)mDatabase->Query(
-            "DELETE FROM strategy_state WHERE key LIKE 'state-test/%'");
+            "DELETE FROM strategy_state WHERE starts_with(key, $1)",
+            {mPrefix});
     }
 
+    std::string mPrefix;
+    std::string kScope;
+    std::string kOtherScope;
     std::shared_ptr<db::Database> mDatabase;
 };
 

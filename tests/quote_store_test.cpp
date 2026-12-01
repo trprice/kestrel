@@ -24,12 +24,10 @@ class QuoteStoreTest : public ::testing::Test {
         if (!kestrel::testing::DatabaseConfigured()) {
             GTEST_SKIP() << "KESTREL_TEST_DBNAME not set";
         }
-        auto options = kestrel::testing::TestConnectionOptions();
-        ASSERT_OK(options);
-        auto database = db::Database::Connect(*options);
+        kVenue = kestrel::testing::CurrentTestPrefix("quote-store");
+        auto database = kestrel::testing::ConnectTestDatabase();
         ASSERT_OK(database);
         mDatabase = std::move(*database);
-        ASSERT_OK(mDatabase->Migrate());
         ASSERT_OK(
             mDatabase->Query("DELETE FROM quotes WHERE venue = $1", {kVenue}));
     }
@@ -40,12 +38,12 @@ class QuoteStoreTest : public ::testing::Test {
         }
     }
 
-    static types::Quote MakeQuote(std::int64_t ms) {
+    types::Quote MakeQuote(std::int64_t ms) const {
         types::Quote q;
         q.seq = ms + 1;
         q.symbol = "BTC/USD";
         q.venue = kVenue;
-        q.received_time = types::FromEpochMillis(1'700'000'000'000 + ms);
+        q.received_time = types::FromEpochMillis(mBaseMs + ms);
         q.bid = D("100.10");
         q.bid_size = D("1.5");
         q.ask = D("100.20");
@@ -53,7 +51,8 @@ class QuoteStoreTest : public ::testing::Test {
         return q;  // no last / exchange_time: stored as NULL
     }
 
-    static constexpr const char* kVenue = "kestrel-test";
+    std::string kVenue;
+    std::int64_t mBaseMs = 1'700'000'000'000;
     std::shared_ptr<db::Database> mDatabase;
 };
 
@@ -122,7 +121,7 @@ TEST_F(QuoteStoreTest, WriterFlushesBufferedQuotesOnDestruction) {
 
 TEST_F(QuoteStoreTest, WriterNumbersSameMillisecondQuotesAcrossRestarts) {
     // Every quote shares one received_time; only seq can order them.
-    auto quote = [](const char* symbol, const std::string& bid) {
+    auto quote = [this](const char* symbol, const std::string& bid) {
         auto q = MakeQuote(0);
         q.symbol = symbol;
         q.bid = D(bid.c_str());
@@ -289,21 +288,27 @@ class CompressedQuoteStoreTest : public QuoteStoreTest {
         }
         ASSERT_OK(
             mDatabase->Query("DELETE FROM bars WHERE venue = $1", {kVenue}));
-        DecompressTestChunks();
     }
 
     void TearDown() override {
         if (mDatabase) {
+            if (!IsSkipped() && !mChunkIso.empty()) {
+                DecompressTestChunk(mChunkTable, mChunkIso);
+            }
             (void)mDatabase->Query("DELETE FROM bars WHERE venue = $1",
                                    {kVenue});
-            if (!IsSkipped()) {
-                DecompressTestChunks();
-            }
         }
         QuoteStoreTest::TearDown();
     }
 
-    // Compresses the chunk holding the test's data (2023-11-14T22:13:20Z).
+    void UseDedicatedChunk(const char* table, const char* iso,
+                           std::int64_t epoch_ms) {
+        mChunkTable = table;
+        mChunkIso = iso;
+        mBaseMs = epoch_ms;
+        DecompressTestChunk(mChunkTable, mChunkIso);
+    }
+
     void CompressTestChunk(const char* table) {
         auto compressed = mDatabase->Query(
             "SELECT compress_chunk(format('%I.%I', chunk_schema, chunk_name)"
@@ -311,23 +316,27 @@ class CompressedQuoteStoreTest : public QuoteStoreTest {
             "FROM timescaledb_information.chunks "
             "WHERE hypertable_schema = current_schema() "
             "AND hypertable_name = $1 "
-            "AND range_start <= TIMESTAMPTZ '2023-11-14T22:13:20Z' "
-            "AND range_end > TIMESTAMPTZ '2023-11-14T22:13:20Z'",
-            {table});
+            "AND range_start <= $2::timestamptz "
+            "AND range_end > $2::timestamptz",
+            {table, mChunkIso});
         ASSERT_OK(compressed);
         ASSERT_EQ(compressed->size(), 1U) << table;
     }
 
-    void DecompressTestChunks() {
+    void DecompressTestChunk(const std::string& table, const std::string& iso) {
         (void)mDatabase->Query(
             "SELECT decompress_chunk(format('%I.%I', chunk_schema, chunk_name)"
             "::regclass, if_compressed => true) "
             "FROM timescaledb_information.chunks "
             "WHERE hypertable_schema = current_schema() "
-            "AND hypertable_name IN ('quotes', 'bars') "
-            "AND range_start <= TIMESTAMPTZ '2023-11-14T22:13:20Z' "
-            "AND range_end > TIMESTAMPTZ '2023-11-14T22:13:20Z'");
+            "AND hypertable_name = $1 "
+            "AND range_start <= $2::timestamptz "
+            "AND range_end > $2::timestamptz",
+            {table, iso});
     }
+
+    std::string mChunkTable;
+    std::string mChunkIso;
 };
 
 TEST_F(CompressedQuoteStoreTest, CompressionIsOnForTheHypertables) {
@@ -349,6 +358,8 @@ TEST_F(CompressedQuoteStoreTest, CompressionIsOnForTheHypertables) {
 }
 
 TEST_F(CompressedQuoteStoreTest, CompressedQuotesLoadAndSkipRepeats) {
+    // Dedicated 2015-06-01 chunk so parallel tests never touch this chunk.
+    UseDedicatedChunk("quotes", "2015-06-01T00:00:00Z", 1'433'116'800'000);
     db::QuoteStore store(mDatabase);
     std::vector<types::Quote> first;
     for (int i = 0; i < 3; ++i) {
@@ -377,6 +388,8 @@ TEST_F(CompressedQuoteStoreTest, CompressedQuotesLoadAndSkipRepeats) {
 }
 
 TEST_F(CompressedQuoteStoreTest, CompressedBarsUpsertAndLoad) {
+    // Dedicated 2016-06-01 chunk so parallel tests never touch this chunk.
+    UseDedicatedChunk("bars", "2016-06-01T00:00:00Z", 1'464'739'200'000);
     db::BarStore store(mDatabase);
     const auto t0 = MakeQuote(0).received_time;
     const auto t1 = t0 + std::chrono::minutes(1);

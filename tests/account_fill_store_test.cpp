@@ -14,10 +14,6 @@ using namespace kestrel;
 using kestrel::testing::D;
 using kestrel::testing::RecordingVenue;
 
-// RecordingVenue::Name(); the venues these tests write under.
-constexpr const char* kVenue = "recording";
-constexpr const char* kOtherVenue = "account-fill-test-other";
-
 types::Timestamp At(int seconds) {
     return types::FromEpochSeconds(1'700'000'000 + seconds);
 }
@@ -45,6 +41,8 @@ class AccountFillStoreTest : public ::testing::Test {
         if (!kestrel::testing::DatabaseConfigured()) {
             GTEST_SKIP() << "KESTREL_TEST_DBNAME not set";
         }
+        kVenue = kestrel::testing::CurrentTestPrefix("acct-fill");
+        kOtherVenue = kVenue + "-other";
         auto database = kestrel::testing::ConnectTestDatabase();
         ASSERT_OK(database);
         mDatabase = *database;
@@ -61,7 +59,10 @@ class AccountFillStoreTest : public ::testing::Test {
             "DELETE FROM account_fills WHERE venue = $1 OR venue = $2",
             {kVenue, kOtherVenue});
     }
+    RecordingVenue MakeVenue() const { return RecordingVenue(kVenue); }
 
+    std::string kVenue;
+    std::string kOtherVenue;
     std::shared_ptr<db::Database> mDatabase;
     std::unique_ptr<db::AccountFillStore> mStore;
 };
@@ -129,7 +130,7 @@ TEST_F(AccountFillStoreTest, NewestIsPerVenueAndSymbol) {
 }
 
 TEST_F(AccountFillStoreTest, SyncStartsBackThenCarriesOnFromTheNewest) {
-    RecordingVenue venue;
+    RecordingVenue venue = MakeVenue();
     venue.fills = {FillOf("old", -100), FillOf("a", 10), FillOf("b", 20)};
 
     auto first = db::SyncAccountFills(venue, *mStore, {"ZEC/USDT"}, At(0));
@@ -149,7 +150,7 @@ TEST_F(AccountFillStoreTest, SyncStartsBackThenCarriesOnFromTheNewest) {
 }
 
 TEST_F(AccountFillStoreTest, ASymbolNotSyncedBeforeStartsBackFromFirstSince) {
-    RecordingVenue venue;
+    RecordingVenue venue = MakeVenue();
     venue.fills = {FillOf("a", 10)};
     ASSERT_OK(db::SyncAccountFills(venue, *mStore, {"ZEC/USDT"}, At(0)));
 
@@ -162,7 +163,7 @@ TEST_F(AccountFillStoreTest, ASymbolNotSyncedBeforeStartsBackFromFirstSince) {
 }
 
 TEST_F(AccountFillStoreTest, SyncReportsAVenueFailureAndStoresNothing) {
-    RecordingVenue venue;
+    RecordingVenue venue = MakeVenue();
     venue.fills = {FillOf("a", 10)};
     venue.fail_fills = true;
     auto sync = db::SyncAccountFills(venue, *mStore, {"ZEC/USDT"}, At(0));
@@ -250,7 +251,7 @@ TEST_F(AccountFillStoreTest, StartingFillsSyncFirstThenLoadUpToTheStart) {
     // is stamped after the sync at At(32), so a, b and during-sync are all
     // loaded into starting fills while "late" is excluded.
     ASSERT_OK(mStore->Save(kVenue, std::vector<types::Fill>{FillOf("a", 10)}));
-    RecordingVenue venue;
+    RecordingVenue venue = MakeVenue();
     venue.fills = {FillOf("a", 10), FillOf("b", 20), FillOf("late", 40)};
     types::Timestamp now = At(30);
     venue.before_get_fills = [&] {
@@ -314,7 +315,7 @@ TEST_F(AccountFillStoreTest, OpenAccountFillsSyncsWithoutAPriorAccountStore) {
     auto loader = OpenAccountFills(*cfg, kVenue);
     ASSERT_OK(loader);
 
-    RecordingVenue venue;  // nothing stored yet for it
+    RecordingVenue venue = MakeVenue();  // nothing stored yet for it
     venue.fills = {FillOf("zec", 10), FillOf("eth", 20, "ETH/USDT"),
                    FillOf("after", 200)};
     auto loaded = (*loader)(venue, [] { return At(100); });

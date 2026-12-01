@@ -2918,4 +2918,102 @@ TEST(BreakoutShort, AFairValueGapShortsTheBounceAndReversesAnInversionGap) {
     EXPECT_EQ(reversed[3].price, D("15.02"));
 }
 
+TEST(Breakout, GappedEntryBuyStopPartiallyFillsAndProtectsFilledLots) {
+    // Direct PaperTradingVenue + Breakout check: 14 USD reserves the 1.0 BTC
+    // entry stop at 13.01, then an open gap to 15.00 partially fills 0.9333
+    // BTC (13.9995 USD) and cancels the unfillable remainder with
+    // "insufficient funds at fill time", arming a protective stop for 0.9333.
+    {
+        auto data = Nr4Then({});
+        trading::PaperOptions paper;
+        paper.initial_balances = {{"USD", D("14")}};
+        paper.slippage = D("0");
+        paper.maker_fee_rate = D("0");
+        paper.taker_fee_rate = D("0");
+        auto venue = std::make_shared<trading::PaperTradingVenue>(data, paper);
+
+        Breakout strategy(Params());
+        struct PaperContext : FakeContext {
+            explicit PaperContext(
+                std::shared_ptr<trading::PaperTradingVenue> v)
+                : paper(std::move(v)) {}
+            trading::TradingVenue& Venue() override { return *paper; }
+            std::shared_ptr<trading::PaperTradingVenue> paper;
+        } pctx(venue);
+
+        std::vector<trading::ExecutionUpdate> updates;
+        auto sub = venue->StreamExecutions(
+            [&](const trading::ExecutionUpdate& u) {
+                updates.push_back(u);
+                if (u.fill) {
+                    strategy.OnFill(pctx, *u.fill);
+                }
+                if (u.order) {
+                    strategy.OnOrderUpdate(pctx, *u.order);
+                }
+            });
+        ASSERT_OK(sub);
+
+        types::Quote before;
+        before.symbol = kSymbol;
+        before.bid = before.ask = D("12");
+        venue->OnQuote(before);
+
+        Feed(strategy, pctx);
+
+        auto open_before = venue->GetOpenOrders();
+        ASSERT_OK(open_before);
+        ASSERT_EQ(open_before->size(), 1u);
+        const std::string entry_id = (*open_before)[0].order_id;
+        EXPECT_EQ((*open_before)[0].quantity, D("1"));
+        EXPECT_EQ((*open_before)[0].stop_price, D("13.01"));
+
+        types::Quote gap;
+        gap.symbol = kSymbol;
+        gap.bid = gap.ask = D("15");
+        venue->OnQuote(gap);
+
+        ASSERT_EQ(updates.size(), 2u);
+        ASSERT_TRUE(updates[0].fill.has_value());
+        EXPECT_EQ(updates[0].fill->quantity, D("0.9333"));
+        EXPECT_EQ(updates[0].fill->price, D("15"));
+        ASSERT_TRUE(updates[0].order.has_value());
+        EXPECT_EQ(updates[0].order->state, types::OrderState::kPartiallyFilled);
+
+        EXPECT_FALSE(updates[1].fill.has_value());
+        ASSERT_TRUE(updates[1].order.has_value());
+        EXPECT_EQ(updates[1].order->order_id, entry_id);
+        EXPECT_EQ(updates[1].order->state, types::OrderState::kCancelled);
+        EXPECT_EQ(updates[1].order->filled_quantity, D("0.9333"));
+        EXPECT_EQ(updates[1].order->reason, "insufficient funds at fill time");
+
+        auto open_after = venue->GetOpenOrders();
+        ASSERT_OK(open_after);
+        ASSERT_EQ(open_after->size(), 1u);
+        EXPECT_EQ((*open_after)[0].side, Side::kSell);
+        EXPECT_EQ((*open_after)[0].type, types::OrderType::kStop);
+        EXPECT_EQ((*open_after)[0].quantity, D("0.9333"));
+        EXPECT_EQ((*open_after)[0].stop_price, D("10.98"));
+    }
+
+    // End-to-end RunBacktest check: hour 5 gaps to 15 (buying 0.9333 BTC) and
+    // hour 6 drops through the 10.98 protective stop, exiting all 0.9333 BTC.
+    auto data = Nr4Then({{"15", "15.5", "14.5", "15"},
+                         {"13", "13.2", "10.5", "11"},
+                         {"11", "11", "11", "11"}});
+    auto opts = Options(8);
+    opts.paper.initial_balances = {{"USD", D("14")}};
+    auto res = backtest::RunBacktest(
+        data, std::make_unique<Breakout>(Params()), opts);
+    ASSERT_OK(res);
+    ASSERT_EQ(res->fills.size(), 2u);
+    EXPECT_EQ(res->fills[0].side, Side::kBuy);
+    EXPECT_EQ(res->fills[0].price, D("15"));
+    EXPECT_EQ(res->fills[0].quantity, D("0.9333"));
+    EXPECT_EQ(res->fills[1].side, Side::kSell);
+    EXPECT_EQ(res->fills[1].price, D("10.98"));
+    EXPECT_EQ(res->fills[1].quantity, D("0.9333"));
+    EXPECT_TRUE(res->positions.empty());
+}
+
 }  // namespace kestrel::strategy

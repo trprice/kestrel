@@ -22,7 +22,7 @@ ARG IXWEBSOCKET_TAG=v11.4.5
 # Every dependency in cmake/KestrelDependencies.cmake except IXWebSocket is
 # packaged, so find_package() succeeds and FetchContent is never reached.
 RUN apt-get update && apt-get install -y --no-install-recommends \
-        build-essential cmake ninja-build pkg-config git ca-certificates \
+        build-essential clang-tidy cmake ninja-build pkg-config git ca-certificates \
         libssl-dev zlib1g-dev libcurl4-openssl-dev libpq-dev libcpr-dev \
         nlohmann-json3-dev libspdlog-dev libtomlplusplus-dev libcli11-dev \
         libgtest-dev linux-perf tzdata \

@@ -37,6 +37,66 @@ std::optional<Decimal> QuotePrice(const types::Quote& quote) {
     return quote.ask ? quote.ask : quote.bid;
 }
 
+// Resolves and caches recent bar closes for third-asset fee pairs (e.g.
+// "BNB/USDT" when a run only streams "ZEC/USDT"), shared by the risk gate and
+// the run recorder. Note: RiskGatedVenue::CatchUpFills -> PnlTracker::Apply
+// calls Lookup() while RiskGatedVenue::mMutex is held, so a cache miss fetches
+// bars over HTTP under that lock; positive (15 m) and negative (1 m) TTLs
+// bound how often that happens.
+class FeePriceCache {
+   public:
+    FeePriceCache(std::shared_ptr<data::DataSource> data,
+                  std::function<types::Timestamp()> clock)
+        : mData(std::move(data)), mClock(std::move(clock)) {}
+
+    std::optional<Decimal> Lookup(const types::Symbol& raw) {
+        if (!mData) {
+            return std::nullopt;
+        }
+        const types::Symbol symbol =
+            types::NormalizeSymbol(raw).value_or(raw);
+        const types::Timestamp now = mClock();
+        {
+            std::lock_guard lock(mMutex);
+            if (const auto it = mCache.find(symbol); it != mCache.end()) {
+                const auto ttl = it->second.second ? kFreshBarAge
+                                                   : std::chrono::minutes(1);
+                if (now >= it->second.first && now - it->second.first <= ttl) {
+                    return it->second.second;
+                }
+            }
+        }
+        std::optional<Decimal> found;
+        auto m1 = mData->GetBars(symbol, types::Timeframe::kM1,
+                                 now - kFreshBarAge, now);
+        if (m1 && !m1->empty() && m1->back().close.Sign() > 0) {
+            found = m1->back().close;
+        } else if (m1 || (m1.error().category !=
+                              types::ErrorCategory::kNotFound &&
+                          m1.error().category !=
+                              types::ErrorCategory::kInvalidArgument)) {
+            if (auto h1 = mData->GetBars(symbol, types::Timeframe::kH1,
+                                         now - std::chrono::hours(24), now);
+                h1 && !h1->empty() && h1->back().close.Sign() > 0) {
+                found = h1->back().close;
+            }
+        }
+        {
+            std::lock_guard lock(mMutex);
+            mCache[symbol] = {now, found};
+        }
+        return found;
+    }
+
+   private:
+    std::shared_ptr<data::DataSource> mData;
+    std::function<types::Timestamp()> mClock;
+    std::mutex mMutex;
+    std::map<types::Symbol,
+             std::pair<types::Timestamp, std::optional<Decimal>>>
+        mCache;
+};
+
 }  // namespace
 
 // Passes everything to the venue it wraps and remembers the orders that were
@@ -181,12 +241,25 @@ Runner::Runner(std::shared_ptr<data::DataSource> data_source,
                ? mOptions.log.WithStrategy(mStrategy->Name())
                : mOptions.log) {
     mPaper = std::dynamic_pointer_cast<trading::PaperTradingVenue>(mVenue);
+    const auto fee_prices =
+        (mOptions.risk || mOptions.trade_log)
+            ? std::make_shared<FeePriceCache>(mData, mClock)
+            : nullptr;
+    const auto fee_notices =
+        (mOptions.risk || mOptions.trade_log)
+            ? std::make_shared<trading::PnlTracker::UnpricedFeeNotices>()
+            : nullptr;
     if (mOptions.risk) {
         mGate = std::make_shared<trading::RiskGatedVenue>(
             mVenue, *mOptions.risk, mClock, mHours);
         mGate->SetSymbolInfo([data = mData](const types::Symbol& symbol) {
             return data->GetSymbolInfo(symbol);
         });
+        mGate->SetFeePriceLookup(
+            [fee_prices](const types::Symbol& symbol) {
+                return fee_prices->Lookup(symbol);
+            },
+            fee_notices);
         mVenue = mGate;
     }
     if (!mHours->IsAlwaysOpen()) {
@@ -198,6 +271,14 @@ Runner::Runner(std::shared_ptr<data::DataSource> data_source,
     if (mOptions.trade_log) {
         mRecorder = std::make_unique<RunRecorder>(mOptions.trade_log,
                                                   mOptions.pnl_interval, mLog);
+        if (mOptions.risk) {
+            mRecorder->SetDefaultQuoteAsset(mOptions.risk->default_quote_asset);
+        }
+        mRecorder->SetPriceLookup(
+            [fee_prices](const types::Symbol& symbol) {
+                return fee_prices->Lookup(symbol);
+            },
+            fee_notices);
         mRecorder->RecordLatency(mOptions.latency_interval,
                                  mOptions.latency_source);
     }

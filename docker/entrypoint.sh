@@ -21,4 +21,4 @@ PGPASSWORD=$KESTREL_TEST_DBPASSWORD psql -h "$KESTREL_TEST_DBHOST" \
     -U "$KESTREL_TEST_DBUSER" -d "$KESTREL_TEST_DBNAME" -qtAc \
     "SELECT extname FROM pg_extension WHERE extname = 'timescaledb'" | grep -q timescaledb
 
-ctest --test-dir /build --output-on-failure "$@"
+ctest --test-dir /build --output-on-failure -j "${KESTREL_JOBS:-2}" "$@"

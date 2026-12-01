@@ -1,6 +1,10 @@
 #include "kestrel/data/kraken_data_source.hpp"
 
+#include <atomic>
+#include <condition_variable>
 #include <deque>
+#include <mutex>
+#include <thread>
 
 #include "kestrel/data/kraken_quote_stream.hpp"
 #include "kestrel/util/json.hpp"
@@ -316,6 +320,147 @@ TEST(QuoteMerge, ATradeReplacesTheTakerSideEvenWithNone) {
     trade.last = D("2");
     base.MergeFrom(trade);  // a trade with no side clears it
     EXPECT_FALSE(base.last_taker_side);
+}
+
+struct KrakenWire {
+    using Event = data::KrakenQuoteSocket::Event;
+    std::mutex mutex;
+    std::condition_variable cv;
+    std::string url;
+    data::KrakenQuoteSocket::Handler handler;
+    std::vector<nlohmann::json> sent;
+    int started = 0;
+    int closes = 0;
+    int stopped = 0;
+
+    void Fire(Event event, const std::string& text = "") {
+        data::KrakenQuoteSocket::Handler h;
+        {
+            std::lock_guard lock(mutex);
+            h = handler;
+        }
+        h(event, text);
+    }
+
+    bool WaitForCloses(int target, std::chrono::milliseconds timeout = 2s) {
+        std::unique_lock lock(mutex);
+        return cv.wait_for(lock, timeout, [&] { return closes >= target; });
+    }
+};
+
+class FakeKrakenSocket final : public data::KrakenQuoteSocket {
+   public:
+    explicit FakeKrakenSocket(std::shared_ptr<KrakenWire> wire)
+        : mWire(std::move(wire)) {}
+
+    void Start(const std::string& url, Handler handler) override {
+        std::lock_guard lock(mWire->mutex);
+        mWire->url = url;
+        mWire->handler = std::move(handler);
+        ++mWire->started;
+    }
+
+    void Send(const std::string& text) override {
+        std::lock_guard lock(mWire->mutex);
+        mWire->sent.push_back(nlohmann::json::parse(text));
+    }
+
+    void Close() override {
+        {
+            std::lock_guard lock(mWire->mutex);
+            ++mWire->closes;
+        }
+        mWire->cv.notify_all();
+    }
+
+    void Stop() override {
+        std::lock_guard lock(mWire->mutex);
+        ++mWire->stopped;
+    }
+
+   private:
+    std::shared_ptr<KrakenWire> mWire;
+};
+
+TEST(KrakenQuoteStream, SubscribesDeliversQuotesAndResetsOnReconnect) {
+    auto wire = std::make_shared<KrakenWire>();
+    std::vector<types::Quote> quotes;
+    data::KrakenQuoteStream stream(
+        "wss://ws.kraken.test/v2", {"BTC/USD", "ETH/USD"},
+        [&](const types::Quote& q) { quotes.push_back(q); }, 60s,
+        std::make_unique<FakeKrakenSocket>(wire));
+    stream.Start();
+
+    wire->Fire(KrakenWire::Event::kOpen);
+    ASSERT_EQ(wire->sent.size(), 1u);
+    EXPECT_EQ(wire->sent[0]["method"], "subscribe");
+    EXPECT_EQ(wire->sent[0]["params"]["channel"], "ticker");
+    EXPECT_EQ(wire->sent[0]["params"]["symbol"],
+              (nlohmann::json{"BTC/USD", "ETH/USD"}));
+
+    wire->Fire(
+        KrakenWire::Event::kMessage,
+        R"({"channel":"ticker","type":"snapshot","data":[{"symbol":"BTC/USD",)"
+        R"("bid":50000.1,"ask":50000.2}]})");
+    ASSERT_EQ(quotes.size(), 1u);
+    EXPECT_EQ(*quotes[0].bid, D("50000.1"));
+    EXPECT_EQ(*quotes[0].ask, D("50000.2"));
+
+    // Reconnect clears merged state and re-subscribes.
+    wire->Fire(KrakenWire::Event::kClose, "1006 gone");
+    wire->Fire(KrakenWire::Event::kOpen);
+    ASSERT_EQ(wire->sent.size(), 2u);
+    wire->Fire(
+        KrakenWire::Event::kMessage,
+        R"({"channel":"ticker","type":"update","data":[{"symbol":"BTC/USD",)"
+        R"("bid":50001.0}]})");
+    ASSERT_EQ(quotes.size(), 2u);
+    EXPECT_EQ(*quotes[1].bid, D("50001.0"));
+    EXPECT_FALSE(quotes[1].ask.has_value());
+
+    stream.Stop();
+    EXPECT_EQ(wire->stopped, 1);
+}
+
+TEST(KrakenQuoteStream, SilenceWatchdogClosesSilentSocketButHeartbeatsResetIt) {
+    auto wire = std::make_shared<KrakenWire>();
+    data::KrakenQuoteStream stream(
+        "wss://ws.kraken.test/v2", {"BTC/USD"},
+        [](const types::Quote&) {}, 300ms,
+        std::make_unique<FakeKrakenSocket>(wire));
+    stream.Start();
+    wire->Fire(KrakenWire::Event::kOpen);
+
+    // Heartbeats every 50 ms across 450 ms (> 300 ms timeout) keep it alive.
+    for (int i = 0; i < 9; ++i) {
+        std::this_thread::sleep_for(50ms);
+        wire->Fire(KrakenWire::Event::kMessage, R"({"channel":"heartbeat"})");
+    }
+    {
+        std::lock_guard lock(wire->mutex);
+        EXPECT_EQ(wire->closes, 0);
+    }
+
+    // Complete silence closes the socket so automatic reconnection takes over.
+    EXPECT_TRUE(wire->WaitForCloses(1));
+
+    // Disconnected while awaiting reconnect: watchdog does not close again.
+    std::this_thread::sleep_for(360ms);
+    {
+        std::lock_guard lock(wire->mutex);
+        EXPECT_EQ(wire->closes, 1);
+    }
+
+    // Reconnected: re-subscribes and watches silence again.
+    wire->Fire(KrakenWire::Event::kOpen);
+    {
+        std::lock_guard lock(wire->mutex);
+        EXPECT_EQ(wire->sent.size(), 2u);
+    }
+    EXPECT_TRUE(wire->WaitForCloses(2));
+
+    stream.Stop();
+    EXPECT_EQ(wire->stopped, 1);
 }
 
 }  // namespace

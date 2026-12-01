@@ -21,12 +21,10 @@ class BarStoreTest : public ::testing::Test {
         if (!kestrel::testing::DatabaseConfigured()) {
             GTEST_SKIP() << "KESTREL_TEST_DBNAME not set";
         }
-        auto options = kestrel::testing::TestConnectionOptions();
-        ASSERT_OK(options);
-        auto database = db::Database::Connect(*options);
+        kVenue = kestrel::testing::CurrentTestPrefix("bar-store");
+        auto database = kestrel::testing::ConnectTestDatabase();
         ASSERT_OK(database);
         mDatabase = std::move(*database);
-        ASSERT_OK(mDatabase->Migrate());
         ASSERT_OK(mDatabase->Migrate());  // idempotent
         mStore = std::make_unique<db::BarStore>(mDatabase);
         ASSERT_OK(
@@ -55,7 +53,7 @@ class BarStoreTest : public ::testing::Test {
         return b;
     }
 
-    static constexpr const char* kVenue = "kestrel-test";
+    std::string kVenue;
     std::shared_ptr<db::Database> mDatabase;
     std::unique_ptr<db::BarStore> mStore;
 };
@@ -137,7 +135,8 @@ TEST_F(BarStoreTest, AnyIsPerVenueSymbolAndTimeframe) {
     for (auto other :
          {mStore->Any(kVenue, "BTC/USD", types::Timeframe::kM5),
           mStore->Any(kVenue, "ETH/USD", types::Timeframe::kM1),
-          mStore->Any("elsewhere", "BTC/USD", types::Timeframe::kM1)}) {
+          mStore->Any(kVenue + "-elsewhere", "BTC/USD",
+                      types::Timeframe::kM1)}) {
         ASSERT_OK(other);
         EXPECT_FALSE(*other);
     }
@@ -226,8 +225,9 @@ TEST_F(BarStoreTest, SavingAFlagAgainReplacesItOnlyWhenChanged) {
                                {t0, t1, db::BarFlag::Kind::kBad, "first"}));
     EXPECT_EQ(stamp(), t_first);
 
-    ASSERT_OK(mStore->SaveFlag(kVenue, "BTC/USD", types::Timeframe::kM1,
-                               {t0, t1, db::BarFlag::Kind::kMissing, "second"}));
+    ASSERT_OK(mStore->SaveFlag(
+        kVenue, "BTC/USD", types::Timeframe::kM1,
+        {t0, t1, db::BarFlag::Kind::kMissing, "second"}));
     auto flags = mStore->LoadFlags(kVenue, "BTC/USD", types::Timeframe::kM1,
                                    t0, t1);
     ASSERT_OK(flags);

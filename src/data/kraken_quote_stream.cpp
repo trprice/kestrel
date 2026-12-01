@@ -39,7 +39,57 @@ bool JsonBool(const json& obj, const char* key, bool fallback = false) {
     return it != obj.end() && it->is_boolean() ? it->get<bool>() : fallback;
 }
 
+class IxKrakenQuoteSocket final : public KrakenQuoteSocket {
+   public:
+    ~IxKrakenQuoteSocket() override { Stop(); }
+
+    void Start(const std::string& url, Handler handler) override {
+        mSocket.setUrl(url);
+        mSocket.setPingInterval(20);
+        mSocket.enableAutomaticReconnection();
+        mSocket.setMinWaitBetweenReconnectionRetries(500);
+        mSocket.setMaxWaitBetweenReconnectionRetries(
+            30'000);  // backoff doubles up to this
+        mSocket.setOnMessageCallback([handler = std::move(handler)](
+                                         const ix::WebSocketMessagePtr& msg) {
+            switch (msg->type) {
+                case ix::WebSocketMessageType::Open:
+                    handler(Event::kOpen, "");
+                    break;
+                case ix::WebSocketMessageType::Message:
+                    handler(Event::kMessage, msg->str);
+                    break;
+                case ix::WebSocketMessageType::Close:
+                    handler(Event::kClose,
+                            std::to_string(msg->closeInfo.code) + " " +
+                                msg->closeInfo.reason);
+                    break;
+                case ix::WebSocketMessageType::Error:
+                    spdlog::warn(
+                        "kraken ws: error: {} (retries {}, wait {} ms)",
+                        msg->errorInfo.reason, msg->errorInfo.retries,
+                        msg->errorInfo.wait_time);
+                    break;
+                default:
+                    break;
+            }
+        });
+        mSocket.start();
+    }
+
+    void Send(const std::string& text) override { mSocket.send(text); }
+    void Close() override { mSocket.close(); }
+    void Stop() override { mSocket.stop(); }
+
+   private:
+    ix::WebSocket mSocket;
+};
+
 }  // namespace
+
+std::unique_ptr<KrakenQuoteSocket> MakeKrakenQuoteSocket() {
+    return std::make_unique<IxKrakenQuoteSocket>();
+}
 
 std::vector<types::Quote> KrakenTickerMerger::Apply(const json& message,
                                                     types::Timestamp received) {
@@ -91,59 +141,115 @@ void KrakenTickerMerger::Reset() {
     mState.clear();
 }
 
-KrakenQuoteStream::KrakenQuoteStream(std::string url,
-                                     std::vector<std::string> ws_symbols,
-                                     QuoteCallback callback)
+KrakenQuoteStream::KrakenQuoteStream(
+    std::string url, std::vector<std::string> ws_symbols,
+    QuoteCallback callback, std::chrono::milliseconds silence_timeout,
+    std::unique_ptr<KrakenQuoteSocket> socket)
     : mUrl(std::move(url)),
       mSymbols(std::move(ws_symbols)),
       mCallback(std::move(callback)),
-      mSocket(std::make_unique<ix::WebSocket>()) {}
+      mSilenceTimeout(silence_timeout),
+      mSocket(socket ? std::move(socket) : MakeKrakenQuoteSocket()) {}
 
 KrakenQuoteStream::~KrakenQuoteStream() { Stop(); }
 
 void KrakenQuoteStream::Start() {
-    mSocket->setUrl(mUrl);
-    mSocket->setPingInterval(20);
-    mSocket->enableAutomaticReconnection();
-    mSocket->setMinWaitBetweenReconnectionRetries(500);
-    mSocket->setMaxWaitBetweenReconnectionRetries(
-        30'000);  // backoff doubles up to this
-    mSocket->setOnMessageCallback([this](const ix::WebSocketMessagePtr& msg) {
-        switch (msg->type) {
-            case ix::WebSocketMessageType::Open:
-                spdlog::info("kraken ws: connected to {}", mUrl);
-                mMerger.Reset();
-                Subscribe();  // subscriptions don't survive a reconnect
-                break;
-            case ix::WebSocketMessageType::Message:
-                OnMessage(msg->str);
-                break;
-            case ix::WebSocketMessageType::Close:
-                spdlog::warn("kraken ws: closed ({} {})", msg->closeInfo.code,
-                             msg->closeInfo.reason);
-                break;
-            case ix::WebSocketMessageType::Error:
-                spdlog::warn("kraken ws: error: {} (retries {}, wait {} ms)",
-                             msg->errorInfo.reason, msg->errorInfo.retries,
-                             msg->errorInfo.wait_time);
-                break;
-            default:
-                break;
-        }
+    if (!mSocket) {
+        return;
+    }
+    {
+        std::lock_guard lock(mWatchMutex);
+        mStopping = false;
+    }
+    mSocket->Start(mUrl, [this](KrakenQuoteSocket::Event event,
+                                const std::string& text) {
+        OnEvent(event, text);
     });
-    mSocket->start();
+    if (mSilenceTimeout.count() > 0 && !mWatchdog.joinable()) {
+        mWatchdog = std::thread([this] { WatchLoop(); });
+    }
 }
 
 void KrakenQuoteStream::Stop() {
+    {
+        std::lock_guard lock(mWatchMutex);
+        mStopping = true;
+        mConnected = false;
+    }
+    mWatchWake.notify_all();
+    if (mWatchdog.joinable()) {
+        mWatchdog.join();
+    }
     if (mSocket) {
-        mSocket->stop();
+        mSocket->Stop();
+        mSocket.reset();
+    }
+}
+
+void KrakenQuoteStream::OnEvent(KrakenQuoteSocket::Event event,
+                                const std::string& text) {
+    using SteadyClock = std::chrono::steady_clock;
+    switch (event) {
+        case KrakenQuoteSocket::Event::kOpen:
+            spdlog::info("kraken ws: connected to {}", mUrl);
+            mLastActivity.store(SteadyClock::now().time_since_epoch().count());
+            {
+                std::lock_guard lock(mWatchMutex);
+                if (!mStopping) {
+                    mConnected = true;
+                }
+            }
+            mWatchWake.notify_all();
+            mMerger.Reset();
+            Subscribe();  // subscriptions don't survive a reconnect
+            break;
+        case KrakenQuoteSocket::Event::kMessage:
+            mLastActivity.store(SteadyClock::now().time_since_epoch().count());
+            OnMessage(text);
+            break;
+        case KrakenQuoteSocket::Event::kClose:
+            {
+                std::lock_guard lock(mWatchMutex);
+                mConnected = false;
+            }
+            spdlog::warn("kraken ws: closed ({})", text);
+            break;
+    }
+}
+
+void KrakenQuoteStream::WatchLoop() {
+    using SteadyClock = std::chrono::steady_clock;
+    std::unique_lock lock(mWatchMutex);
+    while (!mStopping) {
+        if (!mConnected) {
+            mWatchWake.wait(lock, [this] { return mStopping || mConnected; });
+            continue;
+        }
+        const SteadyClock::time_point last{
+            SteadyClock::duration{mLastActivity.load()}};
+        const auto deadline = last + mSilenceTimeout;
+        const auto now = SteadyClock::now();
+        if (now < deadline) {
+            mWatchWake.wait_until(lock, deadline);
+            continue;
+        }
+        spdlog::warn(
+            "kraken ws: nothing from Kraken for {} s, not even a heartbeat; "
+            "reconnecting",
+            std::chrono::duration_cast<std::chrono::seconds>(mSilenceTimeout)
+                .count());
+        mConnected = false;
+        mLastActivity.store(now.time_since_epoch().count());
+        lock.unlock();
+        mSocket->Close();
+        lock.lock();
     }
 }
 
 void KrakenQuoteStream::Subscribe() {
     json request = {{"method", "subscribe"},
                     {"params", {{"channel", "ticker"}, {"symbol", mSymbols}}}};
-    mSocket->send(request.dump());
+    mSocket->Send(request.dump());
 }
 
 void KrakenQuoteStream::OnMessage(const std::string& text) {

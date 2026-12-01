@@ -18,7 +18,10 @@ namespace kestrel::testing {
 // Records the orders a strategy places; every other call returns nothing.
 class RecordingVenue : public trading::TradingVenue {
    public:
-    std::string_view Name() const override { return "recording"; }
+    explicit RecordingVenue(std::string name = "recording")
+        : venue_name(std::move(name)) {}
+    std::string venue_name;
+    std::string_view Name() const override { return venue_name; }
 
     types::Result<types::OrderAcknowledgement> PlaceOrder(
         const types::OrderRequest& request) override {

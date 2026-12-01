@@ -250,4 +250,29 @@ TEST(RunRecorderLatency, IsOffUnlessAskedFor) {
     EXPECT_TRUE(log->latency.empty());
 }
 
+TEST(RunRecorderTest, ValuesThirdAssetFeesFromMarksAndPriceLookup) {
+    Fixture f;
+    f.recorder.SetPriceLookup([](const types::Symbol& sym)
+                                  -> std::optional<types::Decimal> {
+        if (sym == "BNB/USDT") {
+            return D("600");
+        }
+        return std::nullopt;
+    });
+    types::Fill buy = FillOf("a", Side::kBuy, "1", "100", "0.005");
+    buy.fee_asset = "BNB";
+    f.recorder.NoteFill(buy);
+    f.recorder.NotePrice(kSymbol, D("105"));
+    f.recorder.Tick(At(60));
+
+    // BNB/USDT lookup converts 0.005 BNB -> 3 USDT without adding a BNB/USDT
+    // snapshot row.
+    ASSERT_EQ(f.log->snapshots.size(), 1u);
+    ASSERT_EQ(f.log->snapshots[0].second.size(), 1u);
+    const auto& row = f.log->snapshots[0].second[0];
+    EXPECT_EQ(row.symbol, kSymbol);
+    EXPECT_EQ(row.realized, D("-3"));
+    EXPECT_EQ(row.unrealized, D("5"));
+}
+
 }  // namespace

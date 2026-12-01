@@ -50,13 +50,66 @@ TEST(Error, MayHaveTakenEffectClassifiesUncertainCategories) {
 
 TEST(Base64, RoundTrip) {
     for (const std::string& s : std::vector<std::string>{
-             "", "f", "fo", "foo", "foob", std::string("\x00\xff\x10", 3)}) {
+             "", "f", "fo", "foo", "foob", "fooba", "foobar",
+             std::string("\x00\xff\x10\xfb\xef\xbe", 6)}) {
         auto decoded = util::Base64Decode(util::Base64Encode(s));
         ASSERT_OK(decoded);
         EXPECT_EQ(*decoded, s);
     }
     EXPECT_EQ(util::Base64Encode("foobar"), "Zm9vYmFy");
-    EXPECT_FALSE(util::Base64Decode("abc").has_value());
+    // Full 64-character alphabet (+ and / included).
+    const std::string all_sextets =
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    auto all_decoded = util::Base64Decode(all_sextets);
+    ASSERT_OK(all_decoded);
+    EXPECT_EQ(util::Base64Encode(*all_decoded), all_sextets);
+}
+
+TEST(Base64, RejectsMalformedAndNonCanonicalInput) {
+    for (std::string_view bad : {
+             // Unaligned lengths.
+             std::string_view("a"),
+             std::string_view("ab"),
+             std::string_view("abc"),
+             std::string_view("abcde"),
+             std::string_view("Zm9vYmE"),
+             // Whitespace and invalid characters (URL-safe, punctuation, NUL).
+             std::string_view("Zg= "),
+             std::string_view("Zg==\n"),
+             std::string_view("Zm9\nvYmFy"),
+             std::string_view("Zm 9"),
+             std::string_view("ab-d"),
+             std::string_view("ab_d"),
+             std::string_view("ab!d"),
+             std::string_view("ab\0d", 4),
+             std::string_view("ab\x80z", 4),
+             // Excessive or interior '=' padding.
+             std::string_view("===="),
+             std::string_view("A==="),
+             std::string_view("=AAA"),
+             std::string_view("A=AA"),
+             std::string_view("AA=A"),
+             std::string_view("Zg==Zg=="),
+             std::string_view("Zm8=Zm8="),
+             // Non-zero unused bits before '==' (low 4 bits of sextet 1).
+             std::string_view("Zh=="),  // 'g'(32) canonical, 'h'(33) bit 0 set
+             std::string_view("Zi=="),  // bit 1 set
+             std::string_view("Zk=="),  // bit 2 set
+             std::string_view("Zo=="),  // bit 3 set
+             std::string_view("AB=="),  // 'B'(1) has low 4 bits = 0001
+             // Non-zero unused bits before '=' (low 2 bits of sextet 2).
+             std::string_view("Zm9="),  // '8'(60) canonical, '9'(61) bit 0 set
+             std::string_view("Zm+="),  // '+'(62) bit 1 set
+             std::string_view("Zm/="),  // '/'(63) bits 0,1 set
+         }) {
+        auto res = util::Base64Decode(bad);
+        ASSERT_FALSE(res.has_value()) << bad;
+        EXPECT_EQ(res.error().category, types::ErrorCategory::kParse);
+        // Never echo secret material in parse errors.
+        if (bad.size() >= 4 && bad.find('\0') == std::string_view::npos) {
+            EXPECT_EQ(res.error().message.find(bad), std::string::npos);
+        }
+    }
 }
 
 TEST(Url, EncodesEverythingButUnreservedCharacters) {
