@@ -197,14 +197,11 @@ bool OwnedOrders::NoteForeignFillWarned(const std::string& fill_id) {
 }
 
 bool OwnedOrders::MatchesClientLocked(std::string_view client_id,
-                                      std::string_view prefix) const {
+                                      bool venue_owns) const {
     if (client_id.empty()) {
         return false;
     }
-    if (!prefix.empty() && client_id.starts_with(prefix)) {
-        return true;
-    }
-    return mClientIds.Contains(std::string(client_id));
+    return venue_owns || mClientIds.Contains(std::string(client_id));
 }
 
 OwnershipVerdict OwnedOrders::Classify(const types::Fill& fill,
@@ -216,13 +213,16 @@ OwnershipVerdict OwnedOrders::Classify(const types::Fill& fill,
         return {FillOwnership::kForeign, "fill has an empty order_id"};
     }
     const std::string key = OrderKey(fill.symbol, fill.order_id);
-    const std::string prefix = venue.ClientOrderIdPrefix();
+    const auto venue_owns = [&venue](const std::string& client_id) {
+        return !client_id.empty() && venue.OwnsClientOrderId(client_id);
+    };
+    const bool fill_ours = venue_owns(fill.client_order_id);
     {
         std::lock_guard lock(mMutex);
         if (KnowsOrderLocked(fill.symbol, fill.order_id)) {
             return {FillOwnership::kOwned, {}};
         }
-        if (MatchesClientLocked(fill.client_order_id, prefix)) {
+        if (MatchesClientLocked(fill.client_order_id, fill_ours)) {
             mForeign.Erase(key);
             mOwned.Insert(key);
             return {FillOwnership::kOwned, {}};
@@ -234,6 +234,7 @@ OwnershipVerdict OwnedOrders::Classify(const types::Fill& fill,
     }
 
     auto order = venue.GetOrder(fill.symbol, fill.order_id);
+    const bool order_ours = order && venue_owns(order->client_order_id);
     std::lock_guard lock(mMutex);
     if (KnowsOrderLocked(fill.symbol, fill.order_id)) {
         return {FillOwnership::kOwned, {}};
@@ -251,7 +252,7 @@ OwnershipVerdict OwnedOrders::Classify(const types::Fill& fill,
                             exp_sym};
             }
         }
-        if (MatchesClientLocked(order->client_order_id, prefix)) {
+        if (MatchesClientLocked(order->client_order_id, order_ours)) {
             mForeign.Erase(key);
             mOwned.Insert(key);
             return {FillOwnership::kOwned, {}};

@@ -339,9 +339,12 @@ shared-base combinations such as `BTC/USDT` and `BTC/USD` on the same account)
 before touching the venue. That file lock is host-local: it does not span
 separate machines (e.g. WSL vs. `cpp-dev`) or containers without a shared lock
 directory. Across hosts, `OwnedOrders` in the runner and risk gate is the guard
-for fills—matching live fills to orders placed or adopted by this run and this
-process's `ClientOrderIdPrefix()` (`kst-...`) via a cached one-shot
-`GetOrder(symbol, order_id)` lookup, and ignoring foreign fills with a warning.
+for fills—matching live fills to orders placed or adopted by this run and to
+client order IDs this process generated (`OwnsClientOrderId()`: the run form
+`kst-<run_id>-<tag4>-<n>`, or the random-tag form it falls back to,
+`kst<tag5><n>` on Kraken and `kst-<tag8>-<n>` on Binance.US) via a cached
+one-shot `GetOrder(symbol, order_id)` lookup, and ignoring foreign fills with a
+warning.
 However, holdings reconciliation compares account-wide base balances, so two
 runs on one account sharing a base asset across hosts (such as `BTC/USDT` and
 `BTC/USD`), or manual orders on that coin, will still cause balance-drift
@@ -397,9 +400,11 @@ Ctrl-C), all its strategy's orders stay open, entries too, until the next
 A cancel clears the order book, not history. An order that filled moments
 before the cancel has already moved its fill into history, and the next `run`
 starts from its position and balance without an `OnFill`: the risk gate and
-the recorded P&L are blind to it. Catching such a fill needs the
-`account_fills` sync at run start, still to come (see [TODO.md](../TODO.md));
-meanwhile `account --store` writes fetched fills into `account_fills` by hand.
+the recorded P&L are blind to it. With `[recording]`, the `account_fills`
+sync at the start of the next live spot run (above) brings it into the P&L
+recorder's starting cost basis, but the risk gate still does not see it;
+without `[recording]`, `account --store` writes fetched fills into
+`account_fills` by hand.
 
 **Check the account** (read-only: nothing is placed or cancelled). This is the
 way to check that live credentials work:

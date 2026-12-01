@@ -69,6 +69,9 @@ class SessionGatedVenue final : public TradingVenue {
     std::string ClientOrderIdPrefix() const override {
         return mVenue->ClientOrderIdPrefix();
     }
+    bool OwnsClientOrderId(std::string_view client_order_id) const override {
+        return mVenue->OwnsClientOrderId(client_order_id);
+    }
 
    private:
     // The refusal for an order on `symbol` now, if the market is closed.

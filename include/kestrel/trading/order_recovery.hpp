@@ -119,8 +119,10 @@ class OwnedOrders {
                                 const std::string& order_id);
     bool KnowsOrderLocked(std::string_view symbol,
                           const std::string& order_id) const;
+    // Whether `client_id` is this run's: the venue generated it
+    // (`venue_owns`, asked outside the lock) or the caller supplied it.
     bool MatchesClientLocked(std::string_view client_id,
-                             std::string_view prefix) const;
+                             bool venue_owns) const;
 
     mutable std::mutex mMutex;
     BoundedSet mOwned;

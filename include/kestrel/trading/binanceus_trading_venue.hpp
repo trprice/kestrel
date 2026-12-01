@@ -111,6 +111,7 @@ class BinanceUSTradingVenue : public TradingVenue {
     types::Result<std::vector<types::Balance>> GetBalances() override;
     bool HasSharedAccountFills() const override { return true; }
     std::string ClientOrderIdPrefix() const override;
+    bool OwnsClientOrderId(std::string_view client_order_id) const override;
 
    private:
     // Remembers which symbol an order is on, since Binance looks orders up by

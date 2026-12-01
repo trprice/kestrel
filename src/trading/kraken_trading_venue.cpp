@@ -456,6 +456,19 @@ std::string KrakenTradingVenue::ClientOrderIdPrefix() const {
     return "kst" + mClientTag;
 }
 
+bool KrakenTradingVenue::OwnsClientOrderId(
+    std::string_view client_order_id) const {
+    // Both forms this process generates: a recorded run's, and the random
+    // tag's it falls back to mid-run past 18 characters. The run form starts
+    // "kst-" and the tag has no '-', so neither can pass for the other.
+    if (const std::int64_t run_id = mRunId.load(std::memory_order_relaxed);
+        run_id > 0 && client_order_id.starts_with(
+                          FormatRunClientOrderIdPrefix(run_id, RunTag()))) {
+        return true;
+    }
+    return client_order_id.starts_with("kst" + mClientTag);
+}
+
 std::string KrakenTradingVenue::NextClientOrderId() {
     const std::uint64_t seq =
         mNextClientId.fetch_add(1, std::memory_order_relaxed);

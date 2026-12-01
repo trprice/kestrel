@@ -2041,4 +2041,29 @@ TEST(BinanceUSOrders, AnOcoWhoseLegsRoundTogetherIsRefused) {
     EXPECT_TRUE(f.http->To("/api/v3/order/oco").empty());  // never sent
 }
 
+TEST(BinanceUSOrders, OwnsBothClientIdFormsOfThisProcessOnly) {
+    Fixture f;
+    auto venue = f.Venue();
+    const std::string tag_prefix = venue->ClientOrderIdPrefix();  // kst-<tag8>-
+    ASSERT_EQ(tag_prefix.size(), 13u);
+    const std::string tag4 = tag_prefix.substr(4, 4);
+    EXPECT_TRUE(venue->OwnsClientOrderId(tag_prefix + "1"));
+
+    venue->SetRunId(68);
+    const std::string run_prefix = "kst-68-" + tag4 + "-";
+    EXPECT_EQ(venue->ClientOrderIdPrefix(), run_prefix);
+    EXPECT_TRUE(venue->OwnsClientOrderId(run_prefix + "2"));
+    // The random-tag form a run falls back to past 36 characters.
+    EXPECT_TRUE(venue->OwnsClientOrderId(tag_prefix + "3"));
+
+    const std::string other_tag8 =
+        tag_prefix.substr(4, 8) == "zzzzzzzz" ? "yyyyyyyy" : "zzzzzzzz";
+    EXPECT_FALSE(venue->OwnsClientOrderId("kst-68-" + other_tag8.substr(0, 4) +
+                                          "-2"));
+    EXPECT_FALSE(venue->OwnsClientOrderId("kst-67-" + tag4 + "-2"));
+    EXPECT_FALSE(venue->OwnsClientOrderId("kst-" + other_tag8 + "-1"));
+    EXPECT_FALSE(venue->OwnsClientOrderId("manual-1"));
+    EXPECT_FALSE(venue->OwnsClientOrderId(""));
+}
+
 }  // namespace kestrel::trading

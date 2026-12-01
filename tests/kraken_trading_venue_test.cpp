@@ -1204,4 +1204,59 @@ TEST_F(KrakenTradingVenueTest,
     EXPECT_NE(ack3->client_order_id, ack4->client_order_id);
 }
 
+TEST_F(KrakenTradingVenueTest, OwnsBothClientIdFormsAcrossAMidRunFallback) {
+    auto venue = Make();
+    const std::string tag_prefix = venue->ClientOrderIdPrefix();  // "kst"+tag5
+    ASSERT_EQ(tag_prefix.size(), 8u);
+    const std::string tag4 = tag_prefix.substr(3, 4);
+
+    // "kst-1234567-<tag4>-" is 17 characters: orders 1-9 fit Kraken's 18,
+    // and order 10 falls back to the random-tag form mid-run.
+    venue->SetRunId(1'234'567);
+    types::OrderRequest req;
+    req.symbol = "BTC/USD";
+    req.side = types::Side::kBuy;
+    req.type = types::OrderType::kLimit;
+    req.quantity = D("0.01");
+    req.limit_price = D("50000.0");
+    std::vector<std::string> ids;
+    for (int i = 1; i <= 10; ++i) {
+        http->Push(R"({"error":[],"result":{"txid":["O-RUN-)" +
+                   std::to_string(i) + R"("]}})");
+        auto ack = venue->PlaceOrder(req);
+        ASSERT_OK(ack);
+        ids.push_back(ack->client_order_id);
+    }
+    const std::string run_prefix = "kst-1234567-" + tag4 + "-";
+    EXPECT_EQ(ids[0], run_prefix + "1");
+    EXPECT_EQ(ids[8], run_prefix + "9");
+    EXPECT_EQ(ids[9], tag_prefix + "10");
+    EXPECT_EQ(venue->ClientOrderIdPrefix(), tag_prefix);
+
+    for (const auto& id : ids) {
+        EXPECT_TRUE(venue->OwnsClientOrderId(id)) << id;
+    }
+    // Another process's IDs, in either form, and manual ones are not.
+    const std::string other_tag5 =
+        tag_prefix.substr(3) == "zzzzz" ? "yyyyy" : "zzzzz";
+    const std::string other_tag4 = other_tag5.substr(0, 4);
+    EXPECT_FALSE(venue->OwnsClientOrderId("kst-1234567-" + other_tag4 + "-1"));
+    EXPECT_FALSE(venue->OwnsClientOrderId("kst" + other_tag5 + "1"));
+    EXPECT_FALSE(venue->OwnsClientOrderId("manual-1"));
+    EXPECT_FALSE(venue->OwnsClientOrderId(""));
+
+    // A fill of an order sent before the switch whose answer was lost (so it
+    // was never remembered by order ID) is still this run's.
+    trading::OwnedOrders owned;
+    types::Fill fill;
+    fill.fill_id = "T-LOST";
+    fill.order_id = "O-LOST";
+    fill.client_order_id = ids[0];
+    fill.symbol = "BTC/USD";
+    fill.quantity = D("0.01");
+    fill.price = D("50000");
+    EXPECT_EQ(owned.Classify(fill, *venue).ownership,
+              trading::FillOwnership::kOwned);
+}
+
 }  // namespace

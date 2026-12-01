@@ -300,6 +300,9 @@ class RiskGatedVenue : public TradingVenue {
     std::string ClientOrderIdPrefix() const override {
         return mVenue->ClientOrderIdPrefix();
     }
+    bool OwnsClientOrderId(std::string_view client_order_id) const override {
+        return mVenue->OwnsClientOrderId(client_order_id);
+    }
     types::Result<std::vector<types::Position>> GetPositions() override {
         return mVenue->GetPositions();
     }

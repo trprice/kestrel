@@ -744,6 +744,9 @@ TEST(Alerter, PingsHeartbeatWhileLoopTurnsAndPausesWhenStalled) {
     // First turn at epoch 0 sends an immediate GET with label "heartbeat".
     alerter.NoteAlive();
     ASSERT_TRUE(http->WaitForPosts(1));
+    // Let the worker finish the pass that sent it: it schedules the next ping
+    // from the clock after the send, so advancing first would push it back.
+    alerter.Wake();
     EXPECT_EQ(http->requests[0].method, net::HttpMethod::kGet);
     EXPECT_EQ(http->requests[0].url, options.heartbeat_url);
     EXPECT_EQ(http->requests[0].label, "heartbeat");
@@ -756,6 +759,7 @@ TEST(Alerter, PingsHeartbeatWhileLoopTurnsAndPausesWhenStalled) {
     alerter.NoteAlive();
     alerter.Wake();
     ASSERT_TRUE(http->WaitForPosts(2));
+    alerter.Wake();  // let the worker schedule the next ping (see above)
     EXPECT_EQ(http->requests[1].method, net::HttpMethod::kGet);
 
     // Simulate a hung strategy thread: time passes past heartbeat_interval
@@ -906,6 +910,7 @@ TEST(Alerter, HeartbeatAndDiscordFailuresAreIndependentAndRedactPingKey) {
     alerter.NoteAlive();
     alerter.Wake();
     ASSERT_TRUE(http->WaitForPosts(5));
+    alerter.Wake();  // let the worker schedule the next ping (see above)
     EXPECT_EQ(http->requests[4].method, net::HttpMethod::kGet);
 
     // Synchronous SendHeartbeat() redacts ping keys echoed in error bodies.

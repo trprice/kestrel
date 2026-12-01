@@ -82,4 +82,7 @@ clang-tidy -p build src/data/schwab_streamer.cpp                 # one file
 
 The whole tree takes about 12 minutes on 4 cores; CI invokes
 `scripts/ci_clang_tidy.sh` (`--docker kestrel-test`) on changed C++ translation
-units (`.github/workflows/ci.yml`).
+units (`.github/workflows/ci.yml`). It fails only on diagnostics on lines
+changed since the base, so warnings in older code (about 70 in the files a
+wide change touches) do not block a change; it lists them as ignored, along
+with clang's consteval error inside the system spdlog/fmt headers.

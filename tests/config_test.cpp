@@ -1616,6 +1616,12 @@ struct FakeComponents {
         std::string ClientOrderIdPrefix() const override {
             return mVenue->ClientOrderIdPrefix();
         }
+        bool HasSharedAccountFills() const override {
+            return mVenue->HasSharedAccountFills();
+        }
+        bool OwnsClientOrderId(std::string_view id) const override {
+            return mVenue->OwnsClientOrderId(id);
+        }
 
        private:
         std::shared_ptr<trading::TradingVenue> mVenue;

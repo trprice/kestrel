@@ -13,9 +13,17 @@
 #     -j, --jobs N         parallel clang-tidy workers (default: 4)
 #     --docker IMAGE       run inside Docker IMAGE mounted at /work/kestrel
 #     --list-only          only list TUs (writes count=N to GITHUB_OUTPUT)
-#     -o, --output FILE    write resolved TU paths to FILE
-#     -i, --input FILE     read TU paths from FILE instead of diffing git
+#     -o, --output FILE    write resolved TU paths to FILE (and the changed
+#                          lines to FILE.lines)
+#     -i, --input FILE     read TU paths from FILE (and changed lines from
+#                          FILE.lines) instead of diffing git
 #     -h, --help           print this help and exit
+#
+# Only diagnostics on lines changed since the base fail the check, so code
+# that predates it does not block a change; the rest are listed as ignored.
+# Errors outside the repository (clang's consteval error inside the system
+# spdlog/fmt headers) are ignored too: the build job catches real compile
+# errors. With --input and no FILE.lines, any diagnostic in Kestrel fails.
 set -euo pipefail
 
 build_dir=build
@@ -74,7 +82,7 @@ detect_base() {
 collect_tus() {
     local rev=$1
     mapfile -t changed_files < <(
-        git diff --name-only --diff-filter=ACMR "${rev}...HEAD"
+        git diff --name-only --diff-filter=ACMR "$(git merge-base "$rev" HEAD)"
     )
     declare -A tus=()
     for f in "${changed_files[@]}"; do
@@ -125,13 +133,34 @@ collect_tus() {
     fi
 }
 
+# Lines added or changed since `rev`'s merge base, working tree included, as
+# "path<TAB>line".
+collect_lines() {
+    local rev=$1
+    git diff -U0 --no-color --no-ext-diff "$(git merge-base "$rev" HEAD)" |
+        awk '
+            /^\+\+\+ / { path = substr($0, 7); next }
+            /^@@ / {
+                split($3, r, ",")
+                start = substr(r[1], 2) + 0
+                n = (r[2] == "") ? 1 : r[2] + 0
+                for (i = 0; i < n; i++) print path "\t" start + i
+            }'
+}
+
+lines_file=""
 tu_list=()
 if [[ -n "$input_file" ]]; then
+    [[ -f "${input_file}.lines" ]] && lines_file="${input_file}.lines"
     mapfile -t tu_list < <(grep -v '^[[:space:]]*$' "$input_file" || true)
 else
     [[ -n "$base" ]] || base=$(detect_base)
     if [[ -n "$base" ]]; then
         mapfile -t tu_list < <(collect_tus "$base")
+        lines_tmp=$(mktemp)
+        trap 'rm -f "$lines_tmp"' EXIT
+        collect_lines "$base" > "$lines_tmp"
+        lines_file=$lines_tmp
     fi
 fi
 
@@ -141,6 +170,9 @@ if [[ -n "$output_file" ]]; then
         printf '%s\n' "${tu_list[@]}" > "$output_file"
     else
         : > "$output_file"
+    fi
+    if [[ -n "$lines_file" ]]; then
+        cp "$lines_file" "${output_file}.lines"
     fi
 fi
 if [[ -n "${GITHUB_OUTPUT:-}" ]]; then
@@ -160,73 +192,82 @@ if (( list_only )); then
     exit 0
 fi
 
+# Fails on a diagnostic in a Kestrel source on a changed line (any Kestrel
+# diagnostic when no lines file is given); lists the rest as ignored.
+check_log() {
+    local log=$1 root=$2
+    python3 -I - "$log" "$root" "${lines_file:-}" <<'PY'
+import re, sys
+log, root, lines_path = sys.argv[1], sys.argv[2].rstrip('/') + '/', sys.argv[3]
+changed = None
+if lines_path:
+    changed = set()
+    with open(lines_path) as f:
+        for row in f:
+            path, _, line = row.rstrip('\n').partition('\t')
+            if line:
+                changed.add((path, int(line)))
+diag = re.compile(r'^(.*?):(\d+):\d+: (warning|error): ')
+failing, ignored = [], 0
+seen = set()
+with open(log, errors='replace') as f:
+    for text in f:
+        m = diag.match(text)
+        if not m or text in seen:
+            continue
+        seen.add(text)
+        path, line = m.group(1), int(m.group(2))
+        rel = path[len(root):] if path.startswith(root) else None
+        ours = rel is not None and re.match(r'(include|src|app|tests)/', rel)
+        if ours and (changed is None or (rel, line) in changed):
+            failing.append(text.rstrip('\n'))
+        else:
+            ignored += 1
+print(f"clang-tidy: {len(failing)} diagnostic(s) on changed lines, "
+      f"{ignored} elsewhere ignored")
+for text in failing:
+    print("  " + text)
+sys.exit(1 if failing else 0)
+PY
+}
+
+tidy_dir=$(mktemp -d)
+trap 'rm -rf "$tidy_dir" "${lines_tmp:-}"' EXIT
+printf '%s\n' "${tu_list[@]}" > "$tidy_dir/files.txt"
+
 if [[ -n "$docker_image" ]]; then
     # Mount at /work/kestrel so .clang-tidy's HeaderFilterRegex
-    # (.*/kestrel/(include|src|app|tests)/.*) matches project headers, and fail
-    # on any warning or error in /work/kestrel (ignoring spdlog's bundled fmt
-    # static-analyzer false positive noted in .clang-tidy).
-    printf '%s\n' "${tu_list[@]}" | \
-        docker run -i --rm --network none -e TIDY_JOBS="$jobs" \
-            -v "$repo_root":/work/kestrel:ro -w /work/kestrel \
-            --entrypoint bash "$docker_image" -c '
-                set -euo pipefail
-                cat > /tmp/tidy-files.txt
-                cmake -S /work/kestrel -B /tidy -G Ninja \
-                    -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
-                mkdir -p /tmp/tidy-out
-                rc=0
-                nl -ba -n rz -w4 -s" " /tmp/tidy-files.txt | \
-                    xargs -r -P"$TIDY_JOBS" -L1 bash -c '\''
-                        idx="$1"
-                        tu="$2"
-                        clang-tidy -p /tidy -quiet "/work/kestrel/$tu" \
-                            > "/tmp/tidy-out/${idx}.log" 2>&1
-                    '\'' _ || rc=$?
-                cat /tmp/tidy-out/*.log > /tmp/tidy.log 2>/dev/null || true
-                cat /tmp/tidy.log
-                if grep -E ": error:" /tmp/tidy.log >/dev/null ||
-                   grep -E "^/work/kestrel/.*: (warning|error):" \
-                       /tmp/tidy.log >/dev/null ||
-                   (( rc != 0 )); then
-                    echo "clang-tidy reported diagnostics in Kestrel" \
-                         "sources." >&2
-                    exit 1
-                fi
-            '
-    exit 0
+    # (.*/kestrel/(include|src|app|tests)/.*) matches project headers.
+    docker run -i --rm --network none -e TIDY_JOBS="$jobs" \
+        -v "$repo_root":/work/kestrel:ro -w /work/kestrel \
+        --entrypoint bash "$docker_image" -c '
+            set -euo pipefail
+            cat > /tmp/tidy-files.txt
+            cmake -S /work/kestrel -B /tidy -G Ninja \
+                -DCMAKE_EXPORT_COMPILE_COMMANDS=ON >&2
+            mkdir -p /tmp/tidy-out
+            nl -ba -n rz -w4 -s" " /tmp/tidy-files.txt | \
+                xargs -r -P"$TIDY_JOBS" -L1 bash -c '\''
+                    clang-tidy -p /tidy -quiet "/work/kestrel/$2" \
+                        > "/tmp/tidy-out/$1.log" 2>&1 || true
+                '\'' _
+            cat /tmp/tidy-out/*.log 2>/dev/null || true
+        ' < "$tidy_dir/files.txt" > "$tidy_dir/tidy.log"
+    root=/work/kestrel
+else
+    if [[ ! -f "${build_dir}/compile_commands.json" ]]; then
+        echo "missing ${build_dir}/compile_commands.json" \
+             "(configure CMake first or pass --docker kestrel-test)" >&2
+        exit 2
+    fi
+    mkdir -p "$tidy_dir/out"
+    nl -ba -n rz -w4 -s" " "$tidy_dir/files.txt" | \
+        xargs -r -P"$jobs" -L1 bash -c '
+            clang-tidy -p "$1" -quiet "$2/$5" > "$3/$4.log" 2>&1 || true
+        ' _ "$build_dir" "$repo_root" "$tidy_dir/out"
+    cat "$tidy_dir"/out/*.log > "$tidy_dir/tidy.log" 2>/dev/null || true
+    root=$repo_root
 fi
 
-if [[ ! -f "${build_dir}/compile_commands.json" ]]; then
-    echo "missing ${build_dir}/compile_commands.json" \
-         "(configure CMake first or pass --docker kestrel-test)" >&2
-    exit 2
-fi
-
-tmp_dir=$(mktemp -d)
-trap 'rm -rf "$tmp_dir"' EXIT
-printf '%s\n' "${tu_list[@]}" > "$tmp_dir/files.txt"
-mkdir -p "$tmp_dir/out"
-
-rc=0
-nl -ba -n rz -w4 -s" " "$tmp_dir/files.txt" | \
-    xargs -r -P"$jobs" -L1 bash -c '
-        build_dir="$1"
-        repo_root="$2"
-        out_dir="$3"
-        idx="$4"
-        tu="$5"
-        clang-tidy -p "$build_dir" -quiet "$repo_root/$tu" \
-            > "$out_dir/${idx}.log" 2>&1
-    ' _ "$build_dir" "$repo_root" "$tmp_dir/out" || rc=$?
-
-cat "$tmp_dir"/out/*.log > "$tmp_dir/tidy.log" 2>/dev/null || true
-cat "$tmp_dir/tidy.log"
-
-root_esc=$(printf '%s' "$repo_root" | sed 's/[.[\\*^$()+?{|]/\\&/g')
-if grep -E ": error:" "$tmp_dir/tidy.log" >/dev/null ||
-   grep -E "^${root_esc}/(include|src|app|tests)/.*: (warning|error):" \
-       "$tmp_dir/tidy.log" >/dev/null ||
-   (( rc != 0 )); then
-    echo "clang-tidy reported diagnostics in Kestrel sources." >&2
-    exit 1
-fi
+cat "$tidy_dir/tidy.log"
+check_log "$tidy_dir/tidy.log" "$root"

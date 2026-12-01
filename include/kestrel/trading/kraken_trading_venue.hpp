@@ -139,6 +139,9 @@ class KrakenTradingVenue : public TradingVenue {
     // Tags generated client order IDs with `run_id` plus a 4-char random
     // process tag ("kst-<run_id>-<tag4>-<seq>", falling back with a warning if
     // it would exceed Kraken's 18-character limit). Ignored if `run_id <= 0`.
+    // The fallback also switches ClientOrderIdPrefix() mid-run;
+    // OwnsClientOrderId() accepts both forms, so fill ownership still
+    // recognizes an order sent before the switch.
     void SetRunId(std::int64_t run_id);
 
     // Sends AddOrder with validate=true: Kraken validates the order without
@@ -168,6 +171,7 @@ class KrakenTradingVenue : public TradingVenue {
     types::Result<std::vector<types::Balance>> GetBalances() override;
     bool HasSharedAccountFills() const override { return true; }
     std::string ClientOrderIdPrefix() const override;
+    bool OwnsClientOrderId(std::string_view client_order_id) const override;
 
    private:
     enum class Bucket { kCounter, kOrder };

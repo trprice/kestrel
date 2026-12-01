@@ -188,11 +188,12 @@ Sections in priority order: safety first, then what is in use.
       --backfill-orders` (with live `binanceus` credentials, e.g. `live.toml`)
       once to look up and record the ~197 older Binance.US orders stored in
       `account_fills` (weight 4 each, about 800 weight total; idempotent).
-- [ ] Persist orders and strategy decisions to the database (fills and P&L
-      snapshots are recorded with `[recording]`; see `RunRecorder`). Store
-      Kestrel's own orders with their final state, not the venue's whole order
-      history: a market maker cancels most of what it places (about 125k
-      orders a day at the paper run's pace), which would outgrow `quotes`.
+- [ ] Persist orders' final state and strategy decisions to the database (fills
+      and P&L snapshots are recorded with `[recording]`, and each placed
+      order's IDs in `run_orders`; see `RunRecorder`). Store Kestrel's own
+      orders with their final state, not the venue's whole order history: a
+      market maker cancels most of what it places (about 125k orders a day at
+      the paper run's pace), which would outgrow `quotes`.
 - [ ] Health checks: stream reconnect counts and a clock-skew warning
       (stale feeds are already logged; see Done)
 - [ ] Run several strategies in one process, sharing data subscriptions

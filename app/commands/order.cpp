@@ -34,8 +34,12 @@ class TestEndpointVenue final : public trading::TradingVenue {
         if (auto tested = mTestOrder(request); !tested) {
             return std::unexpected(tested.error());
         }
-        return types::OrderAcknowledgement{
-            "", request.client_order_id, types::OrderState::kNew, types::Now()};
+        // Nothing was placed, so there is no order ID; the risk gate's
+        // acknowledgement check refuses an empty one, so answer with a
+        // placeholder. `order --test` exits before printing or recording it.
+        return types::OrderAcknowledgement{"test", request.client_order_id,
+                                           types::OrderState::kNew,
+                                           types::Now()};
     }
     types::Result<trading::CancelOutcome> CancelOrder(
         const std::string& order_id) override {
@@ -69,8 +73,14 @@ class TestEndpointVenue final : public trading::TradingVenue {
         trading::ExecutionCallback callback) override {
         return mVenue->StreamExecutions(std::move(callback));
     }
+    bool HasSharedAccountFills() const override {
+        return mVenue->HasSharedAccountFills();
+    }
     std::string ClientOrderIdPrefix() const override {
         return mVenue->ClientOrderIdPrefix();
+    }
+    bool OwnsClientOrderId(std::string_view client_order_id) const override {
+        return mVenue->OwnsClientOrderId(client_order_id);
     }
 
    private:

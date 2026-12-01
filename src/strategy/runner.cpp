@@ -281,6 +281,9 @@ class OrderTracker : public trading::TradingVenue {
     std::string ClientOrderIdPrefix() const override {
         return mVenue->ClientOrderIdPrefix();
     }
+    bool OwnsClientOrderId(std::string_view client_order_id) const override {
+        return mVenue->OwnsClientOrderId(client_order_id);
+    }
 
     static std::string NormSymbol(std::string_view symbol) {
         if (symbol.empty()) {
