@@ -19,17 +19,19 @@ Dec 1 once the venue-answer checks, the small engineering items and the run
 order IDs were done (see Done). Each step's details are in its item under
 Projects; the live checks are under In progress.
 
-1. The real-account checks for Kraken and Schwab, then `live_trading` on by
+1. Stopping a run cancels an OCO's protection (Risk), found Dec 1 2026.
+   Before any live run with `resting_target`.
+2. The real-account checks for Kraken and Schwab, then `live_trading` on by
    default (In progress), when live trading there is planned.
-2. Binance.US pushed executions: its user-data stream (Venues), on a
+3. Binance.US pushed executions: its user-data stream (Venues), on a
    WebSocket host shared by its bar, quote and user-data streams, built
    first.
-3. Schwab pushed executions: `ACCT_ACTIVITY` (Venues).
-4. Kraken pushed executions: the v2 `executions` channel (In progress).
-5. The `Migrate()` failure tests (Engineering), then quote retention by venue
+4. Schwab pushed executions: `ACCT_ACTIVITY` (Venues).
+5. Kraken pushed executions: the v2 `executions` channel (In progress).
+6. The `Migrate()` failure tests (Engineering), then quote retention by venue
    (Operations).
-6. Continuous crypto recording (Operations), once retention is in.
-7. Research: backtest-against-live checks, `backtest --sweep`, the pair
+7. Continuous crypto recording (Operations), once retention is in.
+8. Research: backtest-against-live checks, `backtest --sweep`, the pair
    scanner (Backtesting and research).
 
 Not now: new strategies, the indicator backlog, MSVC, paper shorting fees.
@@ -50,14 +52,21 @@ and what the live API showed beyond Schwab's documents, is in
       token, so the 7 days still run from `authorize`.
 - [ ] Finish checking the trading venue on a real account (what the Nov 13
       check covered is under Done), then default `[schwab] live_trading` on.
+      Checked on the cash account on Nov 30 and Dec 1 2026:
+      - [x] a resting limit (1 F at 6.00) and a stop (1 F buy-stop at
+        25.00), each placed, read back as open and cancelled by ID;
+      - [x] `cancel --all` with only F configured cancelled the F limit
+        and left a T limit open;
+      - [x] an ETF bought and sold at market (1 SCHB at 28.476 and 28.475,
+        fee 0, fill IDs of the usual form);
+      - [x] an OCO placed by `breakout` with `resting_target` on 1 F: the
+        limit (12.27) and stop (12.16) legs rested together, and cancelling
+        one leg took down both.
       Still to check:
-      - a resting limit and a stop placed (not only previewed) and
-        cancelled;
-      - `cancel --all` leaving an order on another symbol alone;
-      - an ETF bought (previewOrder accepted SCHB sent as `EQUITY`);
-      - an OCO's legs cancelling each other (`order` cannot place one;
-        `breakout` with `resting_target` can);
-      - a margin account's balance fields.
+      - an OCO leg filling and Schwab cancelling the other (fix the
+        stop-time cancel under Risk first, or leave the run up until a leg
+        fills);
+      - a margin account's balance fields, if one is to be traded.
 
 ### Kraken trading venue
 
@@ -73,7 +82,10 @@ for `order --test`, `CancelOrder`, symbol-scoped `CancelAll`, `OpenOrders`,
       all answered. The account was empty (no balances, no orders, no fills in
       30 days), so no balance, order or fill rows were parsed.
 - [ ] The rest of the real-account check, then default `[kraken]
-      live_trading` on:
+      live_trading` on. Blocked on Nov 30 2026: Kraken answered every signed
+      call from the test machine with `EAPI:Invalid key`, so a new key (query
+      funds, orders and trades; create, modify and cancel orders) goes in its
+      `secrets.toml` first, with the account funded for a small fill:
       - `order --test` including `pair = "BTC/USD"` and `timeinforce =
         "FOK"`;
       - a small resting limit placed and cancelled;
@@ -102,6 +114,18 @@ for `order --test`, `CancelOrder`, symbol-scoped `CancelAll`, `OpenOrders`,
 Sections in priority order: safety first, then what is in use.
 
 ### Risk
+- [ ] **Stopping a run cancels an OCO's protection.** Found live on Schwab on
+      Dec 1 2026: `breakout` with `resting_target` held 1 F under an OCO
+      (sell limit 12.27, sell stop 12.16). On SIGTERM, `EntriesToCancel`
+      (runner.cpp) kept the stop, which used up the 1 share held, then
+      judged the 1-share limit leg a sell beyond the position (an "entry")
+      and cancelled it. Schwab then cancelled the whole OCO, stop included,
+      leaving the share unprotected (sold by hand). Any venue with OCOs is
+      affected (Binance.US runs live by default). `OrderStatus` does not say
+      which orders are legs of one OCO, so the fix needs that link (Schwab's
+      `childOrderStrategies`, Binance.US's `orderListId`, the paper venue's
+      pair) and `EntriesToCancel` counting a pair's quantity once. Add a test
+      with a held position under an OCO.
 - [ ] FIFO and specific-lot P&L options in `PnlTracker`, for venues and tax
       reports that use them
 
@@ -139,6 +163,16 @@ Sections in priority order: safety first, then what is in use.
 - [ ] `RateLimiter::Penalize` with a hold, to honour `Retry-After`.
 
 ### Operations
+- [ ] **A live Schwab run and the quote recorder cannot stream at once.**
+      Schwab allows one streamer connection per user, so any `stream` or
+      `run` on Schwab during the session takes it from the recorder, which
+      stops for the day (`takeover_reconnect_ms` = 0); on Dec 1 2026 a
+      `stream` price check cost it 19:17-20:33 UTC. Decide how they share:
+      quotes over REST for one-off checks, the recorder paused around live
+      runs, or a run that records its own quotes with `--store`. Also,
+      `record.sh` pipes the log through `sed`, which buffers it, so the
+      takeover error reached Discord but not the log file until exit: use
+      `sed -u`.
 - [ ] Record crypto quotes continuously: `stream --store` under systemd (a
       loop that restarts it) on the server, for several pairs. Crypto
       recordings so far were runs of a few days started by hand; Schwab's
