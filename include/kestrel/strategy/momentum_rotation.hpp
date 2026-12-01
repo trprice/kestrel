@@ -48,6 +48,11 @@ class MomentumRotation : public Strategy {
                        const types::OrderStatus& status) override;
     void OnSessionOpen(Context& context) override;
     void OnStart(Context& context) override;
+    std::optional<std::map<types::Symbol, types::Decimal>> HeldPositions()
+        const override {
+        return mBook.Holdings();
+    }
+    bool BusyWithOrders() const override { return mBook.OrdersOut(); }
 
    private:
     // A period's bars are in: count it, and rebalance every rebalance_bars.

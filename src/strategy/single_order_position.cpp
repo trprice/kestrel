@@ -74,13 +74,22 @@ SingleOrderPosition::Change SingleOrderPosition::OnFill(
     if (fill.symbol != mSymbol) {
         return Change::kNone;
     }
+    if (fill.price.Sign() <= 0 || fill.quantity.Sign() < 0 ||
+        fill.fee.Sign() < 0) {
+        Log(context).Error(
+            "ignoring fill '{}' (order '{}') with impossible values "
+            "(price={}, quantity={}, fee={})",
+            fill.fill_id, fill.order_id, fill.price.ToString(),
+            fill.quantity.ToString(), fill.fee.ToString());
+        return Change::kNone;
+    }
     const bool ours =
         mOrder && (fill.order_id == mOrder->id ||
                    (fill.order_id.empty() && fill.side == mOrder->side));
     // A venue that reports no quantity: the rest of the order, or for
     // another order's fill, a whole entry or everything held.
     Decimal quantity = fill.quantity;
-    if (quantity.Sign() <= 0) {
+    if (quantity.Sign() == 0) {
         if (ours) {
             quantity = std::max(mOrder->expected - mOrder->filled, Decimal());
         } else if (fill.side == Side::kBuy) {
@@ -97,6 +106,16 @@ SingleOrderPosition::Change SingleOrderPosition::OnFill(
     }
 
     if (!ours) {
+        if (mLastOrder && !fill.order_id.empty() &&
+            fill.order_id == mLastOrder->id) {
+            mLastOrder->filled += quantity;
+            if (mLastOrder->filled > mLastOrder->requested) {
+                Log(context).Error(
+                    "order {} overfilled: filled {} exceeds requested {}",
+                    mLastOrder->id, mLastOrder->filled.ToString(),
+                    mLastOrder->requested.ToString());
+            }
+        }
         if (fill.side == Side::kBuy) {
             if (mLong) {
                 return Change::kNone;
@@ -107,6 +126,11 @@ SingleOrderPosition::Change SingleOrderPosition::OnFill(
         return Exit();
     }
     mOrder->filled += quantity;
+    if (mOrder->filled > mOrder->requested) {
+        Log(context).Error(
+            "order {} overfilled: filled {} exceeds requested {}", mOrder->id,
+            mOrder->filled.ToString(), mOrder->requested.ToString());
+    }
     return mOrder->filled >= mOrder->expected ? Finish(context) : Change::kNone;
 }
 
@@ -142,6 +166,9 @@ SingleOrderPosition::Change SingleOrderPosition::OnOrderUpdate(
 
 SingleOrderPosition::Change SingleOrderPosition::Finish(Context& context) {
     const Order order = *std::exchange(mOrder, std::nullopt);
+    if (!order.id.empty()) {
+        mLastOrder = order;
+    }
     if (order.side == Side::kBuy) {
         if (order.filled.Sign() <= 0 || mLong) {
             return Change::kNone;

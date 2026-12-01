@@ -1,9 +1,12 @@
 #pragma once
 
+#include <filesystem>
 #include <functional>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "kestrel/config/configuration.hpp"
@@ -138,5 +141,53 @@ types::Result<std::unique_ptr<strategy::Runner>> CreateRunner(
     const TradeLogFactory& make_log = OpenTradeLog,
     const StateStoreFactory& make_state = OpenStateStore,
     const AccountFillsFactory& make_account_fills = OpenAccountFills);
+
+// Overload accepting an already-built `strategy` and pre-validated `limits`
+// (from ResolveRiskLimits + ValidateForRun), so `kestrel_app run` validates
+// and builds the strategy once before acquiring LiveRunLock.
+types::Result<std::unique_ptr<strategy::Runner>> CreateRunner(
+    const std::string& strategy_name,
+    const config::Configuration& configuration,
+    std::unique_ptr<strategy::Strategy> strategy,
+    const std::optional<trading::RiskLimits>& limits,
+    const ComponentsFactory& make_components = CreateComponents,
+    const TradeLogFactory& make_log = OpenTradeLog,
+    const StateStoreFactory& make_state = OpenStateStore,
+    const AccountFillsFactory& make_account_fills = OpenAccountFills);
+
+// Host-local advisory OS file locks (flock) held for the lifetime of a live
+// `run` on each `(provider, account, symbol)` and pair base asset the strategy
+// trades, preventing two live runs sharing a lock directory from fighting over
+// open orders, account fills, or shared base-asset balances. Paper runs hold
+// no locks.
+class LiveRunLock {
+   public:
+    LiveRunLock() = default;
+    ~LiveRunLock();
+    LiveRunLock(LiveRunLock&& other) noexcept;
+    LiveRunLock& operator=(LiveRunLock&& other) noexcept;
+    LiveRunLock(const LiveRunLock&) = delete;
+    LiveRunLock& operator=(const LiveRunLock&) = delete;
+
+    bool Empty() const { return mFds.empty(); }
+
+   private:
+    friend types::Result<LiveRunLock> AcquireLiveRunLock(
+        std::string_view strategy_name,
+        const config::Configuration& configuration,
+        std::span<const types::Symbol> symbols,
+        const std::filesystem::path& lock_dir);
+    std::vector<int> mFds;
+};
+
+types::Result<LiveRunLock> AcquireLiveRunLock(
+    std::string_view strategy_name, const config::Configuration& configuration,
+    std::span<const types::Symbol> symbols,
+    const std::filesystem::path& lock_dir = {});
+
+types::Result<LiveRunLock> AcquireLiveRunLock(
+    const std::string& strategy_name,
+    const config::Configuration& configuration,
+    const std::filesystem::path& lock_dir = {});
 
 }  // namespace kestrel

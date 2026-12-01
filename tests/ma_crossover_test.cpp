@@ -59,6 +59,7 @@ types::Fill FillOf(Side side) {
     types::Fill fill;
     fill.symbol = "BTC/USD";
     fill.side = side;
+    fill.price = D("100");
     return fill;
 }
 

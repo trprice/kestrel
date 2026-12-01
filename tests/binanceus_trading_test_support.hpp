@@ -1,6 +1,7 @@
 #pragma once
 
 #include <deque>
+#include <functional>
 #include <map>
 #include <string>
 #include <vector>
@@ -13,17 +14,38 @@ namespace kestrel::testing {
 // Answers by URL path from a script, and keeps every request it saw.
 class RoutedHttp : public net::HttpClient {
    public:
+    using ReplyFn = std::function<types::Result<net::HttpResponse>(
+        const net::HttpRequest&)>;
+
     void Push(const std::string& path, std::string body) {
-        mScript[path].push_back(net::HttpResponse{200, std::move(body), {}});
+        PushFn(path, [b = std::move(body)](const net::HttpRequest&) {
+            return net::HttpResponse{200, b, {}};
+        });
+    }
+    void PushBodyFn(const std::string& path,
+                    std::function<std::string(const net::HttpRequest&)> fn) {
+        PushFn(path, [f = std::move(fn)](const net::HttpRequest& r) {
+            return net::HttpResponse{200, f(r), {}};
+        });
+    }
+    void PushFn(const std::string& path, ReplyFn fn) {
+        mScript[path].push_back(std::move(fn));
     }
     // An HTTP failure, classified the way the real client does.
     void PushStatus(const std::string& path, int status, std::string body,
                     std::map<std::string, std::string> headers = {}) {
-        mScript[path].push_back(std::unexpected(net::ErrorFromHttpStatus(
-            net::HttpResponse{status, std::move(body), std::move(headers)})));
+        auto err = net::ErrorFromHttpStatus(
+            net::HttpResponse{status, std::move(body), std::move(headers)});
+        PushFn(path, [e = std::move(err)](const net::HttpRequest&)
+                         -> types::Result<net::HttpResponse> {
+            return std::unexpected(e);
+        });
     }
     void PushError(const std::string& path, types::Error error) {
-        mScript[path].push_back(std::unexpected(std::move(error)));
+        PushFn(path, [e = std::move(error)](const net::HttpRequest&)
+                         -> types::Result<net::HttpResponse> {
+            return std::unexpected(e);
+        });
     }
 
     types::Result<net::HttpResponse> Send(const net::HttpRequest& r) override {
@@ -36,7 +58,7 @@ class RoutedHttp : public net::HttpClient {
         }
         auto next = std::move(it->second.front());
         it->second.pop_front();
-        return next;
+        return next(r);
     }
 
     // The requests that went to `path`.
@@ -55,7 +77,7 @@ class RoutedHttp : public net::HttpClient {
     std::vector<net::HttpRequest> requests;
 
    private:
-    std::map<std::string, std::deque<types::Result<net::HttpResponse>>> mScript;
+    std::map<std::string, std::deque<ReplyFn>> mScript;
 };
 
 // The value of one parameter in a raw query string, or "" if absent.

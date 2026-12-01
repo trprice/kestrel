@@ -9,6 +9,7 @@
 #include <nlohmann/json.hpp>
 
 #include "kestrel/data/symbols.hpp"
+#include "kestrel/trading/order_recovery.hpp"
 #include "kestrel/trading/order_rules.hpp"
 #include "kestrel/util/json.hpp"
 #include "kestrel/util/url.hpp"
@@ -298,8 +299,10 @@ Result<std::optional<Decimal>> OptionalDecimalMember(const json& obj,
 }
 
 // The order ID at the end of a 201's Location header, or `orderId` in its
-// body; empty if neither is a number (".../orders" is not an ID).
-std::string ExtractOrderId(const net::HttpResponse& response) {
+// body; empty if neither is a number (".../orders" is not an ID). Sets
+// `*zero_id` when the Location header or JSON `orderId` explicitly carries "0".
+std::string ExtractOrderId(const net::HttpResponse& response,
+                           bool* zero_id = nullptr) {
     for (const auto& [name, value] : response.headers) {
         if (Lower(name) == "location") {
             std::string_view v = Trim(value);
@@ -310,7 +313,13 @@ std::string ExtractOrderId(const net::HttpResponse& response) {
             const std::string_view id =
                 slash == std::string_view::npos ? v : v.substr(slash + 1);
             if (IsNumericId(id)) {
-                return std::string(id);
+                if (id == "0") {
+                    if (zero_id) {
+                        *zero_id = true;
+                    }
+                } else {
+                    return std::string(id);
+                }
             }
         }
     }
@@ -318,8 +327,14 @@ std::string ExtractOrderId(const net::HttpResponse& response) {
         if (auto parsed = util::ParseJson(response.body);
             parsed && parsed->is_object()) {
             if (auto id = IdMember(*parsed, "orderId");
-                id && IsNumericId(*id) && *id != "0") {
-                return *id;
+                id && IsNumericId(*id)) {
+                if (*id == "0") {
+                    if (zero_id) {
+                        *zero_id = true;
+                    }
+                } else {
+                    return *id;
+                }
             }
         }
     }
@@ -524,6 +539,10 @@ Result<OrderStatus> ParseSingleOrder(const json& order,
     auto status_str = TextMember(order, "status");
     auto type_str = TextMember(order, "orderType");
     if (!id) return std::unexpected(id.error());
+    if (id->empty() || *id == "0") {
+        return MakeError(ErrorCategory::kParse,
+                         "schwab: invalid orderId '" + *id + "'");
+    }
     if (!status_str) return std::unexpected(status_str.error());
     if (!type_str) return std::unexpected(type_str.error());
 
@@ -567,10 +586,19 @@ Result<OrderStatus> ParseSingleOrder(const json& order,
         return MakeError(ErrorCategory::kParse,
                          "schwab: order " + *id + " has no quantity");
     }
+    if ((*qty_opt)->Sign() <= 0) {
+        return MakeError(ErrorCategory::kParse,
+                         "schwab: order " + *id + " has non-positive quantity");
+    }
 
     auto filled_opt = OptionalDecimalMember(order, "filledQuantity");
     if (!filled_opt) return std::unexpected(filled_opt.error());
     const Decimal filled = filled_opt->value_or(Decimal());
+    if (filled.Sign() < 0) {
+        return MakeError(ErrorCategory::kParse,
+                         "schwab: order " + *id +
+                             " has negative filledQuantity");
+    }
 
     auto state = OrderStateFrom(*status_str, filled);
     if (!state) return std::unexpected(state.error());
@@ -579,6 +607,11 @@ Result<OrderStatus> ParseSingleOrder(const json& order,
     auto stop_opt = OptionalDecimalMember(order, "stopPrice");
     if (!price_opt) return std::unexpected(price_opt.error());
     if (!stop_opt) return std::unexpected(stop_opt.error());
+    if ((*price_opt && (*price_opt)->Sign() < 0) ||
+        (*stop_opt && (*stop_opt)->Sign() < 0)) {
+        return MakeError(ErrorCategory::kParse,
+                         "schwab: order " + *id + " has negative price");
+    }
 
     OrderStatus out;
     out.order_id = std::move(*id);
@@ -653,6 +686,9 @@ Result<OrderStatus> ParseSingleOrder(const json& order,
                 auto eprice = DecimalMember(eleg, "price");
                 if (!eqty) return std::unexpected(eqty.error());
                 if (!eprice) return std::unexpected(eprice.error());
+                if (eqty->Sign() <= 0 || eprice->Sign() <= 0) {
+                    continue;
+                }
                 total_qty += *eqty;
                 total_notional += *eqty * *eprice;
                 if (const auto etime = eleg.find("time");
@@ -759,11 +795,46 @@ Result<void> CollectOrdersFromJson(
     return {};
 }
 
+struct FillOrderId {
+    std::string raw;
+    bool bad = false;
+};
+
+// Reads `orderId` for CollectFillsFromJson: missing or wrong-JSON-type fields
+// fail with kParse, while empty, zero or negative IDs succeed with `bad = true`
+// so unrelated symbols are ignored and our symbols' impossible fills are
+// skipped once via BadFillTracker without wedging GetFills.
+Result<FillOrderId> FillOrderIdMember(const json& obj) {
+    if (!obj.is_object()) {
+        return MakeError(ErrorCategory::kParse,
+                         "schwab: expected object for orderId");
+    }
+    const auto it = obj.find("orderId");
+    if (it == obj.end()) {
+        return MakeError(ErrorCategory::kParse, "schwab: missing 'orderId'");
+    }
+    if (it->is_number_integer()) {
+        const auto v = it->get<std::int64_t>();
+        return FillOrderId{std::to_string(v), v <= 0};
+    }
+    if (it->is_number_unsigned()) {
+        const auto v = it->get<std::uint64_t>();
+        return FillOrderId{std::to_string(v), v == 0};
+    }
+    if (it->is_string()) {
+        const std::string v = it->get<std::string>();
+        const bool bad = v.empty() || v == "0" || v.starts_with('-');
+        return FillOrderId{v, bad};
+    }
+    return MakeError(ErrorCategory::kParse, "schwab: invalid 'orderId'");
+}
+
 // The fills at or after `since` in `order` and the orders inside it.
 Result<void> CollectFillsFromJson(
     const json& order, types::Timestamp since,
     const std::function<std::string(const std::string&)>& client_id_lookup,
-    std::vector<types::Fill>& out,
+    const std::function<bool(const types::Symbol&)>& is_ours,
+    BadFillTracker& bad_fills, std::vector<types::Fill>& out,
     std::unordered_set<std::string>& seen_fill_ids) {
     if (!order.is_object()) {
         return MakeError(ErrorCategory::kParse,
@@ -783,11 +854,14 @@ Result<void> CollectFillsFromJson(
 
     if (legs_it != order.end() && legs_it->is_array() && !legs_it->empty() &&
         acts_it != order.end() && acts_it->is_array() && !acts_it->empty()) {
-        auto id = IdMember(order, "orderId");
-        if (!id) {
-            return std::unexpected(id.error());
+        auto parsed_id = FillOrderIdMember(order);
+        if (!parsed_id) {
+            return std::unexpected(parsed_id.error());
         }
-        const std::string client_id = client_id_lookup(*id);
+        const std::string& id = parsed_id->raw;
+        const bool bad_order_id = parsed_id->bad;
+        const std::string client_id =
+            bad_order_id ? std::string{} : client_id_lookup(id);
         const json& order_legs = *legs_it;
 
         for (std::size_t act_idx = 0; act_idx < acts_it->size(); ++act_idx) {
@@ -868,10 +942,13 @@ Result<void> CollectFillsFromJson(
                 if (!side) {
                     if (side.error().category == ErrorCategory::kUnsupported) {
                         spdlog::warn("schwab: skipping fill on order {}: {}",
-                                     *id, side.error().message);
+                                     id, side.error().message);
                         continue;
                     }
                     return std::unexpected(side.error());
+                }
+                if (!is_ours(*symbol)) {
+                    continue;
                 }
 
                 // Keyed by activityId, or failing that by the execution's
@@ -881,16 +958,29 @@ Result<void> CollectFillsFromJson(
                         ? *explicit_act_id
                         : (std::to_string(types::ToEpochMillis(*time)) + "-" +
                            std::to_string(act_idx));
-                std::string fill_id =
-                    *id + ":" + act_key + ":" + std::to_string(leg_idx);
+                std::string fill_id = (id.empty() ? "<empty>" : id) + ":" +
+                                      act_key + ":" + std::to_string(leg_idx);
                 if (!seen_fill_ids.insert(fill_id).second) {
+                    continue;
+                }
+
+                std::string bad;
+                if (bad_order_id) {
+                    bad = "invalid orderId '" + id + "'";
+                } else if (qty->Sign() <= 0) {
+                    bad = "non-positive quantity " + qty->ToString();
+                } else if (price->Sign() <= 0) {
+                    bad = "non-positive price " + price->ToString();
+                }
+                if (!bad.empty()) {
+                    bad_fills.ReportOnce("schwab", fill_id, *symbol, bad);
                     continue;
                 }
 
                 // Executions give no fee (SEC and TAF fees) or liquidity.
                 types::Fill fill;
                 fill.fill_id = std::move(fill_id);
-                fill.order_id = *id;
+                fill.order_id = id;
                 fill.client_order_id = client_id;
                 fill.symbol = std::move(*symbol);
                 fill.side = *side;
@@ -916,7 +1006,8 @@ Result<void> CollectFillsFromJson(
             }
             for (const auto& child : *children_it) {
                 if (auto ok = CollectFillsFromJson(
-                        child, since, client_id_lookup, out, seen_fill_ids);
+                        child, since, client_id_lookup, is_ours, bad_fills, out,
+                        seen_fill_ids);
                     !ok) {
                     return ok;
                 }
@@ -1780,12 +1871,20 @@ Result<OrderAcknowledgement> SchwabTradingVenue::PlaceOrder(
         return std::unexpected(std::move(err));
     }
 
-    std::string order_id = ExtractOrderId(*response);
+    bool zero_order_id = false;
+    std::string order_id = ExtractOrderId(*response, &zero_order_id);
     if (order_id.empty()) {
         if (auto recovered = RecoverPlacedOrder(*hash, prepared->conformed,
                                                 placed_at, known_before);
             recovered && *recovered) {
             return AckFrom(**recovered, placed_at, request.client_order_id);
+        }
+        if (zero_order_id) {
+            const std::string why =
+                "venue returned non-positive order_id '0' on " +
+                prepared->conformed.symbol;
+            spdlog::error("schwab: order acknowledgement mismatch: {}", why);
+            return std::unexpected(AckMismatchError("schwab", why));
         }
         return MakeError(
             ErrorCategory::kServer,
@@ -1793,6 +1892,72 @@ Result<OrderAcknowledgement> SchwabTradingVenue::PlaceOrder(
                 ": accepted (HTTP " + std::to_string(response->status) +
                 ") without an order ID, and it could not be found: check "
                 "the open orders");
+    }
+
+    // POST /orders normally answers 201 with an empty body and a Location
+    // header, so the direct path checks a valid non-zero order ID without
+    // spending an extra GET /orders/{id} against Schwab's 120 req/min budget,
+    // and checks body fields only if echoed; PlaceOco and RecoverPlacedOrder
+    // verify symbol, side and quantity in full.
+    if (!response->body.empty()) {
+        if (auto parsed = util::ParseJson(response->body);
+            parsed && parsed->is_object()) {
+            if (parsed->contains("orderLegCollection")) {
+                auto echoed =
+                    ParseSingleOrder(*parsed, request.client_order_id);
+                if (!echoed) {
+                    std::string msg = "corrupt echoed order body on order " +
+                                      order_id + ": " + echoed.error().message;
+                    spdlog::error(
+                        "schwab: order {} acknowledgement mismatch: {}",
+                        order_id, msg);
+                    ClaimOrder(order_id, request.client_order_id);
+                    CancelOnFailure(order_id, msg);
+                    return std::unexpected(AckMismatchError("schwab", msg));
+                }
+                std::optional<std::string> bad;
+                if (echoed->order_id != order_id) {
+                    bad = "echoed body order_id '" + echoed->order_id +
+                          "' does not match Location order_id '" + order_id +
+                          "'";
+                }
+                if (!bad) {
+                    bad = CheckPlacedOrder(*echoed, prepared->conformed,
+                                           request.client_order_id);
+                }
+                if (bad) {
+                    spdlog::error(
+                        "schwab: order {} acknowledgement mismatch: {}",
+                        order_id, *bad);
+                    std::string msg = *bad;
+                    if (types::IsActive(echoed->state)) {
+                        ClaimOrder(order_id, request.client_order_id);
+                        CancelOnFailure(order_id, msg);
+                        if (!echoed->order_id.empty() &&
+                            echoed->order_id != order_id) {
+                            ClaimOrder(echoed->order_id,
+                                       request.client_order_id);
+                            CancelOnFailure(echoed->order_id, msg);
+                        }
+                    }
+                    return std::unexpected(AckMismatchError("schwab", msg));
+                }
+            } else if (auto body_id = IdMember(*parsed, "orderId");
+                       body_id && *body_id != order_id) {
+                std::string msg = "echoed body order_id '" + *body_id +
+                                  "' does not match Location order_id '" +
+                                  order_id + "'";
+                spdlog::error("schwab: order {} acknowledgement mismatch: {}",
+                              order_id, msg);
+                ClaimOrder(order_id, request.client_order_id);
+                CancelOnFailure(order_id, msg);
+                if (!body_id->empty() && *body_id != "0") {
+                    ClaimOrder(*body_id, request.client_order_id);
+                    CancelOnFailure(*body_id, msg);
+                }
+                return std::unexpected(AckMismatchError("schwab", msg));
+            }
+        }
     }
 
     ClaimOrder(order_id, request.client_order_id);
@@ -2113,7 +2278,8 @@ Result<types::OcoAcknowledgement> SchwabTradingVenue::PlaceOco(
 
     // The legs' order IDs are on the parent order, read back by the ID the
     // response gave.
-    const std::string parent_id = ExtractOrderId(*response);
+    bool zero_parent_id = false;
+    const std::string parent_id = ExtractOrderId(*response, &zero_parent_id);
     if (!parent_id.empty()) {
         std::vector<OrderStatus> children;
         std::unordered_set<std::string> seen;
@@ -2133,6 +2299,40 @@ Result<types::OcoAcknowledgement> SchwabTradingVenue::PlaceOco(
                 };
                 const auto limit_child = leg(OrderType::kLimit);
                 const auto stop_child = leg(OrderType::kStop);
+                std::optional<std::string> bad;
+                if (children.size() > 2) {
+                    bad = "OCO parent " + parent_id + " returned " +
+                          std::to_string(children.size()) +
+                          " child orders (expected 2)";
+                }
+                if (!bad && limit_child) {
+                    bad = CheckPlacedOrder(*limit_child, *conformed_limit);
+                }
+                if (!bad && stop_child) {
+                    bad = CheckPlacedOrder(*stop_child, *conformed_stop);
+                }
+                if (!bad && limit_child && stop_child &&
+                    limit_child->order_id == stop_child->order_id) {
+                    bad = "OCO limit and stop legs share order_id '" +
+                          limit_child->order_id + "'";
+                }
+                if (bad) {
+                    spdlog::error("schwab: OCO {} acknowledgement mismatch: {}",
+                                  parent_id, *bad);
+                    std::string msg = *bad;
+                    std::unordered_set<std::string> cancelled{parent_id};
+                    ClaimOrder(parent_id, "");
+                    CancelOnFailure(parent_id, msg);
+                    for (const auto& child : children) {
+                        if (!child.order_id.empty() &&
+                            types::IsActive(child.state) &&
+                            cancelled.insert(child.order_id).second) {
+                            ClaimOrder(child.order_id, "");
+                            CancelOnFailure(child.order_id, msg);
+                        }
+                    }
+                    return std::unexpected(AckMismatchError("schwab", msg));
+                }
                 if (limit_child && stop_child) {
                     ClaimOrder(parent_id, "");
                     if (!IsValidOcoState(*limit_child, *stop_child)) {
@@ -2161,6 +2361,14 @@ Result<types::OcoAcknowledgement> SchwabTradingVenue::PlaceOco(
             ClaimOrder(parent_id, "");
         }
         return **recovered;
+    }
+
+    if (zero_parent_id) {
+        const std::string why =
+            "venue returned non-positive OCO order_id '0' on " +
+            conformed_limit->symbol;
+        spdlog::error("schwab: OCO acknowledgement mismatch: {}", why);
+        return std::unexpected(AckMismatchError("schwab", why));
     }
 
     std::string msg =
@@ -2479,9 +2687,10 @@ SchwabTradingVenue::FillsInWindow(const std::string& hash,
     std::vector<types::Fill> fills;
     std::unordered_set<std::string> seen_fills;
     const auto client_ids = ClientIds();
+    const auto is_ours = [this](const types::Symbol& s) { return IsOurs(s); };
     for (const auto& item : *orders) {
-        if (auto ok = CollectFillsFromJson(item, since, client_ids, fills,
-                                           seen_fills);
+        if (auto ok = CollectFillsFromJson(item, since, client_ids, is_ours,
+                                           mBadFills, fills, seen_fills);
             !ok) {
             return std::unexpected(ok.error());
         }
@@ -2510,9 +2719,10 @@ Result<std::vector<types::Fill>> SchwabTradingVenue::FillsFromOrders(
     std::unordered_set<std::string> seen_fills;
     types::Timestamp oldest_working = now;
     const auto client_ids = ClientIds();
+    const auto is_ours = [this](const types::Symbol& s) { return IsOurs(s); };
     for (const auto& item : *parsed) {
-        if (auto ok = CollectFillsFromJson(item, since, client_ids, fills,
-                                           seen_fills);
+        if (auto ok = CollectFillsFromJson(item, since, client_ids, is_ours,
+                                           mBadFills, fills, seen_fills);
             !ok) {
             return std::unexpected(ok.error());
         }
@@ -2521,7 +2731,18 @@ Result<std::vector<types::Fill>> SchwabTradingVenue::FillsFromOrders(
         if (auto ok =
                 CollectOrdersFromJson(item, client_ids, true, nested, seen);
             !ok) {
-            return std::unexpected(ok.error());
+            spdlog::warn("schwab: skipping corrupt order in fill scan: {}",
+                         ok.error().ToString());
+            types::Timestamp fallback = from;
+            if (const auto it = item.find("enteredTime");
+                it != item.end() && it->is_string()) {
+                const auto& raw = it->get_ref<const std::string&>();
+                if (auto ts = types::ParseIso8601(raw)) {
+                    fallback = *ts;
+                }
+            }
+            oldest_working = std::min(oldest_working, fallback);
+            continue;
         }
         std::erase_if(
             nested, [this](const OrderStatus& o) { return !IsOurs(o.symbol); });

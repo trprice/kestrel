@@ -7,12 +7,14 @@
 #include <mutex>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "kestrel/config/credentials.hpp"
 #include "kestrel/data/data_source.hpp"
 #include "kestrel/net/http_client.hpp"
 #include "kestrel/trading/binanceus_api.hpp"
+#include "kestrel/trading/order_recovery.hpp"
 #include "kestrel/trading/trading_venue.hpp"
 
 namespace kestrel::trading {
@@ -94,22 +96,31 @@ class BinanceUSTradingVenue : public TradingVenue {
     types::Result<std::vector<types::OrderStatus>> GetOpenOrders() override;
     types::Result<types::OrderStatus> GetOrder(
         const std::string& order_id) override;
+    types::Result<types::OrderStatus> GetOrder(
+        std::string_view symbol, std::string_view order_id) override;
     types::Result<std::vector<types::Fill>> GetFills(
         types::Timestamp since) override;
     types::Result<std::vector<types::Position>> GetPositions() override;
     types::Result<std::vector<types::Balance>> GetBalances() override;
+    bool HasSharedAccountFills() const override { return true; }
+    std::string ClientOrderIdPrefix() const override {
+        return "kst-" + mClientTag + "-";
+    }
 
    private:
     // Remembers which symbol an order is on, since Binance looks orders up by
     // symbol and order ID but the TradingVenue interface passes only the ID.
     void Remember(const std::string& order_id, const types::Symbol& symbol);
+    void RememberIfAbsent(const std::string& order_id,
+                          const types::Symbol& symbol);
     std::optional<types::Symbol> SymbolOf(const std::string& order_id);
 
     // The parameters of a new order: symbol rules applied, a client order ID
-    // set. Fills in `native` with the Binance symbol.
+    // set. Fills in `native` with the Binance symbol and `ruled_out` (when
+    // non-null) with the post-rule request.
     types::Result<BinanceUSApi::Params> OrderParams(
         const types::OrderRequest& request, std::string& native,
-        std::string& client_id);
+        std::string& client_id, types::OrderRequest* ruled_out = nullptr);
     std::string NextClientOrderId();
     // GET /api/v3/order by client order ID; kNotFound if Binance has none.
     types::Result<types::OrderStatus> LookupClientOrder(
@@ -118,8 +129,11 @@ class BinanceUSTradingVenue : public TradingVenue {
     // pair placed but not trackable; says what happened, for an error message.
     std::string CancelList(const std::string& native,
                            const std::string& list_id);
+    types::Result<CancelOutcome> CancelOrderOnSymbol(
+        const types::Symbol& symbol, const std::string& order_id);
     // What became of an order a cancel could not settle.
-    types::Result<CancelOutcome> CancelOutcomeOf(const std::string& order_id);
+    types::Result<CancelOutcome> CancelOutcomeOf(
+        const types::Symbol& symbol, const std::string& order_id);
 
     config::BinanceUSCredentials mCredentials;
     std::shared_ptr<data::DataSource>
@@ -135,6 +149,7 @@ class BinanceUSTradingVenue : public TradingVenue {
     std::mutex mMutex;
     std::map<std::string, types::Symbol> mOrderSymbols;
     std::deque<std::string> mRememberOrder;  // oldest first, to bound the map
+    BadFillTracker mBadFills;
 };
 
 }  // namespace kestrel::trading

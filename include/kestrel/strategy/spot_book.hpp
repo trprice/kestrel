@@ -52,6 +52,7 @@ class SpotBook {
 
     // Bought and not yet sold.
     types::Decimal Held(const types::Symbol& symbol) const;
+    std::map<types::Symbol, types::Decimal> Holdings() const;
     // What of `symbol` can be sold: held, to the lot size; zero for dust
     // under the minimum order.
     types::Decimal Sellable(Context& context,

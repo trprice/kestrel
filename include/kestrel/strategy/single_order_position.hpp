@@ -74,6 +74,7 @@ class SingleOrderPosition {
     types::Decimal mHeld;
     bool mLong = false;
     std::optional<Order> mOrder;
+    std::optional<Order> mLastOrder;
     types::Decimal mEntryCost;
     types::Decimal mEntryFilled;
     types::Decimal mEntryPrice;

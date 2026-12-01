@@ -141,6 +141,17 @@ struct RunnerOptions {
     // waits at most max_idle_sleep even when nothing else is scheduled.
     std::function<void()> on_loop_turn;
     std::chrono::milliseconds max_idle_sleep{std::chrono::seconds(30)};
+    // Run() only (skipped in Drain() backtests): how often to compare the
+    // strategy's expected base-asset holdings against GetBalances() /
+    // GetPositions() when no order is settling; zero turns it off.
+    std::chrono::milliseconds holdings_check_interval{std::chrono::minutes(5)};
+    // Fee slack (basis points of max(|expected|, |actual|)) added to lot_size
+    // when reconciling spot pair holdings against the account; zero on
+    // equities.
+    types::Decimal holdings_fee_slack_bps{50, 0};
+    // Fill-poll passes without a fill after an order is acknowledged as
+    // kFilled before warning once and looking the order up with GetOrder.
+    std::size_t overdue_fill_polls = 3;
 };
 
 // Which of `open` (the orders open on the venue) are entries, to cancel when a
@@ -303,6 +314,13 @@ class Runner : private Context {
     struct PolledEvent {
         std::vector<types::Fill> fills;
         std::vector<types::OrderStatus> orders;
+        bool fill_poll_ok = false;
+        std::uint64_t fill_poll_seq = 0;
+    };
+    struct FetchedFills {
+        std::vector<types::Fill> fills;
+        bool ok = false;
+        std::uint64_t seq = 0;
     };
     struct StopEvent {};
     using Event = std::variant<BarEvent, QuoteEvent, ExecutionEvent,
@@ -333,6 +351,9 @@ class Runner : private Context {
         // What the venue reports (for the risk gate), and those reconciled
         // with account_fills and balances on spot (for the recorder).
         std::vector<types::Position> venue_positions;
+        bool venue_positions_loaded = false;
+        std::optional<std::vector<types::Balance>> balances;
+        bool balances_failed = false;
         std::vector<types::Position> positions;
         std::vector<std::string> seen_fill_ids;
         std::vector<std::pair<types::Symbol, StartupMark>> marks;
@@ -350,7 +371,7 @@ class Runner : private Context {
     // The poll's venue calls. Thread-safe, so the poller thread can make
     // them: they read the published fill cursor and the order tracker, and
     // touch nothing else of the runner's.
-    std::vector<types::Fill> FetchFills();
+    FetchedFills FetchFills();
     std::vector<types::OrderStatus> FetchOrders();
     // Hands the strategy what a poll found that it has not seen; returns how
     // much. Run() thread only.
@@ -359,7 +380,17 @@ class Runner : private Context {
     std::size_t PollFills();
     // Hands one fill to the strategy (and the recorder) unless it was seen
     // before; returns whether it did.
-    bool DeliverFill(const types::Fill& fill);
+    bool DeliverFill(const types::Fill& fill,
+                     std::optional<types::Timestamp>* earliest_unverified =
+                         nullptr);
+    void NoteFillTime(types::Timestamp fill_time);
+    void CommitFillCursor(
+        const std::optional<types::Timestamp>& earliest_unverified);
+    void RecordBaseFill(const types::Fill& fill);
+    bool HasQueuedExecutions() const;
+    types::Result<std::map<std::string, types::Decimal>> ReadAccountHoldings(
+        bool include_shorts);
+    void CheckHoldings(types::Timestamp now);
     // Hands a pushed fill and order change to the strategy.
     void HandleExecution(const trading::ExecutionUpdate& update);
     // Subscribes to the venue's executions, if it pushes them.
@@ -493,6 +524,8 @@ class Runner : private Context {
     // mFillCursor in milliseconds since the epoch, for FetchFills to read on
     // the poller thread.
     std::atomic<std::int64_t> mPublishedCursor{0};
+    std::atomic<bool> mHasPendingUnverified{false};
+    std::atomic<std::uint64_t> mNextFillPollSeq{1};
 
     // Touched only on the thread driving the strategy (mPushed and mRunStart
     // are set in Begin(), before the poller starts, and only read after).
@@ -508,10 +541,26 @@ class Runner : private Context {
     std::optional<types::Timestamp> mNextBarDue;
     bool mWatchingStreams = false;
     std::size_t mWindowSize = 1;
-    types::Timestamp mRunStart;    // when Begin() ran; no fill before it counts
-    types::Timestamp mFillCursor;  // the newest fill time seen
+    types::Timestamp mRunStart;     // when Begin() ran; no fill before counts
+    types::Timestamp mFillCursor;   // published cursor for GetFills
+    types::Timestamp mMaxFillTime;  // newest verified/ignored fill time seen
+    std::optional<types::Timestamp> mPendingUnverified;
+    std::uint64_t mLastFillPollSeq = 0;
     // Fill IDs seen, by fill time, kept for kSeenFillHorizon behind the cursor.
     std::map<std::string, types::Timestamp> mSeenFills;
+
+    struct BaseAssetInfo {
+        std::vector<types::Symbol> symbols;
+        bool is_pair = false;
+    };
+    std::map<std::string, BaseAssetInfo> mBaseAssets;
+    std::map<std::string, types::Decimal> mHoldingsStart;
+    std::map<std::string, types::Decimal> mUnadoptedBase;
+    std::map<std::string, types::Decimal> mNetBaseFills;
+    std::map<std::string, std::size_t> mHoldingsDriftStrikes;
+    std::optional<types::Timestamp> mLastHoldingsCheck;
+    bool mReconcileHoldings = false;
+    bool mHoldingsBaselineReady = false;
 
     // Last: destroyed first, so no callback outlives the members above.
     std::vector<std::unique_ptr<data::Subscription>> mSubscriptions;

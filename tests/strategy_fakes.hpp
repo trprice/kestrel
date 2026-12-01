@@ -37,7 +37,13 @@ class RecordingVenue : public trading::TradingVenue {
                 reject_type_category.value_or(types::ErrorCategory::kRejected),
                 "no");
         }
+        if (place_error) {
+            return std::unexpected(*place_error);
+        }
         orders.push_back(request);
+        if (ack_override) {
+            return *ack_override;
+        }
         return types::OrderAcknowledgement{
             "order-" + std::to_string(orders.size()), request.client_order_id,
             ack_state, types::FromEpochSeconds(0)};
@@ -50,6 +56,9 @@ class RecordingVenue : public trading::TradingVenue {
             return TradingVenue::PlaceOco(request);
         }
         ++attempts;
+        if (oco_place_error) {
+            return std::unexpected(*oco_place_error);
+        }
         if (oco_error) {
             return types::MakeError(*oco_error, "no");
         }
@@ -73,6 +82,9 @@ class RecordingVenue : public trading::TradingVenue {
         leg.stop_price = request.stop_price;
         leg.post_only = false;
         orders.push_back(leg);
+        if (oco_ack_override) {
+            return *oco_ack_override;
+        }
         const auto ack = [&](std::size_t n, types::OrderState state) {
             return types::OrderAcknowledgement{"order-" + std::to_string(n), "",
                                                state,
@@ -101,14 +113,22 @@ class RecordingVenue : public trading::TradingVenue {
         return std::exchange(cancel_all_result, {});
     }
     types::Result<std::vector<types::OrderStatus>> GetOpenOrders() override {
+        if (before_get_open_orders) {
+            before_get_open_orders();
+        }
         if (fail_reads || fail_open_orders) {
             return types::MakeError(types::ErrorCategory::kNetwork, "down");
         }
         return open_orders;
     }
+    using trading::TradingVenue::GetOrder;
     types::Result<types::OrderStatus> GetOrder(
         const std::string& order_id) override {
         ++get_order_calls;
+        if (auto err = per_order_errors.find(order_id);
+            err != per_order_errors.end()) {
+            return types::MakeError(err->second, "lookup failed");
+        }
         if (get_order_error) {
             return types::MakeError(*get_order_error, "lookup failed");
         }
@@ -142,6 +162,7 @@ class RecordingVenue : public trading::TradingVenue {
         return positions;
     }
     types::Result<std::vector<types::Balance>> GetBalances() override {
+        ++get_balances_calls;
         if (fail_balances) {
             return types::MakeError(types::ErrorCategory::kNetwork, "down");
         }
@@ -157,11 +178,22 @@ class RecordingVenue : public trading::TradingVenue {
         return std::unique_ptr<data::Subscription>(
             std::make_unique<PushSubscription>(*this));
     }
+    bool HasSharedAccountFills() const override { return shared_account_fills; }
+    std::string ClientOrderIdPrefix() const override {
+        return client_id_prefix;
+    }
+
     // Pushes `update` as the venue would.
     void Push(const trading::ExecutionUpdate& update) { pushed(update); }
 
     // Set before the venue is shared with other threads.
     bool pushes = false;
+    bool shared_account_fills = false;
+    std::string client_id_prefix;
+    std::optional<types::Error> place_error;
+    std::optional<types::OrderAcknowledgement> ack_override;
+    std::optional<types::Error> oco_place_error;
+    std::optional<types::OcoAcknowledgement> oco_ack_override;
     bool oco = false;                                  // supports PlaceOco
     std::optional<types::ErrorCategory> oco_error;     // refuse pairs with this
     std::optional<types::OrderState> oco_limit_state;  // else ack_state
@@ -179,7 +211,8 @@ class RecordingVenue : public trading::TradingVenue {
     // Called at the start of each GetPositions (to move a test clock on).
     std::function<void()> on_get_positions;
     bool fail_cancel_all = false;
-    std::function<void()> before_get_fills;      // e.g. to hold a poll
+    std::function<void()> before_get_fills;
+    std::function<void()> before_get_open_orders;      // e.g. to hold a poll
     std::vector<std::string> cancel_all_result;  // returned once
     // What CancelOrder answers; without it, kNotFound.
     std::optional<types::Result<trading::CancelOutcome>> cancel_result;
@@ -191,12 +224,14 @@ class RecordingVenue : public trading::TradingVenue {
     std::vector<types::OrderStatus> open_orders;
     std::vector<types::Fill> fills;
     std::map<std::string, types::OrderStatus> order_states;  // GetOrder
+    std::map<std::string, types::ErrorCategory> per_order_errors;
     // GetOrder fails with this, if set; otherwise an unknown ID is kNotFound.
     std::optional<types::ErrorCategory> get_order_error;
 
     int attempts = 0;
     int cancel_all_calls = 0;
     int get_order_calls = 0;
+    int get_balances_calls = 0;
     std::atomic<int> get_fills_calls{0};
     // Atomic: the runner's poll thread and a risk gate on the strategy's
     // thread both call GetFills.

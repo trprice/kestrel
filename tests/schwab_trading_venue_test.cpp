@@ -7,6 +7,8 @@
 #include <nlohmann/json.hpp>
 #include <set>
 
+#include "error_lines.hpp"
+#include "kestrel/trading/order_recovery.hpp"
 #include "test_helpers.hpp"
 
 namespace kestrel::trading {
@@ -2555,6 +2557,417 @@ TEST_F(SchwabTradingVenueTest, RequestsAreLabelledWithoutTheAccountOrOrderId) {
                           "orders",
                           "https://api.test/trader/v1/accounts/{account}/"
                           "orders/{id}"}));
+}
+
+TEST_F(SchwabTradingVenueTest,
+       RejectsMismatchedOcoLegsEchoedOrdersAndImpossibleValues) {
+    kestrel::testing::ErrorLines errors;
+    kestrel::testing::Notices notices;
+    auto venue = Venue();
+    EXPECT_TRUE(venue.HasSharedAccountFills());
+
+    // 1. PlaceOco whose child readback reports wrong quantity cancels parent
+    // and active children and returns AckMismatchError.
+    std::vector<std::string> deletes;
+    mHttp->reply = [&deletes](const net::HttpRequest& r) {
+        if (r.url.ends_with("/accounts/accountNumbers")) {
+            return Ok(kSingleAccount);
+        }
+        if (r.method == net::HttpMethod::kPost) {
+            return Ok(
+                "", {{"Location",
+                      "https://api.test/trader/v1/accounts/HASH123/orders/"
+                      "9500"}});
+        }
+        if (r.method == net::HttpMethod::kDelete) {
+            deletes.push_back(r.url);
+            return Ok("");
+        }
+        return Ok(R"({
+          "orderId": 9500,
+          "orderStrategyType": "OCO",
+          "status": "WORKING",
+          "childOrderStrategies": [
+            {
+              "orderId": 9501,
+              "status": "WORKING",
+              "orderType": "LIMIT",
+              "duration": "GOOD_TILL_CANCEL",
+              "price": 550.0,
+              "quantity": 99.0,
+              "filledQuantity": 0.0,
+              "orderLegCollection": [{
+                "instruction": "SELL",
+                "quantity": 99.0,
+                "instrument": {"symbol": "SPY", "assetType": "EQUITY"}
+              }]
+            },
+            {
+              "orderId": 9502,
+              "status": "WORKING",
+              "orderType": "STOP",
+              "duration": "GOOD_TILL_CANCEL",
+              "stopPrice": 480.0,
+              "quantity": 5.0,
+              "filledQuantity": 0.0,
+              "orderLegCollection": [{
+                "instruction": "SELL",
+                "quantity": 5.0,
+                "instrument": {"symbol": "SPY", "assetType": "EQUITY"}
+              }]
+            }
+          ]
+        })");
+    };
+    types::OcoRequest oco;
+    oco.symbol = "SPY";
+    oco.side = Side::kSell;
+    oco.quantity = D("5");
+    oco.limit_price = D("550");
+    oco.stop_price = D("480");
+    auto bad_oco = venue.PlaceOco(oco);
+    ASSERT_FALSE(bad_oco);
+    EXPECT_TRUE(IsAckMismatch(bad_oco.error()));
+    EXPECT_GE(deletes.size(), 1u);
+    EXPECT_GE(errors.Count("acknowledgement mismatch"), 1u);
+
+    // 2. Echoed 201 order body with wrong symbol cancels and returns
+    // AckMismatchError.
+    deletes.clear();
+    mHttp->reply = [&deletes](const net::HttpRequest& r) {
+        if (r.method == net::HttpMethod::kPost) {
+            return Ok(WorkingOrder(9600, "AAPL", "2026-11-05T14:00:00+0000"),
+                      {{"Location",
+                        "https://api.test/trader/v1/accounts/HASH123/orders/"
+                        "9600"}});
+        }
+        if (r.method == net::HttpMethod::kDelete) {
+            deletes.push_back(r.url);
+            return Ok("");
+        }
+        return Ok("[]");
+    };
+    OrderRequest buy;
+    buy.symbol = "SPY";
+    buy.side = Side::kBuy;
+    buy.type = OrderType::kLimit;
+    buy.limit_price = D("500");
+    buy.quantity = D("5");
+    auto bad_buy = venue.PlaceOrder(buy);
+    ASSERT_FALSE(bad_buy);
+    EXPECT_TRUE(IsAckMismatch(bad_buy.error()));
+    EXPECT_EQ(deletes.size(), 1u);
+
+    // 2b. Corrupt echoed 201 body (quantity 0) fails with AckMismatchError,
+    // attempts cancel, and preserves cancel-failure details in error.message.
+    deletes.clear();
+    mHttp->reply = [&deletes](const net::HttpRequest& r) {
+        if (r.method == net::HttpMethod::kPost) {
+            return Ok(
+                R"({"orderId":9601,"status":"WORKING","orderType":"LIMIT",)"
+                R"("duration":"DAY","price":500,"quantity":0,)"
+                R"("orderLegCollection":[{"instruction":"BUY","quantity":0,)"
+                R"("instrument":{"symbol":"SPY","assetType":"EQUITY"}}]})",
+                {{"Location",
+                  "https://api.test/trader/v1/accounts/HASH123/orders/9601"}});
+        }
+        if (r.method == net::HttpMethod::kDelete) {
+            deletes.push_back(r.url);
+            return HttpStatus(500, R"({"message":"cancel boom"})");
+        }
+        return Ok("[]");
+    };
+    auto corrupt_echo = venue.PlaceOrder(buy);
+    ASSERT_FALSE(corrupt_echo);
+    EXPECT_TRUE(IsAckMismatch(corrupt_echo.error()));
+    EXPECT_EQ(deletes.size(), 1u);
+    EXPECT_NE(corrupt_echo.error().message.find("cancel boom"),
+              std::string::npos);
+
+    // 2c. Discrepancy between Location orderId (9602) and echoed body orderId
+    // (9603) cancels both active IDs and fails with AckMismatchError.
+    deletes.clear();
+    mHttp->reply = [&deletes](const net::HttpRequest& r) {
+        if (r.method == net::HttpMethod::kPost) {
+            return Ok(WorkingOrder(9603, "SPY", "2026-11-05T14:00:00+0000"),
+                      {{"Location",
+                        "https://api.test/trader/v1/accounts/HASH123/orders/"
+                        "9602"}});
+        }
+        if (r.method == net::HttpMethod::kDelete) {
+            deletes.push_back(r.url);
+            return Ok("");
+        }
+        return Ok("[]");
+    };
+    auto split_id = venue.PlaceOrder(buy);
+    ASSERT_FALSE(split_id);
+    EXPECT_TRUE(IsAckMismatch(split_id.error()));
+    EXPECT_EQ(deletes.size(), 2u);
+
+    // 2d. Explicit Location .../orders/0 whose recovery lookup finds nothing
+    // returns AckMismatchError (non-transient) instead of kServer.
+    mHttp->reply = [](const net::HttpRequest& r) {
+        if (r.method == net::HttpMethod::kPost) {
+            return Ok("",
+                      {{"Location",
+                        "https://api.test/trader/v1/accounts/HASH123/orders/"
+                        "0"}});
+        }
+        return Ok("[]");
+    };
+    auto zero_id = venue.PlaceOrder(buy);
+    ASSERT_FALSE(zero_id);
+    EXPECT_TRUE(IsAckMismatch(zero_id.error()));
+
+    // 2e. OCO parent returning 3 child legs fails with AckMismatchError.
+    deletes.clear();
+    mHttp->reply = [&deletes](const net::HttpRequest& r) {
+        if (r.method == net::HttpMethod::kPost) {
+            return Ok("",
+                      {{"Location",
+                        "https://api.test/trader/v1/accounts/HASH123/orders/"
+                        "9700"}});
+        }
+        if (r.method == net::HttpMethod::kDelete) {
+            deletes.push_back(r.url);
+            return Ok("");
+        }
+        if (r.url.ends_with("/orders/9700")) {
+            return Ok(R"({
+              "orderId": 9700,
+              "orderStrategyType": "OCO",
+              "status": "WORKING",
+              "childOrderStrategies": [
+                {"orderId": 9701, "status": "WORKING", "orderType": "LIMIT",
+                 "duration": "GOOD_TILL_CANCEL", "price": 520.00, "quantity": 5,
+                 "orderLegCollection": [{"instruction": "SELL", "quantity": 5,
+                  "instrument": {"symbol": "SPY", "assetType": "EQUITY"}}]},
+                {"orderId": 9702, "status": "WORKING", "orderType": "STOP",
+                 "duration": "GOOD_TILL_CANCEL", "stopPrice": 480.00,
+                 "quantity": 5,
+                 "orderLegCollection": [{"instruction": "SELL", "quantity": 5,
+                  "instrument": {"symbol": "SPY", "assetType": "EQUITY"}}]},
+                {"orderId": 9703, "status": "WORKING", "orderType": "STOP",
+                 "duration": "GOOD_TILL_CANCEL", "stopPrice": 470.00,
+                 "quantity": 5,
+                 "orderLegCollection": [{"instruction": "SELL", "quantity": 5,
+                  "instrument": {"symbol": "SPY", "assetType": "EQUITY"}}]}
+              ]
+            })");
+        }
+        return Ok("[]");
+    };
+    types::OcoRequest three_leg_oco;
+    three_leg_oco.symbol = "SPY";
+    three_leg_oco.side = Side::kSell;
+    three_leg_oco.quantity = D("5");
+    three_leg_oco.limit_price = D("520");
+    three_leg_oco.stop_price = D("480");
+    auto bad_three = venue.PlaceOco(three_leg_oco);
+    ASSERT_FALSE(bad_three);
+    EXPECT_TRUE(IsAckMismatch(bad_three.error()));
+    EXPECT_EQ(deletes.size(), 4u);
+
+    // 3. Impossible order and execution-leg values fail with kParse.
+    for (const char* bad_order : {
+             R"([{"orderId":0,"status":"WORKING","orderType":"LIMIT",)"
+             R"("duration":"DAY","price":100,"quantity":5,)"
+             R"("orderLegCollection":[{"instruction":"BUY","quantity":5,)"
+             R"("instrument":{"symbol":"SPY","assetType":"EQUITY"}}]}])",
+             R"([{"orderId":10,"status":"WORKING","orderType":"LIMIT",)"
+             R"("duration":"DAY","price":100,"quantity":0,)"
+             R"("orderLegCollection":[{"instruction":"BUY","quantity":0,)"
+             R"("instrument":{"symbol":"SPY","assetType":"EQUITY"}}]}])",
+             R"([{"orderId":10,"status":"WORKING","orderType":"LIMIT",)"
+             R"("duration":"DAY","price":100,"quantity":5,)"
+             R"("filledQuantity":-1,"orderLegCollection":[{)"
+             R"("instruction":"BUY","quantity":5,)"
+             R"("instrument":{"symbol":"SPY","assetType":"EQUITY"}}]}])",
+             R"([{"orderId":10,"status":"WORKING","orderType":"LIMIT",)"
+             R"("duration":"DAY","price":-100,"quantity":5,)"
+             R"("orderLegCollection":[{"instruction":"BUY","quantity":5,)"
+             R"("instrument":{"symbol":"SPY","assetType":"EQUITY"}}]}])",
+         }) {
+        mHttp->reply = [bad_order](const net::HttpRequest&) {
+            return Ok(bad_order);
+        };
+        auto open = venue.GetOpenOrders();
+        ASSERT_FALSE(open) << bad_order;
+        EXPECT_EQ(open.error().category, ErrorCategory::kParse);
+    }
+
+    // 4. Impossible execution-leg values (qty <= 0, price <= 0, orderId 0) are
+    // skipped in GetFills on both FillsInWindow and FillsFromOrders paths,
+    // logging an error and emitting util::Notice once per bad fill ID while
+    // still delivering valid fills before and after.
+    const std::string mixed_orders = R"([
+      {
+        "orderId": 87,
+        "status": "FILLED",
+        "orderType": "MARKET",
+        "duration": "DAY",
+        "quantity": 2,
+        "filledQuantity": 2,
+        "enteredTime": "2026-11-05T14:56:00+0000",
+        "orderLegCollection": [{
+          "legId": 1, "instruction": "BUY", "quantity": 2,
+          "instrument": {"symbol": "SPY", "assetType": "EQUITY"}
+        }],
+        "orderActivityCollection": [{
+          "activityType": "EXECUTION", "executionType": "FILL",
+          "activityId": 870,
+          "executionLegs": [{
+            "legId": 1, "quantity": 2, "price": 499,
+            "time": "2026-11-05T14:56:01+0000"
+          }]
+        }]
+      },
+      {
+        "orderId": 88,
+        "status": "FILLED",
+        "orderType": "MARKET",
+        "duration": "DAY",
+        "quantity": 5,
+        "filledQuantity": 5,
+        "enteredTime": "2026-11-05T14:57:00+0000",
+        "orderLegCollection": [{
+          "legId": 1, "instruction": "BUY", "quantity": 5,
+          "instrument": {"symbol": "SPY", "assetType": "EQUITY"}
+        }],
+        "orderActivityCollection": [{
+          "activityType": "EXECUTION", "executionType": "FILL",
+          "activityId": 880,
+          "executionLegs": [
+            {"legId": 1, "quantity": 0, "price": 500,
+             "time": "2026-11-05T14:57:01+0000"},
+            {"legId": 1, "quantity": 5, "price": 0,
+             "time": "2026-11-05T14:57:02+0000"},
+            {"legId": 1, "quantity": 5, "price": -1,
+             "time": "2026-11-05T14:57:03+0000"},
+            {"legId": 1, "quantity": 5, "price": 501,
+             "time": "2026-11-05T14:57:04+0000"}
+          ]
+        }]
+      },
+      {
+        "orderId": 0,
+        "status": "FILLED",
+        "orderType": "MARKET",
+        "duration": "DAY",
+        "quantity": 1,
+        "filledQuantity": 1,
+        "enteredTime": "2026-11-05T14:58:00+0000",
+        "orderLegCollection": [{
+          "legId": 1, "instruction": "SELL", "quantity": 1,
+          "instrument": {"symbol": "SPY", "assetType": "EQUITY"}
+        }],
+        "orderActivityCollection": [{
+          "activityType": "EXECUTION", "executionType": "FILL",
+          "activityId": 890,
+          "executionLegs": [{
+            "legId": 1, "quantity": 1, "price": 502,
+            "time": "2026-11-05T14:58:01+0000"
+          }]
+        }]
+      },
+      {
+        "orderId": "",
+        "status": "FILLED",
+        "orderType": "MARKET",
+        "duration": "DAY",
+        "quantity": 1,
+        "filledQuantity": 1,
+        "enteredTime": "2026-11-05T14:58:10+0000",
+        "orderLegCollection": [{
+          "legId": 1, "instruction": "BUY", "quantity": 1,
+          "instrument": {"symbol": "SPY", "assetType": "EQUITY"}
+        }],
+        "orderActivityCollection": [{
+          "activityType": "EXECUTION", "executionType": "FILL",
+          "activityId": 891,
+          "executionLegs": [{
+            "legId": 1, "quantity": 1, "price": 503,
+            "time": "2026-11-05T14:58:11+0000"
+          }]
+        }]
+      },
+      {
+        "orderId": -5,
+        "status": "FILLED",
+        "orderType": "MARKET",
+        "duration": "DAY",
+        "quantity": 1,
+        "filledQuantity": 1,
+        "enteredTime": "2026-11-05T14:58:20+0000",
+        "orderLegCollection": [{
+          "legId": 1, "instruction": "BUY", "quantity": 1,
+          "instrument": {"symbol": "SPY", "assetType": "EQUITY"}
+        }],
+        "orderActivityCollection": [{
+          "activityType": "EXECUTION", "executionType": "FILL",
+          "activityId": 892,
+          "executionLegs": [{
+            "legId": 1, "quantity": 1, "price": 504,
+            "time": "2026-11-05T14:58:21+0000"
+          }]
+        }]
+      },
+      {
+        "orderId": "",
+        "status": "FILLED",
+        "orderType": "MARKET",
+        "duration": "DAY",
+        "quantity": 1,
+        "filledQuantity": 1,
+        "enteredTime": "2026-11-05T14:58:30+0000",
+        "orderLegCollection": [{
+          "legId": 1, "instruction": "BUY", "quantity": 1,
+          "instrument": {"symbol": "SPY 261218C00500000", "assetType": "OPTION"}
+        }],
+        "orderActivityCollection": [{
+          "activityType": "EXECUTION", "executionType": "FILL",
+          "activityId": 893,
+          "executionLegs": [{
+            "legId": 1, "quantity": 1, "price": 5,
+            "time": "2026-11-05T14:58:31+0000"
+          }]
+        }]
+      }
+    ])";
+
+    bool force_orders_scan = false;
+    mHttp->reply = [&](const net::HttpRequest& r) {
+        if (r.url.ends_with("/accounts/accountNumbers")) {
+            return Ok(kSingleAccount);
+        }
+        if (r.url.find("/transactions") != std::string::npos) {
+            return force_orders_scan ? HttpStatus(500) : Ok("[]");
+        }
+        return Ok(mixed_orders);
+    };
+
+    // Poll 1 exercises FillsInWindow: 6 SPY bad fills skipped (qty 0, price 0,
+    // price -1, orderId 0, orderId "", orderId -5; non-equity option ignored),
+    // 2 valid fills kept.
+    auto poll1 = venue.GetFills(mNow - 5min);
+    ASSERT_OK(poll1);
+    ASSERT_EQ(poll1->size(), 2u);
+    EXPECT_EQ((*poll1)[0].fill_id, "87:870:0");
+    EXPECT_EQ((*poll1)[1].fill_id, "88:880:3");
+    EXPECT_EQ(errors.Count("skipping impossible fill"), 6u);
+    EXPECT_EQ(notices.Count("skipping impossible fill"), 6u);
+
+    // Poll 2 exercises FillsFromOrders over the same orders: valid fills still
+    // returned, 0 additional errors or notices!
+    force_orders_scan = true;
+    auto poll2 = venue.GetFills(mNow - 5min);
+    ASSERT_OK(poll2);
+    ASSERT_EQ(poll2->size(), 2u);
+    EXPECT_EQ((*poll2)[0].fill_id, "87:870:0");
+    EXPECT_EQ((*poll2)[1].fill_id, "88:880:3");
+    EXPECT_EQ(errors.Count("skipping impossible fill"), 6u);
+    EXPECT_EQ(notices.Count("skipping impossible fill"), 6u);
 }
 
 }  // namespace

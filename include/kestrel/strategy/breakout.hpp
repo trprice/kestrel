@@ -111,6 +111,17 @@ class Breakout : public Strategy {
                        const types::OrderStatus& status) override;
     void OnSessionOpen(Context& context) override;
     void OnSessionClosing(Context& context, types::Timestamp close) override;
+    std::optional<std::map<types::Symbol, types::Decimal>> HeldPositions()
+        const override {
+        const types::Decimal signed_held =
+            mHeld.IsZero() ? types::Decimal() : (mShort ? -mHeld : mHeld);
+        return std::map<types::Symbol, types::Decimal>{
+            {mParams.symbol, signed_held}};
+    }
+    bool BusyWithOrders() const override {
+        return mState == State::kEntering || mState == State::kExiting ||
+               mUnansweredCloser != UnansweredCloser::kNone || !mStrays.empty();
+    }
 
    private:
     // context.Log() with symbol=<symbol>, which the runner's has already;

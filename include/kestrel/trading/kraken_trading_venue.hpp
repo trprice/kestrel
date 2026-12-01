@@ -18,6 +18,7 @@
 #include "kestrel/config/credentials.hpp"
 #include "kestrel/data/data_source.hpp"
 #include "kestrel/net/http_client.hpp"
+#include "kestrel/trading/order_recovery.hpp"
 #include "kestrel/trading/trading_venue.hpp"
 #include "kestrel/util/rate_limiter.hpp"
 #include "kestrel/util/retry.hpp"
@@ -149,6 +150,7 @@ class KrakenTradingVenue : public TradingVenue {
         const std::string& order_id) override;
     types::Result<std::vector<std::string>> CancelAll() override;
     types::Result<std::vector<types::OrderStatus>> GetOpenOrders() override;
+    using TradingVenue::GetOrder;
     types::Result<types::OrderStatus> GetOrder(
         const std::string& order_id) override;
     // Pages /0/private/TradesHistory (`with_cursor=true`, `limit=100`,
@@ -159,6 +161,10 @@ class KrakenTradingVenue : public TradingVenue {
         types::Timestamp since) override;
     types::Result<std::vector<types::Position>> GetPositions() override;
     types::Result<std::vector<types::Balance>> GetBalances() override;
+    bool HasSharedAccountFills() const override { return true; }
+    std::string ClientOrderIdPrefix() const override {
+        return "kst" + mClientTag;
+    }
 
    private:
     enum class Bucket { kCounter, kOrder };
@@ -181,7 +187,8 @@ class KrakenTradingVenue : public TradingVenue {
                                            const Params& params, CallCost cost);
 
     types::Result<Params> OrderParams(const types::OrderRequest& request,
-                                      std::string& client_id);
+                                      std::string& client_id,
+                                      types::OrderRequest* ruled_out = nullptr);
     std::string NextClientOrderId();
     types::Result<types::OrderStatus> LookupClientOrder(
         const std::string& client_id,
@@ -207,10 +214,9 @@ class KrakenTradingVenue : public TradingVenue {
     types::Result<types::OrderStatus> ParseOrder(
         const std::string& order_id, const nlohmann::json& order,
         std::optional<types::Symbol> known_symbol = std::nullopt);
-    types::Result<types::Fill> ParseTrade(const std::string& trade_id,
-                                          const nlohmann::json& trade,
-                                          const types::Symbol& symbol,
-                                          types::Timestamp time);
+    types::Result<std::optional<types::Fill>> ParseTrade(
+        const std::string& trade_id, const nlohmann::json& trade,
+        const types::Symbol& symbol, types::Timestamp time);
 
     config::KrakenCredentials mCredentials;
     types::Result<std::string> mDecodedSecret;
@@ -233,6 +239,7 @@ class KrakenTradingVenue : public TradingVenue {
     std::mutex mRememberMutex;
     std::map<std::string, std::string> mClientIds;
     std::deque<std::string> mRememberOrder;
+    BadFillTracker mBadFills;
 };
 
 }  // namespace kestrel::trading

@@ -11,6 +11,8 @@
 #include <tuple>
 
 #include "error_lines.hpp"
+#include "kestrel/strategy/market_maker.hpp"
+#include "kestrel/strategy/momentum_rotation.hpp"
 #include "kestrel/trading/paper_trading_venue.hpp"
 #include "kestrel/util/notice.hpp"
 #include "strategy_fakes.hpp"
@@ -592,6 +594,8 @@ types::Fill FillAt(const char* id, int hour) {
     types::Fill fill;
     fill.fill_id = id;
     fill.symbol = kSymbol;
+    fill.price = types::Decimal::FromInt(100);
+    fill.quantity = types::Decimal::FromInt(1);
     fill.time = Hour(hour);
     return fill;
 }
@@ -2942,6 +2946,934 @@ TEST_F(RunnerTest,
     ASSERT_EQ(notices.size(), 1u);
     EXPECT_NE(notices[0].find("SHIB/USD"), std::string::npos);
     EXPECT_NE(notices[0].find(kSymbol), std::string::npos);
+}
+
+TEST_F(RunnerTest, DropsImpossibleFillsAndLogsErrorOnTrackedOrderOverfill) {
+    using Level = strategy::LogContext::Level;
+    std::vector<std::string> errors;
+    options.log = strategy::LogContext(
+        "", [&](Level level, std::string_view line) {
+            if (level == Level::kError) {
+                errors.emplace_back(line);
+            }
+        });
+    strategy->orders_on_start = 1;  // places order-1 for quantity 1
+
+    auto zero_price = FillAt("bad-zero-price", 6);
+    zero_price.price = types::Decimal();
+    auto neg_price = FillAt("bad-neg-price", 6);
+    neg_price.price = kestrel::testing::D("-10");
+    auto neg_qty = FillAt("bad-neg-qty", 6);
+    neg_qty.quantity = kestrel::testing::D("-0.5");
+    auto neg_fee = FillAt("bad-neg-fee", 6);
+    neg_fee.fee = kestrel::testing::D("-0.01");
+
+    auto part1 = FillAt("ok-1", 6);
+    part1.order_id = "order-1";
+    part1.quantity = kestrel::testing::D("0.6");
+    auto part2 = FillAt("ok-2", 6);
+    part2.order_id = "order-1";
+    part2.quantity = kestrel::testing::D("0.7");  // 0.6 + 0.7 = 1.3 > 1.0!
+
+    venue->fills = {zero_price, neg_price, neg_qty, neg_fee, part1, part2};
+    Build();
+    ASSERT_OK(runner->Begin());
+    EXPECT_TRUE(runner->Drain());
+    runner->End();
+
+    EXPECT_EQ(strategy->fills, (std::vector<std::string>{"ok-1", "ok-2"}));
+    ASSERT_EQ(errors.size(), 5u);  // 4 impossible fills + 1 overfill
+    EXPECT_NE(errors.back().find("overfilled"), std::string::npos);
+}
+
+TEST_F(RunnerTest, OverdueFilledOrderWarnsOnceAndQueriesGetOrder) {
+    using Level = strategy::LogContext::Level;
+    // 1. Missing on GetOrder (kNotFound): warns once, logs error, stops asking.
+    {
+        std::vector<std::pair<Level, std::string>> logs;
+        options = strategy::RunnerOptions{};
+        options.overdue_fill_polls = 2;
+        options.log = strategy::LogContext(
+            "", [&](Level level, std::string_view line) {
+                logs.emplace_back(level, std::string(line));
+            });
+        venue = std::make_shared<RecordingVenue>();
+        venue->ack_state = types::OrderState::kFilled;
+        strategy_owner = std::make_unique<RecordingStrategy>();
+        strategy = strategy_owner.get();
+        strategy->requirements.symbols = {kSymbol};
+        strategy->requirements.bar_timeframes = {Timeframe::kH1};
+        strategy->orders_on_start = 1;
+
+        Build();
+        ASSERT_OK(runner->Begin());
+        EXPECT_TRUE(runner->Drain());  // poll 1: below threshold
+        EXPECT_EQ(venue->get_order_calls, 0);
+        EXPECT_TRUE(runner->Drain());  // poll 2: warns + GetOrder -> kNotFound
+        EXPECT_EQ(venue->get_order_calls, 1);
+        EXPECT_TRUE(runner->Drain());  // poll 3: resolved, not asked again
+        EXPECT_EQ(venue->get_order_calls, 1);
+        runner->End();
+
+        const auto count = [&](Level lvl, std::string_view needle) {
+            return std::ranges::count_if(logs, [&](const auto& e) {
+                return e.first == lvl &&
+                       e.second.find(needle) != std::string::npos;
+            });
+        };
+        EXPECT_EQ(count(Level::kWarn, "acknowledged as filled"), 1);
+        EXPECT_EQ(count(Level::kError, "not found"), 1);
+    }
+
+    // 2. Venue reports order was actually cancelled, not filled: logs error and
+    // delivers OnOrderUpdate(kCancelled) so the strategy unsticks.
+    {
+        std::vector<std::pair<Level, std::string>> logs;
+        options = strategy::RunnerOptions{};
+        options.overdue_fill_polls = 2;
+        options.log = strategy::LogContext(
+            "", [&](Level level, std::string_view line) {
+                logs.emplace_back(level, std::string(line));
+            });
+        venue = std::make_shared<RecordingVenue>();
+        venue->ack_state = types::OrderState::kFilled;
+        types::OrderStatus cancelled;
+        cancelled.order_id = "order-1";
+        cancelled.symbol = kSymbol;
+        cancelled.state = types::OrderState::kCancelled;
+        cancelled.quantity = types::Decimal::FromInt(1);
+        venue->order_states["order-1"] = cancelled;
+
+        strategy_owner = std::make_unique<RecordingStrategy>();
+        strategy = strategy_owner.get();
+        strategy->requirements.symbols = {kSymbol};
+        strategy->requirements.bar_timeframes = {Timeframe::kH1};
+        strategy->orders_on_start = 1;
+
+        Build();
+        ASSERT_OK(runner->Begin());
+        EXPECT_TRUE(runner->Drain());
+        EXPECT_TRUE(runner->Drain());
+        runner->End();
+
+        ASSERT_EQ(strategy->updates.size(), 1u);
+        EXPECT_EQ(std::get<0>(strategy->updates[0]), "order-1");
+        EXPECT_EQ(std::get<1>(strategy->updates[0]),
+                  types::OrderState::kCancelled);
+        const bool logged_err = std::ranges::any_of(logs, [](const auto& e) {
+            return e.first == Level::kError &&
+                   e.second.find("now reports cancelled") != std::string::npos;
+        });
+        EXPECT_TRUE(logged_err);
+    }
+
+    // 3. Venue confirms kFilled while GetFills still has nothing: logs error
+    // once without emitting a duplicate kFilled OnOrderUpdate.
+    {
+        std::vector<std::pair<Level, std::string>> logs;
+        options = strategy::RunnerOptions{};
+        options.overdue_fill_polls = 1;
+        options.log = strategy::LogContext(
+            "", [&](Level level, std::string_view line) {
+                logs.emplace_back(level, std::string(line));
+            });
+        venue = std::make_shared<RecordingVenue>();
+        venue->ack_state = types::OrderState::kFilled;
+        types::OrderStatus confirmed;
+        confirmed.order_id = "order-1";
+        confirmed.symbol = kSymbol;
+        confirmed.state = types::OrderState::kFilled;
+        confirmed.quantity = types::Decimal::FromInt(1);
+        confirmed.filled_quantity = types::Decimal::FromInt(1);
+        venue->order_states["order-1"] = confirmed;
+
+        strategy_owner = std::make_unique<RecordingStrategy>();
+        strategy = strategy_owner.get();
+        strategy->requirements.symbols = {kSymbol};
+        strategy->requirements.bar_timeframes = {Timeframe::kH1};
+        strategy->orders_on_start = 1;
+
+        Build();
+        ASSERT_OK(runner->Begin());
+        EXPECT_TRUE(runner->Drain());
+        EXPECT_TRUE(strategy->updates.empty());
+        runner->End();
+
+        const bool logged_err = std::ranges::any_of(logs, [](const auto& e) {
+            return e.first == Level::kError &&
+                   e.second.find("confirmed filled on the venue") !=
+                       std::string::npos;
+        });
+        EXPECT_TRUE(logged_err);
+    }
+
+    // 4. Venue acks kFilled, no fill arrives, and GetOrder reveals the order
+    // is still resting at kNew with 0 filled -> logs Error, delivers
+    // OnOrderUpdate(kNew) immediately, and keeps tracking future updates.
+    {
+        std::vector<std::pair<Level, std::string>> logs;
+        options = strategy::RunnerOptions{};
+        options.overdue_fill_polls = 1;
+        options.log = strategy::LogContext(
+            "", [&](Level level, std::string_view line) {
+                logs.emplace_back(level, std::string(line));
+            });
+
+        venue = std::make_shared<RecordingVenue>();
+        venue->ack_state = types::OrderState::kFilled;
+        types::OrderStatus resting;
+        resting.order_id = "order-1";
+        resting.symbol = kSymbol;
+        resting.quantity = types::Decimal::FromInt(1);
+        resting.filled_quantity = types::Decimal();
+        resting.state = types::OrderState::kNew;
+        venue->order_states["order-1"] = resting;
+
+        strategy_owner = std::make_unique<RecordingStrategy>();
+        strategy = strategy_owner.get();
+        strategy->requirements.symbols = {kSymbol};
+        strategy->requirements.bar_timeframes = {Timeframe::kH1};
+        strategy->orders_on_start = 1;
+
+        Build();
+        ASSERT_OK(runner->Begin());
+        EXPECT_TRUE(runner->Drain());
+        ASSERT_EQ(strategy->updates.size(), 1u);
+        EXPECT_EQ(std::get<1>(strategy->updates[0]), types::OrderState::kNew);
+
+        resting.state = types::OrderState::kCancelled;
+        venue->order_states["order-1"] = resting;
+        EXPECT_TRUE(runner->Drain());
+        ASSERT_EQ(strategy->updates.size(), 2u);
+        EXPECT_EQ(std::get<1>(strategy->updates[1]),
+                  types::OrderState::kCancelled);
+        runner->End();
+    }
+}
+
+TEST_F(RunnerTest,
+       HoldingsReconciliationHandlesUnadoptedCoinsTwoStrikesAndSkipsDrain) {
+    using Level = strategy::LogContext::Level;
+    kestrel::testing::Notices notices;
+
+    // 1. MomentumRotation with adopt_holdings = false and 5 pre-existing BTC:
+    // unadopted 5 BTC does NOT false-positive; external drop to 2 BTC warns on
+    // strike 1, emits Error + Notice on strike 2, and logs Info on recovery.
+    {
+        std::vector<std::pair<Level, std::string>> logs;
+        types::Timestamp sim_now = Hour(5);
+
+        strategy::MomentumRotationParams params;
+        params.symbols = {kSymbol, "ETH/USD"};
+        params.timeframe = Timeframe::kH1;
+        params.lookback_bars = 2;
+        params.rebalance_bars = 10;
+        params.top_n = 1;
+        params.adopt_holdings = false;
+        auto mr = std::make_unique<strategy::MomentumRotation>(params);
+
+        auto v = std::make_shared<RecordingVenue>();
+        v->balances = {
+            {"BTC", kestrel::testing::D("5"), kestrel::testing::D("5"), {}},
+            {"USD", kestrel::testing::D("1000"), kestrel::testing::D("1000"),
+             {}},
+        };
+
+        strategy::RunnerOptions opts;
+        opts.fill_poll_interval = std::chrono::milliseconds::zero();
+        opts.fill_backstop_interval = std::chrono::milliseconds::zero();
+        opts.quote_stream_down = std::chrono::milliseconds::zero();
+        opts.stale_quote_warning = std::chrono::milliseconds::zero();
+        opts.late_bar_error = std::chrono::milliseconds::zero();
+        opts.holdings_check_interval = std::chrono::minutes(5);
+        opts.max_idle_sleep = std::chrono::milliseconds(1);
+        opts.log = strategy::LogContext(
+            "", [&](Level level, std::string_view line) {
+                logs.emplace_back(level, std::string(line));
+            });
+
+        std::unique_ptr<strategy::Runner> r;
+        int step = 0;
+        opts.on_loop_turn = [&] {
+            ++step;
+            if (step == 1) {
+                // Advance 5 min with 5 BTC still on account -> 0 warnings!
+                sim_now += std::chrono::minutes(5);
+            } else if (step == 2) {
+                // External withdrawal drops BTC to 2 -> next turn is strike 1.
+                v->balances[0].total = v->balances[0].available =
+                    kestrel::testing::D("2");
+                sim_now += std::chrono::minutes(5);
+            } else if (step == 3) {
+                // Still 2 BTC -> next turn is strike 2 (Error + Notice).
+                sim_now += std::chrono::minutes(5);
+            } else if (step == 4) {
+                // Restored to 5 BTC -> next turn logs recovery Info.
+                v->balances[0].total = v->balances[0].available =
+                    kestrel::testing::D("5");
+                sim_now += std::chrono::minutes(5);
+            } else if (step >= 5) {
+                r->Stop();
+            }
+        };
+
+        r = std::make_unique<strategy::Runner>(
+            data, v, std::move(mr), opts, [&sim_now] { return sim_now; });
+        ASSERT_OK(r->Run());
+
+        const auto count = [&](Level lvl, std::string_view needle) {
+            return std::ranges::count_if(logs, [&](const auto& e) {
+                return e.first == lvl &&
+                       e.second.find(needle) != std::string::npos;
+            });
+        };
+        EXPECT_EQ(count(Level::kWarn, "holdings mismatch on BTC"), 1);
+        EXPECT_EQ(count(Level::kError, "holdings mismatch persisted on BTC"),
+                  1);
+        EXPECT_EQ(notices.Count("holdings mismatch persisted on BTC"), 1u);
+        EXPECT_EQ(count(Level::kInfo, "holdings for BTC match the account"), 1);
+    }
+
+    // 1b. MomentumRotation with adopt_holdings = true adopts the 5 BTC (0
+    // unadopted), stays quiet at 5 BTC, and warns + alerts when BTC drops.
+    {
+        std::vector<std::pair<Level, std::string>> logs;
+        types::Timestamp sim_now = Hour(5);
+
+        strategy::MomentumRotationParams params;
+        params.symbols = {kSymbol, "ETH/USD"};
+        params.timeframe = Timeframe::kH1;
+        params.lookback_bars = 2;
+        params.rebalance_bars = 10;
+        params.top_n = 1;
+        params.adopt_holdings = true;
+        auto mr = std::make_unique<strategy::MomentumRotation>(params);
+
+        auto v = std::make_shared<RecordingVenue>();
+        v->balances = {
+            {"BTC", kestrel::testing::D("5"), kestrel::testing::D("5"), {}},
+            {"USD", kestrel::testing::D("1000"), kestrel::testing::D("1000"),
+             {}},
+        };
+
+        strategy::RunnerOptions opts;
+        opts.fill_poll_interval = std::chrono::milliseconds::zero();
+        opts.fill_backstop_interval = std::chrono::milliseconds::zero();
+        opts.quote_stream_down = std::chrono::milliseconds::zero();
+        opts.stale_quote_warning = std::chrono::milliseconds::zero();
+        opts.late_bar_error = std::chrono::milliseconds::zero();
+        opts.holdings_check_interval = std::chrono::minutes(5);
+        opts.max_idle_sleep = std::chrono::milliseconds(1);
+        opts.log = strategy::LogContext(
+            "", [&](Level level, std::string_view line) {
+                logs.emplace_back(level, std::string(line));
+            });
+
+        std::unique_ptr<strategy::Runner> r;
+        int step = 0;
+        opts.on_loop_turn = [&] {
+            ++step;
+            if (step == 1) {
+                sim_now += std::chrono::minutes(5);
+            } else if (step == 2) {
+                v->balances[0].total = v->balances[0].available =
+                    kestrel::testing::D("1");
+                sim_now += std::chrono::minutes(5);
+            } else if (step == 3) {
+                sim_now += std::chrono::minutes(5);
+            } else if (step >= 4) {
+                r->Stop();
+            }
+        };
+
+        r = std::make_unique<strategy::Runner>(
+            data, v, std::move(mr), opts, [&sim_now] { return sim_now; });
+        ASSERT_OK(r->Run());
+
+        const auto count = [&](Level lvl, std::string_view needle) {
+            return std::ranges::count_if(logs, [&](const auto& e) {
+                return e.first == lvl &&
+                       e.second.find(needle) != std::string::npos;
+            });
+        };
+        EXPECT_EQ(count(Level::kWarn, "unadopted 0"), 1);
+        EXPECT_EQ(count(Level::kError, "holdings mismatch persisted on BTC"),
+                  1);
+    }
+
+    // 2. Drain() never runs CheckHoldings even with a short interval and
+    // altered balances.
+    {
+        std::vector<std::pair<Level, std::string>> logs;
+        options = strategy::RunnerOptions{};
+        options.holdings_check_interval = std::chrono::milliseconds(1);
+        options.log = strategy::LogContext(
+            "", [&](Level level, std::string_view line) {
+                logs.emplace_back(level, std::string(line));
+            });
+        venue = std::make_shared<RecordingVenue>();
+        venue->balances = {
+            {"BTC", kestrel::testing::D("99"), kestrel::testing::D("99"), {}}};
+        types::Timestamp sim_now = Hour(5);
+        strategy_owner = std::make_unique<RecordingStrategy>();
+        strategy = strategy_owner.get();
+        strategy->requirements.symbols = {kSymbol};
+        strategy->requirements.bar_timeframes = {Timeframe::kH1};
+        runner = std::make_unique<strategy::Runner>(
+            data, venue, std::move(strategy_owner), options,
+            [&sim_now] { return sim_now; });
+        ASSERT_OK(runner->Begin());
+        sim_now += std::chrono::minutes(10);
+        data->Close(5);
+        EXPECT_TRUE(runner->Drain());
+        runner->End();
+
+        const bool any_holdings_log =
+            std::ranges::any_of(logs, [](const auto& e) {
+                return e.second.find("holdings mismatch") != std::string::npos;
+            });
+        EXPECT_FALSE(any_holdings_log);
+    }
+}
+
+TEST_F(RunnerTest,
+       SharedAccountVenueFiltersForeignFillsAndRetriesTransientGetOrder) {
+    using Level = strategy::LogContext::Level;
+    std::vector<std::pair<Level, std::string>> logs;
+    options.log = strategy::LogContext(
+        "", [&](Level level, std::string_view line) {
+            logs.emplace_back(level, std::string(line));
+        });
+
+    venue->shared_account_fills = true;
+    venue->client_id_prefix = "kst-run77-";
+    strategy->orders_on_start = 1;  // places "order-1"
+
+    types::OrderStatus adopted;
+    adopted.order_id = "adopted-2";
+    adopted.symbol = kSymbol;
+    adopted.quantity = types::Decimal::FromInt(1);
+    adopted.state = types::OrderState::kNew;
+    strategy->track_on_start = adopted;
+    venue->open_orders = {adopted};
+
+    types::OrderStatus other_run;
+    other_run.order_id = "foreign-4";
+    other_run.client_order_id = "kst-other-1";
+    other_run.symbol = kSymbol;
+    other_run.quantity = types::Decimal::FromInt(1);
+    other_run.state = types::OrderState::kFilled;
+    venue->order_states["foreign-4"] = other_run;
+
+    auto f_own = FillAt("f-own", 6);
+    f_own.order_id = "order-1";
+    auto f_adopted = FillAt("f-adopted", 6);
+    f_adopted.order_id = "adopted-2";
+    auto f_timeout = FillAt("f-timeout", 6);
+    f_timeout.order_id = "timeout-3";
+    auto f_foreign = FillAt("f-foreign", 7);
+    f_foreign.order_id = "foreign-4";
+
+    venue->fills = {f_own, f_adopted, f_timeout, f_foreign};
+    // First poll: GetOrder fails transiently with kNetwork, so f-own and
+    // f-adopted pass immediately (known IDs) while f-timeout and f-foreign
+    // wait as kUnverified without advancing the cursor past hour 6!
+    venue->get_order_error = ErrorCategory::kNetwork;
+
+    Build();
+    ASSERT_OK(runner->Begin());
+    EXPECT_TRUE(runner->Drain());
+    EXPECT_EQ(strategy->fills,
+              (std::vector<std::string>{"f-own", "f-adopted"}));
+
+    // Second poll: GetOrder recovers; timeout-3 has our kst-run77- prefix, so
+    // f-timeout is delivered while f-foreign is ignored with one warning.
+    venue->get_order_error.reset();
+    types::OrderStatus timeout_order = other_run;
+    timeout_order.order_id = "timeout-3";
+    timeout_order.client_order_id = "kst-run77-5";
+    venue->order_states["timeout-3"] = timeout_order;
+
+    EXPECT_TRUE(runner->Drain());
+    EXPECT_EQ(strategy->fills,
+              (std::vector<std::string>{"f-own", "f-adopted", "f-timeout"}));
+    const int calls_after_second = venue->get_order_calls;
+
+    // Third poll: foreign-4 is cached, so neither GetOrder nor the warning
+    // repeats.
+    EXPECT_TRUE(runner->Drain());
+    EXPECT_EQ(venue->get_order_calls, calls_after_second);
+    runner->End();
+
+    const auto foreign_warns = std::ranges::count_if(logs, [](const auto& e) {
+        return e.first == Level::kWarn &&
+               e.second.find("foreign order 'foreign-4'") != std::string::npos;
+    });
+    EXPECT_EQ(foreign_warns, 1);
+}
+
+TEST_F(RunnerTest,
+       UnverifiedMiddleFillIsNotOrphanedOrDroppedStaleWhenEarlierFillRecovers) {
+    venue->shared_account_fills = true;
+    venue->client_id_prefix = "kst-run99-";
+    strategy->orders_on_start = 1;  // places "order-1"
+
+    types::Fill f_a = FillAt("f-a", 5);
+    f_a.time = Hour(5) + std::chrono::minutes(1);
+    f_a.order_id = "ord-a";
+
+    types::Fill f_b = FillAt("f-b", 5);
+    f_b.time = Hour(5) + std::chrono::minutes(2);
+    f_b.order_id = "ord-b";
+
+    // Owned fill C is 18 minutes (> kSeenFillHorizon = 10 min) after B!
+    types::Fill f_c = FillAt("f-c", 5);
+    f_c.time = Hour(5) + std::chrono::minutes(20);
+    f_c.order_id = "order-1";
+
+    venue->fills = {f_a, f_b, f_c};
+    venue->per_order_errors["ord-a"] = ErrorCategory::kRateLimit;
+    venue->per_order_errors["ord-b"] = ErrorCategory::kRateLimit;
+
+    Build();
+    ASSERT_OK(runner->Begin());
+
+    // Drain 1: first Poll() delivers C and clamps cursor to 05:01; Drain()'s
+    // follow-up Poll() queries 05:01 and stops with 0 new deliveries.
+    EXPECT_TRUE(runner->Drain());
+    EXPECT_EQ(strategy->fills, (std::vector<std::string>{"f-c"}));
+    EXPECT_EQ(venue->last_fills_since.load(),
+              Hour(5) + std::chrono::minutes(1));
+
+    // Drain 2: A recovers while B is still rate-limited. First Poll() delivers
+    // A, does NOT drop B as stale despite C at 05:20, and clamps cursor to
+    // 05:02 (verified by Drain()'s follow-up Poll() querying 05:02, not 05:20)!
+    venue->per_order_errors.erase("ord-a");
+    types::OrderStatus ord_a;
+    ord_a.order_id = "ord-a";
+    ord_a.symbol = kSymbol;
+    ord_a.client_order_id = "kst-run99-10";
+    ord_a.quantity = types::Decimal::FromInt(1);
+    ord_a.state = types::OrderState::kFilled;
+    venue->order_states["ord-a"] = ord_a;
+
+    EXPECT_TRUE(runner->Drain());
+    EXPECT_EQ(strategy->fills, (std::vector<std::string>{"f-c", "f-a"}));
+    EXPECT_EQ(venue->last_fills_since.load(),
+              Hour(5) + std::chrono::minutes(2));
+
+    // Drain 3: B recovers, is delivered without loss, and cursor advances to
+    // 05:20!
+    venue->per_order_errors.erase("ord-b");
+    types::OrderStatus ord_b = ord_a;
+    ord_b.order_id = "ord-b";
+    ord_b.client_order_id = "kst-run99-11";
+    venue->order_states["ord-b"] = ord_b;
+
+    EXPECT_TRUE(runner->Drain());
+    EXPECT_EQ(venue->last_fills_since.load(),
+              Hour(5) + std::chrono::minutes(20));
+    EXPECT_EQ(strategy->fills, (std::vector<std::string>{"f-c", "f-a", "f-b"}));
+    runner->End();
+}
+
+TEST_F(RunnerTest,
+       HoldingsCheckCoversEquityShortsPositionErrorsAndMissedStartupBaseline) {
+    using Level = strategy::LogContext::Level;
+    kestrel::testing::Notices notices;
+
+    // 1. Equity symbol ("SPY", non-pair) without [risk]: transient GetPositions
+    // failure warns without false-positive strike; unexpected short position
+    // triggers Warn on strike 1 and Error + Notice on strike 2.
+    {
+        std::vector<std::pair<Level, std::string>> logs;
+        types::Timestamp sim_now = Hour(5);
+
+        auto eq_venue = std::make_shared<RecordingVenue>();
+        eq_venue->balances = {
+            {"USD", kestrel::testing::D("10000"), kestrel::testing::D("10000"),
+             {}},
+        };
+
+        auto strat_owner = std::make_unique<RecordingStrategy>();
+        strat_owner->requirements.symbols = {"SPY"};
+        strat_owner->requirements.bar_timeframes = {Timeframe::kH1};
+        strat_owner->requirements.warmup_bars = 1;
+
+        strategy::RunnerOptions opts;
+        opts.fill_poll_interval = std::chrono::milliseconds::zero();
+        opts.fill_backstop_interval = std::chrono::milliseconds::zero();
+        opts.quote_stream_down = std::chrono::milliseconds::zero();
+        opts.stale_quote_warning = std::chrono::milliseconds::zero();
+        opts.late_bar_error = std::chrono::milliseconds::zero();
+        opts.holdings_check_interval = std::chrono::minutes(5);
+        opts.max_idle_sleep = std::chrono::milliseconds(1);
+        opts.log = strategy::LogContext(
+            "", [&](Level level, std::string_view line) {
+                logs.emplace_back(level, std::string(line));
+            });
+
+        std::unique_ptr<strategy::Runner> r;
+        int step = 0;
+        opts.on_loop_turn = [&] {
+            ++step;
+            if (step == 1) {
+                // Transient GetPositions failure across 2 checks -> no strike!
+                eq_venue->fail_reads = true;
+                sim_now += std::chrono::minutes(5);
+            } else if (step == 2) {
+                sim_now += std::chrono::minutes(5);
+            } else if (step == 3) {
+                // GetPositions recovers revealing an unexpected -10 SPY short!
+                eq_venue->fail_reads = false;
+                eq_venue->positions = {
+                    {"SPY", kestrel::testing::D("-10"),
+                     kestrel::testing::D("500"), {}},
+                };
+                sim_now += std::chrono::minutes(5);
+            } else if (step == 4) {
+                sim_now += std::chrono::minutes(5);
+            } else {
+                r->Stop();
+            }
+        };
+
+        r = std::make_unique<strategy::Runner>(data, eq_venue,
+                                               std::move(strat_owner), opts,
+                                               [&sim_now] { return sim_now; });
+        ASSERT_OK(r->Run());
+
+        const auto count = [&](Level lvl, std::string_view needle) {
+            return std::ranges::count_if(logs, [&](const auto& e) {
+                return e.first == lvl &&
+                       e.second.find(needle) != std::string::npos;
+            });
+        };
+        EXPECT_EQ(count(Level::kWarn, "could not read account holdings"), 2);
+        EXPECT_EQ(count(Level::kWarn, "holdings mismatch on SPY"), 1);
+        EXPECT_EQ(count(Level::kError, "holdings mismatch persisted on SPY"),
+                  1);
+        EXPECT_EQ(notices.Count("holdings mismatch persisted on SPY"), 1u);
+    }
+
+    // 2. Startup GetBalances failure logs a warning at Begin(); if a fill
+    // arrives before baseline is established, CheckHoldings warns once, sets
+    // mReconcileHoldings = false, and stops polling GetBalances().
+    {
+        std::vector<std::pair<Level, std::string>> logs;
+        types::Timestamp sim_now = Hour(5);
+
+        auto v = std::make_shared<RecordingVenue>();
+        v->pushes = true;
+        v->fail_balances = true;
+
+        auto strat_owner = std::make_unique<RecordingStrategy>();
+        strat_owner->requirements.symbols = {kSymbol};
+        strat_owner->requirements.bar_timeframes = {Timeframe::kH1};
+        strat_owner->requirements.warmup_bars = 1;
+
+        strategy::RunnerOptions opts;
+        opts.fill_poll_interval = std::chrono::milliseconds::zero();
+        opts.fill_backstop_interval = std::chrono::milliseconds::zero();
+        opts.quote_stream_down = std::chrono::milliseconds::zero();
+        opts.stale_quote_warning = std::chrono::milliseconds::zero();
+        opts.late_bar_error = std::chrono::milliseconds::zero();
+        opts.holdings_check_interval = std::chrono::minutes(5);
+        opts.max_idle_sleep = std::chrono::milliseconds(1);
+        opts.log = strategy::LogContext(
+            "", [&](Level level, std::string_view line) {
+                logs.emplace_back(level, std::string(line));
+            });
+
+        std::unique_ptr<strategy::Runner> r;
+        int step = 0;
+        int calls_after_disable = 0;
+        opts.on_loop_turn = [&] {
+            ++step;
+            if (step == 1) {
+                v->fail_balances = false;
+                v->Push(trading::ExecutionUpdate{FillAt("f-early", 5), {}});
+                sim_now += std::chrono::minutes(5);
+            } else if (step == 2) {
+                // Previous turn pushed f-early; next turn runs CheckHoldings
+                // after HandleExecution delivered f-early -> disables!
+                sim_now += std::chrono::minutes(5);
+            } else if (step == 3) {
+                calls_after_disable = v->get_balances_calls;
+                sim_now += std::chrono::minutes(5);
+            } else if (step == 4) {
+                sim_now += std::chrono::minutes(5);
+            } else {
+                r->Stop();
+            }
+        };
+
+        r = std::make_unique<strategy::Runner>(
+            data, v, std::move(strat_owner), opts,
+            [&sim_now] { return sim_now; });
+        ASSERT_OK(r->Run());
+
+        const auto count = [&](Level lvl, std::string_view needle) {
+            return std::ranges::count_if(logs, [&](const auto& e) {
+                return e.first == lvl &&
+                       e.second.find(needle) != std::string::npos;
+            });
+        };
+        EXPECT_EQ(count(Level::kWarn, "could not read starting balances"), 1);
+        EXPECT_EQ(count(Level::kWarn, "disabling holdings reconciliation"), 1);
+        EXPECT_EQ(v->get_balances_calls, calls_after_disable);
+        EXPECT_EQ(calls_after_disable, 1);  // only the single Begin() attempt!
+    }
+
+    // 3. MarketMaker resting quotes (BusyWithOrders() == false): when a resting
+    // quote fills between the last GetFills and GetBalances() on two
+    // consecutive CheckHoldings passes, CheckHoldings re-polls GetFills,
+    // delivers the fills, and skips both strikes (0 warnings, 0 false alerts).
+    {
+        std::vector<std::pair<Level, std::string>> logs;
+        types::Timestamp sim_now = Hour(5);
+
+        strategy::MarketMakerParams mm_params;
+        mm_params.symbol = kSymbol;
+        mm_params.quantity = kestrel::testing::D("1");
+        mm_params.half_spread_bps = kestrel::testing::D("20");
+        mm_params.max_inventory = kestrel::testing::D("10");
+        auto mm = std::make_unique<strategy::MarketMaker>(mm_params);
+
+        auto v = std::make_shared<RecordingVenue>();
+        v->ack_state = types::OrderState::kNew;
+        v->cancel_result = trading::CancelOutcome::kCancelled;
+        v->balances = {
+            {"BTC", kestrel::testing::D("2"), kestrel::testing::D("2"), {}},
+            {"USD", kestrel::testing::D("100000"),
+             kestrel::testing::D("100000"), {}},
+        };
+
+        strategy::RunnerOptions opts;
+        opts.fill_poll_interval = std::chrono::milliseconds::zero();
+        opts.fill_backstop_interval = std::chrono::milliseconds::zero();
+        opts.quote_stream_down = std::chrono::milliseconds::zero();
+        opts.stale_quote_warning = std::chrono::milliseconds::zero();
+        opts.late_bar_error = std::chrono::milliseconds::zero();
+        opts.holdings_check_interval = std::chrono::minutes(5);
+        opts.max_idle_sleep = std::chrono::milliseconds(1);
+        opts.log = strategy::LogContext(
+            "", [&](Level level, std::string_view line) {
+                logs.emplace_back(level, std::string(line));
+            });
+
+        std::unique_ptr<strategy::Runner> r;
+        int step = 0;
+        const auto find_last_buy_id = [&]() -> std::string {
+            for (std::size_t i = v->orders.size(); i > 0; --i) {
+                if (v->orders[i - 1].side == types::Side::kBuy) {
+                    return "order-" + std::to_string(i);
+                }
+            }
+            return "order-1";
+        };
+        const auto push_quote = [&] {
+            types::Quote q;
+            q.symbol = kSymbol;
+            q.bid = kestrel::testing::D("9990");
+            q.ask = kestrel::testing::D("10010");
+            q.received_time = sim_now;
+            data->quote_callback(q);
+        };
+        opts.on_loop_turn = [&] {
+            ++step;
+            if (step == 1) {
+                push_quote();
+            } else if (step == 2) {
+                // Resting bid filled right before CheckHoldings reads balances:
+                // account has 3 BTC while strategy still thinks 2 BTC.
+                types::Fill f1;
+                f1.fill_id = "mm-fill-1";
+                f1.order_id = find_last_buy_id();
+                f1.symbol = kSymbol;
+                f1.side = types::Side::kBuy;
+                f1.quantity = kestrel::testing::D("1");
+                f1.price = kestrel::testing::D("9980");
+                f1.time = sim_now + std::chrono::minutes(4);
+                v->fills.push_back(f1);
+                v->balances[0].total = v->balances[0].available =
+                    kestrel::testing::D("3");
+                sim_now += std::chrono::minutes(5);
+            } else if (step == 3) {
+                // Push a quote so MarketMaker posts its next resting bid.
+                push_quote();
+            } else if (step == 4) {
+                // Next interval: another 1 BTC fill lands between GetFills and
+                // GetBalances (account -> 4 BTC while strategy thinks 3 BTC).
+                types::Fill f2;
+                f2.fill_id = "mm-fill-2";
+                f2.order_id = find_last_buy_id();
+                f2.symbol = kSymbol;
+                f2.side = types::Side::kBuy;
+                f2.quantity = kestrel::testing::D("1");
+                f2.price = kestrel::testing::D("9980");
+                f2.time = sim_now + std::chrono::minutes(4);
+                v->fills.push_back(f2);
+                v->balances[0].total = v->balances[0].available =
+                    kestrel::testing::D("4");
+                sim_now += std::chrono::minutes(5);
+            } else if (step == 5) {
+                // Retry check 5 s later sees 4 BTC == 4 BTC cleanly!
+                sim_now += std::chrono::seconds(10);
+            } else {
+                r->Stop();
+            }
+        };
+
+        r = std::make_unique<strategy::Runner>(
+            data, v, std::move(mm), opts, [&sim_now] { return sim_now; });
+        ASSERT_OK(r->Run());
+
+        const auto count = [&](Level lvl, std::string_view needle) {
+            return std::ranges::count_if(logs, [&](const auto& e) {
+                return e.first == lvl &&
+                       e.second.find(needle) != std::string::npos;
+            });
+        };
+        EXPECT_GE(v->get_fills_calls, 2);
+        EXPECT_EQ(count(Level::kWarn, "holdings mismatch"), 0);
+        EXPECT_EQ(count(Level::kError, "holdings mismatch"), 0);
+        EXPECT_EQ(notices.Count("market_maker: holdings mismatch"), 0u);
+    }
+}
+
+TEST_F(RunnerTest,
+       StaleInFlightPollerDoesNotClearPendingUnverifiedFromCheckHoldings) {
+    struct SyncedVenue : RecordingVenue {
+        std::mutex mu;
+        types::Result<std::vector<types::OrderStatus>> GetOpenOrders()
+            override {
+            if (before_get_open_orders) {
+                before_get_open_orders();
+            }
+            std::lock_guard lock(mu);
+            return open_orders;
+        }
+        using trading::TradingVenue::GetOrder;
+        types::Result<types::OrderStatus> GetOrder(
+            const std::string& order_id) override {
+            std::lock_guard lock(mu);
+            return RecordingVenue::GetOrder(order_id);
+        }
+        types::Result<std::vector<types::Fill>> GetFills(
+            types::Timestamp since) override {
+            std::lock_guard lock(mu);
+            return RecordingVenue::GetFills(since);
+        }
+        types::Result<std::vector<types::Balance>> GetBalances() override {
+            std::lock_guard lock(mu);
+            return RecordingVenue::GetBalances();
+        }
+    };
+
+    auto v = std::make_shared<SyncedVenue>();
+    v->shared_account_fills = true;
+    v->client_id_prefix = "kst-run77-";
+    v->ack_state = types::OrderState::kNew;
+    v->balances = {
+        {"BTC", kestrel::testing::D("1"), kestrel::testing::D("1"), {}},
+        {"USD", kestrel::testing::D("10000"), kestrel::testing::D("10000"), {}},
+    };
+
+    types::OrderStatus resting;
+    resting.order_id = "order-1";
+    resting.symbol = kSymbol;
+    resting.side = types::Side::kBuy;
+    resting.type = types::OrderType::kLimit;
+    resting.quantity = kestrel::testing::D("1");
+    resting.state = types::OrderState::kNew;
+    v->open_orders = {resting};
+
+    auto strat_owner = std::make_unique<RecordingStrategy>();
+    auto* strat = strat_owner.get();
+    strat->requirements.symbols = {kSymbol};
+    strat->requirements.bar_timeframes = {Timeframe::kH1};
+    strat->requirements.warmup_bars = 1;
+    strat->orders_on_start = 1;  // tracks resting "order-1"
+
+    std::atomic<types::Timestamp> sim_now{Hour(5)};
+    std::promise<void> poller_paused_in_orders;
+    std::promise<void> release_poller;
+    auto paused_fut = poller_paused_in_orders.get_future();
+    auto release_fut = release_poller.get_future().share();
+    std::atomic<bool> hooked_first_poll{false};
+
+    v->before_get_open_orders = [&] {
+        if (!hooked_first_poll.exchange(true)) {
+            poller_paused_in_orders.set_value();
+            release_fut.wait();
+        }
+    };
+
+    strategy::RunnerOptions opts;
+    opts.fill_poll_interval = std::chrono::milliseconds(5);
+    opts.quote_stream_down = std::chrono::milliseconds::zero();
+    opts.stale_quote_warning = std::chrono::milliseconds::zero();
+    opts.late_bar_error = std::chrono::milliseconds::zero();
+    opts.holdings_check_interval = std::chrono::minutes(5);
+    opts.max_idle_sleep = std::chrono::milliseconds(2);
+
+    std::unique_ptr<strategy::Runner> r;
+    int step = 0;
+    bool released = false;
+    bool healed = false;
+    opts.on_loop_turn = [&] {
+        ++step;
+        if (step == 1) {
+            // Wait until the poller has finished FetchFills(seq=1, empty) and
+            // is paused in FetchOrders(). Then inject [f-unver@05:02,
+            // f-own@05:04] + balance drift so CheckHoldings runs FetchFills
+            // (seq=2) on the next turn BEFORE PolledEvent(seq=1) is queued!
+            paused_fut.wait();
+            std::lock_guard lock(v->mu);
+            types::Fill f_unver = FillAt("f-unver", 5);
+            f_unver.time = Hour(5) + std::chrono::minutes(2);
+            f_unver.order_id = "ord-unver";
+            types::Fill f_own = FillAt("f-own", 5);
+            f_own.time = Hour(5) + std::chrono::minutes(4);
+            f_own.order_id = "order-1";
+            v->fills = {f_unver, f_own};
+            v->per_order_errors["ord-unver"] = ErrorCategory::kRateLimit;
+            v->balances[0].total = v->balances[0].available =
+                kestrel::testing::D("3");
+            sim_now.store(Hour(5) + std::chrono::minutes(5));
+        } else if (!released) {
+            // CheckHoldings just ran FetchFills(seq=2): delivered f-own@05:04
+            // and clamped mFillCursor at 05:02 (mPendingUnverified = 05:02).
+            // Now let the stale in-flight PolledEvent(seq=1) enqueue & run!
+            released = true;
+            release_poller.set_value();
+        } else if (!healed && step >= 5) {
+            // Stale PolledEvent(seq=1) has been processed; heal ord-unver so a
+            // fresh poll recovers f-unver@05:02 (which would be lost if seq=1
+            // had cleared mPendingUnverified and jumped mFillCursor to 05:04).
+            healed = true;
+            std::lock_guard lock(v->mu);
+            v->per_order_errors.erase("ord-unver");
+            types::OrderStatus ok_ord;
+            ok_ord.order_id = "ord-unver";
+            ok_ord.symbol = kSymbol;
+            ok_ord.client_order_id = "kst-run77-2";
+            ok_ord.quantity = kestrel::testing::D("1");
+            ok_ord.state = types::OrderState::kFilled;
+            v->order_states["ord-unver"] = ok_ord;
+        } else if (healed && strat->fills.size() >= 2) {
+            r->Stop();
+        } else if (step > 400) {
+            r->Stop();
+        }
+    };
+
+    r = std::make_unique<strategy::Runner>(
+        data, v, std::move(strat_owner), opts,
+        [&sim_now] { return sim_now.load(); });
+    ASSERT_OK(r->Run());
+    EXPECT_EQ(strat->fills, (std::vector<std::string>{"f-own", "f-unver"}));
 }
 
 }  // namespace

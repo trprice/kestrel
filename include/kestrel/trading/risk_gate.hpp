@@ -13,6 +13,7 @@
 #include <string>
 #include <vector>
 
+#include "kestrel/trading/order_recovery.hpp"
 #include "kestrel/trading/pnl_tracker.hpp"
 #include "kestrel/trading/trading_venue.hpp"
 #include "kestrel/types/decimal.hpp"
@@ -244,6 +245,17 @@ class RiskGatedVenue : public TradingVenue {
     }
     bool IsHalted() const { return mHalted; }
 
+    // Halts one symbol for the rest of the run: blocks orders on `symbol` that
+    // do not reduce its position, emits util::Notice once per symbol, and
+    // leaves other symbols unaffected. Used automatically when a venue returns
+    // a mismatched order acknowledgement.
+    void HaltSymbol(const types::Symbol& symbol, const std::string& reason);
+    bool IsSymbolHalted(const types::Symbol& symbol) const;
+
+    // Shared owned-order registry so Runner and RiskGatedVenue share one set
+    // of placed/adopted order IDs and GetOrder ownership lookups.
+    std::shared_ptr<OwnedOrders> Orders() const { return mOrders; }
+
     std::string_view Name() const override { return mVenue->Name(); }
     types::Result<types::OrderAcknowledgement> PlaceOrder(
         const types::OrderRequest& request) override;
@@ -265,6 +277,10 @@ class RiskGatedVenue : public TradingVenue {
         const std::string& order_id) override {
         return mVenue->GetOrder(order_id);
     }
+    types::Result<types::OrderStatus> GetOrder(
+        std::string_view symbol, std::string_view order_id) override {
+        return mVenue->GetOrder(symbol, order_id);
+    }
     types::Result<std::vector<types::Fill>> GetFills(
         types::Timestamp since) override {
         return mVenue->GetFills(since);
@@ -272,6 +288,12 @@ class RiskGatedVenue : public TradingVenue {
     types::Result<std::unique_ptr<data::Subscription>> StreamExecutions(
         ExecutionCallback callback) override {
         return mVenue->StreamExecutions(std::move(callback));
+    }
+    bool HasSharedAccountFills() const override {
+        return mVenue->HasSharedAccountFills();
+    }
+    std::string ClientOrderIdPrefix() const override {
+        return mVenue->ClientOrderIdPrefix();
     }
     types::Result<std::vector<types::Position>> GetPositions() override {
         return mVenue->GetPositions();
@@ -291,6 +313,8 @@ class RiskGatedVenue : public TradingVenue {
     };
 
     // All require mMutex.
+    void HaltSymbolLocked(const types::Symbol& symbol,
+                          const std::string& reason);
     void ResetBaseline(const std::vector<types::Position>& positions,
                        types::Timestamp since,
                        std::span<const std::string> seen_fill_ids);
@@ -363,6 +387,8 @@ class RiskGatedVenue : public TradingVenue {
     const RiskLimits mLimits;
     const std::function<types::Timestamp()> mClock;
     const types::MarketHours mHours;  // the regular session
+    const std::shared_ptr<OwnedOrders> mOrders =
+        std::make_shared<OwnedOrders>();
 
     std::atomic<bool> mHalted{false};
     // max_drawdown_close's halt has been posted (util::Notice); cleared by
@@ -377,7 +403,8 @@ class RiskGatedVenue : public TradingVenue {
     std::function<std::optional<types::Decimal>(const types::Symbol&)>
         mFeePriceLookup;  // guarded by mPriceMutex
 
-    std::mutex mMutex;  // serializes checking and placing orders
+    mutable std::mutex mMutex;  // serializes checking and placing orders
+    std::map<types::Symbol, std::string> mHaltedSymbols;
     std::deque<types::Timestamp> mRecentOrders;
     // The daily loss count. mFillCursor is the newest fill time seen, or an
     // hour before the last read if later; fills at or after it come back on

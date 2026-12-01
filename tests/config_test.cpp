@@ -1594,6 +1594,10 @@ struct FakeComponents {
             const std::string& id) override {
             return mVenue->GetOrder(id);
         }
+        types::Result<types::OrderStatus> GetOrder(
+            std::string_view sym, std::string_view id) override {
+            return mVenue->GetOrder(sym, id);
+        }
         types::Result<std::vector<types::Fill>> GetFills(
             types::Timestamp since) override {
             return mVenue->GetFills(since);
@@ -2231,6 +2235,116 @@ TEST(SchwabTokenStore, HealthClassification) {
     EXPECT_EQ(
         config::SchwabTokenStore::Check(t, issued + std::chrono::hours(24 * 7)),
         SchwabTokenHealth::kReauthorizationRequired);
+}
+
+TEST(Factory, AcquireLiveRunLockBlocksConcurrentSameAccountAndSymbolOnly) {
+    const auto dir =
+        std::filesystem::temp_directory_path() /
+        ("kestrel-run-lock-test-" + std::to_string(::getpid()));
+    std::filesystem::remove_all(dir);
+
+    const std::string btc_tables =
+        "[strategy]\nsymbol='BTC/USD'\nquantity='0.01'\n"
+        "[risk]\nmax_open_orders=2\n";
+    const std::string eth_tables =
+        "[strategy]\nsymbol='ETH/USD'\nquantity='0.01'\n"
+        "[risk]\nmax_open_orders=2\n";
+
+    // Paper mode acquires no file locks and allows concurrent runs.
+    auto paper =
+        config::BinanceUSConfiguration::Parse(WithTables(btc_tables), NoEnv());
+    ASSERT_OK(paper);
+    auto paper_lock1 = AcquireLiveRunLock("ma_crossover", *paper, dir);
+    auto paper_lock2 = AcquireLiveRunLock("ma_crossover", *paper, dir);
+    ASSERT_OK(paper_lock1);
+    ASSERT_OK(paper_lock2);
+    EXPECT_TRUE(paper_lock1->Empty());
+
+    // Live mode locks (provider, account, symbol).
+    const auto acct1_env = NoEnv({{"KESTREL_BINANCEUS_API_KEY", "secret-key-1"},
+                                  {"KESTREL_BINANCEUS_API_SECRET", "s1"}});
+    const auto acct2_env = NoEnv({{"KESTREL_BINANCEUS_API_KEY", "secret-key-2"},
+                                  {"KESTREL_BINANCEUS_API_SECRET", "s2"}});
+    auto live_btc_1 = config::BinanceUSConfiguration::Parse(
+        WithTables(btc_tables, "live"), acct1_env);
+    auto live_eth_1 = config::BinanceUSConfiguration::Parse(
+        WithTables(eth_tables, "live"), acct1_env);
+    auto live_btc_2 = config::BinanceUSConfiguration::Parse(
+        WithTables(btc_tables, "live"), acct2_env);
+    ASSERT_OK(live_btc_1);
+    ASSERT_OK(live_eth_1);
+    ASSERT_OK(live_btc_2);
+
+    {
+        auto first = AcquireLiveRunLock("ma_crossover", *live_btc_1, dir);
+        ASSERT_OK(first);
+        EXPECT_FALSE(first->Empty());
+
+        // Second live run on same (provider, account, BTC/USD) is rejected!
+        auto dup = AcquireLiveRunLock("breakout", *live_btc_1, dir);
+        ASSERT_FALSE(dup);
+        EXPECT_EQ(dup.error().category, types::ErrorCategory::kRejected);
+        EXPECT_NE(
+            dup.error().message.find("another live run is already active"),
+            std::string::npos);
+        EXPECT_NE(dup.error().message.find("BTC/USD"), std::string::npos);
+        EXPECT_NE(dup.error().message.find("strategy=ma_crossover"),
+                  std::string::npos);
+        // Raw API key never leaks into error messages or lock filenames.
+        EXPECT_EQ(dup.error().message.find("secret-key-1"), std::string::npos);
+        for (const auto& entry : std::filesystem::directory_iterator(dir)) {
+            EXPECT_EQ(entry.path().filename().string().find("secret-key-1"),
+                      std::string::npos);
+        }
+
+        // Second live run on the SAME account trading BTC/USDT (different pair,
+        // same BTC base asset) is ALSO rejected on this host so CheckHoldings
+        // never fights over shared account-wide BTC balances.
+        auto live_btc_usdt_1 = config::BinanceUSConfiguration::Parse(
+            "[general]\nprovider='binanceus'\nmode='live'\n"
+            "symbols=['BTC/USDT']\n"
+            "[strategy]\nsymbol='BTC/USDT'\nquantity='0.01'\n"
+            "[risk]\nmax_open_orders=2\n",
+            acct1_env);
+        ASSERT_OK(live_btc_usdt_1);
+        auto shared_base =
+            AcquireLiveRunLock("ma_crossover", *live_btc_usdt_1, dir);
+        ASSERT_FALSE(shared_base);
+        EXPECT_EQ(shared_base.error().category,
+                  types::ErrorCategory::kRejected);
+        EXPECT_NE(shared_base.error().message.find("base asset BTC"),
+                  std::string::npos);
+        EXPECT_NE(shared_base.error().message.find("BTC/USDT"),
+                  std::string::npos);
+
+        // Different base asset on the same account succeeds.
+        auto other_sym = AcquireLiveRunLock("ma_crossover", *live_eth_1, dir);
+        ASSERT_OK(other_sym);
+
+        // Different account on the same symbol succeeds.
+        auto other_acct = AcquireLiveRunLock("ma_crossover", *live_btc_2, dir);
+        ASSERT_OK(other_acct);
+    }
+
+    // Once `first` goes out of scope, a new live run on BTC/USD succeeds, and
+    // CreateRunner's pre-built strategy overload builds once without re-running
+    // CreateStrategy.
+    auto limits = ResolveRiskLimits("ma_crossover", *live_btc_1);
+    ASSERT_OK(limits);
+    ASSERT_OK(ValidateForRun(*live_btc_1, *limits));
+    auto strategy = CreateStrategy("ma_crossover", *live_btc_1);
+    ASSERT_OK(strategy);
+    auto after_release = AcquireLiveRunLock(
+        "ma_crossover", *live_btc_1, (*strategy)->Needs().symbols, dir);
+    ASSERT_OK(after_release);
+    FakeComponents fake;
+    auto prebuilt_runner = CreateRunner("ma_crossover", *live_btc_1,
+                                        std::move(*strategy), *limits,
+                                        fake.Factory());
+    ASSERT_OK(prebuilt_runner);
+    EXPECT_EQ(fake.built, 1);
+
+    std::filesystem::remove_all(dir);
 }
 
 }  // namespace

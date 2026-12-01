@@ -13,28 +13,24 @@ the reference sections, Known limitations and Done.
 ## Priorities
 
 From the Nov 20 2026 reviews of this list (GLM-5.3, then Gemini, checked
-against the code by Claude), renumbered on Nov 22 once the first three and
-half of the sixth were done, and on Nov 30 once the alerts heartbeat and the
-small engineering items were done (see Done). Each step's details are in its
-item under Projects; the live checks are under In progress.
+against the code by Claude), renumbered on Nov 22 once the first three and half
+of the sixth were done, on Nov 30 once the alerts heartbeat was done, and on
+Dec 1 once the venue-answer checks and the small engineering items were done
+(see Done). Each step's details are in its item under Projects; the live checks
+are under In progress.
 
-1. Checks on what the venue answers (Risk), added Nov 30 2026: the
-   acknowledgement against the request, fills with impossible values,
-   strategies' holdings against the account, an overdue fill for an order
-   acknowledged as filled, and fills from another run. Before more live
-   trading.
-2. The real-account checks for Kraken and Schwab, then `live_trading` on by
+1. The real-account checks for Kraken and Schwab, then `live_trading` on by
    default (In progress), when live trading there is planned.
-3. Binance.US pushed executions: its user-data stream (Venues), on a
+2. Binance.US pushed executions: its user-data stream (Venues), on a
    WebSocket host shared by its bar, quote and user-data streams, built
    first.
-4. Schwab pushed executions: `ACCT_ACTIVITY` (Venues).
-5. Kraken pushed executions: the v2 `executions` channel (In progress).
-6. Kestrel's order IDs recorded per run (Operations).
-7. The `Migrate()` failure tests (Engineering), then quote retention by venue
+3. Schwab pushed executions: `ACCT_ACTIVITY` (Venues).
+4. Kraken pushed executions: the v2 `executions` channel (In progress).
+5. Kestrel's order IDs recorded per run (Operations).
+6. The `Migrate()` failure tests (Engineering), then quote retention by venue
    (Operations).
-8. Continuous crypto recording (Operations), once retention is in.
-9. Research: backtest-against-live checks, `backtest --sweep`, the pair
+7. Continuous crypto recording (Operations), once retention is in.
+8. Research: backtest-against-live checks, `backtest --sweep`, the pair
    scanner (Backtesting and research).
 
 Not now: new strategies, the indicator backlog, MSVC, paper shorting fees.
@@ -107,38 +103,6 @@ for `order --test`, `CancelOrder`, symbol-scoped `CancelAll`, `OpenOrders`,
 Sections in priority order: safety first, then what is in use.
 
 ### Risk
-- [ ] Check what the venue answers (found in the Nov 30 2026 review of the
-      order path). An acknowledgement is already never taken for a fill, and
-      a send that may have taken effect is looked up rather than retried
-      (`trading/order_recovery.cpp`); what is not checked:
-      - The acknowledgement against the request: nothing compares the
-        symbol, side, quantity or client order ID the venue returns with
-        what was sent (Binance.US `ParseOrder`, Kraken `AddOrder`'s `txid`,
-        Schwab's `Location` ID are taken on trust). A mismatch should fail
-        loudly, cancel the order if it is active and halt the symbol.
-      - Fills with impossible values: no parser rejects a price or quantity
-        at or under zero, or a fill that takes an order's fills past its
-        quantity. `SingleOrderPosition::OnFill` reads a quantity at or
-        under zero as "the rest of the order" on purpose (for a venue that
-        reports none); keep that, but reject a negative one and log an
-        overfill.
-      - Holdings against the account: only the market maker
-        (`VenueBaseTotal`) and the breakout before a sell compare what the
-        strategy thinks it holds with `GetBalances()`. A periodic check in
-        the runner (or `SpotBook` and `SingleOrderPosition`) that warns,
-        then alerts, when they drift apart past a lot and the fees.
-      - An overdue fill: an order acknowledged as already filled (a
-        Binance.US market order) is not tracked by `OrderTracker`, so no
-        order update follows and the strategy waits on its fills alone.
-        Warn, and look the order up, when its fills have not arrived after
-        a few polls.
-      - Fills from another run: `GetFills` returns every fill on the account
-        for the symbols, and the runner hands them all to the strategy, so
-        two live runs on one account and symbol would count each other's
-        fills. Match fills to this run's orders (the `kst-` client ID
-        prefix and its random tag), or refuse a second run on the same
-        account and symbol. Paper runs each have their own venue and are
-        not affected.
 - [ ] FIFO and specific-lot P&L options in `PnlTracker`, for venues and tax
       reports that use them
 
@@ -1010,6 +974,51 @@ the header of the code concerned.
       (IOC and FOK included) without holding follow-up orders placed when
       they fill; on closing markets it counts open-market time on intraday
       bars and refuses daily or longer strategy bars (Nov 27 2026).
+- [x] Checks on what the venue answers (Nov 30 2026):
+      - Acknowledgements and recovery lookups (`CheckAcknowledgement`,
+        `CheckPlacedOrder` across Binance.US, Kraken, Schwab and
+        `RiskGatedVenue`): Binance.US (`PlaceOrder`/`PlaceOco`), Schwab
+        `PlaceOco` (which `GET`s the placed order) and all three venues'
+        `LookUpPlaced` recovery paths verify `order_id`, `client_order_id`,
+        `symbol`, `side` and post-rule `quantity` in full, while direct Schwab
+        `PlaceOrder` (`201` empty body + `Location`) checks a non-zero order ID
+        (and body fields only if echoed) and direct Kraken `AddOrder` checks
+        `txid` count/format (and `cl_ord_id` if echoed) without adding extra
+        per-order `GET` round trips; on mismatch, log `spdlog::error`, cancel
+        active orders best-effort, halt the symbol via
+        `RiskGatedVenue::HaltSymbol` (`util::Notice`), and return a
+        non-transient `kParse` error.
+      - Impossible values and overfills: Binance.US, Kraken and Schwab
+        `GetFills` skip trade rows with `price <= 0`, `quantity <= 0`,
+        `fee < 0` or empty/invalid IDs, logging `spdlog::error` and raising
+        `util::Notice` once per bad fill ID (`BadFillTracker`) so polling and
+        `CatchUpFills` never wedge; order parsers reject impossible order
+        fields; `SingleOrderPosition` keeps `quantity == 0` meaning the rest of
+        the order, rejects `price <= 0`, `quantity < 0` and `fee < 0`, and logs
+        an error on overfill; `Runner::DeliverFill`, `RiskGatedVenue`,
+        `SpotBook` and `OrderTracker` retain defense-in-depth checks and log
+        cumulative overfills on tracked orders.
+      - Periodic holdings reconciliation in `Runner::Run()` (every 5 minutes
+        when no immediate order is settling; skipped in `Drain()` backtests):
+        compares `Strategy::HeldPositions()` plus un-adopted starting balances
+        against `GetBalances()` / `GetPositions()` within `lot_size` plus fee
+        slack, re-polling fills once before counting a strike (so a resting
+        `market_maker` quote filling between `GetFills` and `GetBalances` never
+        false-alerts), warning on the first unexplained drift and emitting
+        `mLog.Error` + `util::Notice` if it persists on the next check.
+      - Overdue fills for `OrderState::kFilled` acknowledgements:
+        `OrderTracker` watches `kFilled` orders across `GetFills` polls and,
+        after 3 polls without a fill, warns once and calls
+        `GetOrder(symbol, order_id)`, logging an error and delivering
+        `OnOrderUpdate` when not actually filled.
+      - Fills from another run: `AcquireLiveRunLock` holds a host-local
+        advisory `flock` per `(provider, account, symbol)` and pair base asset
+        during live `run`, and shared `OwnedOrders` in `Runner` and
+        `RiskGatedVenue` matches live fills across hosts against placed/adopted
+        order IDs and `ClientOrderIdPrefix()` (`starts_with` on `kst-...`, via
+        a cached one-shot `GetOrder(symbol, order_id)` lookup that retries
+        transient errors without advancing the fill cursor past unverified
+        fills).
 - [x] CLI subcommands `run <strategy>` and `backtest <strategy> --from --to`
       (one class per command in `app/commands/`); SIGINT/SIGTERM stop the
       runner through a watch thread

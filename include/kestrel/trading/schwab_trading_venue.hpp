@@ -16,6 +16,7 @@
 
 #include "kestrel/data/data_source.hpp"
 #include "kestrel/data/schwab_auth.hpp"
+#include "kestrel/trading/order_recovery.hpp"
 #include "kestrel/trading/trading_venue.hpp"
 #include "kestrel/util/rate_limiter.hpp"
 #include "kestrel/util/retry.hpp"
@@ -82,12 +83,14 @@ class SchwabTradingVenue : public TradingVenue {
         const std::string& order_id) override;
     types::Result<std::vector<std::string>> CancelAll() override;
     types::Result<std::vector<types::OrderStatus>> GetOpenOrders() override;
+    using TradingVenue::GetOrder;
     types::Result<types::OrderStatus> GetOrder(
         const std::string& order_id) override;
     types::Result<std::vector<types::Fill>> GetFills(
         types::Timestamp since) override;
     types::Result<std::vector<types::Position>> GetPositions() override;
     types::Result<std::vector<types::Balance>> GetBalances() override;
+    bool HasSharedAccountFills() const override { return true; }
 
     // Checks `request` against the symbol's tick and lot, then has Schwab
     // check it (POST previewOrder) without placing it.
@@ -214,6 +217,7 @@ class SchwabTradingVenue : public TradingVenue {
     std::unordered_set<std::string> mClaimedOrders;
     std::unordered_map<std::string, std::string> mClientOrderIds;
     std::deque<OrderScan> mScans;  // oldest first
+    mutable BadFillTracker mBadFills;
 };
 
 }  // namespace kestrel::trading

@@ -130,6 +130,15 @@ Decimal SpotBook::Held(const types::Symbol& symbol) const {
     return it == mHeld.end() ? Decimal() : it->second;
 }
 
+std::map<types::Symbol, Decimal> SpotBook::Holdings() const {
+    std::map<types::Symbol, Decimal> out;
+    for (const auto& [symbol, base] : mBase) {
+        (void)base;
+        out[symbol] = Held(symbol);
+    }
+    return out;
+}
+
 Decimal SpotBook::Sellable(Context& context,
                            const types::Symbol& symbol) const {
     const Decimal held = Held(symbol);
@@ -225,6 +234,10 @@ std::optional<std::string> SpotBook::Place(Context& context,
 }
 
 void SpotBook::OnFill(const types::Fill& fill) {
+    if (fill.price.Sign() <= 0 || fill.quantity.Sign() <= 0 ||
+        fill.fee.Sign() < 0) {
+        return;
+    }
     const auto base = mBase.find(fill.symbol);
     if (base == mBase.end()) {
         return;

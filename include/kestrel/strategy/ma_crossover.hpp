@@ -37,6 +37,12 @@ class MaCrossover : public Strategy {
     void OnFill(Context& context, const types::Fill& fill) override;
     void OnOrderUpdate(Context& context,
                        const types::OrderStatus& status) override;
+    std::optional<std::map<types::Symbol, types::Decimal>> HeldPositions()
+        const override {
+        return std::map<types::Symbol, types::Decimal>{
+            {mParams.symbol, mPosition.Held()}};
+    }
+    bool BusyWithOrders() const override { return mPosition.Busy(); }
 
    private:
     MaCrossoverParams mParams;

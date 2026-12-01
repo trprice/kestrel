@@ -208,6 +208,7 @@ class PaperTradingVenue : public TradingVenue {
         const std::string& order_id) override;
     types::Result<std::vector<std::string>> CancelAll() override;
     types::Result<std::vector<types::OrderStatus>> GetOpenOrders() override;
+    using TradingVenue::GetOrder;
     types::Result<types::OrderStatus> GetOrder(
         const std::string& order_id) override;
     types::Result<std::vector<types::Fill>> GetFills(

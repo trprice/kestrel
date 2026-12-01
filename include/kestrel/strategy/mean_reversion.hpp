@@ -50,6 +50,12 @@ class MeanReversion : public Strategy {
                        const types::OrderStatus& status) override;
     void OnSessionOpen(Context& context) override;
     void OnSessionClosing(Context& context, types::Timestamp close) override;
+    std::optional<std::map<types::Symbol, types::Decimal>> HeldPositions()
+        const override {
+        return std::map<types::Symbol, types::Decimal>{
+            {mParams.symbol, mPosition.Held()}};
+    }
+    bool BusyWithOrders() const override { return mPosition.Busy(); }
 
    private:
     // context.Log() with symbol=<symbol>, which the runner's has already;

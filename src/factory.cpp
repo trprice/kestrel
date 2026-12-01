@@ -1,11 +1,19 @@
 #include "kestrel/factory.hpp"
 
+#include <fcntl.h>
 #include <spdlog/spdlog.h>
+#include <sys/file.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 #include <algorithm>
+#include <cerrno>
 #include <charconv>
+#include <cstdlib>
+#include <cstring>
 #include <set>
 #include <stdexcept>
+#include <utility>
 
 #include "kestrel/data/binanceus_data_source.hpp"
 #include "kestrel/data/databento_data_source.hpp"
@@ -26,6 +34,7 @@
 #include "kestrel/trading/kraken_trading_venue.hpp"
 #include "kestrel/trading/paper_trading_venue.hpp"
 #include "kestrel/trading/schwab_trading_venue.hpp"
+#include "kestrel/util/hmac.hpp"
 
 namespace kestrel {
 
@@ -1079,13 +1088,29 @@ Result<std::unique_ptr<strategy::Runner>> CreateRunner(
     if (!strategy) {
         return WithContext(strategy.error(), "strategy");
     }
+    return CreateRunner(strategy_name, cfg, std::move(*strategy), *limits,
+                        make_components, make_log, make_state,
+                        make_account_fills);
+}
+
+Result<std::unique_ptr<strategy::Runner>> CreateRunner(
+    const std::string& strategy_name, const config::Configuration& cfg,
+    std::unique_ptr<strategy::Strategy> strategy,
+    const std::optional<trading::RiskLimits>& limits,
+    const ComponentsFactory& make_components, const TradeLogFactory& make_log,
+    const StateStoreFactory& make_state,
+    const AccountFillsFactory& make_account_fills) {
+    if (!strategy) {
+        return MakeError(ErrorCategory::kInvalidArgument,
+                         "strategy: null strategy");
+    }
     auto components = make_components(cfg);
     if (!components) {
         return WithContext(components.error(), "startup");
     }
 
     strategy::RunnerOptions options;
-    options.risk = *limits;
+    options.risk = limits;
     if (options.risk && cfg.GetMode() == config::Mode::kPaper) {
         options.risk->shorts = cfg.GetPaperOptions().allow_short;
         options.risk->default_quote_asset =
@@ -1117,7 +1142,7 @@ Result<std::unique_ptr<strategy::Runner>> CreateRunner(
             options.latency_interval = cfg.GetRecording().latency_interval;
         }
     }
-    if ((*strategy)->Needs().state) {
+    if (strategy->Needs().state) {
         // Scoped by the provider (the paper venue's own name is "paper").
         auto store =
             make_state(cfg, std::string(components->data_source->Name()));
@@ -1158,7 +1183,7 @@ Result<std::unique_ptr<strategy::Runner>> CreateRunner(
     auto runner = std::make_unique<strategy::Runner>(
         components->data_source,
         std::shared_ptr<trading::TradingVenue>(std::move(components->venue)),
-        std::move(*strategy), options);
+        std::move(strategy), options);
     if (const auto gate = runner->RiskGate()) {
         // The loss count starts here. If it cannot, trading without it would
         // be trading without the limit.
@@ -1189,6 +1214,238 @@ Result<Components> CreateComponents(
                     configuration));
     }
     return MakeError(ErrorCategory::kInternal, "unknown provider");
+}
+
+namespace {
+
+std::filesystem::path DefaultLiveLockDir() {
+    if (const char* override_dir = std::getenv("KESTREL_RUN_LOCK_DIR");
+        override_dir && *override_dir != '\0') {
+        return std::filesystem::path(override_dir);
+    }
+    if (const char* runtime_dir = std::getenv("XDG_RUNTIME_DIR");
+        runtime_dir && *runtime_dir != '\0') {
+        return std::filesystem::path(runtime_dir) / "kestrel";
+    }
+    return std::filesystem::path("/tmp/kestrel-locks-" +
+                                 std::to_string(::getuid()));
+}
+
+std::optional<std::string> LiveAccountIdentity(
+    const config::Configuration& cfg) {
+    switch (cfg.GetProvider()) {
+        case config::Provider::kBinanceUS: {
+            const auto& b =
+                dynamic_cast<const config::BinanceUSConfiguration&>(cfg);
+            if (!b.Credentials() || b.Credentials()->api_key.empty()) {
+                return std::nullopt;
+            }
+            return "binanceus|" + b.RestUrl() + "|" + b.Credentials()->api_key;
+        }
+        case config::Provider::kKraken: {
+            const auto& k =
+                dynamic_cast<const config::KrakenConfiguration&>(cfg);
+            if (!k.Credentials() || k.Credentials()->api_key.empty()) {
+                return std::nullopt;
+            }
+            return "kraken|" + k.RestUrl() + "|" + k.Credentials()->api_key;
+        }
+        case config::Provider::kSchwab: {
+            const auto& s =
+                dynamic_cast<const config::SchwabConfiguration&>(cfg);
+            if (!s.Credentials() || s.Credentials()->app_key.empty()) {
+                return std::nullopt;
+            }
+            if (!s.AccountNumber().empty()) {
+                return "schwab|acct:" + s.AccountNumber();
+            }
+            std::error_code ec;
+            const auto canon =
+                std::filesystem::weakly_canonical(s.TokenFile(), ec);
+            return "schwab|tok:" +
+                   (ec ? s.TokenFile().string() : canon.string()) + "|" +
+                   s.Credentials()->app_key;
+        }
+        case config::Provider::kDatabento:
+            return std::nullopt;
+    }
+    return std::nullopt;
+}
+
+std::string SanitizeLockSymbol(std::string_view symbol) {
+    std::string out;
+    out.reserve(symbol.size());
+    for (unsigned char c : symbol) {
+        if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+            (c >= '0' && c <= '9') || c == '.' || c == '-' || c == '_') {
+            out.push_back(static_cast<char>(c));
+        } else {
+            out.push_back('_');
+        }
+    }
+    return out;
+}
+
+std::string ReadLockHolder(int fd) {
+    char buf[128]{};
+    const ssize_t n = ::pread(fd, buf, sizeof(buf) - 1, 0);
+    if (n <= 0) {
+        return {};
+    }
+    std::string text(buf, static_cast<std::size_t>(n));
+    while (!text.empty() &&
+           (text.back() == '\n' || text.back() == '\r' || text.back() == ' ')) {
+        text.pop_back();
+    }
+    return text;
+}
+
+}  // namespace
+
+LiveRunLock::~LiveRunLock() {
+    for (int fd : mFds) {
+        if (fd >= 0) {
+            (void)::close(fd);
+        }
+    }
+}
+
+LiveRunLock::LiveRunLock(LiveRunLock&& other) noexcept
+    : mFds(std::exchange(other.mFds, {})) {}
+
+LiveRunLock& LiveRunLock::operator=(LiveRunLock&& other) noexcept {
+    if (this != &other) {
+        for (int fd : mFds) {
+            if (fd >= 0) {
+                (void)::close(fd);
+            }
+        }
+        mFds = std::exchange(other.mFds, {});
+    }
+    return *this;
+}
+
+Result<LiveRunLock> AcquireLiveRunLock(std::string_view strategy_name,
+                                       const config::Configuration& cfg,
+                                       std::span<const types::Symbol> symbols,
+                                       const std::filesystem::path& lock_dir) {
+    if (cfg.GetMode() != config::Mode::kLive) {
+        return LiveRunLock{};
+    }
+    const auto identity = LiveAccountIdentity(cfg);
+    if (!identity) {
+        return LiveRunLock{};
+    }
+
+    const std::filesystem::path dir =
+        lock_dir.empty() ? DefaultLiveLockDir() : lock_dir;
+    std::error_code ec;
+    std::filesystem::create_directories(dir, ec);
+    if (ec) {
+        return MakeError(ErrorCategory::kInternal,
+                         "cannot create live run lock directory " +
+                             dir.string() + ": " + ec.message());
+    }
+    (void)::chmod(dir.c_str(), 0700);
+
+    std::set<types::Symbol> norm_symbols;
+    std::map<std::string, types::Symbol> pair_bases;
+    for (const auto& raw : symbols) {
+        const types::Symbol norm = types::NormalizeSymbol(raw).value_or(raw);
+        norm_symbols.insert(norm);
+        if (const auto parts = types::SplitSymbol(norm);
+            parts && parts->quote) {
+            pair_bases.try_emplace(parts->base, norm);
+        }
+    }
+
+    struct LockTarget {
+        std::string filename_key;
+        std::string display;
+    };
+    std::vector<LockTarget> targets;
+    targets.reserve(norm_symbols.size() + pair_bases.size());
+    for (const auto& sym : norm_symbols) {
+        targets.push_back(LockTarget{"sym-" + SanitizeLockSymbol(sym), sym});
+    }
+    // Also lock each pair's base asset on this host: Runner::CheckHoldings
+    // reconciles account-wide base balances, so BTC/USDT and BTC/USD on the
+    // same account would otherwise fight over the shared BTC balance.
+    for (const auto& [base, via_sym] : pair_bases) {
+        targets.push_back(
+            LockTarget{"base-" + SanitizeLockSymbol(base),
+                       "base asset " + base + " (for " + via_sym + ")"});
+    }
+
+    const std::string account_tag =
+        util::HexEncode(util::Sha256(*identity)).substr(0, 16);
+    const std::string provider =
+        std::string(config::ToString(cfg.GetProvider()));
+    const std::string stamp = "pid=" + std::to_string(::getpid()) +
+                              " strategy=" + std::string(strategy_name) + "\n";
+
+    LiveRunLock lock;
+    for (const auto& target : targets) {
+        const std::filesystem::path path =
+            dir / (provider + "-" + account_tag + "-" + target.filename_key +
+                   ".lock");
+        const int fd =
+            ::open(path.c_str(), O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW,
+                   0600);
+        if (fd < 0) {
+            return MakeError(ErrorCategory::kInternal,
+                             "cannot open live run lock " + path.string() +
+                                 ": " + std::strerror(errno));
+        }
+        if (::flock(fd, LOCK_EX | LOCK_NB) != 0) {
+            const int err = errno;
+            const std::string holder = ReadLockHolder(fd);
+            (void)::close(fd);
+            if (err == EWOULDBLOCK || err == EAGAIN) {
+                return MakeError(
+                    ErrorCategory::kRejected,
+                    "another live run is already active on " + provider + " " +
+                        target.display +
+                        (holder.empty() ? "" : " (" + holder + ")") +
+                        "; stop it before starting a second live run");
+            }
+            return MakeError(ErrorCategory::kInternal,
+                             "cannot lock " + path.string() + ": " +
+                                 std::strerror(err));
+        }
+        if (::ftruncate(fd, 0) == 0 &&
+            ::pwrite(fd, stamp.data(), stamp.size(), 0) < 0) {
+            spdlog::debug("run lock stamp write failed: {}",
+                          std::strerror(errno));
+        }
+        lock.mFds.push_back(fd);
+    }
+    return lock;
+}
+
+Result<LiveRunLock> AcquireLiveRunLock(const std::string& strategy_name,
+                                       const config::Configuration& cfg,
+                                       const std::filesystem::path& lock_dir) {
+    if (cfg.GetMode() != config::Mode::kLive) {
+        return LiveRunLock{};
+    }
+    auto limits = ResolveRiskLimits(strategy_name, cfg);
+    if (!limits) {
+        types::Error err = limits.error();
+        err.message = "risk: " + err.message;
+        return std::unexpected(std::move(err));
+    }
+    if (auto ok = ValidateForRun(cfg, *limits); !ok) {
+        return std::unexpected(ok.error());
+    }
+    auto strategy = CreateStrategy(strategy_name, cfg);
+    if (!strategy) {
+        types::Error err = strategy.error();
+        err.message = "strategy: " + err.message;
+        return std::unexpected(std::move(err));
+    }
+    return AcquireLiveRunLock(strategy_name, cfg, (*strategy)->Needs().symbols,
+                              lock_dir);
 }
 
 }  // namespace kestrel

@@ -205,13 +205,22 @@ Result<types::OrderStatus> ParseOrder(const json& order) {
     auto filled = DecimalMember(order, "executedQty");
     if (!native) return std::unexpected(native.error());
     if (!id) return std::unexpected(id.error());
+    if (*id <= 0) {
+        return std::unexpected(Malformed("non-positive \"orderId\""));
+    }
     if (!status) return std::unexpected(status.error());
     if (!side) return std::unexpected(side.error());
     if (!quantity) {
         return std::unexpected(quantity.error());
     }
+    if (quantity->Sign() <= 0) {
+        return std::unexpected(Malformed("non-positive \"origQty\""));
+    }
     if (!filled) {
         return std::unexpected(filled.error());
+    }
+    if (filled->Sign() < 0) {
+        return std::unexpected(Malformed("negative \"executedQty\""));
     }
     auto symbol = data::FromBinanceUSSymbol(*native);
     if (!symbol) {
@@ -245,12 +254,25 @@ Result<types::OrderStatus> ParseOrder(const json& order) {
     out.filled_quantity = *filled;
     out.state = OrderStateFrom(*status, *filled);
 
-    if (auto price = DecimalMember(order, "price"); price && !price->IsZero()) {
-        out.limit_price = *price;
+    if (order.contains("price") && !order["price"].is_null()) {
+        auto price = DecimalMember(order, "price");
+        if (!price) return std::unexpected(price.error());
+        if (price->Sign() < 0) {
+            return std::unexpected(Malformed("negative \"price\""));
+        }
+        if (!price->IsZero()) {
+            out.limit_price = *price;
+        }
     }
-    if (auto stop = DecimalMember(order, "stopPrice");
-        stop && !stop->IsZero()) {
-        out.stop_price = *stop;
+    if (order.contains("stopPrice") && !order["stopPrice"].is_null()) {
+        auto stop = DecimalMember(order, "stopPrice");
+        if (!stop) return std::unexpected(stop.error());
+        if (stop->Sign() < 0) {
+            return std::unexpected(Malformed("negative \"stopPrice\""));
+        }
+        if (!stop->IsZero()) {
+            out.stop_price = *stop;
+        }
     }
     if (!filled->IsZero()) {
         if (auto quote = DecimalMember(order, "cummulativeQuoteQty"); quote) {
@@ -268,7 +290,14 @@ Result<types::OrderStatus> ParseOrder(const json& order) {
     return out;
 }
 
-Result<types::Fill> ParseTrade(const json& trade, const std::string& native,
+struct ParsedTrade {
+    std::optional<types::Fill> fill;
+    std::string bad_key;
+    std::string bad_detail;
+    types::Timestamp time{};
+};
+
+Result<ParsedTrade> ParseTrade(const json& trade, const std::string& native,
                                const types::Symbol& symbol) {
     auto id = IntegerMember(trade, "id");
     auto order_id = IntegerMember(trade, "orderId");
@@ -284,6 +313,9 @@ Result<types::Fill> ParseTrade(const json& trade, const std::string& native,
     if (!quantity) return std::unexpected(quantity.error());
     if (!fee) return std::unexpected(fee.error());
     if (!time) return std::unexpected(time.error());
+    if (native.empty()) {
+        return std::unexpected(Malformed("empty trade symbol"));
+    }
     if (!buyer || !buyer->is_boolean()) {
         return std::unexpected(Malformed("\"isBuyer\" is not a boolean"));
     }
@@ -291,9 +323,30 @@ Result<types::Fill> ParseTrade(const json& trade, const std::string& native,
         return std::unexpected(Malformed("\"isMaker\" is not a boolean"));
     }
 
+    const types::Timestamp ts = types::FromEpochMillis(*time);
+    const std::string fill_id =
+        *id >= 0 ? (native + ":" + std::to_string(*id))
+                 : (native + ":bad:" + std::to_string(*id) + ":" +
+                    std::to_string(*order_id) + ":" + std::to_string(*time));
+    std::string bad;
+    if (*id < 0) {
+        bad = "invalid trade id " + std::to_string(*id);
+    } else if (*order_id <= 0) {
+        bad = "non-positive orderId " + std::to_string(*order_id);
+    } else if (price->Sign() <= 0) {
+        bad = "non-positive price " + price->ToString();
+    } else if (quantity->Sign() <= 0) {
+        bad = "non-positive qty " + quantity->ToString();
+    } else if (fee->Sign() < 0) {
+        bad = "negative commission " + fee->ToString();
+    }
+    if (!bad.empty()) {
+        return ParsedTrade{std::nullopt, fill_id, std::move(bad), ts};
+    }
+
     types::Fill fill;
     // Trade IDs are only unique within a symbol.
-    fill.fill_id = native + ":" + std::to_string(*id);
+    fill.fill_id = fill_id;
     fill.order_id = std::to_string(*order_id);
     fill.symbol = symbol;
     fill.side = buyer->get<bool>() ? types::Side::kBuy : types::Side::kSell;
@@ -303,8 +356,8 @@ Result<types::Fill> ParseTrade(const json& trade, const std::string& native,
     fill.fee_asset = OptionalText(trade, "commissionAsset");
     fill.liquidity = maker->get<bool>() ? types::Liquidity::kMaker
                                         : types::Liquidity::kTaker;
-    fill.time = types::FromEpochMillis(*time);
-    return fill;
+    fill.time = ts;
+    return ParsedTrade{std::move(fill), {}, {}, ts};
 }
 
 }  // namespace
@@ -337,6 +390,19 @@ void BinanceUSTradingVenue::Remember(const std::string& order_id,
     }
 }
 
+void BinanceUSTradingVenue::RememberIfAbsent(const std::string& order_id,
+                                             const types::Symbol& symbol) {
+    std::lock_guard lock(mMutex);
+    if (!mOrderSymbols.try_emplace(order_id, symbol).second) {
+        return;  // keep existing placed/adopted symbol mapping
+    }
+    mRememberOrder.push_back(order_id);
+    if (mRememberOrder.size() > kRememberedOrders) {
+        mOrderSymbols.erase(mRememberOrder.front());
+        mRememberOrder.pop_front();
+    }
+}
+
 std::optional<types::Symbol> BinanceUSTradingVenue::SymbolOf(
     const std::string& order_id) {
     std::lock_guard lock(mMutex);
@@ -351,8 +417,8 @@ std::string BinanceUSTradingVenue::NextClientOrderId() {
 }
 
 Result<BinanceUSApi::Params> BinanceUSTradingVenue::OrderParams(
-    const types::OrderRequest& raw, std::string& native,
-    std::string& client_id) {
+    const types::OrderRequest& raw, std::string& native, std::string& client_id,
+    types::OrderRequest* ruled_out) {
     if (raw.time_in_force == types::TimeInForce::kDay) {
         return MakeError(ErrorCategory::kUnsupported,
                          "binanceus has no day orders; use GTC, IOC or FOK");
@@ -379,6 +445,9 @@ Result<BinanceUSApi::Params> BinanceUSTradingVenue::OrderParams(
     auto ruled = ApplySymbolRules(request, *info);
     if (!ruled) {
         return std::unexpected(ruled.error());
+    }
+    if (ruled_out) {
+        *ruled_out = *ruled;
     }
     auto binance = data::ToBinanceUSSymbol(*symbol);
     if (!binance) {
@@ -442,11 +511,7 @@ Result<types::OrderStatus> BinanceUSTradingVenue::LookupClientOrder(
     if (!body) {
         return std::unexpected(body.error());
     }
-    auto order = ParseOrder(*body);
-    if (order) {
-        Remember(order->order_id, order->symbol);
-    }
-    return order;
+    return ParseOrder(*body);
 }
 
 Result<void> BinanceUSTradingVenue::TestOrder(
@@ -472,14 +537,32 @@ Result<types::OrderAcknowledgement> BinanceUSTradingVenue::PlaceOrder(
     const types::OrderRequest& request) {
     std::string native;
     std::string client_id;
-    auto params = OrderParams(request, native, client_id);
+    types::OrderRequest ruled;
+    auto params = OrderParams(request, native, client_id, &ruled);
     if (!params) {
         return std::unexpected(params.error());
     }
+    const auto fail_mismatch =
+        [&](const types::OrderStatus& order,
+            const std::string& why) -> Result<types::OrderAcknowledgement> {
+        spdlog::error("binanceus: order {} acknowledgement mismatch: {}",
+                      client_id, why);
+        if (!order.order_id.empty() && types::IsActive(order.state)) {
+            if (auto cancelled =
+                    CancelOrderOnSymbol(order.symbol, order.order_id);
+                !cancelled) {
+                spdlog::warn("binanceus: cannot cancel mismatched order {}: {}",
+                             order.order_id, cancelled.error().ToString());
+            }
+        }
+        return std::unexpected(AckMismatchError("binanceus", why));
+    };
+
     mOrderLimiter.Acquire();
     auto body = mApi.Signed(net::HttpMethod::kPost, "/api/v3/order", *params,
                             kNewOrderWeight, false);
     std::optional<types::Error> send_error;
+    bool non_positive_id = false;
     if (!body) {
         if (!body.error().MayHaveTakenEffect()) {
             return std::unexpected(body.error());  // refused: nothing placed
@@ -488,6 +571,9 @@ Result<types::OrderAcknowledgement> BinanceUSTradingVenue::PlaceOrder(
     } else {
         auto order = ParseOrder(*body);
         if (order) {
+            if (auto bad = CheckPlacedOrder(*order, ruled, client_id, true)) {
+                return fail_mismatch(*order, *bad);
+            }
             Remember(order->order_id, order->symbol);
             types::OrderAcknowledgement ack{order->order_id,
                                             order->client_order_id,
@@ -496,6 +582,10 @@ Result<types::OrderAcknowledgement> BinanceUSTradingVenue::PlaceOrder(
                 ack.time = types::FromEpochMillis(*time);
             }
             return ack;
+        }
+        if (auto raw_id = IntegerMember(*body, "orderId");
+            raw_id && *raw_id <= 0) {
+            non_positive_id = true;
         }
         // HTTP 2xx, so Binance may have placed the order even though its body
         // lacked a required field: force kParse (FromBinanceUSSymbol returns
@@ -516,11 +606,21 @@ Result<types::OrderAcknowledgement> BinanceUSTradingVenue::PlaceOrder(
         [&](const std::string& id) { return LookupClientOrder(native, id); },
         kLookups, [&] { mSleep(kLookupPause); });
     if (const auto& found = looked.found[0]) {
+        if (auto bad = CheckPlacedOrder(*found, ruled, client_id, true)) {
+            return fail_mismatch(*found, *bad);
+        }
+        Remember(found->order_id, found->symbol);
         // Its creation time is the transactTime a direct answer would have
         // carried.
         return types::OrderAcknowledgement{found->order_id,
                                            found->client_order_id, found->state,
                                            found->created_time};
+    }
+    if (non_positive_id) {
+        spdlog::error("binanceus: order {} acknowledged with non-positive ID",
+                      client_id);
+        return std::unexpected(
+            AckMismatchError("binanceus", send_error->message));
     }
     types::Error error = std::move(*send_error);
     NoteLookup(error, "order " + client_id, looked.failure);
@@ -587,11 +687,13 @@ Result<types::OcoAcknowledgement> BinanceUSTradingVenue::PlaceOco(
     std::string native;
     std::string limit_id;
     std::string stop_id;
-    auto limit_params = OrderParams(limit_leg, native, limit_id);
+    types::OrderRequest ruled_limit;
+    types::OrderRequest ruled_stop;
+    auto limit_params = OrderParams(limit_leg, native, limit_id, &ruled_limit);
     if (!limit_params) {
         return std::unexpected(limit_params.error());
     }
-    auto stop_params = OrderParams(stop_leg, native, stop_id);
+    auto stop_params = OrderParams(stop_leg, native, stop_id, &ruled_stop);
     if (!stop_params) {
         return std::unexpected(stop_params.error());
     }
@@ -612,6 +714,41 @@ Result<types::OcoAcknowledgement> BinanceUSTradingVenue::PlaceOco(
                              *stop_price + " are not apart on the tick");
     }
     const std::string list_id = NextClientOrderId();
+    const auto verify_legs =
+        [&](const types::OrderStatus& lim,
+            const types::OrderStatus& stp) -> std::optional<types::Error> {
+        std::optional<std::string> bad =
+            CheckPlacedOrder(lim, ruled_limit, limit_id, true);
+        if (!bad) {
+            bad = CheckPlacedOrder(stp, ruled_stop, stop_id, true);
+        }
+        if (!bad && lim.order_id == stp.order_id) {
+            bad =
+                "OCO limit and stop legs share order_id '" + lim.order_id + "'";
+        }
+        if (!bad) {
+            return std::nullopt;
+        }
+        spdlog::error("binanceus: OCO {} acknowledgement mismatch: {}", list_id,
+                      *bad);
+        std::string cancelled_key;
+        for (const auto* leg : {&lim, &stp}) {
+            const std::string key = leg->symbol + '\n' + leg->order_id;
+            if (!leg->order_id.empty() && key != cancelled_key &&
+                types::IsActive(leg->state)) {
+                cancelled_key = key;
+                if (auto cancelled =
+                        CancelOrderOnSymbol(leg->symbol, leg->order_id);
+                    !cancelled) {
+                    spdlog::warn(
+                        "binanceus: cannot cancel mismatched OCO leg {}: {}",
+                        leg->order_id, cancelled.error().ToString());
+                }
+            }
+        }
+        return AckMismatchError("binanceus", *bad);
+    };
+
     const BinanceUSApi::Params params = {{"symbol", native},
                                          {"side", sell ? "SELL" : "BUY"},
                                          {"quantity", *quantity},
@@ -642,6 +779,11 @@ Result<types::OcoAcknowledgement> BinanceUSTradingVenue::PlaceOco(
             kLookups, [&] { mSleep(kLookupPause); });
         const auto& found = looked.found;
         if (looked.AllFound()) {
+            if (auto mismatch = verify_legs(*found[0], *found[1])) {
+                return std::unexpected(std::move(*mismatch));
+            }
+            Remember(found[0]->order_id, found[0]->symbol);
+            Remember(found[1]->order_id, found[1]->symbol);
             return types::OcoAcknowledgement{AckOf(*found[0]),
                                              AckOf(*found[1])};
         }
@@ -669,7 +811,6 @@ Result<types::OcoAcknowledgement> BinanceUSTradingVenue::PlaceOco(
             if (!order) {
                 continue;
             }
-            Remember(order->order_id, order->symbol);
             if (order->type == types::OrderType::kLimit) {
                 limit = *order;
             } else if (order->type == types::OrderType::kStop) {
@@ -711,6 +852,11 @@ Result<types::OcoAcknowledgement> BinanceUSTradingVenue::PlaceOco(
                     CancelList(native, list_id));
         }
     }
+    if (auto mismatch = verify_legs(*limit, *stop)) {
+        return std::unexpected(std::move(*mismatch));
+    }
+    Remember(limit->order_id, limit->symbol);
+    Remember(stop->order_id, stop->symbol);
     types::OcoAcknowledgement ack{AckOf(*limit), AckOf(*stop)};
     if (auto time = IntegerMember(*body, "transactionTime"); time) {
         ack.limit.time = ack.stop.time = types::FromEpochMillis(*time);
@@ -719,8 +865,8 @@ Result<types::OcoAcknowledgement> BinanceUSTradingVenue::PlaceOco(
 }
 
 Result<CancelOutcome> BinanceUSTradingVenue::CancelOutcomeOf(
-    const std::string& order_id) {
-    auto order = GetOrder(order_id);
+    const types::Symbol& symbol, const std::string& order_id) {
+    auto order = GetOrder(symbol, order_id);
     if (!order) {
         return std::unexpected(order.error());
     }
@@ -738,18 +884,9 @@ Result<CancelOutcome> BinanceUSTradingVenue::CancelOutcomeOf(
     }
 }
 
-Result<CancelOutcome> BinanceUSTradingVenue::CancelOrder(
-    const std::string& order_id) {
-    auto symbol = SymbolOf(order_id);
-    if (!symbol) {
-        // Placed before this process started: find its symbol first.
-        auto order = GetOrder(order_id);
-        if (!order) {
-            return std::unexpected(order.error());
-        }
-        symbol = order->symbol;
-    }
-    auto native = data::ToBinanceUSSymbol(*symbol);
+Result<CancelOutcome> BinanceUSTradingVenue::CancelOrderOnSymbol(
+    const types::Symbol& symbol, const std::string& order_id) {
+    auto native = data::ToBinanceUSSymbol(symbol);
     if (!native) {
         return std::unexpected(native.error());
     }
@@ -761,10 +898,10 @@ Result<CancelOutcome> BinanceUSTradingVenue::CancelOrder(
     }
     if (body.error().category == ErrorCategory::kNotFound) {
         // -2011: not open any more (or never was). Which is it?
-        return CancelOutcomeOf(order_id);
+        return CancelOutcomeOf(symbol, order_id);
     }
     if (body.error().MayHaveTakenEffect()) {
-        auto order = GetOrder(order_id);
+        auto order = GetOrder(symbol, order_id);
         if (order && order->state == types::OrderState::kCancelled) {
             return CancelOutcome::kCancelled;
         }
@@ -776,6 +913,20 @@ Result<CancelOutcome> BinanceUSTradingVenue::CancelOrder(
         }
     }
     return std::unexpected(body.error());
+}
+
+Result<CancelOutcome> BinanceUSTradingVenue::CancelOrder(
+    const std::string& order_id) {
+    auto symbol = SymbolOf(order_id);
+    if (!symbol) {
+        // Placed before this process started: find its symbol first.
+        auto order = GetOrder(order_id);
+        if (!order) {
+            return std::unexpected(order.error());
+        }
+        symbol = order->symbol;
+    }
+    return CancelOrderOnSymbol(*symbol, order_id);
 }
 
 Result<std::vector<std::string>> BinanceUSTradingVenue::CancelAll() {
@@ -861,6 +1012,30 @@ Result<std::vector<types::OrderStatus>> BinanceUSTradingVenue::GetOpenOrders() {
 }
 
 Result<types::OrderStatus> BinanceUSTradingVenue::GetOrder(
+    std::string_view symbol, std::string_view order_id) {
+    if (symbol.empty()) {
+        return GetOrder(std::string(order_id));
+    }
+    auto native = data::ToBinanceUSSymbol(types::Symbol(symbol));
+    if (!native) {
+        return std::unexpected(native.error());
+    }
+    auto body = mApi.Signed(
+        net::HttpMethod::kGet, "/api/v3/order",
+        {{"symbol", *native}, {"orderId", std::string(order_id)}}, kOrderWeight,
+        true);
+    if (!body) {
+        return std::unexpected(body.error());
+    }
+    auto order = ParseOrder(*body);
+    if (!order) {
+        return std::unexpected(order.error());
+    }
+    RememberIfAbsent(order->order_id, order->symbol);
+    return order;
+}
+
+Result<types::OrderStatus> BinanceUSTradingVenue::GetOrder(
     const std::string& order_id) {
     std::vector<types::Symbol> candidates;
     {
@@ -876,24 +1051,13 @@ Result<types::OrderStatus> BinanceUSTradingVenue::GetOrder(
     }
 
     for (const auto& symbol : candidates) {
-        auto native = data::ToBinanceUSSymbol(symbol);
-        if (!native) {
-            return std::unexpected(native.error());
-        }
-        auto body = mApi.Signed(net::HttpMethod::kGet, "/api/v3/order",
-                                {{"symbol", *native}, {"orderId", order_id}},
-                                kOrderWeight, true);
-        if (!body) {
-            if (body.error().category == ErrorCategory::kNotFound) {
+        auto order = GetOrder(symbol, order_id);
+        if (!order) {
+            if (order.error().category == ErrorCategory::kNotFound) {
                 continue;  // not on this symbol
             }
-            return std::unexpected(body.error());
-        }
-        auto order = ParseOrder(*body);
-        if (!order) {
             return std::unexpected(order.error());
         }
-        Remember(order->order_id, order->symbol);
         return order;
     }
     return MakeError(ErrorCategory::kNotFound,
@@ -938,13 +1102,19 @@ Result<std::vector<types::Fill>> BinanceUSTradingVenue::GetFills(
                 if (!id) {
                     return std::unexpected(id.error());
                 }
-                auto fill = ParseTrade(row, *native, symbol);
-                if (!fill) {
-                    return std::unexpected(fill.error());
+                auto parsed = ParseTrade(row, *native, symbol);
+                if (!parsed) {
+                    return std::unexpected(parsed.error());
                 }
-                last_time = std::max(last_time, fill->time);
+                last_time = std::max(last_time, parsed->time);
+                if (!parsed->fill) {
+                    mBadFills.ReportOnce("binanceus", parsed->bad_key, symbol,
+                                         parsed->bad_detail);
+                    seen.insert(*id);
+                    continue;
+                }
                 if (seen.insert(*id).second) {
-                    out.push_back(std::move(*fill));
+                    out.push_back(std::move(*parsed->fill));
                 }
             }
 

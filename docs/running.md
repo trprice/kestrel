@@ -257,6 +257,32 @@ refresh token had expired or been refused); there is no need to restart them.
   holdings cannot be read, it keeps every sell and cancels every buy. The next
   `run` cancels what was left before it starts, and does not know the position
   it protected: close that position or watch it.
+- **Checks on venue answers and holdings.** Binance.US (`PlaceOrder` and
+  `PlaceOco`), Schwab `PlaceOco` (which `GET`s the placed order), and all three
+  live venues' `LookUpPlaced` recovery paths compare `order_id`,
+  `client_order_id`, `symbol`, `side` and post-rule `quantity` against what was
+  sent; direct Schwab `PlaceOrder` (`201` empty body + `Location`) checks a
+  valid non-zero order ID (and body fields only if echoed), and direct Kraken
+  `AddOrder` checks `txid` count/format (and `cl_ord_id` if echoed) without
+  adding extra per-order `GET` round trips. On mismatch, the venue and
+  `RiskGatedVenue` log an error, cancel active orders best-effort, and halt new
+  entries on that symbol for the rest of the run (`RiskGatedVenue::HaltSymbol`).
+  Live `GetFills` skips any trade row with impossible numbers (`price <= 0`,
+  `quantity <= 0`, `fee < 0` or empty/invalid IDs), logging an error and
+  emitting `util::Notice` once per bad fill ID so polling and `CatchUpFills`
+  never wedge; order parsers fail closed on impossible order fields, and
+  `Runner::DeliverFill`, `RiskGatedVenue::CatchUpFills`, `SpotBook::OnFill` and
+  `SingleOrderPosition::OnFill` retain defense-in-depth checks and log
+  cumulative overfills. Orders acknowledged as `kFilled` are watched until a
+  fill arrives; after 3 empty fill polls the runner warns once and checks
+  `GetOrder(symbol, order_id)` (logging an error and delivering an update if
+  not actually filled). Every 5 minutes in `run` (when no immediate order is
+  settling), the runner compares the strategy's expected base-asset holdings
+  (plus any un-adopted starting balances) against `GetBalances()` /
+  `GetPositions()`; if a drift exceeds `lot_size` plus fee slack, it re-polls
+  fills once first (skipping the check if a resting quote filled in between),
+  then warns on the first unexplained drift and alerts (`error` and
+  `util::Notice`) if it persists on the next check.
 - With `[recording] enabled = true`, `run` stores its fills, P&L snapshots and
   response times as it goes; see [database.md](database.md#recording-a-run).
 - `run` warns when a symbol's quote feed has gone quiet for 2 minutes of open
@@ -301,8 +327,23 @@ strategy placed. Any other order on the account can interrupt the strategy:
   against the strategy's own quotes while it runs.
 
 So while `run` is trading live, do not place orders on its symbols by any other
-means, including a second `run` on the same symbol, and use a separate account
-(or sub-account) for anything else. `breakout`, after an order that got no
+means, including a second `run` on the same symbol or base asset, and use a
+separate account (or sub-account) for anything else. On a single host (processes
+sharing `$KESTREL_RUN_LOCK_DIR`, `$XDG_RUNTIME_DIR/kestrel`, or
+`/tmp/kestrel-locks-<uid>`), `run` in live mode holds an advisory file lock
+(`flock`) per `(provider, account, symbol)` and per pair base asset (blocking
+shared-base combinations such as `BTC/USDT` and `BTC/USD` on the same account)
+before touching the venue. That file lock is host-local: it does not span
+separate machines (e.g. WSL vs. `cpp-dev`) or containers without a shared lock
+directory. Across hosts, `OwnedOrders` in the runner and risk gate is the guard
+for fills—matching live fills to orders placed or adopted by this run and this
+process's `ClientOrderIdPrefix()` (`kst-...`) via a cached one-shot
+`GetOrder(symbol, order_id)` lookup, and ignoring foreign fills with a warning.
+However, holdings reconciliation compares account-wide base balances, so two
+runs on one account sharing a base asset across hosts (such as `BTC/USDT` and
+`BTC/USD`), or manual orders on that coin, will still cause balance-drift
+alerts, lock funds, and have open orders on `[general] symbols` cancelled on
+the next `run` startup. `breakout`, after an order that got no
 answer, adopts or cancels any open order on its symbol that it does not
 track. Orders on
 symbols not listed in `[general] symbols` are not cancelled, but they still

@@ -523,7 +523,8 @@ Result<json> KrakenTradingVenue::PostPrivate(const std::string& method,
 }
 
 Result<KrakenTradingVenue::Params> KrakenTradingVenue::OrderParams(
-    const types::OrderRequest& raw, std::string& client_id) {
+    const types::OrderRequest& raw, std::string& client_id,
+    types::OrderRequest* ruled_out) {
     if (raw.time_in_force == types::TimeInForce::kDay) {
         return MakeError(ErrorCategory::kUnsupported,
                          "kraken has no day orders; use GTC, IOC or FOK");
@@ -550,6 +551,9 @@ Result<KrakenTradingVenue::Params> KrakenTradingVenue::OrderParams(
     auto ruled = ApplySymbolRules(request, *info);
     if (!ruled) {
         return std::unexpected(ruled.error());
+    }
+    if (ruled_out) {
+        *ruled_out = *ruled;
     }
     auto native = data::ToKrakenSymbol(*symbol);
     if (!native) {
@@ -671,7 +675,8 @@ Result<types::OrderStatus> KrakenTradingVenue::LookupClientOrder(
 Result<types::OrderAcknowledgement> KrakenTradingVenue::PlaceOrder(
     const types::OrderRequest& request) {
     std::string client_id;
-    auto params = OrderParams(request, client_id);
+    types::OrderRequest ruled;
+    auto params = OrderParams(request, client_id, &ruled);
     if (!params) {
         return std::unexpected(params.error());
     }
@@ -692,10 +697,63 @@ Result<types::OrderAcknowledgement> KrakenTradingVenue::PlaceOrder(
         }
         send_error = result.error();
     } else {
+        // AddOrder returns txid and human-readable descr text rather than
+        // structured symbol/side/quantity or cl_ord_id (unless echoed), so the
+        // direct path checks txid count/format and any echoed cl_ord_id without
+        // spending a Starter-tier QueryOrders call; LookUpPlaced checks symbol,
+        // side, quantity and cl_ord_id in full.
         auto txids = Member(*result, "txid");
         if (txids && txids->is_array() && !txids->empty() &&
             (*txids)[0].is_string()) {
+            if (txids->size() != 1) {
+                const std::string why =
+                    "AddOrder returned " + std::to_string(txids->size()) +
+                    " order IDs for a single order";
+                spdlog::error("kraken: order {} acknowledgement mismatch: {}",
+                              client_id, why);
+                for (const auto& entry : *txids) {
+                    if (entry.is_string() &&
+                        ValidOrderId(entry.get_ref<const std::string&>())) {
+                        const auto id = entry.get<std::string>();
+                        if (auto cancelled = CancelOrder(id); !cancelled) {
+                            spdlog::warn(
+                                "kraken: cannot cancel unexpected order {}: {}",
+                                id, cancelled.error().ToString());
+                        }
+                    }
+                }
+                return std::unexpected(AckMismatchError("kraken", why));
+            }
             const std::string order_id = (*txids)[0].get<std::string>();
+            if (!ValidOrderId(order_id)) {
+                const std::string why =
+                    order_id.empty()
+                        ? "venue returned an empty order_id"
+                        : "venue returned invalid order_id '" + order_id + "'";
+                spdlog::error("kraken: order {} acknowledgement mismatch: {}",
+                              client_id, why);
+                return std::unexpected(AckMismatchError("kraken", why));
+            }
+            std::string echoed = OptionalText(*result, "cl_ord_id");
+            if (echoed.empty()) {
+                if (const auto d = result->find("descr");
+                    d != result->end() && d->is_object()) {
+                    echoed = OptionalText(*d, "cl_ord_id");
+                }
+            }
+            if (!echoed.empty() && echoed != client_id) {
+                const std::string why =
+                    "client_order_id mismatch on order " + order_id +
+                    ": expected '" + client_id + "', got '" + echoed + "'";
+                spdlog::error("kraken: order {} acknowledgement mismatch: {}",
+                              client_id, why);
+                if (auto cancelled = CancelOrder(order_id); !cancelled) {
+                    spdlog::warn(
+                        "kraken: cannot cancel mismatched order {}: {}",
+                        order_id, cancelled.error().ToString());
+                }
+                return std::unexpected(AckMismatchError("kraken", why));
+            }
             Remember(order_id, client_id);
             return types::OrderAcknowledgement{
                 order_id, client_id, types::OrderState::kNew, mOptions.clock()};
@@ -716,6 +774,18 @@ Result<types::OrderAcknowledgement> KrakenTradingVenue::PlaceOrder(
         },
         kLookups, [&] { mOptions.sleeper(kLookupPause); });
     if (const auto& found = looked.found[0]) {
+        if (auto bad = CheckPlacedOrder(*found, ruled, client_id, true)) {
+            spdlog::error("kraken: order {} acknowledgement mismatch: {}",
+                          client_id, *bad);
+            if (!found->order_id.empty() && types::IsActive(found->state)) {
+                if (auto cancelled = CancelOrder(found->order_id); !cancelled) {
+                    spdlog::warn(
+                        "kraken: cannot cancel mismatched order {}: {}",
+                        found->order_id, cancelled.error().ToString());
+                }
+            }
+            return std::unexpected(AckMismatchError("kraken", *bad));
+        }
         return types::OrderAcknowledgement{
             found->order_id, found->client_order_id, found->state,
             types::IsActive(found->state) ? found->created_time
@@ -729,13 +799,23 @@ Result<types::OrderAcknowledgement> KrakenTradingVenue::PlaceOrder(
 Result<types::OrderStatus> KrakenTradingVenue::ParseOrder(
     const std::string& order_id, const json& order,
     std::optional<types::Symbol> known_symbol) {
+    if (!ValidOrderId(order_id)) {
+        return std::unexpected(
+            Malformed("invalid order ID '" + order_id + "'"));
+    }
     auto status_str = TextMember(order, "status");
     auto quantity = DecimalMember(order, "vol");
     auto filled = DecimalMember(order, "vol_exec");
     auto descr = Member(order, "descr");
     if (!status_str) return std::unexpected(status_str.error());
     if (!quantity) return std::unexpected(quantity.error());
+    if (quantity->Sign() <= 0) {
+        return std::unexpected(Malformed("non-positive order \"vol\""));
+    }
     if (!filled) return std::unexpected(filled.error());
+    if (filled->Sign() < 0) {
+        return std::unexpected(Malformed("negative order \"vol_exec\""));
+    }
     if (!descr || !descr->is_object()) {
         return std::unexpected(Malformed("order \"descr\" is not an object"));
     }
@@ -796,6 +876,10 @@ Result<types::OrderStatus> KrakenTradingVenue::ParseOrder(
     if (!descr_price) return std::unexpected(descr_price.error());
     if (!descr_price2) return std::unexpected(descr_price2.error());
     if (!root_stop) return std::unexpected(root_stop.error());
+    if (descr_price->Sign() < 0 || descr_price2->Sign() < 0 ||
+        root_stop->Sign() < 0) {
+        return std::unexpected(Malformed("negative order price"));
+    }
 
     if (*type == types::OrderType::kLimit && descr_price->Sign() > 0) {
         out.limit_price = *descr_price;
@@ -1022,10 +1106,9 @@ Result<types::OrderStatus> KrakenTradingVenue::GetOrder(
     return ParseOrder(order_id, *it);
 }
 
-Result<types::Fill> KrakenTradingVenue::ParseTrade(const std::string& trade_id,
-                                                   const json& trade,
-                                                   const types::Symbol& symbol,
-                                                   types::Timestamp time) {
+Result<std::optional<types::Fill>> KrakenTradingVenue::ParseTrade(
+    const std::string& trade_id, const json& trade, const types::Symbol& symbol,
+    types::Timestamp time) {
     auto order_id = TextMember(trade, "ordertxid");
     auto raw_side = TextMember(trade, "type");
     auto price = DecimalMember(trade, "price");
@@ -1050,6 +1133,29 @@ Result<types::Fill> KrakenTradingVenue::ParseTrade(const std::string& trade_id,
                                                : types::Liquidity::kTaker;
     }
 
+    std::string bad;
+    if (trade_id.empty()) {
+        bad = "empty trade ID";
+    } else if (!ValidOrderId(*order_id)) {
+        bad = order_id->empty() ? "empty ordertxid"
+                                : "invalid ordertxid '" + *order_id + "'";
+    } else if (price->Sign() <= 0) {
+        bad = "non-positive price " + price->ToString();
+    } else if (quantity->Sign() <= 0) {
+        bad = "non-positive vol " + quantity->ToString();
+    } else if (fee->Sign() < 0) {
+        bad = "negative fee " + fee->ToString();
+    }
+    if (!bad.empty()) {
+        const std::string bad_key =
+            !trade_id.empty()
+                ? trade_id
+                : ("<empty>:" + *order_id + ":" +
+                   std::to_string(types::ToEpochMillis(time)));
+        mBadFills.ReportOnce("kraken", bad_key, symbol, bad);
+        return std::optional<types::Fill>{};
+    }
+
     // TradesHistory gives `fee` in the pair's quote currency. Kestrel's orders
     // carry `fciq`, so the fee is also taken in it (an order placed elsewhere
     // that sold with Kraken's default paid it in the base asset).
@@ -1070,7 +1176,7 @@ Result<types::Fill> KrakenTradingVenue::ParseTrade(const std::string& trade_id,
     fill.fee_asset = std::move(fee_asset);
     fill.liquidity = liquidity;
     fill.time = time;
-    return fill;
+    return std::optional<types::Fill>{std::move(fill)};
 }
 
 Result<std::vector<types::Fill>> KrakenTradingVenue::GetFills(
@@ -1147,7 +1253,9 @@ Result<std::vector<types::Fill>> KrakenTradingVenue::GetFills(
             if (!fill) {
                 return std::unexpected(fill.error());
             }
-            out.push_back(std::move(*fill));
+            if (*fill) {
+                out.push_back(std::move(**fill));
+            }
         }
 
         // TradesHistory is newest-first: once an entire page is older than

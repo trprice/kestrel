@@ -5,6 +5,8 @@
 #include <chrono>
 
 #include "binanceus_trading_test_support.hpp"
+#include "error_lines.hpp"
+#include "kestrel/trading/order_recovery.hpp"
 #include "test_helpers.hpp"
 
 namespace kestrel::trading {
@@ -70,11 +72,14 @@ std::string Order(const std::string& symbol, std::int64_t id,
                   const std::string& side, const std::string& price,
                   const std::string& qty, const std::string& executed,
                   const std::string& quote_executed,
-                  const std::string& stop = "0.00000000") {
+                  const std::string& stop = "0.00000000",
+                  const std::string& client_id = "") {
+    const std::string cid =
+        client_id.empty() ? "cid" + std::to_string(id) : client_id;
     return "{\"symbol\":\"" + symbol + "\",\"orderId\":" + std::to_string(id) +
-           ",\"clientOrderId\":\"cid" + std::to_string(id) + "\",\"price\":\"" +
-           price + "\",\"origQty\":\"" + qty + "\",\"executedQty\":\"" +
-           executed + "\",\"cummulativeQuoteQty\":\"" + quote_executed +
+           ",\"clientOrderId\":\"" + cid + "\",\"price\":\"" + price +
+           "\",\"origQty\":\"" + qty + "\",\"executedQty\":\"" + executed +
+           "\",\"cummulativeQuoteQty\":\"" + quote_executed +
            "\",\"status\":\"" + status +
            "\",\"timeInForce\":\"GTC\",\"type\":\"" + type + "\",\"side\":\"" +
            side + "\",\"stopPrice\":\"" + stop +
@@ -469,20 +474,49 @@ types::OrderRequest Limit(types::Side side, const char* qty,
 // A newOrderRespType=RESULT answer.
 std::string Placed(std::int64_t id, const std::string& client_id,
                    const std::string& status, const std::string& executed = "0",
-                   const std::string& quote = "0") {
-    return "{\"symbol\":\"ZECUSDT\",\"orderId\":" + std::to_string(id) +
+                   const std::string& quote = "0",
+                   const std::string& symbol = "ZECUSDT",
+                   const std::string& side = "BUY",
+                   const std::string& qty = "0.010") {
+    return "{\"symbol\":\"" + symbol + "\",\"orderId\":" + std::to_string(id) +
            ",\"clientOrderId\":\"" + client_id +
            "\",\"transactTime\":1700000000123,\"price\":\"700.00\","
-           "\"origQty\":\"0.010\",\"executedQty\":\"" +
-           executed + "\",\"cummulativeQuoteQty\":\"" + quote +
-           "\",\"status\":\"" + status +
-           "\",\"timeInForce\":\"GTC\",\"type\":\"LIMIT\",\"side\":\"BUY\"}";
+           "\"origQty\":\"" +
+           qty + "\",\"executedQty\":\"" + executed +
+           "\",\"cummulativeQuoteQty\":\"" + quote + "\",\"status\":\"" +
+           status +
+           "\",\"timeInForce\":\"GTC\",\"type\":\"LIMIT\",\"side\":\"" +
+           side + "\"}";
+}
+
+// Scripts a 200 /api/v3/order response echoing the request's client ID,
+// symbol, side and quantity.
+void PushEchoedPlaced(RoutedHttp& http, std::int64_t id,
+                      const std::string& status = "NEW") {
+    http.PushBodyFn("/api/v3/order", [=](const net::HttpRequest& r) {
+        const auto& q = r.raw_query;
+        return Placed(id, QueryValue(q, "newClientOrderId"), status, "0", "0",
+                      QueryValue(q, "symbol"), QueryValue(q, "side"),
+                      QueryValue(q, "quantity"));
+    });
+}
+
+// Scripts a 200 GET /api/v3/order lookup echoing origClientOrderId.
+void PushLookup(RoutedHttp& http, const std::string& symbol, std::int64_t id,
+                const std::string& status, const std::string& type,
+                const std::string& side, const std::string& price,
+                const std::string& qty,
+                const std::string& stop = "0.00000000") {
+    http.PushBodyFn("/api/v3/order", [=](const net::HttpRequest& r) {
+        return Order(symbol, id, status, type, side, price, qty, "0", "0", stop,
+                     QueryValue(r.raw_query, "origClientOrderId"));
+    });
 }
 
 TEST(BinanceUSOrders, PlacesALimitOrderWithTheSymbolRulesApplied) {
     Fixture f;
     auto venue = f.Venue();
-    f.http->Push("/api/v3/order", Placed(42, "x", "NEW"));
+    PushEchoedPlaced(*f.http, 42, "NEW");
     auto ack = venue->PlaceOrder(Limit(types::Side::kBuy, "0.0105", "700.009"));
     ASSERT_OK(ack);
     EXPECT_EQ(ack->order_id, "42");
@@ -512,8 +546,8 @@ TEST(BinanceUSOrders, PlacesALimitOrderWithTheSymbolRulesApplied) {
 TEST(BinanceUSOrders, GeneratedClientIdsDifferAndACallersIdIsKept) {
     Fixture f;
     auto venue = f.Venue();
-    for (int i = 0; i < 3; ++i) {
-        f.http->Push("/api/v3/order", Placed(i, "x", "NEW"));
+    for (int i = 1; i <= 3; ++i) {
+        PushEchoedPlaced(*f.http, i, "NEW");
     }
     ASSERT_OK(venue->PlaceOrder(Limit(types::Side::kBuy, "0.01", "700")));
     ASSERT_OK(venue->PlaceOrder(Limit(types::Side::kBuy, "0.01", "700")));
@@ -538,8 +572,8 @@ TEST(BinanceUSOrders, GeneratedClientIdsDifferAndACallersIdIsKept) {
 TEST(BinanceUSOrders, MapsMarketStopAndTimeInForce) {
     Fixture f;
     auto venue = f.Venue();
-    for (int i = 0; i < 4; ++i) {
-        f.http->Push("/api/v3/order", Placed(i, "x", "NEW"));
+    for (int i = 1; i <= 4; ++i) {
+        PushEchoedPlaced(*f.http, i, "NEW");
     }
     types::OrderRequest market;
     market.symbol = "ZEC/USDT";
@@ -625,8 +659,8 @@ TEST(BinanceUSOrders, AnUnansweredOrderIsLookedUpNotSentAgain) {
     f.http->PushError(
         "/api/v3/order",
         types::MakeError(types::ErrorCategory::kTimeout, "timed out").error());
-    f.http->Push("/api/v3/order", Order("ZECUSDT", 77, "NEW", "LIMIT", "BUY",
-                                        "700.00", "0.010", "0", "0"));
+    PushLookup(*f.http, "ZECUSDT", 77, "NEW", "LIMIT", "BUY", "700.00",
+               "0.010");
     auto ack = venue->PlaceOrder(Limit(types::Side::kBuy, "0.01", "700"));
     ASSERT_OK(ack);
     EXPECT_EQ(ack->order_id, "77");
@@ -670,9 +704,8 @@ TEST(BinanceUSOrders, A2xxOrderWhoseBodyFailsToParseIsLookedUpByClientId) {
         Fixture f;
         auto venue = f.Venue();
         f.http->Push("/api/v3/order", bad_body);
-        f.http->Push("/api/v3/order",
-                     Order("ZECUSDT", 88, "NEW", "LIMIT", "BUY", "700.00",
-                           "0.010", "0", "0"));
+        PushLookup(*f.http, "ZECUSDT", 88, "NEW", "LIMIT", "BUY", "700.00",
+                   "0.010");
         auto ack = venue->PlaceOrder(Limit(types::Side::kBuy, "0.01", "700"));
         ASSERT_TRUE(ack.has_value())
             << bad_body << ": " << ack.error().ToString();
@@ -735,15 +768,18 @@ types::OcoRequest SellOco(const char* qty, const char* limit,
 TEST(BinanceUSOrders, PlacesAnOcoWithBothLegsRounded) {
     Fixture f;
     auto venue = f.Venue();
-    f.http->Push("/api/v3/order/oco",
-                 "{\"orderListId\":3,\"contingencyType\":\"OCO\","
-                 "\"transactionTime\":1700000000123,\"orderReports\":[" +
-                     Order("ZECUSDT", 11, "NEW", "STOP_LOSS", "SELL", "0.00",
-                           "0.010", "0", "0", "650.00") +
-                     "," +
-                     Order("ZECUSDT", 12, "NEW", "LIMIT_MAKER", "SELL",
-                           "750.01", "0.010", "0", "0") +
-                     "]}");
+    f.http->PushBodyFn("/api/v3/order/oco", [](const net::HttpRequest& r) {
+        const auto& q = r.raw_query;
+        return "{\"orderListId\":3,\"contingencyType\":\"OCO\","
+               "\"transactionTime\":1700000000123,\"orderReports\":[" +
+               Order("ZECUSDT", 11, "NEW", "STOP_LOSS", "SELL", "0.00", "0.010",
+                     "0", "0", "650.00", QueryValue(q, "stopClientOrderId")) +
+               "," +
+               Order("ZECUSDT", 12, "NEW", "LIMIT_MAKER", "SELL", "750.01",
+                     "0.010", "0", "0", "0.00000000",
+                     QueryValue(q, "limitClientOrderId")) +
+               "]}";
+    });
     auto ack = venue->PlaceOco(SellOco("0.0105", "750.001", "650"));
     ASSERT_OK(ack);
     EXPECT_EQ(ack->limit.order_id, "12");
@@ -779,11 +815,10 @@ TEST(BinanceUSOrders, AnUnansweredOcoIsLookedUpByItsLegs) {
     f.http->PushError(
         "/api/v3/order/oco",
         types::MakeError(types::ErrorCategory::kTimeout, "timed out").error());
-    f.http->Push("/api/v3/order", Order("ZECUSDT", 12, "NEW", "LIMIT_MAKER",
-                                        "SELL", "750.00", "0.010", "0", "0"));
-    f.http->Push("/api/v3/order",
-                 Order("ZECUSDT", 11, "NEW", "STOP_LOSS", "SELL", "0.00",
-                       "0.010", "0", "0", "650.00"));
+    PushLookup(*f.http, "ZECUSDT", 12, "NEW", "LIMIT_MAKER", "SELL", "750.00",
+               "0.010");
+    PushLookup(*f.http, "ZECUSDT", 11, "NEW", "STOP_LOSS", "SELL", "0.00",
+               "0.010", "650.00");
     auto ack = venue->PlaceOco(SellOco("0.01", "750", "650"));
     ASSERT_OK(ack);
     EXPECT_EQ(ack->limit.order_id, "12");
@@ -805,13 +840,12 @@ TEST(BinanceUSOrders, AnUnansweredOcoLooksAgainForALegNotFoundYet) {
     f.http->PushError(
         "/api/v3/order/oco",
         types::MakeError(types::ErrorCategory::kTimeout, "timed out").error());
-    f.http->Push("/api/v3/order", Order("ZECUSDT", 12, "NEW", "LIMIT_MAKER",
-                                        "SELL", "750.00", "0.010", "0", "0"));
+    PushLookup(*f.http, "ZECUSDT", 12, "NEW", "LIMIT_MAKER", "SELL", "750.00",
+               "0.010");
     f.http->PushStatus("/api/v3/order", 400,
                        "{\"code\":-2013,\"msg\":\"Order does not exist.\"}");
-    f.http->Push("/api/v3/order",
-                 Order("ZECUSDT", 11, "NEW", "STOP_LOSS", "SELL", "0.00",
-                       "0.010", "0", "0", "650.00"));
+    PushLookup(*f.http, "ZECUSDT", 11, "NEW", "STOP_LOSS", "SELL", "0.00",
+               "0.010", "650.00");
     auto ack = venue->PlaceOco(SellOco("0.01", "750", "650"));
     ASSERT_OK(ack);
     EXPECT_EQ(ack->stop.order_id, "11");
@@ -870,17 +904,18 @@ TEST(BinanceUSOrders, APlacedOcoWhoseLegsCannotBeReadIsCancelled) {
 TEST(BinanceUSOrders, APlacedOcoLooksAgainForALegItsAnswerLeftOut) {
     Fixture f;
     auto venue = f.Venue();
-    f.http->Push("/api/v3/order/oco",
-                 "{\"orderListId\":3,\"transactionTime\":1700000000123,"
-                 "\"orderReports\":[" +
-                     Order("ZECUSDT", 12, "NEW", "LIMIT_MAKER", "SELL",
-                           "750.00", "0.010", "0", "0") +
-                     "]}");
+    f.http->PushBodyFn("/api/v3/order/oco", [](const net::HttpRequest& r) {
+        return "{\"orderListId\":3,\"transactionTime\":1700000000123,"
+               "\"orderReports\":[" +
+               Order("ZECUSDT", 12, "NEW", "LIMIT_MAKER", "SELL", "750.00",
+                     "0.010", "0", "0", "0.00000000",
+                     QueryValue(r.raw_query, "limitClientOrderId")) +
+               "]}";
+    });
     f.http->PushStatus("/api/v3/order", 400,
                        "{\"code\":-2013,\"msg\":\"Order does not exist.\"}");
-    f.http->Push("/api/v3/order",
-                 Order("ZECUSDT", 11, "NEW", "STOP_LOSS", "SELL", "0.00",
-                       "0.010", "0", "0", "650.00"));
+    PushLookup(*f.http, "ZECUSDT", 11, "NEW", "STOP_LOSS", "SELL", "0.00",
+               "0.010", "650.00");
     auto ack = venue->PlaceOco(SellOco("0.01", "750", "650"));
     ASSERT_OK(ack);
     EXPECT_EQ(ack->limit.order_id, "12");
@@ -898,11 +933,10 @@ TEST(BinanceUSOrders, A2xxOcoAndCancelWithTruncatedBodiesLookUpState) {
     Fixture f;
     auto venue = f.Venue();
     f.http->Push("/api/v3/order/oco", "{\"orderListId\":");
-    f.http->Push("/api/v3/order", Order("ZECUSDT", 12, "NEW", "LIMIT_MAKER",
-                                        "SELL", "750.00", "0.010", "0", "0"));
-    f.http->Push("/api/v3/order",
-                 Order("ZECUSDT", 11, "NEW", "STOP_LOSS", "SELL", "0.00",
-                       "0.010", "0", "0", "650.00"));
+    PushLookup(*f.http, "ZECUSDT", 12, "NEW", "LIMIT_MAKER", "SELL", "750.00",
+               "0.010");
+    PushLookup(*f.http, "ZECUSDT", 11, "NEW", "STOP_LOSS", "SELL", "0.00",
+               "0.010", "650.00");
     auto ack = venue->PlaceOco(SellOco("0.01", "750", "650"));
     ASSERT_OK(ack);
     EXPECT_EQ(ack->limit.order_id, "12");
@@ -984,7 +1018,7 @@ TEST(BinanceUSOrders, TestOrderGoesOnlyToTheTestEndpoint) {
 TEST(BinanceUSOrders, CancelsARememberedOrderOnItsSymbol) {
     Fixture f;
     auto venue = f.Venue();
-    f.http->Push("/api/v3/order", Placed(42, "x", "NEW"));
+    PushEchoedPlaced(*f.http, 42, "NEW");
     ASSERT_OK(venue->PlaceOrder(Limit(types::Side::kBuy, "0.01", "700")));
     f.http->Push("/api/v3/order", Order("ZECUSDT", 42, "CANCELED", "LIMIT",
                                         "BUY", "700.00", "0.010", "0", "0"));
@@ -1006,7 +1040,7 @@ TEST(BinanceUSOrders, ACancelThatComesTooLateSaysWhatHappened) {
     for (const auto& [status, expected] : cases) {
         Fixture f;
         auto venue = f.Venue();
-        f.http->Push("/api/v3/order", Placed(42, "x", "NEW"));
+        PushEchoedPlaced(*f.http, 42, "NEW");
         ASSERT_OK(venue->PlaceOrder(Limit(types::Side::kBuy, "0.01", "700")));
         f.http->PushStatus("/api/v3/order", 400,
                            "{\"code\":-2011,\"msg\":\"Unknown order sent.\"}");
@@ -1102,7 +1136,7 @@ TEST(BinanceUSOrders, AFailedLookupAfterAnUnansweredOrderSaysSo) {
 TEST(BinanceUSOrders, AnUnansweredCancelOfAnOrderStillOpenIsAnError) {
     Fixture f;
     auto venue = f.Venue();
-    f.http->Push("/api/v3/order", Placed(42, "x", "NEW"));
+    PushEchoedPlaced(*f.http, 42, "NEW");
     ASSERT_OK(venue->PlaceOrder(Limit(types::Side::kBuy, "0.01", "700")));
     f.http->PushError(
         "/api/v3/order",
@@ -1157,7 +1191,7 @@ TEST(BinanceUSOrders, ABalanceRefusalInOtherWordsIsStillInsufficientFunds) {
 TEST(BinanceUSOrders, APostOnlyOrderIsALimitMakerWithNoTimeInForce) {
     Fixture f;
     auto venue = f.Venue();
-    f.http->Push("/api/v3/order", Placed(43, "x", "NEW"));
+    PushEchoedPlaced(*f.http, 43, "NEW");
     auto request = Limit(types::Side::kSell, "0.004", "1300.004");
     request.post_only = true;
     ASSERT_OK(venue->PlaceOrder(request));
@@ -1196,8 +1230,8 @@ TEST(BinanceUSOrders, NewOrdersAreHeldToTheOrderRate) {
             std::make_shared<RulesSource>(),
             std::vector<types::Symbol>{"ZEC/USDT"}, f.http, options);
     }();
-    for (int i = 0; i < 3; ++i) {
-        f.http->Push("/api/v3/order", Placed(i, "x", "NEW"));
+    for (int i = 1; i <= 3; ++i) {
+        PushEchoedPlaced(*f.http, i, "NEW");
     }
     const auto start = std::chrono::steady_clock::now();
     for (int i = 0; i < 3; ++i) {
@@ -1207,11 +1241,228 @@ TEST(BinanceUSOrders, NewOrdersAreHeldToTheOrderRate) {
     EXPECT_GE(std::chrono::steady_clock::now() - start, 90ms);
 }
 
+TEST(BinanceUSOrders,
+     RejectsMismatchedAcknowledgementsAndCancelsActiveOrders) {
+    kestrel::testing::ErrorLines errors;
+    Fixture f;
+    auto venue = f.Venue({"ZEC/USDT", "BTC/USDT"});
+    EXPECT_TRUE(venue->HasSharedAccountFills());
+    EXPECT_EQ(venue->ClientOrderIdPrefix().rfind("kst-", 0), 0u);
+
+    // 1. Direct 2xx with wrong symbol: logs error, cancels on the echoed
+    // symbol (BTCUSDT), and returns AckMismatchError.
+    f.http->PushBodyFn("/api/v3/order", [](const net::HttpRequest& r) {
+        return Placed(901, QueryValue(r.raw_query, "newClientOrderId"), "NEW",
+                      "0", "0", "BTCUSDT", "BUY", "0.010");
+    });
+    f.http->Push("/api/v3/order", Order("BTCUSDT", 901, "CANCELED", "LIMIT",
+                                        "BUY", "700.00", "0.010", "0", "0"));
+    auto wrong_sym = venue->PlaceOrder(Limit(types::Side::kBuy, "0.01", "700"));
+    ASSERT_FALSE(wrong_sym);
+    EXPECT_TRUE(IsAckMismatch(wrong_sym.error()));
+    const auto sym_reqs = f.http->To("/api/v3/order");
+    ASSERT_EQ(sym_reqs.size(), 2u);
+    EXPECT_EQ(sym_reqs[1].method, net::HttpMethod::kDelete);
+    EXPECT_EQ(QueryValue(sym_reqs[1].raw_query, "symbol"), "BTCUSDT");
+    EXPECT_EQ(QueryValue(sym_reqs[1].raw_query, "orderId"), "901");
+
+    // 2. Direct 2xx with wrong side, wrong quantity, and wrong clientOrderId.
+    f.http->PushBodyFn("/api/v3/order", [](const net::HttpRequest& r) {
+        return Placed(902, QueryValue(r.raw_query, "newClientOrderId"), "NEW",
+                      "0", "0", "ZECUSDT", "SELL", "0.010");
+    });
+    f.http->Push("/api/v3/order", Order("ZECUSDT", 902, "CANCELED", "LIMIT",
+                                        "SELL", "700.00", "0.010", "0", "0"));
+    auto wrong_side =
+        venue->PlaceOrder(Limit(types::Side::kBuy, "0.01", "700"));
+    ASSERT_FALSE(wrong_side);
+    EXPECT_TRUE(IsAckMismatch(wrong_side.error()));
+
+    f.http->PushBodyFn("/api/v3/order", [](const net::HttpRequest& r) {
+        return Placed(903, QueryValue(r.raw_query, "newClientOrderId"), "NEW",
+                      "0", "0", "ZECUSDT", "BUY", "0.050");
+    });
+    f.http->Push("/api/v3/order", Order("ZECUSDT", 903, "CANCELED", "LIMIT",
+                                        "BUY", "700.00", "0.050", "0", "0"));
+    auto wrong_qty = venue->PlaceOrder(Limit(types::Side::kBuy, "0.01", "700"));
+    ASSERT_FALSE(wrong_qty);
+    EXPECT_TRUE(IsAckMismatch(wrong_qty.error()));
+
+    f.http->Push("/api/v3/order",
+                 Placed(904, "wrong-client-id", "FILLED", "0.010", "7.00"));
+    auto wrong_cid = venue->PlaceOrder(Limit(types::Side::kBuy, "0.01", "700"));
+    ASSERT_FALSE(wrong_cid);
+    EXPECT_TRUE(IsAckMismatch(wrong_cid.error()));
+
+    // 3. LookUpPlaced recovery returning wrong quantity also fails and cancels.
+    f.http->PushError(
+        "/api/v3/order",
+        types::MakeError(types::ErrorCategory::kTimeout, "timed out").error());
+    PushLookup(*f.http, "ZECUSDT", 905, "NEW", "LIMIT", "BUY", "700.00",
+               "0.020");
+    f.http->Push("/api/v3/order", Order("ZECUSDT", 905, "CANCELED", "LIMIT",
+                                        "BUY", "700.00", "0.020", "0", "0"));
+    auto bad_lookup =
+        venue->PlaceOrder(Limit(types::Side::kBuy, "0.01", "700"));
+    ASSERT_FALSE(bad_lookup);
+    EXPECT_TRUE(IsAckMismatch(bad_lookup.error()));
+
+    // 4. Non-positive orderId in 2xx response with missing lookup returns
+    // AckMismatchError.
+    f.http->Push("/api/v3/order", Placed(0, "any", "NEW"));
+    for (int i = 0; i < 2; ++i) {
+        f.http->PushStatus(
+            "/api/v3/order", 400,
+            "{\"code\":-2013,\"msg\":\"Order does not exist.\"}");
+    }
+    auto zero_id = venue->PlaceOrder(Limit(types::Side::kBuy, "0.01", "700"));
+    ASSERT_FALSE(zero_id);
+    EXPECT_TRUE(IsAckMismatch(zero_id.error()));
+
+    // 5. OCO leg mismatch cancels active legs and returns AckMismatchError.
+    f.http->PushBodyFn("/api/v3/order/oco", [](const net::HttpRequest& r) {
+        const auto& q = r.raw_query;
+        return "{\"orderListId\":9,\"contingencyType\":\"OCO\","
+               "\"transactionTime\":1700000000123,\"orderReports\":[" +
+               Order("ZECUSDT", 911, "NEW", "STOP_LOSS", "SELL", "0.00",
+                     "0.010", "0", "0", "650.00",
+                     QueryValue(q, "stopClientOrderId")) +
+               "," +
+               Order("ZECUSDT", 912, "NEW", "LIMIT_MAKER", "SELL", "750.00",
+                     "0.090", "0", "0", "0.00000000",
+                     QueryValue(q, "limitClientOrderId")) +
+               "]}";
+    });
+    f.http->Push("/api/v3/order", Order("ZECUSDT", 912, "CANCELED", "LIMIT",
+                                        "SELL", "750.00", "0.090", "0", "0"));
+    f.http->Push("/api/v3/order",
+                 Order("ZECUSDT", 911, "CANCELED", "STOP_LOSS", "SELL", "0.00",
+                       "0.010", "0", "0", "650.00"));
+    auto bad_oco = venue->PlaceOco(SellOco("0.01", "750", "650"));
+    ASSERT_FALSE(bad_oco);
+    EXPECT_TRUE(IsAckMismatch(bad_oco.error()));
+    EXPECT_GE(errors.Count("acknowledgement mismatch"), 6u);
+}
+
+TEST(BinanceUSOrders, SkipsImpossibleTradesOnceAndRejectsImpossibleOrders) {
+    kestrel::testing::ErrorLines errors;
+    kestrel::testing::Notices notices;
+    Fixture f;
+    auto venue = f.Venue();
+    const auto since = types::FromEpochMillis(kNowMs - 1000);
+
+    // One batch mixing valid fills before & after 7 impossible trade rows:
+    // GetFills skips only the bad rows, logs/notices once per bad fill ID, and
+    // delivers the valid fills on both the first and second poll.
+    const std::string mixed =
+        "[" +
+        Trade("10", "101", kNowMs - 500, true, false, "100", "0.02", "0") +
+        "," + Trade("11", "102", kNowMs - 400, true, false, "0", "0.01", "0") +
+        "," +
+        Trade("12", "103", kNowMs - 350, true, false, "-100", "0.01", "0") +
+        "," + Trade("13", "104", kNowMs - 300, true, false, "100", "0", "0") +
+        "," +
+        Trade("14", "105", kNowMs - 250, true, false, "100", "-0.01", "0") +
+        "," +
+        Trade("15", "106", kNowMs - 200, true, false, "100", "0.01", "-0.001") +
+        "," +
+        Trade("-1", "107", kNowMs - 150, true, false, "100", "0.01", "0") +
+        "," + Trade("16", "0", kNowMs - 100, true, false, "100", "0.01", "0") +
+        "," + Trade("17", "108", kNowMs, false, true, "105", "0.03", "0.01") +
+        "]";
+
+    f.http->Push("/api/v3/myTrades", mixed);
+    auto poll1 = venue->GetFills(since);
+    ASSERT_OK(poll1);
+    ASSERT_EQ(poll1->size(), 2u);
+    EXPECT_EQ((*poll1)[0].fill_id, "ZECUSDT:10");
+    EXPECT_EQ((*poll1)[1].fill_id, "ZECUSDT:17");
+    EXPECT_EQ(errors.Count("skipping impossible fill"), 7u);
+    EXPECT_EQ(notices.Count("skipping impossible fill"), 7u);
+
+    // Second poll over the same window does NOT spam duplicate errors/notices.
+    f.http->Push("/api/v3/myTrades", mixed);
+    auto poll2 = venue->GetFills(since);
+    ASSERT_OK(poll2);
+    ASSERT_EQ(poll2->size(), 2u);
+    EXPECT_EQ((*poll2)[0].fill_id, "ZECUSDT:10");
+    EXPECT_EQ((*poll2)[1].fill_id, "ZECUSDT:17");
+    EXPECT_EQ(errors.Count("skipping impossible fill"), 7u);
+    EXPECT_EQ(notices.Count("skipping impossible fill"), 7u);
+
+    for (const std::string& bad_order : {
+             Order("ZECUSDT", 0, "NEW", "LIMIT", "BUY", "700", "0.010", "0",
+                   "0"),
+             Order("ZECUSDT", 1, "NEW", "LIMIT", "BUY", "700", "0", "0", "0"),
+             Order("ZECUSDT", 1, "NEW", "LIMIT", "BUY", "700", "-0.010", "0",
+                   "0"),
+             Order("ZECUSDT", 1, "NEW", "LIMIT", "BUY", "700", "0.010",
+                   "-0.001", "0"),
+             Order("ZECUSDT", 1, "NEW", "LIMIT", "BUY", "-700", "0.010", "0",
+                   "0"),
+         }) {
+        f.http->Push("/api/v3/openOrders", "[" + bad_order + "]");
+        auto open = venue->GetOpenOrders();
+        ASSERT_FALSE(open) << bad_order;
+        EXPECT_EQ(open.error().category, types::ErrorCategory::kParse);
+    }
+}
+
+TEST(BinanceUSOrders, GetOrderBySymbolQueriesExactPairWithoutCrossSymbolHit) {
+    Fixture f;
+    auto venue = f.Venue({"BTC/USDT", "ZEC/USDT"});
+
+    // Even if orderId 100 was previously remembered on BTC/USDT, looking up
+    // GetOrder("ZEC/USDT", "100") queries ZECUSDT directly.
+    f.http->Push("/api/v3/order", Order("BTCUSDT", 100, "NEW", "LIMIT", "BUY",
+                                        "700.00", "0.010", "0", "0",
+                                        "0.00000000", "kst-own-1"));
+    types::OrderRequest btc_req = Limit(types::Side::kBuy, "0.01", "700");
+    btc_req.symbol = "BTC/USDT";
+    btc_req.client_order_id = "kst-own-1";
+    ASSERT_OK(venue->PlaceOrder(btc_req));
+
+    f.http->Push("/api/v3/order", Order("ZECUSDT", 100, "FILLED", "MARKET",
+                                        "BUY", "0.00", "0.050", "0.050",
+                                        "35.00", "0.00000000", "web-manual-9"));
+    auto zec = venue->GetOrder("ZEC/USDT", "100");
+    ASSERT_OK(zec);
+    EXPECT_EQ(zec->symbol, "ZEC/USDT");
+    EXPECT_EQ(zec->client_order_id, "web-manual-9");
+    auto sent = f.http->To("/api/v3/order");
+    ASSERT_EQ(sent.size(), 2u);
+    EXPECT_EQ(QueryValue(sent[1].raw_query, "symbol"), "ZECUSDT");
+
+    // A mismatched PlaceOrder echoing orderId 100 on ZECUSDT cancels ZECUSDT
+    // without clobbering the remembered BTC/USDT mapping for order "100".
+    f.http->PushBodyFn("/api/v3/order", [](const net::HttpRequest& r) {
+        return Order("ZECUSDT", 100, "NEW", "LIMIT", "BUY", "700.00", "0.010",
+                     "0", "0", "0.00000000",
+                     QueryValue(r.raw_query, "newClientOrderId"));
+    });
+    f.http->Push("/api/v3/order", "{\"status\":\"CANCELED\"}");
+    types::OrderRequest mismatch_req = Limit(types::Side::kBuy, "0.01", "700");
+    mismatch_req.symbol = "BTC/USDT";
+    auto mismatched = venue->PlaceOrder(mismatch_req);
+    ASSERT_FALSE(mismatched);
+    EXPECT_TRUE(IsAckMismatch(mismatched.error()));
+
+    // Cancelling our placed order "100" still targets BTCUSDT, not ZECUSDT!
+    f.http->Push("/api/v3/order", "{\"status\":\"CANCELED\"}");
+    ASSERT_OK(venue->CancelOrder("100"));
+    sent = f.http->To("/api/v3/order");
+    ASSERT_EQ(sent.size(), 5u);
+    EXPECT_EQ(sent[3].method, net::HttpMethod::kDelete);
+    EXPECT_EQ(QueryValue(sent[3].raw_query, "symbol"), "ZECUSDT");
+    EXPECT_EQ(sent[4].method, net::HttpMethod::kDelete);
+    EXPECT_EQ(QueryValue(sent[4].raw_query, "symbol"), "BTCUSDT");
+}
+
 }  // namespace
 TEST(BinanceUSOrders, AnUnansweredCancelOfAnExpiredOrderSaysItIsClosed) {
     Fixture f;
     auto venue = f.Venue();
-    f.http->Push("/api/v3/order", Placed(42, "x", "NEW"));
+    PushEchoedPlaced(*f.http, 42, "NEW");
     ASSERT_OK(venue->PlaceOrder(Limit(types::Side::kBuy, "0.01", "700")));
     f.http->PushError(
         "/api/v3/order",

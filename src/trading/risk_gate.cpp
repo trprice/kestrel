@@ -214,6 +214,26 @@ types::Result<std::vector<std::string>> RiskGatedVenue::Halt(
     return recancelled;
 }
 
+void RiskGatedVenue::HaltSymbolLocked(const types::Symbol& symbol,
+                                      const std::string& reason) {
+    const types::Symbol norm = types::NormalizeSymbol(symbol).value_or(symbol);
+    if (mHaltedSymbols.try_emplace(norm, reason).second) {
+        util::Notice("risk: symbol " + norm + " halted: " + reason);
+    }
+}
+
+void RiskGatedVenue::HaltSymbol(const types::Symbol& symbol,
+                                const std::string& reason) {
+    std::lock_guard lock(mMutex);
+    HaltSymbolLocked(symbol, reason);
+}
+
+bool RiskGatedVenue::IsSymbolHalted(const types::Symbol& symbol) const {
+    const types::Symbol norm = types::NormalizeSymbol(symbol).value_or(symbol);
+    std::lock_guard lock(mMutex);
+    return mHaltedSymbols.contains(norm);
+}
+
 void RiskGatedVenue::NewDay(std::chrono::sys_days day) {
     mPnl.ResetRealized();
     mConsecutiveLosses = 0;
@@ -250,7 +270,51 @@ types::Result<void> RiskGatedVenue::CatchUpFills(types::Timestamp now) {
                      [](const types::Fill& a, const types::Fill& b) {
                          return a.time < b.time;
                      });
+    std::optional<types::Timestamp> earliest_unverified;
     for (const types::Fill& fill : *fills) {
+        if (mSeenFills.contains(fill.fill_id)) {
+            continue;
+        }
+        if (fill.price.Sign() <= 0 || fill.quantity.Sign() < 0 ||
+            fill.fee.Sign() < 0) {
+            if (!fill.fill_id.empty()) {
+                mSeenFills.emplace(fill.fill_id, fill.time);
+            }
+            spdlog::error(
+                "risk: ignoring fill '{}' on {} with impossible values "
+                "(price={}, quantity={}, fee={})",
+                fill.fill_id, fill.symbol, fill.price.ToString(),
+                fill.quantity.ToString(), fill.fee.ToString());
+            mFillCursor = std::max(mFillCursor, fill.time);
+            continue;
+        }
+        // Classify calls mVenue->GetOrder(symbol, order_id) (weight 4 on
+        // Binance.US) while holding RiskGatedVenue::mMutex; OwnedOrders caches
+        // both owned and foreign verdicts, bounding that lookup to at most once
+        // per unknown order (shared with Runner's OrderTracker).
+        const auto verdict = mOrders->Classify(fill, *mVenue);
+        if (verdict.ownership == FillOwnership::kUnverified) {
+            spdlog::warn(
+                "risk: could not verify ownership of fill {} (order {}): {}; "
+                "retrying on next poll",
+                fill.fill_id, fill.order_id, verdict.detail);
+            earliest_unverified =
+                earliest_unverified ? std::min(*earliest_unverified, fill.time)
+                                    : fill.time;
+            continue;
+        }
+        if (verdict.ownership == FillOwnership::kForeign) {
+            if (!fill.fill_id.empty()) {
+                mSeenFills.emplace(fill.fill_id, fill.time);
+            }
+            if (mOrders->NoteForeignFillWarned(fill.fill_id)) {
+                spdlog::warn(
+                    "risk: ignoring foreign fill {} on {} for order {} ({})",
+                    fill.fill_id, fill.symbol, fill.order_id, verdict.detail);
+            }
+            mFillCursor = std::max(mFillCursor, fill.time);
+            continue;
+        }
         if (!mSeenFills.emplace(fill.fill_id, fill.time).second) {
             continue;
         }
@@ -274,6 +338,9 @@ types::Result<void> RiskGatedVenue::CatchUpFills(types::Timestamp now) {
         mFillCursor = std::max(mFillCursor, fill.time);
     }
     mFillCursor = std::max(mFillCursor, now - kFillLookback);
+    if (earliest_unverified) {
+        mFillCursor = std::min(mFillCursor, *earliest_unverified);
+    }
     std::erase_if(mSeenFills, [this](const auto& seen) {
         return seen.second < mFillCursor;
     });
@@ -374,11 +441,28 @@ void RiskGatedVenue::Close(const types::Symbol& symbol, const Decimal& held,
     close.quantity = quantity;
     auto placed = mVenue->PlaceOrder(close);
     if (!placed) {
+        if (IsAckMismatch(placed.error())) {
+            HaltSymbolLocked(symbol, placed.error().message);
+        }
         spdlog::error("risk: could not close {} {} ({}): {}",
                       quantity.ToString(), symbol, reason,
                       placed.error().ToString());
         return;
     }
+    if (auto bad = CheckAcknowledgement(*placed)) {
+        spdlog::error("risk: {} close acknowledgement mismatch on {}: {}",
+                      mVenue->Name(), symbol, *bad);
+        if (!placed->order_id.empty() && types::IsActive(placed->state)) {
+            if (auto cancelled = mVenue->CancelOrder(placed->order_id);
+                !cancelled) {
+                spdlog::warn("risk: could not cancel mismatched order {}: {}",
+                             placed->order_id, cancelled.error().ToString());
+            }
+        }
+        HaltSymbolLocked(symbol, *bad);
+        return;
+    }
+    mOrders->RememberOrder(placed->order_id, symbol);
     util::Notice("risk: closing " + quantity.ToString() + " " + symbol +
                  " at market (" + reason + "): order " + placed->order_id);
 }
@@ -742,7 +826,31 @@ types::Result<types::OrderAcknowledgement> RiskGatedVenue::PlaceOrder(
     if (auto admitted = Admit(normalized, 1); !admitted) {
         return std::unexpected(admitted.error());
     }
-    return mVenue->PlaceOrder(request);
+    if (!request.client_order_id.empty()) {
+        mOrders->RememberClientId(request.client_order_id);
+    }
+    auto placed = mVenue->PlaceOrder(request);
+    if (!placed) {
+        if (IsAckMismatch(placed.error())) {
+            HaltSymbolLocked(normalized.symbol, placed.error().message);
+        }
+        return placed;
+    }
+    if (auto bad = CheckAcknowledgement(*placed, request.client_order_id)) {
+        spdlog::error("risk: {} order acknowledgement mismatch on {}: {}",
+                      mVenue->Name(), normalized.symbol, *bad);
+        if (!placed->order_id.empty() && types::IsActive(placed->state)) {
+            if (auto cancelled = mVenue->CancelOrder(placed->order_id);
+                !cancelled) {
+                spdlog::warn("risk: could not cancel mismatched order {}: {}",
+                             placed->order_id, cancelled.error().ToString());
+            }
+        }
+        HaltSymbolLocked(normalized.symbol, *bad);
+        return std::unexpected(AckMismatchError(mVenue->Name(), *bad));
+    }
+    mOrders->RememberOrder(placed->order_id, normalized.symbol);
+    return placed;
 }
 
 types::Result<types::OcoAcknowledgement> RiskGatedVenue::PlaceOco(
@@ -763,7 +871,43 @@ types::Result<types::OcoAcknowledgement> RiskGatedVenue::PlaceOco(
     if (auto admitted = Admit(limit, 2); !admitted) {
         return std::unexpected(admitted.error());
     }
-    return mVenue->PlaceOco(request);
+    auto placed = mVenue->PlaceOco(request);
+    if (!placed) {
+        if (IsAckMismatch(placed.error())) {
+            HaltSymbolLocked(limit.symbol, placed.error().message);
+        }
+        return placed;
+    }
+    std::optional<std::string> bad = CheckAcknowledgement(placed->limit);
+    if (!bad) {
+        bad = CheckAcknowledgement(placed->stop);
+    }
+    if (!bad && placed->limit.order_id == placed->stop.order_id) {
+        bad = "OCO limit and stop legs share order_id '" +
+              placed->limit.order_id + "'";
+    }
+    if (bad) {
+        spdlog::error("risk: {} OCO acknowledgement mismatch on {}: {}",
+                      mVenue->Name(), limit.symbol, *bad);
+        std::string cancelled_id;
+        for (const auto* leg : {&placed->limit, &placed->stop}) {
+            if (!leg->order_id.empty() && leg->order_id != cancelled_id &&
+                types::IsActive(leg->state)) {
+                cancelled_id = leg->order_id;
+                if (auto cancelled = mVenue->CancelOrder(leg->order_id);
+                    !cancelled) {
+                    spdlog::warn(
+                        "risk: could not cancel mismatched OCO leg {}: {}",
+                        leg->order_id, cancelled.error().ToString());
+                }
+            }
+        }
+        HaltSymbolLocked(limit.symbol, *bad);
+        return std::unexpected(AckMismatchError(mVenue->Name(), *bad));
+    }
+    mOrders->RememberOrder(placed->limit.order_id, limit.symbol);
+    mOrders->RememberOrder(placed->stop.order_id, limit.symbol);
+    return placed;
 }
 
 types::Result<void> RiskGatedVenue::Admit(const types::OrderRequest& request,
@@ -779,6 +923,9 @@ types::Result<void> RiskGatedVenue::Admit(const types::OrderRequest& request,
         return Reject("symbol " + request.symbol + " is not allowed");
     }
 
+    const auto sym_halt = mHaltedSymbols.find(request.symbol);
+    const bool symbol_halted = sym_halt != mHaltedSymbols.end();
+
     // Watching catches up on the fills, and may close positions (and halt)
     // before this order is judged.
     std::optional<std::string> blocked;
@@ -790,7 +937,7 @@ types::Result<void> RiskGatedVenue::Admit(const types::OrderRequest& request,
     if (counting) {
         auto watched = Watch(now);
         // Halted, an exit can still pass on the venue's position alone.
-        if (!watched && !mHalted) {
+        if (!watched && !mHalted && !symbol_halted) {
             return Reject("could not work out the losses: " +
                           watched.error().ToString());
         }
@@ -799,6 +946,9 @@ types::Result<void> RiskGatedVenue::Admit(const types::OrderRequest& request,
     bool loss_limit = false;  // blocked by a reached loss limit, not a halt
     if (mHalted) {
         blocked = "trading is halted";
+    } else if (symbol_halted) {
+        blocked =
+            "symbol " + request.symbol + " is halted: " + sym_halt->second;
     } else if (counting) {
         if (auto losses = Losses(now)) {
             blocked = std::move(losses->reason);

@@ -49,7 +49,32 @@ class RunCommand : public Command {
     int RunStrategy(const config::Configuration& config, AlertSession& alerts,
                     const StopSignalWatcher& watcher, Running& running) {
         CheckDatabaseDisk(config);
-        auto runner = CreateRunner(mName, config);
+        auto limits = ResolveRiskLimits(mName, config);
+        if (!limits) {
+            spdlog::error("run: risk: {}", limits.error().ToString());
+            alerts.Stopped("could not start");
+            return 1;
+        }
+        if (auto ok = ValidateForRun(config, *limits); !ok) {
+            spdlog::error("run: {}", ok.error().ToString());
+            alerts.Stopped("could not start");
+            return 1;
+        }
+        auto strategy = CreateStrategy(mName, config);
+        if (!strategy) {
+            spdlog::error("run: strategy: {}", strategy.error().ToString());
+            alerts.Stopped("could not start");
+            return 1;
+        }
+        auto run_lock =
+            AcquireLiveRunLock(mName, config, (*strategy)->Needs().symbols);
+        if (!run_lock) {
+            spdlog::error("run: {}", run_lock.error().ToString());
+            alerts.Stopped("could not start");
+            return 1;
+        }
+        auto runner =
+            CreateRunner(mName, config, std::move(*strategy), *limits);
         if (!runner) {
             spdlog::error("run: {}", runner.error().ToString());
             alerts.Stopped("could not start");

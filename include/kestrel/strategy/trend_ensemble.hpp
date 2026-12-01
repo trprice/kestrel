@@ -68,6 +68,11 @@ class TrendEnsemble : public Strategy {
     void OnOrderUpdate(Context& context,
                        const types::OrderStatus& status) override;
     void OnSessionOpen(Context& context) override;
+    std::optional<std::map<types::Symbol, types::Decimal>> HeldPositions()
+        const override {
+        return mBook.Holdings();
+    }
+    bool BusyWithOrders() const override { return mBook.OrdersOut(); }
 
     // The share of a symbol's models that are long, 0 to 1; for tests.
     types::Decimal Conviction(const types::Symbol& symbol) const;

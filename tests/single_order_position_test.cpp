@@ -337,6 +337,58 @@ TEST(SingleOrderPositionTest, AFillWithoutAnOrderIdIsTheWorkingOrders) {
     EXPECT_EQ(position.Held(), D("0"));
 }
 
+TEST(SingleOrderPositionTest,
+     RejectsImpossibleFillValuesAndLogsErrorOnOverfill) {
+    FakeContext context;
+    std::vector<std::string> errors;
+    context.log = strategy::LogContext(
+        "test", [&](strategy::LogContext::Level level, std::string_view line) {
+            if (level == strategy::LogContext::Level::kError) {
+                errors.emplace_back(line);
+            }
+        });
+    auto position = Position();
+    ASSERT_TRUE(position.Buy(context));
+
+    // Zero or negative price, negative quantity, and negative fee are rejected.
+    EXPECT_EQ(position.OnFill(context, Part(Side::kBuy, "0.5", "0")),
+              Change::kNone);
+    EXPECT_EQ(position.OnFill(context, Part(Side::kBuy, "0.5", "-10")),
+              Change::kNone);
+    EXPECT_EQ(position.OnFill(context, Part(Side::kBuy, "-0.5", "100")),
+              Change::kNone);
+    auto neg_fee = Part(Side::kBuy, "0.5", "100");
+    neg_fee.fee = D("-0.01");
+    EXPECT_EQ(position.OnFill(context, neg_fee), Change::kNone);
+    EXPECT_EQ(errors.size(), 4u);
+    EXPECT_EQ(position.Held(), D("0"));
+    EXPECT_TRUE(position.Busy());
+
+    // Overfill while order-1 is still working (0.6 + 0.7 > 1.0 requested).
+    errors.clear();
+    EXPECT_EQ(position.OnFill(context, Part(Side::kBuy, "0.6", "100")),
+              Change::kNone);
+    EXPECT_TRUE(errors.empty());
+    EXPECT_EQ(position.OnFill(context, Part(Side::kBuy, "0.7", "100")),
+              Change::kEntered);
+    EXPECT_EQ(errors.size(), 1u);
+    EXPECT_NE(errors[0].find("overfilled"), std::string::npos);
+
+    // Overfill arriving after the order already finished (sell 1.3 + extra 0.2
+    // on order-2).
+    errors.clear();
+    ASSERT_TRUE(position.Sell(context));
+    EXPECT_EQ(
+        position.OnFill(context, Part(Side::kSell, "1.3", "100", "order-2")),
+        Change::kExited);
+    EXPECT_TRUE(errors.empty());
+    EXPECT_EQ(
+        position.OnFill(context, Part(Side::kSell, "0.2", "100", "order-2")),
+        Change::kNone);
+    ASSERT_EQ(errors.size(), 1u);
+    EXPECT_NE(errors[0].find("overfilled"), std::string::npos);
+}
+
 TEST(OrderHelpersTest, SplitFeesAndRound) {
     EXPECT_EQ(strategy::BaseAsset("ETH/USDT"), "ETH");
     EXPECT_TRUE(strategy::ClosedUnfilled(OrderState::kCancelled));

@@ -50,6 +50,10 @@ class TestEndpointVenue final : public trading::TradingVenue {
         const std::string& order_id) override {
         return mVenue->GetOrder(order_id);
     }
+    types::Result<types::OrderStatus> GetOrder(
+        std::string_view symbol, std::string_view order_id) override {
+        return mVenue->GetOrder(symbol, order_id);
+    }
     types::Result<std::vector<types::Fill>> GetFills(
         types::Timestamp since) override {
         return mVenue->GetFills(since);

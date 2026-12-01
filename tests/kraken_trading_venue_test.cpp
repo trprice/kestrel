@@ -8,7 +8,9 @@
 #include <thread>
 #include <vector>
 
+#include "error_lines.hpp"
 #include "kestrel/backtest/replay_data_source.hpp"
+#include "kestrel/trading/order_recovery.hpp"
 #include "kestrel/util/url.hpp"
 #include "test_helpers.hpp"
 
@@ -1026,6 +1028,122 @@ TEST_F(KrakenTradingVenueTest,
     const auto order_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
         std::chrono::steady_clock::now() - order_start);
     EXPECT_GE(order_ms, 25ms);
+}
+
+TEST_F(KrakenTradingVenueTest,
+       RejectsMismatchedAcknowledgementsAndImpossibleValues) {
+    kestrel::testing::ErrorLines errors;
+    kestrel::testing::Notices notices;
+    auto venue = Make();
+    EXPECT_TRUE(venue->HasSharedAccountFills());
+    EXPECT_EQ(venue->ClientOrderIdPrefix().rfind("kst", 0), 0u);
+
+    types::OrderRequest req;
+    req.symbol = "BTC/USD";
+    req.side = types::Side::kBuy;
+    req.type = types::OrderType::kLimit;
+    req.limit_price = D("50000.0");
+    req.quantity = D("0.01");
+
+    // 1. Empty txid[0] fails as AckMismatchError.
+    http->Push(R"({"error":[],"result":{"txid":[""]}})");
+    auto empty_id = venue->PlaceOrder(req);
+    ASSERT_FALSE(empty_id);
+    EXPECT_TRUE(trading::IsAckMismatch(empty_id.error()));
+
+    // 2. Multiple txids for one order cancels both and fails.
+    http->Push(R"({"error":[],"result":{"txid":["O-DUP1","O-DUP2"]}})");
+    http->Push(R"({"error":[],"result":{"count":1}})");
+    http->Push(R"({"error":[],"result":{"count":1}})");
+    auto multi = venue->PlaceOrder(req);
+    ASSERT_FALSE(multi);
+    EXPECT_TRUE(trading::IsAckMismatch(multi.error()));
+
+    // 3. Echoed cl_ord_id mismatch cancels O-WRONG and fails.
+    req.client_order_id = "kst-expected";
+    http->Push(R"({"error":[],"result":{)"
+               R"("txid":["O-WRONG"],"cl_ord_id":"kst-other"}})");
+    http->Push(R"({"error":[],"result":{"count":1}})");
+    auto wrong_cid = venue->PlaceOrder(req);
+    ASSERT_FALSE(wrong_cid);
+    EXPECT_TRUE(trading::IsAckMismatch(wrong_cid.error()));
+
+    // 4. LookUpPlaced recovery with wrong quantity cancels and fails.
+    req.client_order_id = "kst-rec-qty";
+    http->PushError({types::ErrorCategory::kTimeout, "timed out", std::nullopt,
+                     std::nullopt, std::nullopt});
+    http->Push(R"({"error":[],"result":{"open":{
+        "O-BADQTY":{"cl_ord_id":"kst-rec-qty","status":"open",
+                    "opentm":1700000000.5,
+                    "descr":{"pair":"XBTUSD","type":"buy",
+                             "ordertype":"limit","price":"50000.0"},
+                    "vol":"0.50","vol_exec":"0"}
+    }}})");
+    http->Push(R"({"error":[],"result":{"count":1}})");
+    auto bad_lookup = venue->PlaceOrder(req);
+    ASSERT_FALSE(bad_lookup);
+    EXPECT_TRUE(trading::IsAckMismatch(bad_lookup.error()));
+    EXPECT_GE(errors.Count("acknowledgement mismatch"), 4u);
+
+    // 5. Impossible trade values (price <= 0, vol <= 0, fee < 0, empty
+    // ordertxid, empty trade ID) are skipped in GetFills with one error + one
+    // notice per bad fill ID, while valid fills before & after still arrive.
+    const auto since = types::FromEpochSeconds(1'700'000'000);
+    const std::string mixed_trades = R"({"error":[],"result":{"trades":{
+        "T-AFTER":{"ordertxid":"O9","pair":"XBTUSD","time":1700000009.0,
+                   "type":"sell","price":"50100","vol":"0.02","fee":"0.1"},
+        "T-ZERO-P":{"ordertxid":"O1","pair":"XBTUSD","time":1700000005.0,
+                    "type":"buy","price":"0","vol":"0.01","fee":"0"},
+        "T-ZERO-Q":{"ordertxid":"O2","pair":"XBTUSD","time":1700000004.0,
+                    "type":"buy","price":"50000","vol":"0","fee":"0"},
+        "T-NEG-FEE":{"ordertxid":"O3","pair":"XBTUSD","time":1700000003.0,
+                     "type":"buy","price":"50000","vol":"0.01","fee":"-0.1"},
+        "T-NO-ORD":{"ordertxid":"","pair":"XBTUSD","time":1700000002.0,
+                    "type":"buy","price":"50000","vol":"0.01","fee":"0"},
+        "":{"ordertxid":"O4","pair":"XBTUSD","time":1700000002.0,
+            "type":"buy","price":"50000","vol":"0.01","fee":"0"},
+        "T-BEFORE":{"ordertxid":"O0","pair":"XBTUSD","time":1700000001.0,
+                    "type":"buy","price":"49900","vol":"0.01","fee":"0.05"}
+    }}})";
+
+    http->Push(mixed_trades);
+    auto poll1 = venue->GetFills(since);
+    ASSERT_OK(poll1);
+    ASSERT_EQ(poll1->size(), 2u);
+    EXPECT_EQ((*poll1)[0].fill_id, "T-BEFORE");
+    EXPECT_EQ((*poll1)[1].fill_id, "T-AFTER");
+    EXPECT_EQ(errors.Count("skipping impossible fill"), 5u);
+    EXPECT_EQ(notices.Count("skipping impossible fill"), 5u);
+
+    // Polling the same window again delivers the valid fills without repeating
+    // the error or notice for the already-seen bad fill IDs.
+    http->Push(mixed_trades);
+    auto poll2 = venue->GetFills(since);
+    ASSERT_OK(poll2);
+    ASSERT_EQ(poll2->size(), 2u);
+    EXPECT_EQ((*poll2)[0].fill_id, "T-BEFORE");
+    EXPECT_EQ((*poll2)[1].fill_id, "T-AFTER");
+    EXPECT_EQ(errors.Count("skipping impossible fill"), 5u);
+    EXPECT_EQ(notices.Count("skipping impossible fill"), 5u);
+
+    // 6. Impossible order values (vol <= 0, vol_exec < 0, negative price).
+    for (const char* bad_order : {
+             R"({"status":"open","vol":"0","vol_exec":"0",)"
+             R"("descr":{"pair":"XBTUSD","type":"buy",)"
+             R"("ordertype":"limit","price":"50000"}})",
+             R"({"status":"open","vol":"0.01","vol_exec":"-0.01",)"
+             R"("descr":{"pair":"XBTUSD","type":"buy",)"
+             R"("ordertype":"limit","price":"50000"}})",
+             R"({"status":"open","vol":"0.01","vol_exec":"0",)"
+             R"("descr":{"pair":"XBTUSD","type":"buy",)"
+             R"("ordertype":"limit","price":"-50000"}})",
+         }) {
+        http->Push(std::string(R"({"error":[],"result":{"open":{"O1":)") +
+                   bad_order + "}}}");
+        auto open = venue->GetOpenOrders();
+        ASSERT_FALSE(open) << bad_order;
+        EXPECT_EQ(open.error().category, types::ErrorCategory::kParse);
+    }
 }
 
 }  // namespace

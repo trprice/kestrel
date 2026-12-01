@@ -1391,4 +1391,133 @@ TEST_F(RiskGateTest, DailyLossValuesThirdAssetFeeAtReferencePrice) {
     ASSERT_OK(gate->PlaceOrder(Market(Side::kSell, "0.1")));  // exit allowed
 }
 
+TEST_F(RiskGateTest, HaltSymbolBlocksEntriesAllowsExitsAndSparesOtherSymbols) {
+    kestrel::testing::Notices notices;
+    limits.max_daily_loss = D("100");
+    venue->positions = {PositionOf("2")};
+    Build();
+    ASSERT_OK(gate->ResetDailyBaseline());
+
+    gate->HaltSymbol(kSymbol, "venue returned wrong quantity");
+    // Second call on the same symbol does not duplicate the notice.
+    gate->HaltSymbol("btc/usd", "again");
+    EXPECT_TRUE(gate->IsSymbolHalted(kSymbol));
+    EXPECT_FALSE(gate->IsHalted());
+    EXPECT_FALSE(gate->IsSymbolHalted("ETH/USD"));
+    EXPECT_EQ(notices.Count("risk: symbol BTC/USD halted:"), 1u);
+
+    // Entries on BTC/USD are refused, while ETH/USD trades normally.
+    ExpectRejected(Market(Side::kBuy, "0.5", kSymbol));
+    ASSERT_OK(gate->PlaceOrder(Market(Side::kBuy, "0.5", "ETH/USD")));
+
+    // Position-reducing exit on BTC/USD still passes, even when GetFills fails.
+    venue->fail_fills = true;
+    ASSERT_OK(gate->PlaceOrder(Market(Side::kSell, "1.5", kSymbol)));
+    ExpectRejected(Market(Side::kSell, "2.5", kSymbol));
+}
+
+TEST_F(RiskGateTest,
+       AckMismatchCancelsActiveOrderHaltsSymbolAndReturnsParseError) {
+    kestrel::testing::ErrorLines errors;
+    kestrel::testing::Notices notices;
+    Build();
+
+    // 1. Venue returning an OrderAcknowledgement with mismatched client ID:
+    // gate cancels the active order, halts BTC/USD, and returns AckMismatch.
+    venue->ack_override = types::OrderAcknowledgement{
+        "bad-ord-1", "wrong-cid", types::OrderState::kNew, now};
+    OrderRequest req = Market(Side::kBuy, "1", kSymbol);
+    req.client_order_id = "expected-cid";
+    auto res = gate->PlaceOrder(req);
+    ASSERT_FALSE(res);
+    EXPECT_TRUE(trading::IsAckMismatch(res.error()));
+    EXPECT_EQ(venue->cancels, std::vector<std::string>{"bad-ord-1"});
+    EXPECT_TRUE(gate->IsSymbolHalted(kSymbol));
+    EXPECT_GE(errors.Count("acknowledgement mismatch"), 1u);
+    EXPECT_EQ(notices.Count("risk: symbol BTC/USD halted:"), 1u);
+
+    // 2. Venue itself returning AckMismatchError on ETH/USD halts ETH/USD too.
+    venue->ack_override.reset();
+    venue->place_error =
+        trading::AckMismatchError("binanceus", "quantity mismatch");
+    auto eth_res = gate->PlaceOrder(Market(Side::kBuy, "1", "ETH/USD"));
+    ASSERT_FALSE(eth_res);
+    EXPECT_TRUE(gate->IsSymbolHalted("ETH/USD"));
+    EXPECT_EQ(notices.Count("risk: symbol ETH/USD halted:"), 1u);
+
+    // 3. PlaceOco with duplicate leg IDs cancels and halts SOL/USD.
+    venue->place_error.reset();
+    venue->oco = true;
+    venue->oco_ack_override = types::OcoAcknowledgement{
+        {"dup-1", "", types::OrderState::kNew, now},
+        {"dup-1", "", types::OrderState::kNew, now},
+    };
+    types::OcoRequest oco;
+    oco.symbol = "SOL/USD";
+    oco.side = Side::kSell;
+    oco.quantity = D("1");
+    oco.limit_price = D("200");
+    oco.stop_price = D("150");
+    venue->positions = {{types::Symbol("SOL/USD"), D("2"), D("180"), D("0")}};
+    auto oco_res = gate->PlaceOco(oco);
+    ASSERT_FALSE(oco_res);
+    EXPECT_TRUE(trading::IsAckMismatch(oco_res.error()));
+    EXPECT_TRUE(gate->IsSymbolHalted("SOL/USD"));
+}
+
+TEST_F(RiskGateTest, SharedAccountVenueIgnoresForeignAndImpossibleFills) {
+    kestrel::testing::ErrorLines errors;
+    limits.max_daily_loss = D("10");
+    venue->shared_account_fills = true;
+    venue->client_id_prefix = "kst-thisrun-";
+    Build();
+    ASSERT_OK(gate->ResetDailyBaseline());
+
+    // Place a buy through the gate -> "order-1" is remembered as owned.
+    ASSERT_OK(gate->PlaceOrder(Market(Side::kBuy, "1", kSymbol)));
+
+    types::Fill own_buy;
+    own_buy.fill_id = "f-own-buy";
+    own_buy.order_id = "order-1";
+    own_buy.symbol = kSymbol;
+    own_buy.side = Side::kBuy;
+    own_buy.quantity = D("1");
+    own_buy.price = D("100");
+    own_buy.time = now + std::chrono::seconds(1);
+
+    // A manual / other-run sell at a huge loss ("foreign-order" has no
+    // kst-thisrun- client ID) and an impossible fill with price 0: neither
+    // may corrupt P&L or trip max_daily_loss!
+    types::Fill foreign_buy = own_buy;
+    foreign_buy.fill_id = "f-foreign-buy";
+    foreign_buy.order_id = "foreign-1";
+    types::Fill foreign_sell = own_buy;
+    foreign_sell.fill_id = "f-foreign-sell";
+    foreign_sell.order_id = "foreign-2";
+    foreign_sell.side = Side::kSell;
+    foreign_sell.price = D("50");  // -50 loss if counted!
+
+    types::Fill bad_fill = own_buy;
+    bad_fill.fill_id = "f-bad";
+    bad_fill.price = D("0");
+
+    venue->fills = {own_buy, foreign_buy, foreign_sell, bad_fill};
+    now += std::chrono::seconds(2);
+    // Entry still allowed because foreign_sell and bad_fill were ignored!
+    ASSERT_OK(gate->PlaceOrder(Market(Side::kBuy, "1", kSymbol)));
+    EXPECT_GE(errors.Count("impossible values"), 1u);
+
+    // Now an owned sell with kst-thisrun- prefix realizes -20 loss -> blocks!
+    types::Fill own_sell = own_buy;
+    own_sell.fill_id = "f-own-sell";
+    own_sell.order_id = "unseen-but-prefixed";
+    own_sell.client_order_id = "kst-thisrun-9";
+    own_sell.side = Side::kSell;
+    own_sell.price = D("80");
+    own_sell.time = now + std::chrono::seconds(1);
+    venue->fills.push_back(own_sell);
+    now += std::chrono::seconds(2);
+    ExpectRejected(Market(Side::kBuy, "1", kSymbol));
+}
+
 }  // namespace

@@ -97,6 +97,23 @@ class MarketMaker : public Strategy {
                        const types::OrderStatus& status) override;
     void OnTimer(Context& context) override;
     void OnStop(Context& context) override;
+    std::optional<std::map<types::Symbol, types::Decimal>> HeldPositions()
+        const override {
+        return std::map<types::Symbol, types::Decimal>{
+            {mParams.symbol, mInventory}};
+    }
+    bool BusyWithOrders() const override {
+        if (!mUnconfirmed.empty() || mExit.has_value()) {
+            return true;
+        }
+        for (const auto& q : mBids) {
+            if (q.cancel_raced) return true;
+        }
+        for (const auto& q : mAsks) {
+            if (q.cancel_raced) return true;
+        }
+        return false;
+    }
 
    private:
     // context.Log() with symbol=<symbol>, which the runner's has already;

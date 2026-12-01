@@ -2,6 +2,7 @@
 
 #include <chrono>
 #include <cstddef>
+#include <map>
 #include <optional>
 #include <span>
 #include <string_view>
@@ -144,6 +145,17 @@ class Strategy {
     virtual void OnTimer(Context&) {}
     // After the last event, when the runner stops.
     virtual void OnStop(Context&) {}
+
+    // Base-asset holdings per symbol expected by the strategy (negative when
+    // short), for Runner::Run()'s periodic account reconciliation; nullopt
+    // when a custom strategy tracks none of its own.
+    virtual std::optional<std::map<types::Symbol, types::Decimal>>
+    HeldPositions() const {
+        return std::nullopt;
+    }
+    // True while an immediate order or unconfirmed fill is actively settling,
+    // so holdings reconciliation waits rather than comparing mid-settlement.
+    virtual bool BusyWithOrders() const { return false; }
 };
 
 }  // namespace kestrel::strategy
