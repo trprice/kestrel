@@ -9,6 +9,7 @@
 #include "kestrel/data/kraken_data_source.hpp"
 #include "kestrel/data/symbols.hpp"
 #include "kestrel/net/timed_http_client.hpp"
+#include "kestrel/trading/client_order_id.hpp"
 #include "kestrel/trading/order_recovery.hpp"
 #include "kestrel/trading/order_rules.hpp"
 #include "kestrel/util/hmac.hpp"
@@ -28,6 +29,7 @@ constexpr auto kLookupPause = std::chrono::seconds(1);
 // Rounds of lookups by client ID after an unknown outcome.
 constexpr int kLookups = 2;
 constexpr auto kClosedLookupSlack = std::chrono::minutes(5);
+constexpr std::size_t kMaxClientOrderIdLen = 18;
 // Asked for as `limit` alongside `with_cursor=true` (Kraken's maximum is 100).
 constexpr std::size_t kTradesPageSize = 100;
 constexpr std::size_t kRememberedOrders = 10'000;
@@ -424,8 +426,54 @@ std::string KrakenTradingVenue::ClientIdOf(const std::string& order_id) {
     return {};
 }
 
+void KrakenTradingVenue::SetRunId(std::int64_t run_id) {
+    if (run_id <= 0) {
+        return;
+    }
+    const std::uint64_t next_seq =
+        mNextClientId.load(std::memory_order_relaxed);
+    if (!FormatRunClientOrderId(run_id, RunTag(), next_seq,
+                                kMaxClientOrderIdLen)) {
+        if (!mWarnedRunIdFallback.exchange(true, std::memory_order_relaxed)) {
+            spdlog::warn(
+                "kraken: run_id {} client order ID at seq {} exceeds "
+                "{}-char limit; falling back to random process tag",
+                run_id, next_seq, kMaxClientOrderIdLen);
+        }
+        mRunIdOverflowed.store(true, std::memory_order_relaxed);
+        mRunId.store(run_id, std::memory_order_relaxed);
+        return;
+    }
+    mRunIdOverflowed.store(false, std::memory_order_relaxed);
+    mRunId.store(run_id, std::memory_order_relaxed);
+}
+
+std::string KrakenTradingVenue::ClientOrderIdPrefix() const {
+    const std::int64_t run_id = mRunId.load(std::memory_order_relaxed);
+    if (run_id > 0 && !mRunIdOverflowed.load(std::memory_order_relaxed)) {
+        return FormatRunClientOrderIdPrefix(run_id, RunTag());
+    }
+    return "kst" + mClientTag;
+}
+
 std::string KrakenTradingVenue::NextClientOrderId() {
-    return "kst" + mClientTag + std::to_string(mNextClientId++);
+    const std::uint64_t seq =
+        mNextClientId.fetch_add(1, std::memory_order_relaxed);
+    const std::int64_t run_id = mRunId.load(std::memory_order_relaxed);
+    if (run_id > 0 && !mRunIdOverflowed.load(std::memory_order_relaxed)) {
+        if (auto formatted = FormatRunClientOrderId(
+                run_id, RunTag(), seq, kMaxClientOrderIdLen)) {
+            return *formatted;
+        }
+        mRunIdOverflowed.store(true, std::memory_order_relaxed);
+        if (!mWarnedRunIdFallback.exchange(true, std::memory_order_relaxed)) {
+            spdlog::warn(
+                "kraken: run_id {} client order ID at seq {} exceeds "
+                "{}-char limit; falling back to random process tag",
+                run_id, seq, kMaxClientOrderIdLen);
+        }
+    }
+    return "kst" + mClientTag + std::to_string(seq);
 }
 
 Result<json> KrakenTradingVenue::SendOnce(const std::string& method,
@@ -680,10 +728,11 @@ Result<types::OrderAcknowledgement> KrakenTradingVenue::PlaceOrder(
     if (!params) {
         return std::unexpected(params.error());
     }
-    // Generated `kst<tag><n>` IDs carry a per-process tag and monotonic counter
-    // so they cannot collide with an older closed order; bound ClosedOrders by
-    // time only when the caller supplied `client_order_id`, avoiding false
-    // misses if the local clock runs ahead of Kraken's.
+    // Generated `kst-<run_id>-<tag4>-<seq>` (or `kst<tag><seq>`) IDs carry a
+    // per-process random tag plus a monotonic counter so they cannot collide
+    // with an older closed order; bound ClosedOrders by time only when the
+    // caller supplied `client_order_id`, avoiding false misses if the local
+    // clock runs ahead of Kraken's.
     const std::optional<types::Timestamp> not_before =
         request.client_order_id.empty()
             ? std::nullopt

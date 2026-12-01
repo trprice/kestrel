@@ -1226,10 +1226,21 @@ Result<void> PaperTradingVenue::CheckFunds(const Order& order,
     return {};
 }
 
+void PaperTradingVenue::SetRunId(std::int64_t run_id) {
+    std::lock_guard lock(mMutex);
+    mRunId = run_id > 0 ? run_id : 0;
+}
+
 std::string PaperTradingVenue::NextOrderId() {
-    char id[32];
-    std::snprintf(id, sizeof id, "PAPER-O%06llu",
-                  static_cast<unsigned long long>(mNextOrder++));
+    char id[64];
+    if (mRunId > 0) {
+        std::snprintf(id, sizeof id, "PAPER-%lld-O%06llu",
+                      static_cast<long long>(mRunId),
+                      static_cast<unsigned long long>(mNextOrder++));
+    } else {
+        std::snprintf(id, sizeof id, "PAPER-O%06llu",
+                      static_cast<unsigned long long>(mNextOrder++));
+    }
     return id;
 }
 

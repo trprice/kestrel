@@ -1011,7 +1011,7 @@ Result<std::shared_ptr<trading::TradeLog>> OpenTradeLog(
     if (!store) {
         return std::unexpected(store.error());
     }
-    spdlog::info("recording run {} to the database", (*store)->RunId());
+    spdlog::info("recording run {} to the database", *(*store)->RunId());
     return std::shared_ptr<trading::TradeLog>(std::move(*store));
 }
 
@@ -1137,6 +1137,23 @@ Result<std::unique_ptr<strategy::Runner>> CreateRunner(
             return WithContext(log.error(), "recording");
         }
         options.trade_log = *log;
+        if (options.trade_log) {
+            if (const auto run_id = options.trade_log->RunId()) {
+                if (auto* binance =
+                        dynamic_cast<trading::BinanceUSTradingVenue*>(
+                            components->venue.get())) {
+                    binance->SetRunId(*run_id);
+                } else if (auto* kraken =
+                               dynamic_cast<trading::KrakenTradingVenue*>(
+                                   components->venue.get())) {
+                    kraken->SetRunId(*run_id);
+                } else if (auto* paper =
+                               dynamic_cast<trading::PaperTradingVenue*>(
+                                   components->venue.get())) {
+                    paper->SetRunId(*run_id);
+                }
+            }
+        }
         options.pnl_interval = cfg.GetRecording().pnl_interval;
         if (cfg.GetRecording().latency) {
             options.latency_interval = cfg.GetRecording().latency_interval;

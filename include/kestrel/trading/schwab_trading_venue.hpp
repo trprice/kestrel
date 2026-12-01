@@ -74,6 +74,7 @@ class SchwabTradingVenue : public TradingVenue {
     SchwabTradingVenue(std::shared_ptr<data::SchwabApi> api,
                        std::shared_ptr<data::DataSource> data_source);
 
+    using TradingVenue::GetOrder;
     std::string_view Name() const override { return "schwab"; }
     types::Result<types::OrderAcknowledgement> PlaceOrder(
         const types::OrderRequest& request) override;
@@ -83,7 +84,6 @@ class SchwabTradingVenue : public TradingVenue {
         const std::string& order_id) override;
     types::Result<std::vector<std::string>> CancelAll() override;
     types::Result<std::vector<types::OrderStatus>> GetOpenOrders() override;
-    using TradingVenue::GetOrder;
     types::Result<types::OrderStatus> GetOrder(
         const std::string& order_id) override;
     types::Result<std::vector<types::Fill>> GetFills(

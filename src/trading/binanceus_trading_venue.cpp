@@ -8,6 +8,7 @@
 
 #include "kestrel/data/symbols.hpp"
 #include "kestrel/net/timed_http_client.hpp"
+#include "kestrel/trading/client_order_id.hpp"
 #include "kestrel/trading/order_recovery.hpp"
 #include "kestrel/trading/order_rules.hpp"
 #include "kestrel/util/json.hpp"
@@ -35,6 +36,10 @@ constexpr int kCancelAllWeight = 1;  // with a symbol
 constexpr auto kLookupPause = std::chrono::seconds(1);
 // Rounds of lookups by client ID after an unknown outcome.
 constexpr int kLookups = 2;
+// Clock-skew slack for `not_before` on post-timeout `origClientOrderId`
+// lookups so an old order from an earlier run is never mistaken for a new one.
+constexpr auto kLookupClockSlack = std::chrono::seconds(60);
+constexpr std::size_t kMaxClientOrderIdLen = 36;
 
 // How many order -> symbol entries are kept. A market maker places tens of
 // thousands of orders a day; an order that has dropped out is still found, by
@@ -412,8 +417,54 @@ std::optional<types::Symbol> BinanceUSTradingVenue::SymbolOf(
     return std::nullopt;
 }
 
+void BinanceUSTradingVenue::SetRunId(std::int64_t run_id) {
+    if (run_id <= 0) {
+        return;
+    }
+    const std::uint64_t next_seq =
+        mNextClientId.load(std::memory_order_relaxed);
+    if (!FormatRunClientOrderId(run_id, RunTag(), next_seq,
+                                kMaxClientOrderIdLen)) {
+        if (!mWarnedRunIdFallback.exchange(true, std::memory_order_relaxed)) {
+            spdlog::warn(
+                "binanceus: run_id {} client order ID at seq {} exceeds "
+                "{}-char limit; falling back to random process tag",
+                run_id, next_seq, kMaxClientOrderIdLen);
+        }
+        mRunIdOverflowed.store(true, std::memory_order_relaxed);
+        mRunId.store(run_id, std::memory_order_relaxed);
+        return;
+    }
+    mRunIdOverflowed.store(false, std::memory_order_relaxed);
+    mRunId.store(run_id, std::memory_order_relaxed);
+}
+
+std::string BinanceUSTradingVenue::ClientOrderIdPrefix() const {
+    const std::int64_t run_id = mRunId.load(std::memory_order_relaxed);
+    if (run_id > 0 && !mRunIdOverflowed.load(std::memory_order_relaxed)) {
+        return FormatRunClientOrderIdPrefix(run_id, RunTag());
+    }
+    return "kst-" + mClientTag + "-";
+}
+
 std::string BinanceUSTradingVenue::NextClientOrderId() {
-    return "kst-" + mClientTag + "-" + std::to_string(mNextClientId++);
+    const std::uint64_t seq =
+        mNextClientId.fetch_add(1, std::memory_order_relaxed);
+    const std::int64_t run_id = mRunId.load(std::memory_order_relaxed);
+    if (run_id > 0 && !mRunIdOverflowed.load(std::memory_order_relaxed)) {
+        if (auto formatted = FormatRunClientOrderId(
+                run_id, RunTag(), seq, kMaxClientOrderIdLen)) {
+            return *formatted;
+        }
+        mRunIdOverflowed.store(true, std::memory_order_relaxed);
+        if (!mWarnedRunIdFallback.exchange(true, std::memory_order_relaxed)) {
+            spdlog::warn(
+                "binanceus: run_id {} client order ID at seq {} exceeds "
+                "{}-char limit; falling back to random process tag",
+                run_id, seq, kMaxClientOrderIdLen);
+        }
+    }
+    return "kst-" + mClientTag + "-" + std::to_string(seq);
 }
 
 Result<BinanceUSApi::Params> BinanceUSTradingVenue::OrderParams(
@@ -503,7 +554,8 @@ Result<BinanceUSApi::Params> BinanceUSTradingVenue::OrderParams(
 }
 
 Result<types::OrderStatus> BinanceUSTradingVenue::LookupClientOrder(
-    const std::string& native, const std::string& client_id) {
+    const std::string& native, const std::string& client_id,
+    types::Timestamp placed_local) {
     auto body =
         mApi.Signed(net::HttpMethod::kGet, "/api/v3/order",
                     {{"symbol", native}, {"origClientOrderId", client_id}},
@@ -511,7 +563,33 @@ Result<types::OrderStatus> BinanceUSTradingVenue::LookupClientOrder(
     if (!body) {
         return std::unexpected(body.error());
     }
-    return ParseOrder(*body);
+    auto order = ParseOrder(*body);
+    if (!order) {
+        return order;
+    }
+    const types::Timestamp not_before =
+        placed_local.time_since_epoch().count() > 0
+            ? placed_local + std::chrono::milliseconds(mApi.ClockOffsetMs()) -
+                  kLookupClockSlack
+            : types::Timestamp{};
+    const types::Timestamp order_time =
+        order->created_time != types::Timestamp{} ? order->created_time
+                                                  : order->updated_time;
+    if (not_before.time_since_epoch().count() > 0 &&
+        order_time.time_since_epoch().count() > 0 && order_time < not_before) {
+        spdlog::warn(
+            "binanceus: ignoring stale order {} for client ID {} (created {}, "
+            "expected at or after {})",
+            order->order_id, client_id, types::FormatIso8601(order_time),
+            types::FormatIso8601(not_before));
+        return MakeError(ErrorCategory::kNotFound,
+                         "binanceus: client order ID " + client_id +
+                             " belongs to an older order (" + order->order_id +
+                             ")");
+    }
+    // The caller remembers the order's symbol once its answer has been
+    // checked against the request.
+    return order;
 }
 
 Result<void> BinanceUSTradingVenue::TestOrder(
@@ -558,6 +636,7 @@ Result<types::OrderAcknowledgement> BinanceUSTradingVenue::PlaceOrder(
         return std::unexpected(AckMismatchError("binanceus", why));
     };
 
+    const types::Timestamp placed_local = mClock();
     mOrderLimiter.Acquire();
     auto body = mApi.Signed(net::HttpMethod::kPost, "/api/v3/order", *params,
                             kNewOrderWeight, false);
@@ -603,7 +682,9 @@ Result<types::OrderAcknowledgement> BinanceUSTradingVenue::PlaceOrder(
                  send_error->ToString());
     auto looked = LookUpPlaced(
         {client_id},
-        [&](const std::string& id) { return LookupClientOrder(native, id); },
+        [&](const std::string& id) {
+            return LookupClientOrder(native, id, placed_local);
+        },
         kLookups, [&] { mSleep(kLookupPause); });
     if (const auto& found = looked.found[0]) {
         if (auto bad = CheckPlacedOrder(*found, ruled, client_id, true)) {
@@ -759,6 +840,7 @@ Result<types::OcoAcknowledgement> BinanceUSTradingVenue::PlaceOco(
                                          {"stopClientOrderId", stop_id},
                                          {"newOrderRespType", "RESULT"}};
     // Two orders towards the order rate.
+    const types::Timestamp placed_local = mClock();
     mOrderLimiter.Acquire();
     mOrderLimiter.Acquire();
     auto body = mApi.Signed(net::HttpMethod::kPost, "/api/v3/order/oco", params,
@@ -774,7 +856,7 @@ Result<types::OcoAcknowledgement> BinanceUSTradingVenue::PlaceOco(
         auto looked = LookUpPlaced(
             {limit_id, stop_id},
             [&](const std::string& id) {
-                return LookupClientOrder(native, id);
+                return LookupClientOrder(native, id, placed_local);
             },
             kLookups, [&] { mSleep(kLookupPause); });
         const auto& found = looked.found;
@@ -833,7 +915,7 @@ Result<types::OcoAcknowledgement> BinanceUSTradingVenue::PlaceOco(
         auto looked = LookUpPlaced(
             missing,
             [&](const std::string& id) {
-                return LookupClientOrder(native, id);
+                return LookupClientOrder(native, id, placed_local);
             },
             kLookups, [&] { mSleep(kLookupPause); });
         for (std::size_t i = 0; i < missing.size(); ++i) {
@@ -1016,14 +1098,18 @@ Result<types::OrderStatus> BinanceUSTradingVenue::GetOrder(
     if (symbol.empty()) {
         return GetOrder(std::string(order_id));
     }
-    auto native = data::ToBinanceUSSymbol(types::Symbol(symbol));
+    auto normalized = types::NormalizeSymbol(symbol);
+    if (!normalized) {
+        return std::unexpected(normalized.error());
+    }
+    auto native = data::ToBinanceUSSymbol(*normalized);
     if (!native) {
         return std::unexpected(native.error());
     }
     auto body = mApi.Signed(
         net::HttpMethod::kGet, "/api/v3/order",
-        {{"symbol", *native}, {"orderId", std::string(order_id)}}, kOrderWeight,
-        true);
+        {{"symbol", *native}, {"orderId", std::string(order_id)}},
+        kOrderWeight, true);
     if (!body) {
         return std::unexpected(body.error());
     }

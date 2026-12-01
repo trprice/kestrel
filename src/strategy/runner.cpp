@@ -125,14 +125,23 @@ class OrderTracker : public trading::TradingVenue {
         bool first_warning = false;
     };
 
+    using OrderCallback = std::function<void(const types::RecordedOrder&)>;
+
     OrderTracker(std::shared_ptr<trading::TradingVenue> venue,
-                 std::shared_ptr<trading::OwnedOrders> orders)
+                 std::shared_ptr<trading::OwnedOrders> orders,
+                 std::function<types::Timestamp()> clock)
         : mVenue(std::move(venue)),
           mOrders(orders ? std::move(orders)
-                         : std::make_shared<trading::OwnedOrders>()) {}
+                         : std::make_shared<trading::OwnedOrders>()),
+          mClock(std::move(clock)) {}
 
     const std::shared_ptr<trading::OwnedOrders>& Orders() const {
         return mOrders;
+    }
+
+    void SetOrderCallback(OrderCallback callback) {
+        std::lock_guard lock(mMutex);
+        mOnOrder = std::move(callback);
     }
 
     std::string_view Name() const override { return mVenue->Name(); }
@@ -148,15 +157,31 @@ class OrderTracker : public trading::TradingVenue {
         const types::Symbol norm = NormSymbol(request.symbol);
         mOrders->RememberOrder(ack->order_id, norm);
         const std::string key = OrderKey(norm, ack->order_id);
-        std::lock_guard lock(mMutex);
-        RememberKnownLocked(key, norm, request.quantity);
-        if (types::IsActive(ack->state)) {
-            mActive[key] = Seen{ack->order_id, norm, ack->state, Decimal()};
-        } else if (ack->state == types::OrderState::kFilled &&
-                   !HasRecentFillLocked(norm, ack->order_id)) {
-            mAwaitingFill.try_emplace(
-                key, AwaitingFill{ack->order_id, norm, request.quantity, 0,
-                                  false});
+        OrderCallback on_order;
+        {
+            std::lock_guard lock(mMutex);
+            RememberKnownLocked(key, norm, request.quantity);
+            if (types::IsActive(ack->state)) {
+                mActive[key] = Seen{ack->order_id, norm, ack->state, Decimal()};
+            } else if (ack->state == types::OrderState::kFilled &&
+                       !HasRecentFillLocked(norm, ack->order_id)) {
+                mAwaitingFill.try_emplace(
+                    key, AwaitingFill{ack->order_id, norm, request.quantity, 0,
+                                      false});
+            }
+            on_order = mOnOrder;
+        }
+        if (on_order) {
+            types::RecordedOrder recorded;
+            recorded.venue = std::string(mVenue->Name());
+            recorded.order_id = ack->order_id;
+            recorded.client_order_id = ack->client_order_id;
+            recorded.symbol = norm;
+            recorded.side = request.side;
+            recorded.type = request.type;
+            recorded.placed_at =
+                ack->time != types::Timestamp{} ? ack->time : mClock();
+            on_order(recorded);
         }
         return ack;
     }
@@ -173,20 +198,47 @@ class OrderTracker : public trading::TradingVenue {
         if (!ack->stop.order_id.empty()) {
             mOrders->RememberOrder(ack->stop.order_id, norm);
         }
-        std::lock_guard lock(mMutex);
-        for (const auto* leg : {&ack->limit, &ack->stop}) {
-            if (leg->order_id.empty()) {
-                continue;
+        OrderCallback on_order;
+        {
+            std::lock_guard lock(mMutex);
+            for (const auto* leg : {&ack->limit, &ack->stop}) {
+                if (leg->order_id.empty()) {
+                    continue;
+                }
+                const std::string key = OrderKey(norm, leg->order_id);
+                RememberKnownLocked(key, norm, request.quantity);
+                if (types::IsActive(leg->state)) {
+                    mActive[key] =
+                        Seen{leg->order_id, norm, leg->state, Decimal()};
+                } else if (leg->state == types::OrderState::kFilled &&
+                           !HasRecentFillLocked(norm, leg->order_id)) {
+                    mAwaitingFill.try_emplace(
+                        key, AwaitingFill{leg->order_id, norm,
+                                          request.quantity, 0, false});
+                }
             }
-            const std::string key = OrderKey(norm, leg->order_id);
-            RememberKnownLocked(key, norm, request.quantity);
-            if (types::IsActive(leg->state)) {
-                mActive[key] = Seen{leg->order_id, norm, leg->state, Decimal()};
-            } else if (leg->state == types::OrderState::kFilled &&
-                       !HasRecentFillLocked(norm, leg->order_id)) {
-                mAwaitingFill.try_emplace(
-                    key, AwaitingFill{leg->order_id, norm, request.quantity, 0,
-                                      false});
+            on_order = mOnOrder;
+        }
+        if (on_order) {
+            const std::string venue_name(mVenue->Name());
+            const std::pair<const types::OrderAcknowledgement*,
+                            types::OrderType>
+                legs[] = {{&ack->limit, types::OrderType::kLimit},
+                          {&ack->stop, types::OrderType::kStop}};
+            for (const auto& [leg, type] : legs) {
+                if (leg->order_id.empty()) {
+                    continue;
+                }
+                types::RecordedOrder recorded;
+                recorded.venue = venue_name;
+                recorded.order_id = leg->order_id;
+                recorded.client_order_id = leg->client_order_id;
+                recorded.symbol = norm;
+                recorded.side = request.side;
+                recorded.type = type;
+                recorded.placed_at =
+                    leg->time != types::Timestamp{} ? leg->time : mClock();
+                on_order(recorded);
             }
         }
         return ack;
@@ -487,7 +539,9 @@ class OrderTracker : public trading::TradingVenue {
 
     const std::shared_ptr<trading::TradingVenue> mVenue;
     const std::shared_ptr<trading::OwnedOrders> mOrders;
+    const std::function<types::Timestamp()> mClock;
     mutable std::mutex mMutex;
+    OrderCallback mOnOrder;
     std::map<std::string, Seen> mActive;
     std::map<std::string, KnownOrder> mKnown;
     std::deque<std::string> mKnownOrder;
@@ -538,10 +592,10 @@ Runner::Runner(std::shared_ptr<data::DataSource> data_source,
                                                               mClock);
     }
     mTracker = std::make_shared<OrderTracker>(
-        mVenue, mGate ? mGate->Orders() : nullptr);
+        mVenue, mGate ? mGate->Orders() : nullptr, mClock);
     mVenue = mTracker;
     if (mOptions.trade_log) {
-        mRecorder = std::make_unique<RunRecorder>(mOptions.trade_log,
+        mRecorder = std::make_shared<RunRecorder>(mOptions.trade_log,
                                                   mOptions.pnl_interval, mLog);
         if (mOptions.risk) {
             mRecorder->SetDefaultQuoteAsset(mOptions.risk->default_quote_asset);
@@ -553,6 +607,16 @@ Runner::Runner(std::shared_ptr<data::DataSource> data_source,
             fee_notices);
         mRecorder->RecordLatency(mOptions.latency_interval,
                                  mOptions.latency_source);
+        const std::weak_ptr<RunRecorder> weak_recorder = mRecorder;
+        auto note_order = [weak_recorder](const types::RecordedOrder& order) {
+            if (auto recorder = weak_recorder.lock()) {
+                recorder->NoteOrder(order);
+            }
+        };
+        mTracker->SetOrderCallback(note_order);
+        if (mGate) {
+            mGate->SetCloseCallback(std::move(note_order));
+        }
     }
 }
 
@@ -1465,6 +1529,10 @@ types::Result<void> Runner::Run() {
                 mOptions.holdings_check_interval);
             const SteadyTime at = steady + wait;
             deadline = deadline ? std::min(*deadline, at) : at;
+        }
+        if (mRecorder && mRecorder->HasQueuedOrders()) {
+            const SteadyTime flush = steady + RunRecorder::kOrderFlushInterval;
+            deadline = deadline ? std::min(*deadline, flush) : flush;
         }
         auto event = Pop(deadline);
         CheckSession(mClock());

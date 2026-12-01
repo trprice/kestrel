@@ -54,8 +54,8 @@ for the config file.
 | `trades --from <date> --to <date> [--store]` | the venue's public trades per symbol, a day at a time (Binance.US); `--store` saves them for `backtest --quotes-from-trades` |
 | `run <strategy>` | trades a strategy on live data, through the paper or live venue; with `[alerts]` configured, posts error lines, notices and start/stop messages to Discord and pings a dead-man's-switch heartbeat while the runner's loop turns (see [configuration.md](configuration.md#alerts)) |
 | `alert [message] [--heartbeat]` | sends a test message to the Discord webhook, a test ping to the configured heartbeat (`--heartbeat`), or both, to check `[alerts]` before a run |
-| `account [--days N] [--order ID] [--store]` | the venue's balances, positions, open orders and the fills of the last `N` days (default 7), and one order by ID; on Kraken, also the account's maker and taker fees on the `[general] symbols`; read-only on the venue |
-| `order <buy\|sell> <symbol> <quantity> [--limit P \| --stop P] [--tif gtc\|ioc\|fok\|day] [--post-only] [--client-id ID] [--no-risk] (--test \| --confirm)` | one order on the live venue, checked against the `[risk]` limits that apply to one order; Binance.US refuses `day`, and a stop order must be `gtc` (the default); `--post-only` makes a limit order refused rather than take liquidity |
+| `account [--days N] [--order ID] [--store] [--backfill-orders]` | the venue's balances, positions, open orders and the fills of the last `N` days (default 7), and one order by ID; on Kraken, also the account's maker and taker fees on the `[general] symbols`; `--store` syncs fills into `account_fills`; `--backfill-orders` looks up unchecked Binance.US `account_fills` orders (`GET /api/v3/order`, weight 4 each) and records Kestrel's orders in `run_orders`; read-only on the venue |
+| `order <buy\|sell> <symbol> <quantity> [--limit P \| --stop P] [--tif gtc\|ioc\|fok\|day] [--post-only] [--client-id ID] [--no-risk] (--test \| --confirm)` | one order on the live venue, checked against the `[risk]` limits that apply to one order; Binance.US refuses `day`, and a stop order must be `gtc` (the default); `--post-only` makes a limit order refused rather than take liquidity; `--confirm` with a `[database]` also records the order in `run_orders` (`run_id` NULL) |
 | `cancel <order_id> \| --all --confirm` | cancels one order, or every open order on the configured symbols, on the live venue |
 | `authorize [--status]` | Schwab only: authorizes Kestrel to use the account and saves its tokens; `--status` shows when they expire |
 | `databento --schema <S> (--from <date> --to <date> (--dry-run \| --max-cost <USD> --store) \| --file <path\|-> [--store]) [--dataset D] [--rollup TFS] [--force]` | Databento only: imports historical US equity bars (`ohlcv-1m`/`1h`/`1d`), quotes (`bbo-1s`/`1m`, `tbbo`, `mbp-1`) or `trades` over HTTP (checking `metadata.get_cost` first) or from a CSV stream; see [venues/databento.md](venues/databento.md) |
@@ -283,8 +283,11 @@ refresh token had expired or been refused); there is no need to restart them.
   fills once first (skipping the check if a resting quote filled in between),
   then warns on the first unexplained drift and alerts (`error` and
   `util::Notice`) if it persists on the next check.
-- With `[recording] enabled = true`, `run` stores its fills, P&L snapshots and
-  response times as it goes; see [database.md](database.md#recording-a-run).
+- With `[recording] enabled = true`, `run` stores its placed orders
+  (`run_orders`), fills, P&L snapshots and response times as it goes, and tags
+  Binance.US and Kraken client order IDs with `run_id` and a 4-character
+  per-process tag (`kst-<run_id>-<tag4>-<n>`); see
+  [database.md](database.md#recording-a-run).
 - `run` warns when a symbol's quote feed has gone quiet for 2 minutes of open
   market time (nights and weekends do not count; `[risk] max_quote_age_ms`
   also refuses new positions in that symbol until quotes return), logs an
@@ -404,8 +407,22 @@ way to check that live credentials work:
 ```sh
 ./build/kestrel_app -c live.toml account --days 30
 ./build/kestrel_app -c live.toml account --order 412845258
-./build/kestrel_app -c live.toml account --store   # also sync fills into account_fills
+./build/kestrel_app -c live.toml account --store            # also sync fills into account_fills
+./build/kestrel_app -c live.toml account --backfill-orders  # look up older Binance.US orders once
 ```
+
+`account --backfill-orders` (Binance.US, live mode, with `[database]`) looks up
+each distinct `(symbol, order_id)` in `account_fills` with `NOT order_checked`
+and no row yet in `run_orders` (`GET /api/v3/order`, weight 4 each,
+idempotent), recording `kst-...` orders in `run_orders` and setting
+`account_fills.order_checked = TRUE` (preserving the venue's true
+`clientOrderId`, or `''` if empty) so manual orders are never queried again. On
+`cpp-dev`, deploy the new build, apply Migration 14 via
+`build/kestrel_app -c config/kestrel.toml init-db` (or the next binary start;
+zero locks on `bars`/`quotes`), and run
+`build/kestrel_app -c config/kestrel.toml account --backfill-orders` (or `-c
+live.toml`) once to backfill the ~197 historical orders stored so far; see
+[database.md](database.md#telling-kestrels-fills-from-manual-ones-run_orders).
 
 On Kraken, `account` also prints the fees the account pays on each of the
 `[general] symbols` (from `TradeVolume`), in percent and in basis points, the
@@ -437,8 +454,10 @@ never sent by accident:
 An order without `--limit` or `--stop` is a market order. Orders are rounded to
 the symbol's tick and lot and refused before they are sent if they fall under
 its minimum size or value. Every order gets a `kst-...` client order ID unless
-`--client-id` gives one. A placement that times out is never sent again: it
-is looked up by its client order ID instead.
+`--client-id` gives one, and with `--confirm` and a `[database]` the order is
+also recorded in `run_orders` (`run_id` NULL; a database hiccup logs a warning
+after placement rather than failing the command). A placement that times out is
+never sent again: it is looked up by its client order ID instead.
 
 **Risk limits apply to manual orders too.** With `--test` or `--confirm`, the
 order goes through the risk gate with the `[risk]` limits one order can trip:

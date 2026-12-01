@@ -28,9 +28,9 @@ namespace kestrel::trading {
 //   limit   LIMIT, with timeInForce GTC, IOC or FOK
 //   stop    STOP_LOSS (a stop-market; no time in force)
 // A DAY order is kUnsupported: Binance.US has no day orders. Every order gets
-// a client order ID, the caller's if it set one, otherwise "kst-" plus a
-// per-process tag and a counter, so the account's orders and fills show which
-// came from Kestrel.
+// a client order ID, the caller's if it set one, otherwise "kst-" plus the
+// recorded run's ID (SetRunId) or a per-process random tag, and a counter, so
+// the account's orders and fills show which came from Kestrel and which run.
 //
 // A placement is never sent twice. When it fails in a way that leaves its fate
 // unknown (a timeout, a broken connection, a 5xx), the order is looked up by
@@ -77,6 +77,11 @@ class BinanceUSTradingVenue : public TradingVenue {
 
     std::string_view Name() const override { return "binanceus"; }
 
+    // Tags generated client order IDs with `run_id` plus a 4-char random
+    // process tag ("kst-<run_id>-<tag4>-<seq>") instead of the 8-char random
+    // tag. Ignored if `run_id <= 0`.
+    void SetRunId(std::int64_t run_id);
+
     // Builds and checks `request` exactly as PlaceOrder would and sends it to
     // the test endpoint: nothing is placed. Succeeds if Binance accepts it.
     types::Result<void> TestOrder(const types::OrderRequest& request);
@@ -96,6 +101,8 @@ class BinanceUSTradingVenue : public TradingVenue {
     types::Result<std::vector<types::OrderStatus>> GetOpenOrders() override;
     types::Result<types::OrderStatus> GetOrder(
         const std::string& order_id) override;
+    // Looks up `order_id` on `symbol` directly (one GET /api/v3/order, weight
+    // 4), even when `symbol` is not in the venue's configured `symbols`.
     types::Result<types::OrderStatus> GetOrder(
         std::string_view symbol, std::string_view order_id) override;
     types::Result<std::vector<types::Fill>> GetFills(
@@ -103,9 +110,7 @@ class BinanceUSTradingVenue : public TradingVenue {
     types::Result<std::vector<types::Position>> GetPositions() override;
     types::Result<std::vector<types::Balance>> GetBalances() override;
     bool HasSharedAccountFills() const override { return true; }
-    std::string ClientOrderIdPrefix() const override {
-        return "kst-" + mClientTag + "-";
-    }
+    std::string ClientOrderIdPrefix() const override;
 
    private:
     // Remembers which symbol an order is on, since Binance looks orders up by
@@ -121,10 +126,16 @@ class BinanceUSTradingVenue : public TradingVenue {
     types::Result<BinanceUSApi::Params> OrderParams(
         const types::OrderRequest& request, std::string& native,
         std::string& client_id, types::OrderRequest* ruled_out = nullptr);
+    std::string_view RunTag() const {
+        return std::string_view(mClientTag).substr(0, 4);
+    }
     std::string NextClientOrderId();
-    // GET /api/v3/order by client order ID; kNotFound if Binance has none.
+    // GET /api/v3/order by client order ID; kNotFound if Binance has none or
+    // the order predates `placed_local` adjusted by `mApi.ClockOffsetMs()`
+    // minus clock-skew slack.
     types::Result<types::OrderStatus> LookupClientOrder(
-        const std::string& native, const std::string& client_id);
+        const std::string& native, const std::string& client_id,
+        types::Timestamp placed_local);
     // Cancels an order list by its client ID (DELETE /api/v3/orderList), for a
     // pair placed but not trackable; says what happened, for an error message.
     std::string CancelList(const std::string& native,
@@ -143,7 +154,10 @@ class BinanceUSTradingVenue : public TradingVenue {
     std::function<types::Timestamp()> mClock;
     util::Sleeper mSleep;
     util::RateLimiter mOrderLimiter;
-    const std::string mClientTag;  // per process, in generated client IDs
+    const std::string mClientTag;  // per process; first 4 chars used on run_id
+    std::atomic<std::int64_t> mRunId{0};
+    std::atomic<bool> mRunIdOverflowed{false};
+    std::atomic<bool> mWarnedRunIdFallback{false};
     std::atomic<std::uint64_t> mNextClientId{1};
 
     std::mutex mMutex;

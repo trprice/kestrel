@@ -1,10 +1,12 @@
 #pragma once
 
 #include <chrono>
+#include <cstdint>
 #include <deque>
 #include <functional>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <vector>
 
 #include "kestrel/strategy/log_context.hpp"
@@ -64,7 +66,14 @@ class RunRecorder {
     void NotePrice(const types::Symbol& symbol, const types::Decimal& price);
     // Applies the fill to the P&L and queues it for writing.
     void NoteFill(const types::Fill& fill);
-    // Writes the queued fills.
+    static constexpr std::chrono::seconds kOrderFlushInterval{1};
+
+    // Queues a Kestrel-placed order for writing to `run_orders`. Thread-safe
+    // and non-blocking, so neither strategy placements nor risk-gate closes
+    // wait on the database.
+    void NoteOrder(const types::RecordedOrder& order);
+    bool HasQueuedOrders() const;
+    // Writes the queued fills and orders.
     void Flush();
     // Writes a snapshot if `interval` has passed since the last (an interval
     // of zero never does, apart from Finish's).
@@ -73,6 +82,8 @@ class RunRecorder {
     void Finish(types::Timestamp now);
 
    private:
+    void FlushFills();
+    void FlushOrders();
     void Snapshot(types::Timestamp now);
     void WriteLatencyWindow(types::Timestamp now);
 
@@ -82,8 +93,13 @@ class RunRecorder {
     trading::PnlTracker mPnl;
     std::map<types::Symbol, types::Decimal> mMarks;
     std::deque<types::Fill> mQueue;
+    mutable std::mutex mOrderMutex;
+    std::deque<types::RecordedOrder> mOrderQueue;
+    std::uint64_t mDroppedOrders = 0;
+    types::Timestamp mLastOrderFlush;
     types::Timestamp mLastSnapshot;
     bool mFillsFailing = false;
+    bool mOrdersFailing = false;
     bool mPnlFailing = false;
     std::chrono::milliseconds mLatencyInterval{0};
     LatencySource mLatencySource;

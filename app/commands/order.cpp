@@ -5,6 +5,7 @@
 
 #include "command.hpp"
 #include "common.hpp"
+#include "kestrel/db/trade_store.hpp"
 #include "kestrel/factory.hpp"
 #include "kestrel/trading/binanceus_trading_venue.hpp"
 #include "kestrel/trading/kraken_trading_venue.hpp"
@@ -67,6 +68,9 @@ class TestEndpointVenue final : public trading::TradingVenue {
     types::Result<std::unique_ptr<data::Subscription>> StreamExecutions(
         trading::ExecutionCallback callback) override {
         return mVenue->StreamExecutions(std::move(callback));
+    }
+    std::string ClientOrderIdPrefix() const override {
+        return mVenue->ClientOrderIdPrefix();
     }
 
    private:
@@ -223,6 +227,24 @@ class OrderCommand : public Command {
                   << " client_id=" << ack->client_order_id
                   << " state=" << types::ToString(ack->state)
                   << " at=" << types::FormatIso8601(ack->time) << '\n';
+        if (config.GetDatabase() && !ack->order_id.empty()) {
+            // The order is already live on the venue: log a database failure
+            // rather than returning non-zero and tempting a duplicate send.
+            auto database = OpenDatabase(config);
+            if (!database) {
+                spdlog::warn(
+                    "order: placed {}, but could not open the database to "
+                    "record it: {}",
+                    ack->order_id, database.error().ToString());
+            } else if (auto saved = db::RecordPlacedOrder(
+                           **database, venue->Name(), *request, *ack);
+                       !saved) {
+                spdlog::warn(
+                    "order: placed {}, but could not record it in run_orders: "
+                    "{}",
+                    ack->order_id, saved.error().ToString());
+            }
+        }
         return 0;
     }
 

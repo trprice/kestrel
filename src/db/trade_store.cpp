@@ -1,6 +1,9 @@
 #include "kestrel/db/trade_store.hpp"
 
 #include <algorithm>
+#include <map>
+#include <tuple>
+#include <utility>
 
 #include "sql_rows.hpp"
 
@@ -18,10 +21,194 @@ using sql::Text;
 using sql::Values;
 
 constexpr std::size_t kFillColumns = 1 + sql::kFillColumns;  // run_id first
+constexpr std::size_t kOrderColumns = 8;
 constexpr std::size_t kPnlColumns = 8;
 constexpr std::size_t kLatencyColumns = 12;
 
+std::string RunOrderSelect() {
+    return std::string(
+               "venue, order_id, run_id, client_order_id, symbol, side, "
+               "order_type, ") +
+           kMillis + "placed_at) * 1000)::bigint";
+}
+
+Result<types::RecordedOrder> ParseRecordedOrder(const Database::Row& row) {
+    const auto bad = [](const std::string& why) {
+        return types::MakeError(types::ErrorCategory::kParse,
+                                "run_orders: " + why);
+    };
+    if (row.size() < kOrderColumns) {
+        return bad("malformed row");
+    }
+    for (std::size_t i : {0u, 1u, 3u, 4u, 5u, 6u, 7u}) {
+        if (!row[i]) {
+            return bad("column " + std::to_string(i) + " is NULL");
+        }
+    }
+    types::RecordedOrder o;
+    o.venue = *row[0];
+    o.order_id = *row[1];
+    if (row[2]) {
+        auto run_id = sql::ParseInt(row[2], "run_orders: run_id");
+        if (!run_id) {
+            return std::unexpected(run_id.error());
+        }
+        o.run_id = *run_id;
+    }
+    o.client_order_id = *row[3];
+    o.symbol = *row[4];
+    if (*row[5] == "buy") {
+        o.side = types::Side::kBuy;
+    } else if (*row[5] == "sell") {
+        o.side = types::Side::kSell;
+    } else {
+        return bad("unknown side '" + *row[5] + "' for " + o.order_id);
+    }
+    if (*row[6] == "market") {
+        o.type = types::OrderType::kMarket;
+    } else if (*row[6] == "limit") {
+        o.type = types::OrderType::kLimit;
+    } else if (*row[6] == "stop") {
+        o.type = types::OrderType::kStop;
+    } else {
+        return bad("unknown order_type '" + *row[6] + "' for " + o.order_id);
+    }
+    auto placed = sql::ParseMillis(row[7], "run_orders: placed_at");
+    if (!placed) {
+        return std::unexpected(placed.error());
+    }
+    o.placed_at = *placed;
+    return o;
+}
+
+Result<std::vector<types::RecordedOrder>> ParseRecordedOrders(
+    const std::vector<Database::Row>& rows) {
+    std::vector<types::RecordedOrder> out;
+    out.reserve(rows.size());
+    for (const auto& row : rows) {
+        auto parsed = ParseRecordedOrder(row);
+        if (!parsed) {
+            return std::unexpected(parsed.error());
+        }
+        out.push_back(std::move(*parsed));
+    }
+    return out;
+}
+
 }  // namespace
+
+Result<void> SaveRunOrders(Database& database,
+                           std::span<const types::RecordedOrder> orders) {
+    for (const auto& o : orders) {
+        if (o.venue.empty() || o.symbol.empty() || o.order_id.empty()) {
+            return types::MakeError(
+                types::ErrorCategory::kInvalidArgument,
+                "run_orders: venue, symbol and order_id must be non-empty");
+        }
+    }
+    for (std::size_t done = 0; done < orders.size();) {
+        const auto slice = orders.subspan(
+            done, std::min(kRowsPerInsert, orders.size() - done));
+        // PostgreSQL refuses two rows with the same conflict key in one
+        // ON CONFLICT DO UPDATE statement; merge duplicates in order using the
+        // same COALESCE / non-empty preservation rules as the SQL upsert.
+        std::vector<types::RecordedOrder> batch;
+        batch.reserve(slice.size());
+        using Key =
+            std::tuple<std::string_view, std::string_view, std::string_view>;
+        std::map<Key, std::size_t> seen;
+        for (const auto& o : slice) {
+            const Key key{o.venue, o.symbol, o.order_id};
+            if (const auto it = seen.find(key); it != seen.end()) {
+                types::RecordedOrder& prev = batch[it->second];
+                if (o.run_id) {
+                    prev.run_id = o.run_id;
+                }
+                if (!o.client_order_id.empty()) {
+                    prev.client_order_id = o.client_order_id;
+                }
+                prev.side = o.side;
+                prev.type = o.type;
+                prev.placed_at = o.placed_at;
+            } else {
+                seen.emplace(key, batch.size());
+                batch.push_back(o);
+            }
+        }
+        std::vector<std::optional<std::string>> params;
+        params.reserve(batch.size() * kOrderColumns);
+        for (const types::RecordedOrder& o : batch) {
+            params.emplace_back(o.venue);
+            params.emplace_back(o.order_id);
+            params.emplace_back(
+                o.run_id ? std::optional<std::string>(std::to_string(*o.run_id))
+                         : std::nullopt);
+            params.emplace_back(o.client_order_id);
+            params.emplace_back(o.symbol);
+            params.emplace_back(std::string(types::ToString(o.side)));
+            params.emplace_back(std::string(types::ToString(o.type)));
+            params.emplace_back(types::FormatIso8601(o.placed_at));
+        }
+        auto result = database.Query(
+            "INSERT INTO run_orders (venue, order_id, run_id, "
+            "client_order_id, symbol, side, order_type, placed_at) VALUES " +
+                Values(batch.size(), kOrderColumns) +
+                " ON CONFLICT (venue, symbol, order_id) DO UPDATE SET "
+                "run_id = COALESCE(EXCLUDED.run_id, run_orders.run_id), "
+                "client_order_id = CASE WHEN EXCLUDED.client_order_id <> '' "
+                "THEN EXCLUDED.client_order_id ELSE run_orders.client_order_id "
+                "END, "
+                "side = EXCLUDED.side, "
+                "order_type = EXCLUDED.order_type, "
+                "placed_at = EXCLUDED.placed_at "
+                "WHERE (run_orders.run_id, run_orders.client_order_id, "
+                "run_orders.side, run_orders.order_type, "
+                "run_orders.placed_at) IS DISTINCT FROM ("
+                "COALESCE(EXCLUDED.run_id, run_orders.run_id), "
+                "CASE WHEN EXCLUDED.client_order_id <> '' "
+                "THEN EXCLUDED.client_order_id ELSE run_orders.client_order_id "
+                "END, "
+                "EXCLUDED.side, EXCLUDED.order_type, EXCLUDED.placed_at)",
+            params);
+        if (!result) {
+            return std::unexpected(result.error());
+        }
+        done += slice.size();
+    }
+    return {};
+}
+
+Result<void> RecordPlacedOrder(Database& database, std::string_view venue,
+                               const types::OrderRequest& request,
+                               const types::OrderAcknowledgement& ack,
+                               std::optional<std::int64_t> run_id) {
+    types::RecordedOrder recorded;
+    recorded.venue = std::string(venue);
+    recorded.order_id = ack.order_id;
+    recorded.run_id = run_id;
+    recorded.client_order_id = ack.client_order_id;
+    recorded.symbol =
+        types::NormalizeSymbol(request.symbol).value_or(request.symbol);
+    recorded.side = request.side;
+    recorded.type = request.type;
+    recorded.placed_at =
+        ack.time != types::Timestamp{} ? ack.time : types::Now();
+    return SaveRunOrders(database,
+                         std::span<const types::RecordedOrder>(&recorded, 1));
+}
+
+Result<std::vector<types::RecordedOrder>> LoadRunOrders(
+    Database& database, const std::string& venue) {
+    auto rows = database.Query(
+        "SELECT " + RunOrderSelect() +
+            " FROM run_orders WHERE venue = $1 "
+            "ORDER BY placed_at, symbol, order_id",
+        {venue});
+    if (!rows) {
+        return std::unexpected(rows.error());
+    }
+    return ParseRecordedOrders(*rows);
+}
 
 Result<std::unique_ptr<TradeStore>> TradeStore::StartRun(
     std::shared_ptr<Database> database, const RunInfo& info) {
@@ -66,6 +253,20 @@ Result<void> TradeStore::WriteFills(std::span<const types::Fill> fills) {
         done += batch.size();
     }
     return {};
+}
+
+Result<void> TradeStore::WriteOrders(
+    std::span<const types::RecordedOrder> orders) {
+    std::vector<types::RecordedOrder> stamped;
+    stamped.reserve(orders.size());
+    for (const auto& o : orders) {
+        types::RecordedOrder copy = o;
+        if (!copy.run_id) {
+            copy.run_id = mRunId;
+        }
+        stamped.push_back(std::move(copy));
+    }
+    return SaveRunOrders(*mDatabase, stamped);
 }
 
 Result<void> TradeStore::WritePnl(types::Timestamp time,
@@ -164,6 +365,18 @@ Result<std::vector<types::Fill>> TradeStore::LoadFills() const {
         fills.push_back(std::move(*fill));
     }
     return fills;
+}
+
+Result<std::vector<types::RecordedOrder>> TradeStore::LoadOrders() const {
+    auto rows = mDatabase->Query(
+        "SELECT " + RunOrderSelect() +
+            " FROM run_orders WHERE run_id = $1 "
+            "ORDER BY placed_at, symbol, order_id",
+        {std::to_string(mRunId)});
+    if (!rows) {
+        return std::unexpected(rows.error());
+    }
+    return ParseRecordedOrders(*rows);
 }
 
 Result<std::vector<TradeStore::StoredPnl>> TradeStore::LoadPnl() const {

@@ -2,6 +2,7 @@
 
 #include <atomic>
 #include <deque>
+#include <limits>
 #include <map>
 #include <mutex>
 #include <string>
@@ -11,6 +12,7 @@
 #include "error_lines.hpp"
 #include "kestrel/backtest/replay_data_source.hpp"
 #include "kestrel/trading/order_recovery.hpp"
+#include "kestrel/trading/client_order_id.hpp"
 #include "kestrel/util/url.hpp"
 #include "test_helpers.hpp"
 
@@ -1144,6 +1146,62 @@ TEST_F(KrakenTradingVenueTest,
         ASSERT_FALSE(open) << bad_order;
         EXPECT_EQ(open.error().category, types::ErrorCategory::kParse);
     }
+}
+
+TEST_F(KrakenTradingVenueTest,
+       SetRunIdUsesPlainFourCharTagWithinEighteenCharsAndFallsBackWhenTooLong) {
+    auto venue = Make();
+    const std::string unrecorded_prefix = venue->ClientOrderIdPrefix();
+    ASSERT_EQ(unrecorded_prefix.size(), 8u);  // "kst" + 5-char tag
+    const std::string tag4 = unrecorded_prefix.substr(3, 4);
+    venue->SetRunId(0);  // ignored
+    EXPECT_EQ(venue->ClientOrderIdPrefix(), unrecorded_prefix);
+
+    types::OrderRequest req;
+    req.symbol = "BTC/USD";
+    req.side = types::Side::kBuy;
+    req.type = types::OrderType::kLimit;
+    req.quantity = D("0.01");
+    req.limit_price = D("50000.0");
+
+    venue->SetRunId(999);
+    const std::string expected_prefix = "kst-999-" + tag4 + "-";
+    EXPECT_EQ(venue->ClientOrderIdPrefix(), expected_prefix);
+    http->Push(R"({"error":[],"result":{"txid":["O-999-1"]}})");
+    auto ack1 = venue->PlaceOrder(req);
+    ASSERT_OK(ack1);
+    EXPECT_EQ(ack1->client_order_id, expected_prefix + "1");
+    EXPECT_LE(ack1->client_order_id.size(), 18u);
+    EXPECT_EQ(ParseForm(http->Requests().back().body).at("cl_ord_id"),
+              expected_prefix + "1");
+    EXPECT_EQ(trading::ParseClientOrderRunId(ack1->client_order_id), 999);
+
+    // An oversized run_id (> 18 chars even at seq=1) warns once and falls back
+    // to the unrecorded random-tag form ("kst<tag5><seq>" <= 18 chars),
+    // updating ClientOrderIdPrefix() to match.
+    venue->SetRunId(9'876'543'210'123LL);
+    EXPECT_EQ(venue->ClientOrderIdPrefix(), unrecorded_prefix);
+    http->Push(R"({"error":[],"result":{"txid":["O-BIG-2"]}})");
+    auto ack2 = venue->PlaceOrder(req);
+    ASSERT_OK(ack2);
+    EXPECT_EQ(ack2->client_order_id, unrecorded_prefix + "2");
+    EXPECT_LE(ack2->client_order_id.size(), 18u);
+    EXPECT_TRUE(trading::IsKestrelClientOrderId(ack2->client_order_id));
+    EXPECT_FALSE(
+        trading::ParseClientOrderRunId(ack2->client_order_id).has_value());
+
+    // Even at INT64_MAX, Kraken's 18-char cl_ord_id validation passes and
+    // consecutive orders stay distinct.
+    venue->SetRunId(std::numeric_limits<std::int64_t>::max());
+    http->Push(R"({"error":[],"result":{"txid":["O-MAX-3"]}})");
+    http->Push(R"({"error":[],"result":{"txid":["O-MAX-4"]}})");
+    auto ack3 = venue->PlaceOrder(req);
+    auto ack4 = venue->PlaceOrder(req);
+    ASSERT_OK(ack3);
+    ASSERT_OK(ack4);
+    EXPECT_LE(ack3->client_order_id.size(), 18u);
+    EXPECT_LE(ack4->client_order_id.size(), 18u);
+    EXPECT_NE(ack3->client_order_id, ack4->client_order_id);
 }
 
 }  // namespace

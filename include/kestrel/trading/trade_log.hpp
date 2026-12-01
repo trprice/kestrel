@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstdint>
 #include <optional>
 #include <span>
 
@@ -34,9 +35,20 @@ class TradeLog {
     TradeLog(const TradeLog&) = delete;
     TradeLog& operator=(const TradeLog&) = delete;
 
+    // The database `runs.run_id`, when this log writes to one.
+    virtual std::optional<std::int64_t> RunId() const { return std::nullopt; }
+
     // Each fill once. A fill that is written twice must not be stored twice.
     virtual types::Result<void> WriteFills(
         std::span<const types::Fill> fills) = 0;
+    // Orders Kestrel placed during the run, keyed by
+    // (venue, symbol, order_id). Optional: a log that does not keep them
+    // ignores the call.
+    virtual types::Result<void> WriteOrders(
+        std::span<const types::RecordedOrder> orders) {
+        (void)orders;
+        return {};
+    }
     // The P&L of every symbol the run has a position or a price for, at `time`.
     virtual types::Result<void> WritePnl(types::Timestamp time,
                                          std::span<const PnlRow> rows) = 0;

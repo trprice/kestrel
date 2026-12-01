@@ -3,9 +3,12 @@
 
 #include "kestrel/db/account_fill_store.hpp"
 
+#include "binanceus_trading_test_support.hpp"
 #include "db_fixture.hpp"
 #include "kestrel/config/configuration.hpp"
+#include "kestrel/db/trade_store.hpp"
 #include "kestrel/factory.hpp"
+#include "kestrel/trading/binanceus_trading_venue.hpp"
 #include "strategy_fakes.hpp"
 
 namespace {
@@ -58,6 +61,14 @@ class AccountFillStoreTest : public ::testing::Test {
         (void)mDatabase->Query(
             "DELETE FROM account_fills WHERE venue = $1 OR venue = $2",
             {kVenue, kOtherVenue});
+        (void)mDatabase->Query(
+            "DELETE FROM run_orders WHERE venue = $1 OR venue = $2",
+            {kVenue, kOtherVenue});
+        (void)mDatabase->Query(
+            "DELETE FROM fills WHERE run_id IN (SELECT run_id FROM runs "
+            "WHERE strategy = 'account-fill-store-test')");
+        (void)mDatabase->Query(
+            "DELETE FROM runs WHERE strategy = 'account-fill-store-test'");
     }
     RecordingVenue MakeVenue() const { return RecordingVenue(kVenue); }
 
@@ -326,6 +337,230 @@ TEST_F(AccountFillStoreTest, OpenAccountFillsSyncsWithoutAPriorAccountStore) {
     EXPECT_EQ(loaded->fills[0].fill_id, "zec");
     // The sync stored what the venue returned.
     EXPECT_EQ(mStore->Load(kVenue, At(0), At(1000))->size(), 3u);
+}
+
+TEST_F(AccountFillStoreTest, LoadJoinsRunOrdersAndReportsOwnershipAndRunId) {
+    auto run = db::TradeStore::StartRun(
+        mDatabase, {"account-fill-store-test", kVenue, "live", At(0)});
+    ASSERT_OK(run);
+
+    types::RecordedOrder run_order;
+    run_order.venue = kVenue;
+    run_order.order_id = "o-run";
+    run_order.client_order_id =
+        "kst-" + std::to_string(*(*run)->RunId()) + "-1";
+    run_order.symbol = "ZEC/USDT";
+    run_order.side = types::Side::kBuy;
+    run_order.type = types::OrderType::kLimit;
+    run_order.placed_at = At(5);
+    ASSERT_OK(
+        (*run)->WriteOrders(std::vector<types::RecordedOrder>{run_order}));
+
+    types::RecordedOrder manual_kestrel = run_order;
+    manual_kestrel.order_id = "o-cli";
+    manual_kestrel.run_id.reset();
+    manual_kestrel.client_order_id = "kst-manual-1";
+    ASSERT_OK(db::SaveRunOrders(
+        *mDatabase, std::span<const types::RecordedOrder>(&manual_kestrel, 1)));
+
+    types::Fill f_run = FillOf("1", 10);
+    f_run.order_id = "o-run";
+    f_run.client_order_id.clear();
+    types::Fill f_cli = FillOf("2", 20);
+    f_cli.order_id = "o-cli";
+    f_cli.client_order_id.clear();
+    types::Fill f_ext = FillOf("3", 30);
+    f_ext.order_id = "o-ext";
+    f_ext.client_order_id = "web_abc";
+    // Same order_id "o-run" on a different symbol must NOT inherit ZEC/USDT's
+    // run_orders ownership or client_order_id.
+    types::Fill f_other_sym = FillOf("4", 40, "BTC/USDT");
+    f_other_sym.order_id = "o-run";
+    f_other_sym.client_order_id.clear();
+    ASSERT_OK(mStore->Save(
+        kVenue, std::vector<types::Fill>{f_run, f_cli, f_ext, f_other_sym}));
+
+    auto plain = mStore->Load(kVenue, At(0), At(100));
+    ASSERT_OK(plain);
+    ASSERT_EQ(plain->size(), 4u);
+    EXPECT_EQ((*plain)[0].client_order_id, run_order.client_order_id);
+    EXPECT_EQ((*plain)[1].client_order_id, "kst-manual-1");
+    EXPECT_EQ((*plain)[2].client_order_id, "web_abc");
+    EXPECT_TRUE((*plain)[3].client_order_id.empty());
+
+    auto up_to = mStore->LoadUpTo(kVenue, At(45));
+    ASSERT_OK(up_to);
+    ASSERT_EQ(up_to->size(), 4u);
+    EXPECT_EQ((*up_to)[0].client_order_id, run_order.client_order_id);
+    EXPECT_TRUE((*up_to)[3].client_order_id.empty());
+
+    auto joined = mStore->LoadWithRuns(kVenue, At(0), At(100));
+    ASSERT_OK(joined);
+    ASSERT_EQ(joined->size(), 4u);
+    EXPECT_TRUE((*joined)[0].kestrel);
+    EXPECT_EQ((*joined)[0].run_id, (*run)->RunId());
+    EXPECT_TRUE((*joined)[1].kestrel);
+    EXPECT_FALSE((*joined)[1].run_id.has_value());
+    EXPECT_FALSE((*joined)[2].kestrel);
+    EXPECT_FALSE((*joined)[2].run_id.has_value());
+    EXPECT_FALSE((*joined)[3].kestrel);
+    EXPECT_FALSE((*joined)[3].run_id.has_value());
+}
+
+TEST_F(AccountFillStoreTest,
+       BackfillAccountOrdersIdempotentlyLinksRunsAndIsolatesSymbols) {
+    auto live_run = db::TradeStore::StartRun(
+        mDatabase, {"account-fill-store-test", kVenue, "live", At(0)});
+    ASSERT_OK(live_run);
+    const std::int64_t run_id = *(*live_run)->RunId();
+
+    // An old run that ended 3 days earlier: an order carrying its run_id from
+    // another machine's database must NOT link to it.
+    auto stale_run = db::TradeStore::StartRun(
+        mDatabase,
+        {"account-fill-store-test", kVenue, "live", At(-4 * 86'400)});
+    ASSERT_OK(stale_run);
+    ASSERT_OK((*stale_run)->Finish(At(-3 * 86'400)));
+    const std::int64_t stale_run_id = *(*stale_run)->RunId();
+
+    // Plausible-timestamp runs on a different venue or in paper mode must NOT
+    // link to live kVenue orders either.
+    auto other_venue_run = db::TradeStore::StartRun(
+        mDatabase, {"account-fill-store-test", kOtherVenue, "live", At(0)});
+    ASSERT_OK(other_venue_run);
+    const std::int64_t other_venue_run_id = *(*other_venue_run)->RunId();
+
+    auto paper_run = db::TradeStore::StartRun(
+        mDatabase, {"account-fill-store-test", kVenue, "paper", At(0)});
+    ASSERT_OK(paper_run);
+    const std::int64_t paper_run_id = *(*paper_run)->RunId();
+
+    // Order "100" on ZEC/USDT was seen by live_run in `fills` under an older
+    // random tag; BTC/USDT also has an unrelated manual order "100".
+    types::Fill run_fill = FillOf("bf-1", 10);
+    run_fill.order_id = "100";
+    run_fill.client_order_id.clear();
+    ASSERT_OK((*live_run)->WriteFills(std::vector<types::Fill>{run_fill}));
+
+    // Order "200" carries kst-<run_id>-a1b2-2, order "300" is an older orphan
+    // kst-random-9, order "400" is a manual web order, order "401" is a manual
+    // API order with empty clientOrderId, order "500" already exists in
+    // run_orders on ZEC/USDT (copied locally without an HTTP call), and orders
+    // "600".."602" carry implausible-timestamp, wrong-venue, and paper-mode
+    // run_ids (-> run_id NULL).
+    types::RecordedOrder known;
+    known.venue = kVenue;
+    known.order_id = "500";
+    known.run_id = run_id;
+    known.client_order_id = "kst-" + std::to_string(run_id) + "-a1b2-5";
+    known.symbol = "ZEC/USDT";
+    known.side = types::Side::kBuy;
+    known.type = types::OrderType::kLimit;
+    known.placed_at = At(45);
+    ASSERT_OK(db::SaveRunOrders(
+        *mDatabase, std::span<const types::RecordedOrder>(&known, 1)));
+
+    std::vector<types::Fill> stored;
+    types::Fill btc_same_id = FillOf("btc-100", 48, "BTC/USDT");
+    btc_same_id.order_id = "100";
+    btc_same_id.client_order_id.clear();
+    stored.push_back(std::move(btc_same_id));
+    for (const char* oid :
+         {"100", "200", "300", "400", "401", "500", "600", "601", "602"}) {
+        types::Fill f = FillOf(oid, 50);
+        f.order_id = oid;
+        f.client_order_id.clear();
+        stored.push_back(std::move(f));
+    }
+    ASSERT_OK(mStore->Save(kVenue, stored));
+
+    auto http = std::make_shared<kestrel::testing::RoutedHttp>();
+    http->Push("/api/v3/time", "{\"serverTime\":1700000000000}");
+    const auto order_json = [](const char* sym, const char* id,
+                               const std::string& cid,
+                               const char* type = "LIMIT") {
+        return std::string("{\"symbol\":\"") + sym + "\",\"orderId\":" + id +
+               ",\"clientOrderId\":\"" + cid +
+               "\",\"price\":\"1200.00\",\"origQty\":\"0.015\","
+               "\"executedQty\":\"0.015\",\"cummulativeQuoteQty\":\"18.00\","
+               "\"status\":\"FILLED\",\"timeInForce\":\"GTC\",\"type\":\"" +
+               type +
+               "\",\"side\":\"BUY\",\"stopPrice\":\"0.00\","
+               "\"time\":1700000010000,\"updateTime\":1700000011000}";
+    };
+    // Ordered by (symbol, order_id): BTC/USDT:100 first, then ZEC/USDT.
+    http->Push("/api/v3/order", order_json("BTCUSDT", "100", "web_btc_100"));
+    http->Push("/api/v3/order", order_json("ZECUSDT", "100", "kst-a1b2c3d4-1"));
+    http->Push("/api/v3/order",
+               order_json("ZECUSDT", "200",
+                          "kst-" + std::to_string(run_id) + "-a1b2-2"));
+    http->Push("/api/v3/order",
+               order_json("ZECUSDT", "300", "kst-deadbeef-9", "MARKET"));
+    http->Push("/api/v3/order", order_json("ZECUSDT", "400", "web_manual_400"));
+    http->Push("/api/v3/order", order_json("ZECUSDT", "401", ""));
+    http->Push("/api/v3/order",
+               order_json("ZECUSDT", "600",
+                          "kst-" + std::to_string(stale_run_id) + "-z9y8-1"));
+    http->Push("/api/v3/order",
+               order_json("ZECUSDT", "601",
+                          "kst-" + std::to_string(other_venue_run_id) +
+                              "-z9y8-1"));
+    http->Push("/api/v3/order",
+               order_json("ZECUSDT", "602",
+                          "kst-" + std::to_string(paper_run_id) + "-z9y8-1"));
+
+    trading::BinanceUSApi::Options opts;
+    opts.clock = [] { return At(0); };
+    opts.sleeper = [](std::chrono::milliseconds) {};
+    opts.weight_per_second = 100'000;
+    opts.weight_burst = 100'000;
+    trading::BinanceUSTradingVenue venue(
+        {"key", "secret"}, nullptr, {"ZEC/USDT"}, http, opts);
+
+    auto first = db::BackfillAccountOrders(venue, *mDatabase, kVenue);
+    ASSERT_OK(first);
+    EXPECT_EQ(first->from_run_orders, 1u);
+    EXPECT_EQ(first->checked, 9u);
+    EXPECT_EQ(first->kestrel, 6u);
+    EXPECT_EQ(first->matched_runs, 2u);
+    EXPECT_EQ(first->external, 3u);
+    EXPECT_EQ(first->failed, 0u);
+    EXPECT_EQ(http->To("/api/v3/order").size(), 9u);
+
+    // Second run is a complete no-op with zero HTTP lookups.
+    auto second = db::BackfillAccountOrders(venue, *mDatabase, kVenue);
+    ASSERT_OK(second);
+    EXPECT_EQ(second->from_run_orders, 0u);
+    EXPECT_EQ(second->checked, 0u);
+    EXPECT_EQ(http->To("/api/v3/order").size(), 9u);
+
+    auto with_runs = mStore->LoadWithRuns(kVenue, At(0), At(100));
+    ASSERT_OK(with_runs);
+    ASSERT_EQ(with_runs->size(), 10u);
+    EXPECT_FALSE((*with_runs)[0].kestrel);
+    EXPECT_EQ((*with_runs)[0].fill.symbol, "BTC/USDT");
+    EXPECT_EQ((*with_runs)[0].fill.client_order_id, "web_btc_100");
+    EXPECT_TRUE((*with_runs)[1].kestrel);
+    EXPECT_EQ((*with_runs)[1].run_id, run_id);
+    EXPECT_TRUE((*with_runs)[2].kestrel);
+    EXPECT_EQ((*with_runs)[2].run_id, run_id);
+    EXPECT_TRUE((*with_runs)[3].kestrel);
+    EXPECT_FALSE((*with_runs)[3].run_id.has_value());
+    EXPECT_FALSE((*with_runs)[4].kestrel);
+    EXPECT_EQ((*with_runs)[4].fill.client_order_id, "web_manual_400");
+    // Order 401 had empty venue clientOrderId: stays "" (never "external").
+    EXPECT_FALSE((*with_runs)[5].kestrel);
+    EXPECT_TRUE((*with_runs)[5].fill.client_order_id.empty());
+    EXPECT_TRUE((*with_runs)[6].kestrel);
+    EXPECT_EQ((*with_runs)[6].run_id, run_id);
+    // Orders 600..602 (stale, wrong venue, paper mode): kestrel=true,
+    // run_id=NULL.
+    EXPECT_TRUE((*with_runs)[7].kestrel);
+    EXPECT_FALSE((*with_runs)[7].run_id.has_value());
+    EXPECT_TRUE((*with_runs)[8].kestrel);
+    EXPECT_FALSE((*with_runs)[8].run_id.has_value());
+    EXPECT_TRUE((*with_runs)[9].kestrel);
+    EXPECT_FALSE((*with_runs)[9].run_id.has_value());
 }
 
 }  // namespace

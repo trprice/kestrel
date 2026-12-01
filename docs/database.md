@@ -86,8 +86,8 @@ FROM show_chunks('quotes', older_than => INTERVAL '2 days') c;
 | `bars` | `bars --store`, `stream-bars --store`, `databento --store` (OHLCV schemas and rollups), and `backtest` (the bars it had to fetch) | hypertable keyed by venue, symbol, timeframe, open_time |
 | `bar_flags` | `scripts/bar_flags.sql`, by hand (checked by `scripts/scan_bad_bars.sh`) | known bad bars, wick spikes and gaps in `bars`, kept beside them: one row per range of one series (venue, symbol, timeframe, start and end), `bad`, `wick` or `missing`, with the reason; see [Bad bars](#bad-bars) |
 | `quotes` | `stream --store`, `databento --store` (`bbo-1s`, `bbo-1m`, `tbbo`, `mbp-1`) | hypertable chunked per day: one row per delivered quote |
-| `runs`, `fills`, `pnl_snapshots`, `pnl_totals`, `venue_latency` | `run` with `[recording]` | one run's record; see below |
-| `account_fills` | `account --store`, and live spot `run` with `[recording]` (synced, then read, at startup) | the account's whole trade history; see below |
+| `runs`, `run_orders`, `fills`, `pnl_snapshots`, `pnl_totals`, `venue_latency` | `run` with `[recording]` (and `order --confirm`, `account --backfill-orders` for `run_orders`) | one run's record, and every order Kestrel placed; see below |
+| `account_fills` | `account --store`, `account --backfill-orders`, and live spot `run` with `[recording]` (synced, then read, at startup) | the account's whole trade history; see below |
 | `strategy_state` | `run`, for a strategy that keeps state | one row per key (provider, mode, strategy and symbol, e.g. `binanceus/live/market_maker/ZEC/USDT`): the strategy's saved state as JSON, and when it was saved. `DELETE` a row, or set the strategy's `reset_state`, to start it afresh |
 | `market_trades` | `trades --store`, `databento --store` (`trades`) | hypertable chunked per week: every public trade on the venue, keyed by venue, symbol, trade ID; see below |
 | `databento_imports` | `databento --store` over HTTP | the import ledger: one row per finished slice, keyed by venue, dataset, symbol, target (the schema, or `rollup:` and a timeframe) and the slice's start and end; a resumed import skips what it records. Delete its rows along with the bars, quotes or trades they cover, or the import will not fetch them again (see [venues/databento.md](venues/databento.md)) |
@@ -222,6 +222,7 @@ studied afterwards:
 | Table / view | Contents |
 |---|---|
 | `runs` | one row per run: strategy, venue, mode, `started_at`, `ended_at` (NULL until a clean stop, so NULL on an old run means the process died) |
+| `run_orders` | every acknowledged order Kestrel placed, keyed by `(venue, symbol, order_id)`: `run_id` (NULL for one-shot `order --confirm` and unmatched historical backfills), `client_order_id` (`kst-<run_id>-<tag4>-<n>` on recorded Binance.US and Kraken runs), symbol, side, `order_type` (`market`, `limit`, `stop`) and `placed_at` |
 | `fills` | every fill of the run, with fee, fee asset and maker/taker |
 | `pnl_snapshots` | every `pnl_interval_ms` (default 60 s) and at the end: per symbol, the position, average price, mark price, realized and unrealized P&L |
 | `pnl_totals` | view summing the snapshots over symbols (only meaningful when they share a quote asset) |
@@ -282,13 +283,93 @@ of weight 20 each, so a first sync costs 20 × days × symbols: 1800 for 90 days
 of one symbol, 5400 for three. Kestrel keeps itself under 2400 weight a minute
 by waiting (Binance.US allows 6000), so that is about a minute per 2400
 weight, less the first 100, which go at once: a 90 day sync of one symbol
-goes through in under a minute. Binance's trade history carries
-no client order ID, so `client_order_id` is empty in this table.
+goes through in under a minute. Binance's `myTrades` endpoint carries no client
+order ID, so `account_fills.client_order_id` is empty on newly synced rows.
+
+### Telling Kestrel's fills from manual ones (`run_orders`)
+
+Every order Kestrel places whose acknowledgement—or immediate post-timeout
+recovery lookup—succeeds is recorded in `run_orders` under `(venue, symbol,
+order_id)` (Binance.US `orderId` is per-symbol): strategy orders (`PlaceOrder`
+and both legs of `PlaceOco`), the risk gate's own market closes, and one-shot
+`kestrel_app order --confirm` orders when a `[database]` is configured (`run_id`
+NULL). An order whose send timed out (or returned an unreadable response) *and*
+whose immediate lookup also failed is absent from `run_orders` until a later
+`account --backfill-orders` catches it via its `kst-` client order ID prefix.
+Recorded runs on Binance.US and Kraken set generated client order IDs to
+`kst-<run_id>-<tag4>-<n>`, where `<tag4>` is a 4-character per-process random
+tag so two databases (such as a workstation's dev database and `cpp-dev`'s, or
+a restored backup) handing out the same `run_id` on one account never collide
+on `origClientOrderId` (`kst-999-a1b2-99999` is 18 characters, fitting Kraken's
+18-character `cl_ord_id` limit and Binance.US's 36-character limit; if a huge
+`run_id` or `n` ever exceeds the venue's limit, the venue warns once and falls
+back to its random-tag form). Recorded paper runs scope `order_id` to
+`PAPER-<run_id>-O000001`; unrecorded runs and `order` keep a random per-process
+tag (`kst-<tag8>-<n>` on Binance.US, `kst<tag5><n>` on Kraken).
+
+`AccountFillStore::Load`, `LoadUpTo` and `LoadWithRuns` join `account_fills`
+against `run_orders` (`LEFT JOIN run_orders USING (venue, symbol, order_id)`),
+filling in `client_order_id` when `account_fills.client_order_id` is empty and
+reporting whether Kestrel placed the order and which `run_id` owned it. From
+`psql`, the same join separates Kestrel's fills (and their run) from manual or
+other programs' trades:
+
+```sql
+SELECT af.fill_time, af.symbol, af.side, af.quantity, af.price,
+       ro.run_id,
+       COALESCE(NULLIF(af.client_order_id, ''),
+                ro.client_order_id) AS client_order_id,
+       (ro.order_id IS NOT NULL
+        OR af.client_order_id LIKE 'kst-%') AS kestrel
+FROM account_fills af
+LEFT JOIN run_orders ro USING (venue, symbol, order_id)
+WHERE af.venue = 'binanceus'
+ORDER BY af.fill_time DESC;
+```
 
 ```sql
 SELECT symbol, side, sum(quantity), round(sum(quantity * price) / sum(quantity), 2)
 FROM account_fills WHERE venue = 'binanceus' GROUP BY 1, 2;
 ```
+
+For Binance.US fills stored before `run_orders` existed (or after an
+unacknowledged timeout whose order filled later), run the backfill:
+
+```sh
+./build/kestrel_app -c config/kestrel.toml account --backfill-orders
+```
+
+It first copies any `client_order_id` already present in `run_orders` locally
+and marks those rows `order_checked = TRUE`, then looks up each remaining
+distinct `(symbol, order_id)` with `NOT order_checked` via `GET /api/v3/order`
+(weight 4 each, paced by `BinanceUSApi`'s rate limiter; ~800 weight for 197
+orders). Kestrel orders (`kst-...`) are inserted into `run_orders` (matched to
+a local live `runs.run_id` when `venue` and timestamp plausibility
+`started_at - 5m` .. `ended_at + 24h` match, or to a unique live `fills.run_id`
+for older random-tag orders, else `run_id` NULL so orders placed from another
+machine's database never mis-link to an unrelated local run) and copied onto
+`account_fills.client_order_id` with `order_checked = TRUE`; non-Kestrel orders
+keep the venue's true `clientOrderId` (remaining `''` when the venue order had
+none) with `order_checked = TRUE`, so re-running `--backfill-orders` is
+idempotent and never re-queries manual orders.
+
+### Rolling out Migration 14 on `cpp-dev`
+
+Migration 14 creates `run_orders` and runs `ALTER TABLE account_fills ADD
+COLUMN order_checked BOOLEAN NOT NULL DEFAULT FALSE;` (a metadata-only column
+add on a small plain table, with zero locks on the `bars`, `quotes` or
+`market_trades` hypertables):
+
+1. Build or deploy the updated `kestrel_app` binary on `cpp-dev`.
+2. Run `build/kestrel_app -c config/kestrel.toml init-db` (or let the next
+   database-opening command apply Migration 14 automatically), and optionally
+   verify version 14 in `schema_migrations`.
+3. Restart running `kestrel_app run` processes on the updated binary so new
+   orders record into `run_orders` and carry `kst-<run_id>-<tag4>-<n>`.
+4. Run `build/kestrel_app -c config/kestrel.toml account --backfill-orders`
+   (with live `binanceus` mode/credentials, e.g. `live.toml`) once to look up
+   and classify the ~197 historical Binance.US orders already in
+   `account_fills`.
 
 ## Upgrading an existing database
 
@@ -312,9 +393,10 @@ Before upgrading a database that holds data you care about:
    after the migration. An older binary may not match the new schema.
 3. Check the release's commits and `src/db/migrations.cpp` for what each new
    migration does. Some rewrite whole tables, which takes time, disk space and
-   locks; migrations that only create or alter a standalone table unused by
-   `run` (such as migrations 12–13 for `bar_flags`) do not lock `bars`,
-   `quotes` or `runs`.
+   locks; migrations that only create or metadata-alter a standalone table
+   unused by `bars` and `quotes` (such as migrations 12–13 for `bar_flags` and
+   migration 14 for `run_orders` and `account_fills.order_checked`) take no
+   locks on the hypertables.
 4. Run `init-db`, then confirm with
    `SELECT * FROM schema_migrations ORDER BY version;`.
 

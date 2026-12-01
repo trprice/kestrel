@@ -7,6 +7,7 @@
 #include "common.hpp"
 #include "kestrel/db/account_fill_store.hpp"
 #include "kestrel/factory.hpp"
+#include "kestrel/trading/binanceus_trading_venue.hpp"
 #include "kestrel/trading/kraken_trading_venue.hpp"
 
 namespace kestrel::app {
@@ -69,32 +70,73 @@ void PrintFees(const trading::KrakenTradingVenue::Fees& fees) {
     }
 }
 
+void PrintBackfill(const db::OrderBackfill& b) {
+    std::cout << "backfilled orders: checked " << b.checked << " (" << b.kestrel
+              << " kestrel, " << b.matched_runs << " matched to runs, "
+              << b.external << " external)";
+    if (b.from_run_orders > 0) {
+        std::cout << "; " << b.from_run_orders
+                  << (b.from_run_orders == 1 ? " fill" : " fills")
+                  << " copied from run_orders";
+    }
+    if (b.failed > 0) {
+        std::cout << "; " << b.failed << " failed";
+    }
+    std::cout << '\n';
+}
+
 // Reads the account through the configured venue and prints it. Every call to
 // the venue is a read: nothing is placed, cancelled or changed. With --store
-// the account's fills are also synced into the database (account_fills).
+// the account's fills are also synced into the database (account_fills); with
+// --backfill-orders, unchecked Binance.US fills in account_fills are looked up
+// on the venue and Kestrel's orders recorded in run_orders.
 class AccountCommand : public Command {
    public:
-    AccountCommand(int days, std::string order_id, bool store)
-        : mDays(days), mOrderId(std::move(order_id)), mStore(store) {}
+    AccountCommand(int days, bool days_set, std::string order_id, bool store,
+                   bool backfill_orders)
+        : mDays(days),
+          mDaysSet(days_set),
+          mOrderId(std::move(order_id)),
+          mStore(store),
+          mBackfillOrders(backfill_orders) {}
 
     int Run(const config::Configuration& config) override {
-        std::unique_ptr<db::AccountFillStore> fill_store;
-        if (mStore) {
+        if (mStore && config.GetMode() != config::Mode::kLive) {
             // A paper venue's fills are made up afresh by every process, so
             // only a live account's history is worth keeping.
-            if (config.GetMode() != config::Mode::kLive) {
+            spdlog::error(
+                "account --store needs mode = \"live\": a paper venue "
+                "has no history to keep");
+            return 2;
+        }
+        if (mBackfillOrders) {
+            if (config.GetProvider() != config::Provider::kBinanceUS) {
                 spdlog::error(
-                    "account --store needs mode = \"live\": a paper venue "
-                    "has no history to keep");
+                    "account --backfill-orders is only supported for "
+                    "provider = \"binanceus\" (got {})",
+                    config::ToString(config.GetProvider()));
                 return 2;
             }
-            auto database = OpenDatabase(config);
-            if (!database) {
-                spdlog::error("database: {}", database.error().ToString());
+            if (config.GetMode() != config::Mode::kLive) {
+                spdlog::error(
+                    "account --backfill-orders needs mode = \"live\": a paper "
+                    "venue has no history to backfill");
+                return 2;
+            }
+        }
+
+        std::shared_ptr<db::Database> database;
+        std::unique_ptr<db::AccountFillStore> fill_store;
+        if (mStore || mBackfillOrders) {
+            auto opened = OpenDatabase(config);
+            if (!opened) {
+                spdlog::error("database: {}", opened.error().ToString());
                 return 1;
             }
-            fill_store =
-                std::make_unique<db::AccountFillStore>(std::move(*database));
+            database = std::move(*opened);
+            if (mStore) {
+                fill_store = std::make_unique<db::AccountFillStore>(database);
+            }
         }
 
         auto components = CreateComponents(config);
@@ -106,6 +148,9 @@ class AccountCommand : public Command {
         spdlog::info("provider={} mode={} venue={}",
                      config::ToString(config.GetProvider()),
                      config::ToString(config.GetMode()), venue.Name());
+        if (mBackfillOrders && !mStore && mOrderId.empty() && !mDaysSet) {
+            return RunBackfill(venue, *database) ? 0 : 1;
+        }
         bool ok = true;
 
         if (auto balances = venue.GetBalances()) {
@@ -214,19 +259,43 @@ class AccountCommand : public Command {
                 ok = false;
             }
         }
+        if (mBackfillOrders && !RunBackfill(venue, *database)) {
+            ok = false;
+        }
         return ok ? 0 : 1;
     }
 
    private:
+    static bool RunBackfill(trading::TradingVenue& venue,
+                            db::Database& database) {
+        auto* binance = dynamic_cast<trading::BinanceUSTradingVenue*>(&venue);
+        if (!binance) {
+            spdlog::error(
+                "account --backfill-orders needs a live binanceus venue");
+            return false;
+        }
+        auto backfilled = db::BackfillAccountOrders(*binance, database);
+        if (!backfilled) {
+            spdlog::error("backfilling orders: {}",
+                          backfilled.error().ToString());
+            return false;
+        }
+        PrintBackfill(*backfilled);
+        return backfilled->failed == 0;
+    }
+
     int mDays;
+    bool mDaysSet;
     std::string mOrderId;
     bool mStore;
+    bool mBackfillOrders;
 };
 
 struct Args {
     int days = 7;
     std::string order_id;
     bool store = false;
+    bool backfill_orders = false;
 };
 
 }  // namespace
@@ -239,8 +308,10 @@ void AddAccountCommand(CLI::App& app, CommandSlot& slot) {
         "account's maker and taker fees on them), and one order with "
         "--order. Read-only on the venue: places and cancels nothing");
     auto args = std::make_shared<Args>();
-    sub->add_option("--days", args->days, "How many days of fills (default 7)")
-        ->check(CLI::Range(1, 90));
+    auto* days_opt =
+        sub->add_option("--days", args->days,
+                        "How many days of fills (default 7)")
+            ->check(CLI::Range(1, 90));
     sub->add_option("--order", args->order_id,
                     "Also look up this order ID (GetOrder)");
     sub->add_flag("--store", args->store,
@@ -248,9 +319,14 @@ void AddAccountCommand(CLI::App& app, CommandSlot& slot) {
                   "(account_fills): from an hour before the newest stored "
                   "fill, or --days "
                   "back the first time. Live mode only");
-    sub->callback([&slot, args] {
-        slot = std::make_unique<AccountCommand>(args->days, args->order_id,
-                                                args->store);
+    sub->add_flag("--backfill-orders", args->backfill_orders,
+                  "Look up unchecked account_fills orders on Binance.US "
+                  "(weight 4 each) and record Kestrel's orders in run_orders. "
+                  "Live mode only");
+    sub->callback([&slot, args, days_opt] {
+        slot = std::make_unique<AccountCommand>(
+            args->days, days_opt->count() > 0, args->order_id, args->store,
+            args->backfill_orders);
     });
 }
 

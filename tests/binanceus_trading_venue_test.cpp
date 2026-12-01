@@ -3,10 +3,15 @@
 #include <gtest/gtest.h>
 
 #include <chrono>
+#include <limits>
+#include <map>
+#include <set>
 
 #include "binanceus_trading_test_support.hpp"
 #include "error_lines.hpp"
 #include "kestrel/trading/order_recovery.hpp"
+#include "kestrel/db/account_fill_store.hpp"
+#include "kestrel/trading/client_order_id.hpp"
 #include "test_helpers.hpp"
 
 namespace kestrel::trading {
@@ -1456,6 +1461,556 @@ TEST(BinanceUSOrders, GetOrderBySymbolQueriesExactPairWithoutCrossSymbolHit) {
     EXPECT_EQ(QueryValue(sent[3].raw_query, "symbol"), "ZECUSDT");
     EXPECT_EQ(sent[4].method, net::HttpMethod::kDelete);
     EXPECT_EQ(QueryValue(sent[4].raw_query, "symbol"), "BTCUSDT");
+}
+
+TEST(BinanceUSOrders, SetRunIdEmbedsTheRunIdAndFourCharProcessTagInClientIds) {
+    Fixture f;
+    auto venue = f.Venue();
+    const std::string unrecorded_prefix = venue->ClientOrderIdPrefix();
+    ASSERT_EQ(unrecorded_prefix.size(), 13u);  // "kst-" + 8-char tag + "-"
+    const std::string tag4 = unrecorded_prefix.substr(4, 4);
+
+    venue->SetRunId(0);   // ignored: keeps random tag
+    venue->SetRunId(-3);  // ignored
+    EXPECT_EQ(venue->ClientOrderIdPrefix(), unrecorded_prefix);
+
+    f.http->Push("/api/v3/order",
+                 Placed(1, (unrecorded_prefix + "1").c_str(), "NEW"));
+    ASSERT_OK(venue->PlaceOrder(Limit(types::Side::kBuy, "0.01", "700")));
+    const auto random_id = QueryValue(f.http->To("/api/v3/order")[0].raw_query,
+                                      "newClientOrderId");
+    EXPECT_EQ(random_id, unrecorded_prefix + "1");
+    EXPECT_FALSE(ParseClientOrderRunId(random_id).has_value());
+
+    venue->SetRunId(68);
+    const std::string expected_prefix = "kst-68-" + tag4 + "-";
+    EXPECT_EQ(venue->ClientOrderIdPrefix(), expected_prefix);
+    f.http->Push("/api/v3/order",
+                 Placed(2, (expected_prefix + "2").c_str(), "NEW"));
+    auto ack = venue->PlaceOrder(Limit(types::Side::kBuy, "0.01", "700"));
+    ASSERT_OK(ack);
+    const std::string run_cid =
+        QueryValue(f.http->To("/api/v3/order")[1].raw_query,
+                   "newClientOrderId");
+    EXPECT_EQ(run_cid, expected_prefix + "2");
+    EXPECT_TRUE(IsKestrelClientOrderId(run_cid));
+    EXPECT_EQ(ParseClientOrderRunId(run_cid), 68);
+    // Legacy 3-part numeric run_id also parses, while non-numeric tag yields
+    // nullopt.
+    EXPECT_EQ(ParseClientOrderRunId("kst-68-2"), 68);
+    EXPECT_FALSE(ParseClientOrderRunId("kst-a1b2c3d4-2").has_value());
+
+    // Separate process instances with the same run_id get distinct 4-char tags.
+    std::set<std::string> prefixes{venue->ClientOrderIdPrefix()};
+    for (int i = 0; i < 4; ++i) {
+        Fixture other_f;
+        auto other = other_f.Venue();
+        other->SetRunId(68);
+        prefixes.insert(other->ClientOrderIdPrefix());
+    }
+    EXPECT_GT(prefixes.size(), 1u);
+
+    // OCO legs and list ID also carry the run ID + 4-char tag.
+    f.http->Push(
+        "/api/v3/order/oco",
+        "{\"orderListId\":9,\"transactionTime\":1700000001000,"
+        "\"orderReports\":["
+        "{\"symbol\":\"ZECUSDT\",\"orderId\":3,\"clientOrderId\":\"" +
+            expected_prefix +
+            "3\",\"price\":\"1400.00\",\"origQty\":\"0.010\","
+            "\"executedQty\":\"0\",\"cummulativeQuoteQty\":\"0\","
+            "\"status\":\"NEW\",\"timeInForce\":\"GTC\","
+            "\"type\":\"LIMIT_MAKER\",\"side\":\"SELL\",\"stopPrice\":\"0.00\"}"
+            ",{\"symbol\":\"ZECUSDT\",\"orderId\":4,\"clientOrderId\":\"" +
+            expected_prefix +
+            "4\",\"price\":\"0.00\",\"origQty\":\"0.010\","
+            "\"executedQty\":\"0\",\"cummulativeQuoteQty\":\"0\","
+            "\"status\":\"NEW\",\"timeInForce\":\"GTC\","
+            "\"type\":\"STOP_LOSS\",\"side\":\"SELL\","
+            "\"stopPrice\":\"1200.00\"}]}");
+    auto oco = venue->PlaceOco(SellOco("0.01", "1400", "1200"));
+    ASSERT_OK(oco);
+    const auto oco_q = f.http->To("/api/v3/order/oco")[0].raw_query;
+    EXPECT_EQ(QueryValue(oco_q, "limitClientOrderId"), expected_prefix + "3");
+    EXPECT_EQ(QueryValue(oco_q, "stopClientOrderId"), expected_prefix + "4");
+    EXPECT_EQ(QueryValue(oco_q, "listClientOrderId"), expected_prefix + "5");
+
+    // Plain format fits 18 chars up to kst-999-a1b2-99999; over max_length
+    // returns nullopt so the venue warns once and falls back to random tag.
+    const auto fits18 = FormatRunClientOrderId(999, "a1b2", 99999, 18);
+    ASSERT_TRUE(fits18.has_value());
+    EXPECT_EQ(*fits18, "kst-999-a1b2-99999");
+    EXPECT_EQ(fits18->size(), 18u);
+    EXPECT_EQ(ParseClientOrderRunId(*fits18), 999);
+    const auto max_run = std::numeric_limits<std::int64_t>::max();
+    const auto max_seq = std::numeric_limits<std::uint64_t>::max();
+    EXPECT_FALSE(
+        FormatRunClientOrderId(max_run, "a1b2", max_seq, 36).has_value());
+}
+
+TEST(BinanceUSOrders,
+     TimeoutLookupRejectsStaleOrdersFromEarlierRunsAndAcceptsClockSkewSlack) {
+    // The client order ID echoes what was sent (`cid`), as Binance does.
+    const auto order_at = [](std::int64_t id, std::int64_t created_ms,
+                             const std::string& cid = "cid") {
+        return "{\"symbol\":\"ZECUSDT\",\"orderId\":" + std::to_string(id) +
+               ",\"clientOrderId\":\"" + cid + "\",\"price\":\"700.00\","
+               "\"origQty\":\"0.010\",\"executedQty\":\"0\","
+               "\"cummulativeQuoteQty\":\"0\",\"status\":\"NEW\","
+               "\"timeInForce\":\"GTC\",\"type\":\"LIMIT\",\"side\":\"BUY\","
+               "\"stopPrice\":\"0.00\",\"time\":" +
+               std::to_string(created_ms) +
+               ",\"updateTime\":" + std::to_string(created_ms) + "}";
+    };
+
+    // 1. Order created 61 s before `now` (> 60 s slack) is rejected on both
+    // recovery attempts and never adopted as the new timed-out order.
+    Fixture stale;
+    auto stale_venue = stale.Venue();
+    stale.http->PushError(
+        "/api/v3/order",
+        types::MakeError(types::ErrorCategory::kTimeout, "timed out").error());
+    stale.http->Push("/api/v3/order", order_at(501, kNowMs - 61'000));
+    stale.http->Push("/api/v3/order", order_at(501, kNowMs - 61'000));
+    auto rejected =
+        stale_venue->PlaceOrder(Limit(types::Side::kBuy, "0.01", "700"));
+    ASSERT_FALSE(rejected.has_value());
+    EXPECT_EQ(rejected.error().category, types::ErrorCategory::kTimeout);
+    EXPECT_EQ(stale.sleeps.size(), 1u);
+
+    // 2. Order created 59 s before `now` (within 60 s clock-skew slack) is
+    // accepted.
+    Fixture skewed;
+    auto skewed_venue = skewed.Venue();
+    skewed.http->PushError(
+        "/api/v3/order",
+        types::MakeError(types::ErrorCategory::kTimeout, "timed out").error());
+    skewed.http->Push("/api/v3/order",
+                      order_at(502, kNowMs - 59'000,
+                               skewed_venue->ClientOrderIdPrefix() + "1"));
+    auto recovered =
+        skewed_venue->PlaceOrder(Limit(types::Side::kBuy, "0.01", "700"));
+    ASSERT_OK(recovered);
+    EXPECT_EQ(recovered->order_id, "502");
+
+    // 3. OCO timeout lookup also ignores a stale leg from an earlier run.
+    Fixture stale_oco;
+    auto oco_venue = stale_oco.Venue();
+    stale_oco.http->PushError(
+        "/api/v3/order/oco",
+        types::MakeError(types::ErrorCategory::kTimeout, "timed out").error());
+    for (int round = 0; round < 2; ++round) {
+        stale_oco.http->Push("/api/v3/order", order_at(601, kNowMs - 120'000));
+        stale_oco.http->Push("/api/v3/order", order_at(602, kNowMs - 120'000));
+    }
+    auto oco_res = oco_venue->PlaceOco(SellOco("0.01", "750", "650"));
+    ASSERT_FALSE(oco_res.has_value());
+    EXPECT_EQ(oco_res.error().category, types::ErrorCategory::kTimeout);
+
+    // 4. When the host clock runs 10 min ahead of Binance.US (`serverTime` =
+    // kNowMs - 600'000), `LookupClientOrder` adjusts `placed_local` by
+    // `mApi.ClockOffsetMs()`: a fresh order at `serverTime` is recovered, while
+    // one at `serverTime - 61s` is still rejected.
+    const std::int64_t server_ms = kNowMs - 600'000;
+    Fixture drifted;
+    drifted.http->Push("/api/v3/time",
+                       "{\"serverTime\":" + std::to_string(server_ms) + "}");
+    BinanceUSApi::Options drifted_opts;
+    drifted_opts.clock = [&drifted] { return drifted.now; };
+    drifted_opts.sleeper = [&drifted](std::chrono::milliseconds d) {
+        drifted.sleeps.push_back(d);
+    };
+    drifted_opts.weight_per_second = 100000;
+    drifted_opts.weight_burst = 100000;
+    drifted_opts.orders_per_second = 100000;
+    drifted_opts.order_burst = 100000;
+    BinanceUSTradingVenue drifted_venue(
+        config::BinanceUSCredentials{"key", "secret"},
+        std::make_shared<RulesSource>(), std::vector<types::Symbol>{"ZEC/USDT"},
+        drifted.http, drifted_opts);
+
+    drifted.http->PushError(
+        "/api/v3/order",
+        types::MakeError(types::ErrorCategory::kTimeout, "timed out").error());
+    drifted.http->Push(
+        "/api/v3/order",
+        order_at(701, server_ms, drifted_venue.ClientOrderIdPrefix() + "1"));
+    auto drifted_ok =
+        drifted_venue.PlaceOrder(Limit(types::Side::kBuy, "0.01", "700"));
+    ASSERT_OK(drifted_ok);
+    EXPECT_EQ(drifted_ok->order_id, "701");
+
+    drifted.http->PushError(
+        "/api/v3/order",
+        types::MakeError(types::ErrorCategory::kTimeout, "timed out").error());
+    drifted.http->Push("/api/v3/order", order_at(702, server_ms - 61'000));
+    drifted.http->Push("/api/v3/order", order_at(702, server_ms - 61'000));
+    auto drifted_stale =
+        drifted_venue.PlaceOrder(Limit(types::Side::kBuy, "0.01", "700"));
+    ASSERT_FALSE(drifted_stale.has_value());
+    EXPECT_EQ(drifted_stale.error().category, types::ErrorCategory::kTimeout);
+}
+
+TEST(BinanceUSOrders, GetOrderWithSymbolQueriesUnconfiguredPairsAtWeightFour) {
+    Fixture f;
+    auto venue = f.Venue({"ZEC/USDT"});  // ETH/USDT not in configured symbols
+    f.http->Push("/api/v3/order", Order("ETHUSDT", 991, "FILLED", "MARKET",
+                                        "BUY", "0.00", "0.500", "0.500",
+                                        "1500.00"));
+    auto order = venue->GetOrder("ETH/USDT", "991");
+    ASSERT_OK(order);
+    EXPECT_EQ(order->order_id, "991");
+    EXPECT_EQ(order->symbol, "ETH/USDT");
+    EXPECT_EQ(order->type, types::OrderType::kMarket);
+    const auto sent = f.http->To("/api/v3/order");
+    ASSERT_EQ(sent.size(), 1u);
+    EXPECT_EQ(QueryValue(sent[0].raw_query, "symbol"), "ETHUSDT");
+    EXPECT_EQ(QueryValue(sent[0].raw_query, "orderId"), "991");
+}
+
+class MemoryBackfillStore final : public db::OrderBackfillStore {
+   public:
+    struct FillRow {
+        types::Symbol symbol;
+        std::string order_id;
+        std::string client_order_id;
+        bool order_checked = false;
+    };
+    struct RunRow {
+        std::string venue = "binanceus";
+        std::string mode = "live";
+        types::Timestamp started_at = types::FromEpochMillis(kNowMs);
+        std::optional<types::Timestamp> ended_at;
+    };
+
+    std::vector<FillRow> account_fills;
+    std::map<std::string, types::RecordedOrder> run_orders;
+    std::map<std::string, std::int64_t> fills_runs;
+    std::map<std::int64_t, RunRow> valid_runs;
+
+    static std::string Key(std::string_view venue, std::string_view symbol,
+                           std::string_view order_id) {
+        return std::string(venue) + ":" + std::string(symbol) + ":" +
+               std::string(order_id);
+    }
+
+    types::Result<std::size_t> CopyKnownClientOrderIds(
+        const std::string& venue) override {
+        std::size_t copied = 0;
+        for (auto& f : account_fills) {
+            const auto it = run_orders.find(Key(venue, f.symbol, f.order_id));
+            if (it == run_orders.end()) {
+                continue;
+            }
+            if (!f.order_checked ||
+                (f.client_order_id.empty() &&
+                 !it->second.client_order_id.empty())) {
+                if (f.client_order_id.empty()) {
+                    f.client_order_id = it->second.client_order_id;
+                }
+                f.order_checked = true;
+                ++copied;
+            }
+        }
+        return copied;
+    }
+
+    types::Result<std::vector<std::pair<types::Symbol, std::string>>>
+    UncheckedOrders(const std::string& venue) override {
+        std::set<std::pair<types::Symbol, std::string>> distinct;
+        for (const auto& f : account_fills) {
+            if (!f.order_checked &&
+                !run_orders.contains(Key(venue, f.symbol, f.order_id))) {
+                distinct.emplace(f.symbol, f.order_id);
+            }
+        }
+        return std::vector<std::pair<types::Symbol, std::string>>(
+            distinct.begin(), distinct.end());
+    }
+
+    types::Result<std::optional<std::int64_t>> ResolveRunId(
+        const std::string& venue, const types::Symbol& symbol,
+        const std::string& order_id, const std::string& client_order_id,
+        types::Timestamp placed_at) override {
+        if (const auto parsed = ParseClientOrderRunId(client_order_id)) {
+            if (placed_at != types::Timestamp{}) {
+                if (const auto it = valid_runs.find(*parsed);
+                    it != valid_runs.end() && it->second.venue == venue &&
+                    it->second.mode == "live" &&
+                    placed_at >=
+                        it->second.started_at - std::chrono::minutes(5) &&
+                    (!it->second.ended_at ||
+                     placed_at <=
+                         *it->second.ended_at + std::chrono::hours(24))) {
+                    return parsed;
+                }
+            }
+            if (std::ranges::count(client_order_id, '-') >= 3) {
+                return std::optional<std::int64_t>{};
+            }
+        }
+        if (const auto it = fills_runs.find(symbol + ":" + order_id);
+            it != fills_runs.end()) {
+            return std::optional<std::int64_t>(it->second);
+        }
+        return std::optional<std::int64_t>{};
+    }
+
+    types::Result<void> RecordKestrelOrder(
+        const types::RecordedOrder& order) override {
+        run_orders[Key(order.venue, order.symbol, order.order_id)] = order;
+        for (auto& f : account_fills) {
+            if (f.symbol == order.symbol && f.order_id == order.order_id) {
+                if (f.client_order_id.empty()) {
+                    f.client_order_id = order.client_order_id;
+                }
+                f.order_checked = true;
+            }
+        }
+        return {};
+    }
+
+    types::Result<void> MarkExternalOrder(
+        const std::string& /*venue*/, const types::Symbol& symbol,
+        const std::string& order_id,
+        const std::string& client_order_id) override {
+        for (auto& f : account_fills) {
+            if (f.symbol == symbol && f.order_id == order_id) {
+                if (f.client_order_id.empty()) {
+                    f.client_order_id = client_order_id;
+                }
+                f.order_checked = true;
+            }
+        }
+        return {};
+    }
+};
+
+TEST(BinanceUSOrders,
+     BackfillAccountOrdersClassifiesIdempotentlyAndHonoursWeightFourLimiter) {
+    Fixture f;
+    // Burst 4, rate 80/s => each weight-4 GET /api/v3/order after the first
+    // waits 50 ms on BinanceUSApi's token bucket.
+    f.http->Push("/api/v3/time",
+                 "{\"serverTime\":" + std::to_string(kNowMs) + "}");
+    BinanceUSApi::Options options;
+    options.clock = [&f] { return f.now; };
+    options.sleeper = [](std::chrono::milliseconds) {};
+    options.weight_per_second = 80;
+    options.weight_burst = 4;
+    options.orders_per_second = 1000;
+    options.order_burst = 1000;
+    BinanceUSTradingVenue venue(
+        config::BinanceUSCredentials{"key", "secret"},
+        std::make_shared<RulesSource>(),
+        std::vector<types::Symbol>{"ZEC/USDT"}, f.http, options);
+    ASSERT_OK(venue.GetPositions());  // warm; SyncClock runs on first Signed
+
+    MemoryBackfillStore store;
+    store.valid_runs[42] = MemoryBackfillStore::RunRow{
+        "binanceus", "live", types::FromEpochMillis(kNowMs), std::nullopt};
+    // Local run 9 ended 3 days earlier; run 51 is on a different venue
+    // ("kraken"); run 52 is mode = "paper": none may link to binanceus orders.
+    store.valid_runs[9] = MemoryBackfillStore::RunRow{
+        "binanceus", "live", types::FromEpochMillis(kNowMs - 4 * 86'400'000LL),
+        types::FromEpochMillis(kNowMs - 3 * 86'400'000LL)};
+    store.valid_runs[51] = MemoryBackfillStore::RunRow{
+        "kraken", "live", types::FromEpochMillis(kNowMs), std::nullopt};
+    store.valid_runs[52] = MemoryBackfillStore::RunRow{
+        "binanceus", "paper", types::FromEpochMillis(kNowMs), std::nullopt};
+    store.fills_runs["ZEC/USDT:101"] = 17;
+    // Even if `fills` had seen 106 before ownership filtering, a 4-part
+    // kst-9-z9y8-1 whose local run 9 is implausible must stay run_id = nullopt.
+    store.fills_runs["ZEC/USDT:106"] = 9;
+    types::RecordedOrder pre_existing;
+    pre_existing.venue = "binanceus";
+    pre_existing.order_id = "100";
+    pre_existing.run_id = 42;
+    pre_existing.client_order_id = "kst-42-a1b2-1";
+    pre_existing.symbol = "ZEC/USDT";
+    store.run_orders["binanceus:ZEC/USDT:100"] = pre_existing;
+
+    // Duplicate fills for order 101 collapse to one GET /api/v3/order.
+    store.account_fills = {
+        {"ZEC/USDT", "100", ""},
+        {"ZEC/USDT", "101", ""},
+        {"ZEC/USDT", "101", ""},
+        {"ETH/USDT", "102", ""},  // historical pair outside configured symbols
+        {"ZEC/USDT", "103", ""},
+        {"ZEC/USDT", "104", ""},
+        {"ZEC/USDT", "105", ""},
+        {"ZEC/USDT", "106", ""},  // cross-DB kst-9-z9y8-1 (implausible run 9)
+        {"ZEC/USDT", "107", ""},  // wrong-venue local run 51 (kraken)
+        {"ZEC/USDT", "108", ""},  // paper-mode local run 52
+    };
+
+    const auto reply = [](const char* sym, int id, const char* cid,
+                          const char* type = "LIMIT") {
+        return std::string("{\"symbol\":\"") + sym +
+               "\",\"orderId\":" + std::to_string(id) +
+               ",\"clientOrderId\":\"" + cid +
+               "\",\"price\":\"1200.00\",\"origQty\":\"0.02\","
+               "\"executedQty\":\"0.02\",\"cummulativeQuoteQty\":\"24.00\","
+               "\"status\":\"FILLED\",\"timeInForce\":\"GTC\",\"type\":\"" +
+               type +
+               "\",\"side\":\"SELL\",\"stopPrice\":\"0.00\","
+               "\"time\":1700000020000,\"updateTime\":1700000025000}";
+    };
+    // Ordered by (symbol, order_id): ETH/USDT:102 first, then 101..108.
+    f.http->Push("/api/v3/order",
+                 reply("ETHUSDT", 102, "kst-42-a1b2-2", "MARKET"));
+    f.http->Push("/api/v3/order", reply("ZECUSDT", 101, "kst-a8b9c0d1-7"));
+    f.http->Push("/api/v3/order", reply("ZECUSDT", 103, "kst-deadbeef-3"));
+    f.http->Push("/api/v3/order", reply("ZECUSDT", 104, "web_998877"));
+    f.http->Push("/api/v3/order", reply("ZECUSDT", 105, ""));
+    f.http->Push("/api/v3/order", reply("ZECUSDT", 106, "kst-9-z9y8-1"));
+    f.http->Push("/api/v3/order", reply("ZECUSDT", 107, "kst-51-z9y8-1"));
+    f.http->Push("/api/v3/order", reply("ZECUSDT", 108, "kst-52-z9y8-1"));
+
+    const auto start = std::chrono::steady_clock::now();
+    auto first = db::BackfillAccountOrders(venue, store);
+    const auto elapsed = std::chrono::steady_clock::now() - start;
+    ASSERT_OK(first);
+    // SyncClock (weight 1) + 8 orders * weight 4 = 33 tokens, burst 4 => 29
+    // tokens refilled at 80/s (~362 ms).
+    EXPECT_GE(elapsed, 280ms);
+
+    EXPECT_EQ(first->from_run_orders, 1u);
+    EXPECT_EQ(first->checked, 8u);
+    EXPECT_EQ(first->kestrel, 6u);
+    EXPECT_EQ(first->matched_runs, 2u);
+    EXPECT_EQ(first->external, 2u);
+    EXPECT_EQ(first->failed, 0u);
+    ASSERT_EQ(f.http->To("/api/v3/order").size(), 8u);
+
+    // Kestrel orders recorded in run_orders with right run_id & metadata.
+    EXPECT_EQ(store.run_orders.size(), 7u);  // 100 + 101 + 102 + 103 + 106..108
+    EXPECT_EQ(store.run_orders.at("binanceus:ZEC/USDT:101").run_id, 17);
+    EXPECT_EQ(store.run_orders.at("binanceus:ETH/USDT:102").run_id, 42);
+    EXPECT_EQ(store.run_orders.at("binanceus:ETH/USDT:102").symbol, "ETH/USDT");
+    EXPECT_EQ(store.run_orders.at("binanceus:ETH/USDT:102").type,
+              types::OrderType::kMarket);
+    EXPECT_FALSE(
+        store.run_orders.at("binanceus:ZEC/USDT:103").run_id.has_value());
+    EXPECT_FALSE(
+        store.run_orders.at("binanceus:ZEC/USDT:106").run_id.has_value());
+    EXPECT_FALSE(
+        store.run_orders.at("binanceus:ZEC/USDT:107").run_id.has_value());
+    EXPECT_FALSE(
+        store.run_orders.at("binanceus:ZEC/USDT:108").run_id.has_value());
+
+    // Manual orders marked order_checked = true in account_fills without
+    // polluting empty client_order_id with "external".
+    EXPECT_FALSE(store.run_orders.contains("binanceus:ZEC/USDT:104"));
+    EXPECT_FALSE(store.run_orders.contains("binanceus:ZEC/USDT:105"));
+    EXPECT_EQ(store.account_fills[5].client_order_id, "web_998877");
+    EXPECT_TRUE(store.account_fills[5].order_checked);
+    EXPECT_TRUE(store.account_fills[6].client_order_id.empty());
+    EXPECT_TRUE(store.account_fills[6].order_checked);
+
+    // Re-running is 100% idempotent and sends zero HTTP requests.
+    auto second = db::BackfillAccountOrders(venue, store);
+    ASSERT_OK(second);
+    EXPECT_EQ(second->from_run_orders, 0u);
+    EXPECT_EQ(second->checked, 0u);
+    EXPECT_EQ(second->external, 0u);
+    EXPECT_EQ(f.http->To("/api/v3/order").size(), 8u);
+}
+
+TEST(BinanceUSOrders,
+     BackfillIsolatesSameOrderIdAcrossSymbolsAndRejectsMismatchedReplies) {
+    Fixture f;
+    auto venue = f.Venue();
+    MemoryBackfillStore store;
+    store.fills_runs["BTC/USDT:100"] = 19;
+
+    // ETH/USDT:100 is already in run_orders; BTC/USDT:100 and ZEC/USDT:100
+    // share the same per-symbol numeric orderId on Binance.US.
+    types::RecordedOrder eth_order;
+    eth_order.venue = "binanceus";
+    eth_order.symbol = "ETH/USDT";
+    eth_order.order_id = "100";
+    eth_order.run_id = 11;
+    eth_order.client_order_id = "kst-11-1";
+    store.run_orders["binanceus:ETH/USDT:100"] = eth_order;
+
+    store.account_fills = {
+        {"BTC/USDT", "100", ""},
+        {"ETH/USDT", "100", ""},
+        {"ZEC/USDT", "100", ""},
+        {"ZEC/USDT", "200", ""},  // wrong symbol in reply
+        {"ZEC/USDT", "201", ""},  // wrong orderId in reply
+    };
+
+    const auto reply = [](const char* sym, int id, const char* cid) {
+        return std::string("{\"symbol\":\"") + sym +
+               "\",\"orderId\":" + std::to_string(id) +
+               ",\"clientOrderId\":\"" + cid +
+               "\",\"price\":\"100.00\",\"origQty\":\"0.02\","
+               "\"executedQty\":\"0.02\",\"cummulativeQuoteQty\":\"2.00\","
+               "\"status\":\"FILLED\",\"timeInForce\":\"GTC\","
+               "\"type\":\"LIMIT\",\"side\":\"BUY\",\"stopPrice\":\"0.00\","
+               "\"time\":1700000020000,\"updateTime\":1700000025000}";
+    };
+    f.http->Push("/api/v3/order", reply("BTCUSDT", 100, "kst-random-1"));
+    f.http->Push("/api/v3/order", reply("ZECUSDT", 100, "web_manual_zec"));
+    f.http->Push("/api/v3/order", reply("BTCUSDT", 200, "kst-19-2"));
+    f.http->Push("/api/v3/order", reply("ZECUSDT", 999, "kst-19-3"));
+
+    auto summary = db::BackfillAccountOrders(*venue, store);
+    ASSERT_OK(summary);
+    EXPECT_EQ(summary->from_run_orders, 1u);  // only ETH/USDT:100
+    EXPECT_EQ(summary->checked, 2u);          // BTC/USDT:100 + ZEC/USDT:100
+    EXPECT_EQ(summary->kestrel, 1u);
+    EXPECT_EQ(summary->matched_runs, 1u);
+    EXPECT_EQ(summary->external, 1u);
+    EXPECT_EQ(summary->failed, 2u);           // 200 and 201 rejected
+
+    EXPECT_EQ(store.account_fills[0].client_order_id, "kst-random-1");
+    EXPECT_EQ(store.account_fills[1].client_order_id, "kst-11-1");
+    EXPECT_EQ(store.account_fills[2].client_order_id, "web_manual_zec");
+    EXPECT_TRUE(store.account_fills[3].client_order_id.empty());
+    EXPECT_TRUE(store.account_fills[4].client_order_id.empty());
+    EXPECT_EQ(store.run_orders.at("binanceus:BTC/USDT:100").run_id, 19);
+    EXPECT_FALSE(store.run_orders.contains("binanceus:ZEC/USDT:100"));
+    EXPECT_FALSE(store.run_orders.contains("binanceus:ZEC/USDT:200"));
+    EXPECT_FALSE(store.run_orders.contains("binanceus:ZEC/USDT:201"));
+}
+
+TEST(BinanceUSOrders, BackfillStopsOnIpBanOrAuthErrorAndCountsNotFound) {
+    Fixture f;
+    auto venue = f.Venue();
+    MemoryBackfillStore store;
+    store.account_fills = {
+        {"ZEC/USDT", "201", ""},
+        {"ZEC/USDT", "202", ""},
+        {"ZEC/USDT", "203", ""},
+    };
+    f.http->PushStatus("/api/v3/order", 400,
+                       "{\"code\":-2013,\"msg\":\"Order does not exist.\"}");
+    f.http->PushStatus(
+        "/api/v3/order", 418,
+        "{\"code\":-1003,\"msg\":\"Way too much request weight\"}",
+        {{"Retry-After", "60"}});
+
+    auto summary = db::BackfillAccountOrders(*venue, store);
+    ASSERT_OK(summary);
+    EXPECT_EQ(summary->checked, 0u);
+    EXPECT_EQ(summary->failed, 2u);
+    // Stopped immediately on 418 without attempting order 203.
+    EXPECT_EQ(f.http->To("/api/v3/order").size(), 2u);
+
+    Fixture auth_f;
+    auto auth_venue = auth_f.Venue();
+    auth_f.http->PushStatus(
+        "/api/v3/order", 401,
+        "{\"code\":-2015,\"msg\":\"Invalid API-key, IP, or permissions.\"}");
+    auto auth_summary = db::BackfillAccountOrders(*auth_venue, store);
+    ASSERT_OK(auth_summary);
+    EXPECT_EQ(auth_summary->checked, 0u);
+    EXPECT_EQ(auth_summary->failed, 1u);
+    // Stopped immediately on kAuth without attempting orders 202 or 203.
+    EXPECT_EQ(auth_f.http->To("/api/v3/order").size(), 1u);
 }
 
 }  // namespace

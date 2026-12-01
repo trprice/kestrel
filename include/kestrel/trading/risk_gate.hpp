@@ -210,6 +210,11 @@ class RiskGatedVenue : public TradingVenue {
         std::function<std::optional<types::Decimal>(const types::Symbol&)>
             lookup,
         std::shared_ptr<PnlTracker::UnpricedFeeNotices> notices = nullptr);
+    // Called whenever the gate itself places a market-close order on `mVenue`
+    // (max_drawdown_close or max_loss_per_position), so RunRecorder records
+    // closes that bypass OrderTracker.
+    using CloseOrderCallback = std::function<void(const types::RecordedOrder&)>;
+    void SetCloseCallback(CloseOrderCallback callback);
 
     // Starts the loss count: takes the venue's current positions as the cost
     // basis and counts fills from now on. The gate does this by itself at the
@@ -402,6 +407,7 @@ class RiskGatedVenue : public TradingVenue {
         mSymbolInfo;  // set before trading starts
     std::function<std::optional<types::Decimal>(const types::Symbol&)>
         mFeePriceLookup;  // guarded by mPriceMutex
+    CloseOrderCallback mOnCloseOrder;
 
     mutable std::mutex mMutex;  // serializes checking and placing orders
     std::map<types::Symbol, std::string> mHaltedSymbols;

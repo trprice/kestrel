@@ -26,6 +26,7 @@ void RunRecorder::RecordLatency(std::chrono::milliseconds interval,
 void RunRecorder::Start(const std::vector<types::Position>& positions,
                         types::Timestamp now) {
     mPnl.Reset(positions);
+    mLastOrderFlush = now;
     mLastSnapshot = now;
     mLatencyStart = now;
     if (mLatencySource) {
@@ -58,7 +59,36 @@ void RunRecorder::NoteFill(const types::Fill& fill) {
     mQueue.push_back(fill);
 }
 
+void RunRecorder::NoteOrder(const types::RecordedOrder& order) {
+    if (order.venue.empty() || order.symbol.empty() || order.order_id.empty()) {
+        return;
+    }
+    bool dropped = false;
+    {
+        std::lock_guard lock(mOrderMutex);
+        if (mOrderQueue.size() >= kMaxQueued) {
+            mOrderQueue.pop_front();
+            ++mDroppedOrders;
+            dropped = true;
+        }
+        mOrderQueue.push_back(order);
+    }
+    if (dropped) {
+        mLogContext.Error("dropping the oldest unwritten order");
+    }
+}
+
+bool RunRecorder::HasQueuedOrders() const {
+    std::lock_guard lock(mOrderMutex);
+    return !mOrderQueue.empty();
+}
+
 void RunRecorder::Flush() {
+    FlushOrders();
+    FlushFills();
+}
+
+void RunRecorder::FlushFills() {
     if (mQueue.empty()) {
         return;
     }
@@ -79,7 +109,52 @@ void RunRecorder::Flush() {
     mQueue.clear();
 }
 
+void RunRecorder::FlushOrders() {
+    std::vector<types::RecordedOrder> batch;
+    std::uint64_t dropped_before = 0;
+    {
+        std::lock_guard lock(mOrderMutex);
+        if (mOrderQueue.empty()) {
+            return;
+        }
+        batch.assign(mOrderQueue.begin(), mOrderQueue.end());
+        dropped_before = mDroppedOrders;
+    }
+    auto written = mLog->WriteOrders(batch);
+    if (!written) {
+        if (!mOrdersFailing) {
+            mLogContext.Error("cannot write orders, will retry: {}",
+                              written.error().ToString());
+        }
+        mOrdersFailing = true;
+        return;
+    }
+    if (mOrdersFailing) {
+        mLogContext.Info("orders are being written again");
+    }
+    mOrdersFailing = false;
+    {
+        std::lock_guard lock(mOrderMutex);
+        const std::uint64_t dropped_during = mDroppedOrders - dropped_before;
+        const std::size_t count = batch.size();
+        const std::size_t erase_count =
+            dropped_during >= count
+                ? 0
+                : std::min(mOrderQueue.size(),
+                           count - static_cast<std::size_t>(dropped_during));
+        mOrderQueue.erase(
+            mOrderQueue.begin(),
+            mOrderQueue.begin() + static_cast<std::ptrdiff_t>(erase_count));
+    }
+}
+
 void RunRecorder::Tick(types::Timestamp now) {
+    if (HasQueuedOrders() &&
+        (now < mLastOrderFlush ||
+         now - mLastOrderFlush >= kOrderFlushInterval)) {
+        mLastOrderFlush = now;
+        FlushOrders();
+    }
     if (mInterval > std::chrono::milliseconds::zero() &&
         now - mLastSnapshot >= mInterval) {
         Snapshot(now);

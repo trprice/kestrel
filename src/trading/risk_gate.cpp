@@ -149,6 +149,11 @@ void RiskGatedVenue::SetFeePriceLookup(
     mFeePriceLookup = std::move(lookup);
 }
 
+void RiskGatedVenue::SetCloseCallback(CloseOrderCallback callback) {
+    std::lock_guard lock(mPriceMutex);
+    mOnCloseOrder = std::move(callback);
+}
+
 void RiskGatedVenue::ResetBaseline(
     const std::vector<types::Position>& positions, types::Timestamp since,
     std::span<const std::string> seen_fill_ids) {
@@ -463,6 +468,23 @@ void RiskGatedVenue::Close(const types::Symbol& symbol, const Decimal& held,
         return;
     }
     mOrders->RememberOrder(placed->order_id, symbol);
+    CloseOrderCallback on_close;
+    {
+        std::lock_guard lock(mPriceMutex);
+        on_close = mOnCloseOrder;
+    }
+    if (on_close && !placed->order_id.empty()) {
+        types::RecordedOrder recorded;
+        recorded.venue = std::string(mVenue->Name());
+        recorded.order_id = placed->order_id;
+        recorded.client_order_id = placed->client_order_id;
+        recorded.symbol = types::NormalizeSymbol(symbol).value_or(symbol);
+        recorded.side = close.side;
+        recorded.type = close.type;
+        recorded.placed_at =
+            placed->time != types::Timestamp{} ? placed->time : now;
+        on_close(recorded);
+    }
     util::Notice("risk: closing " + quantity.ToString() + " " + symbol +
                  " at market (" + reason + "): order " + placed->order_id);
 }

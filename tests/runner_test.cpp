@@ -3876,4 +3876,155 @@ TEST_F(RunnerTest,
     EXPECT_EQ(strat->fills, (std::vector<std::string>{"f-own", "f-unver"}));
 }
 
+TEST_F(RunnerTest, RecordsStrategyOrdersOcoLegsAndRiskGateMarketCloses) {
+    class OrderAndOcoStrategy : public strategy::Strategy {
+       public:
+        std::string_view Name() const override { return "order-oco"; }
+        Requirements Needs() const override {
+            Requirements r;
+            r.symbols = {kSymbol};
+            r.bar_timeframes = {Timeframe::kH1};
+            return r;
+        }
+        void OnBar(strategy::Context& ctx, const types::Symbol&, Timeframe,
+                   const types::Bar& bar) override {
+            if (bar.close == types::Decimal::FromInt(100)) {
+                types::OrderRequest buy;
+                buy.symbol = "btc/usd";  // normalized to BTC/USD in run_orders
+                buy.side = types::Side::kBuy;
+                buy.type = types::OrderType::kMarket;
+                buy.quantity = types::Decimal::FromInt(2);
+                buy.client_order_id = "kst-9-1";
+                (void)ctx.Venue().PlaceOrder(buy);
+
+                types::OcoRequest oco;
+                oco.symbol = kSymbol;
+                oco.side = types::Side::kSell;
+                oco.quantity = types::Decimal::FromInt(1);
+                oco.limit_price = types::Decimal::FromInt(110);
+                oco.stop_price = types::Decimal::FromInt(95);
+                (void)ctx.Venue().PlaceOco(oco);
+            }
+        }
+    };
+
+    auto log = std::make_shared<kestrel::testing::FakeTradeLog>();
+    options.trade_log = log;
+    trading::RiskLimits limits;
+    limits.max_loss_per_position = types::Decimal::FromInt(15);
+    limits.watch_interval = std::chrono::milliseconds::zero();
+    options.risk = limits;
+
+    venue->oco = true;
+    venue->balances = {types::Balance{
+        "BTC", types::Decimal::FromInt(2), types::Decimal::FromInt(2),
+        types::Decimal()}};
+
+    types::Timestamp now = Hour(1);
+    auto custom = std::make_unique<OrderAndOcoStrategy>();
+    runner = std::make_unique<strategy::Runner>(
+        data, venue, std::move(custom), options, [&now] { return now; });
+
+    ASSERT_OK(runner->Begin());
+
+    types::Bar entry_bar;
+    entry_bar.open_time = Hour(2);
+    entry_bar.open = entry_bar.high = entry_bar.low = entry_bar.close =
+        types::Decimal::FromInt(100);
+    data->bar_callback(kSymbol, Timeframe::kH1, entry_bar);
+    // The market buy fills at 100 so the risk gate holds 2 BTC @ 100.
+    types::Fill buy_fill = FillAt("fill-entry", 2);
+    buy_fill.order_id = "order-1";
+    buy_fill.quantity = types::Decimal::FromInt(2);
+    buy_fill.price = types::Decimal::FromInt(100);
+    venue->fills = {buy_fill};
+    EXPECT_TRUE(runner->Drain());
+
+    // Price drops to 90 -> unrealized loss 2 * (100 - 90) = 20 >= 15 triggers
+    // RiskGatedVenue::Close market sell, which bypasses OrderTracker and still
+    // records via SetCloseCallback.
+    now = Hour(3);
+    types::Bar crash_bar;
+    crash_bar.open_time = Hour(3);
+    crash_bar.open = crash_bar.high = crash_bar.low = crash_bar.close =
+        types::Decimal::FromInt(90);
+    data->bar_callback(kSymbol, Timeframe::kH1, crash_bar);
+    EXPECT_TRUE(runner->Drain());
+    runner->End();
+
+    // 1 market buy + 2 OCO legs (limit + stop) + 1 risk-gate market sell = 4.
+    ASSERT_EQ(log->orders.size(), 4u);
+    EXPECT_EQ(log->orders[0].venue, "recording");
+    EXPECT_EQ(log->orders[0].order_id, "order-1");
+    EXPECT_EQ(log->orders[0].client_order_id, "kst-9-1");
+    EXPECT_EQ(log->orders[0].symbol, "BTC/USD");
+    EXPECT_EQ(log->orders[0].side, types::Side::kBuy);
+    EXPECT_EQ(log->orders[0].type, types::OrderType::kMarket);
+
+    EXPECT_EQ(log->orders[1].order_id, "order-2");
+    EXPECT_EQ(log->orders[1].side, types::Side::kSell);
+    EXPECT_EQ(log->orders[1].type, types::OrderType::kLimit);
+
+    EXPECT_EQ(log->orders[2].order_id, "order-3");
+    EXPECT_EQ(log->orders[2].side, types::Side::kSell);
+    EXPECT_EQ(log->orders[2].type, types::OrderType::kStop);
+
+    EXPECT_EQ(log->orders[3].order_id, "order-4");
+    EXPECT_EQ(log->orders[3].side, types::Side::kSell);
+    EXPECT_EQ(log->orders[3].type, types::OrderType::kMarket);
+}
+
+TEST_F(RunnerTest, QuietPushLoopWakesPromptlyToFlushQueuedRestingOrders) {
+    class RestingOnStartStrategy : public strategy::Strategy {
+       public:
+        std::string_view Name() const override { return "resting-start"; }
+        Requirements Needs() const override {
+            Requirements r;
+            r.symbols = {kSymbol};
+            r.quotes = true;
+            return r;
+        }
+        void OnStart(strategy::Context& ctx) override {
+            types::OrderRequest limit;
+            limit.symbol = kSymbol;
+            limit.side = types::Side::kBuy;
+            limit.type = types::OrderType::kLimit;
+            limit.quantity = types::Decimal::FromInt(1);
+            limit.limit_price = types::Decimal::FromInt(99);
+            (void)ctx.Venue().PlaceOrder(limit);
+        }
+    };
+
+    class StopOnOrderWriteLog : public kestrel::testing::FakeTradeLog {
+       public:
+        strategy::Runner* target = nullptr;
+        types::Result<void> WriteOrders(
+            std::span<const types::RecordedOrder> batch) override {
+            auto res = FakeTradeLog::WriteOrders(batch);
+            if (target && !orders.empty()) {
+                target->Stop();
+            }
+            return res;
+        }
+    };
+
+    auto log = std::make_shared<StopOnOrderWriteLog>();
+    options.trade_log = log;
+    options.fill_poll_interval = std::chrono::minutes(1);
+    options.stale_quote_warning = std::chrono::milliseconds::zero();
+    venue->pushes = true;
+
+    runner = std::make_unique<strategy::Runner>(
+        data, venue, std::make_unique<RestingOnStartStrategy>(), options);
+    log->target = runner.get();
+
+    const auto start = std::chrono::steady_clock::now();
+    ASSERT_OK(runner->Run());
+    const auto elapsed = std::chrono::steady_clock::now() - start;
+    // Woke via HasQueuedOrders() after ~1s instead of the 10-60s idle checks.
+    EXPECT_LT(elapsed, std::chrono::seconds(4));
+    ASSERT_EQ(log->orders.size(), 1u);
+    EXPECT_EQ(log->orders[0].order_id, "order-1");
+}
+
 }  // namespace

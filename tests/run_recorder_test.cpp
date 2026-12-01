@@ -275,4 +275,64 @@ TEST(RunRecorderTest, ValuesThirdAssetFeesFromMarksAndPriceLookup) {
     EXPECT_EQ(row.unrealized, D("5"));
 }
 
+types::RecordedOrder OrderOf(const char* id, Side side = Side::kBuy,
+                             types::OrderType type = types::OrderType::kLimit,
+                             int seconds = 1) {
+    types::RecordedOrder o;
+    o.venue = "binanceus";
+    o.order_id = id;
+    o.client_order_id = "kst-7-" + std::string(id);
+    o.symbol = kSymbol;
+    o.side = side;
+    o.type = type;
+    o.placed_at = At(seconds);
+    return o;
+}
+
+TEST(RunRecorderTest, WritesOrdersOnFlushTickAndFinish) {
+    Fixture f;
+    // Malformed orders missing venue, symbol, or order_id are ignored rather
+    // than queued to poison FlushOrders.
+    types::RecordedOrder missing_symbol = OrderOf("bad");
+    missing_symbol.symbol.clear();
+    f.recorder.NoteOrder(missing_symbol);
+    EXPECT_FALSE(f.recorder.HasQueuedOrders());
+
+    f.recorder.NoteOrder(OrderOf("101", Side::kBuy, types::OrderType::kLimit));
+    EXPECT_TRUE(f.log->orders.empty());  // queued until flushed
+    // Sub-second tick leaves orders batched rather than hitting the DB per
+    // quote.
+    f.recorder.Tick(At(0));
+    EXPECT_TRUE(f.log->orders.empty());
+    // One second later Tick flushes resting orders even with no fills.
+    f.recorder.Tick(At(1));
+    ASSERT_EQ(f.log->orders.size(), 1u);
+    EXPECT_EQ(f.log->orders[0].order_id, "101");
+    EXPECT_EQ(f.log->orders[0].client_order_id, "kst-7-101");
+
+    f.recorder.NoteOrder(OrderOf("102", Side::kSell, types::OrderType::kStop));
+    f.recorder.Finish(At(2));
+    ASSERT_EQ(f.log->orders.size(), 2u);
+    EXPECT_EQ(f.log->orders[1].order_id, "102");
+    EXPECT_EQ(f.log->order_writes, 2);
+}
+
+TEST(RunRecorderTest, RetriesFailedOrderWritesWithoutBlockingFills) {
+    Fixture f;
+    f.log->fail_orders = true;
+    f.recorder.NoteOrder(OrderOf("1"));
+    f.recorder.NoteFill(FillOf("f1", Side::kBuy, "1", "100"));
+    f.recorder.Flush();
+    // Fills still succeeded while orders are retained for retry.
+    ASSERT_EQ(f.log->fills.size(), 1u);
+    EXPECT_TRUE(f.log->orders.empty());
+
+    f.recorder.NoteOrder(OrderOf("2"));
+    f.log->fail_orders = false;
+    f.recorder.Flush();
+    ASSERT_EQ(f.log->orders.size(), 2u);
+    EXPECT_EQ(f.log->orders[0].order_id, "1");
+    EXPECT_EQ(f.log->orders[1].order_id, "2");
+}
+
 }  // namespace

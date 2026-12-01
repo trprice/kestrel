@@ -490,7 +490,7 @@ class Runner : private Context {
     std::shared_ptr<trading::PaperTradingVenue> mPaper;
     std::shared_ptr<trading::RiskGatedVenue> mGate;  // null without risk
     std::shared_ptr<OrderTracker> mTracker;
-    std::unique_ptr<RunRecorder> mRecorder;  // null without options.trade_log
+    std::shared_ptr<RunRecorder> mRecorder;  // null without options.trade_log
     // What the strategy trades through: the tracker, over the gate if there is
     // one, over the venue.
     std::shared_ptr<trading::TradingVenue> mVenue;

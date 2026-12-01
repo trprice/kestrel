@@ -15,9 +15,9 @@ the reference sections, Known limitations and Done.
 From the Nov 20 2026 reviews of this list (GLM-5.3, then Gemini, checked
 against the code by Claude), renumbered on Nov 22 once the first three and half
 of the sixth were done, on Nov 30 once the alerts heartbeat was done, and on
-Dec 1 once the venue-answer checks and the small engineering items were done
-(see Done). Each step's details are in its item under Projects; the live checks
-are under In progress.
+Dec 1 once the venue-answer checks, the small engineering items and the run
+order IDs were done (see Done). Each step's details are in its item under
+Projects; the live checks are under In progress.
 
 1. The real-account checks for Kraken and Schwab, then `live_trading` on by
    default (In progress), when live trading there is planned.
@@ -26,11 +26,10 @@ are under In progress.
    first.
 3. Schwab pushed executions: `ACCT_ACTIVITY` (Venues).
 4. Kraken pushed executions: the v2 `executions` channel (In progress).
-5. Kestrel's order IDs recorded per run (Operations).
-6. The `Migrate()` failure tests (Engineering), then quote retention by venue
+5. The `Migrate()` failure tests (Engineering), then quote retention by venue
    (Operations).
-7. Continuous crypto recording (Operations), once retention is in.
-8. Research: backtest-against-live checks, `backtest --sweep`, the pair
+6. Continuous crypto recording (Operations), once retention is in.
+7. Research: backtest-against-live checks, `backtest --sweep`, the pair
    scanner (Backtesting and research).
 
 Not now: new strategies, the indicator backlog, MSVC, paper shorting fees.
@@ -180,17 +179,15 @@ Sections in priority order: safety first, then what is in use.
 - [ ] Sync `account_fills` now and then during a live run (it is synced at the
       start of a recorded live spot run), and compare a run's `fills` against
       it afterwards to catch fills the runner missed.
-- [ ] Tell Kestrel's fills in `account_fills` from manual or other programs'
-      ones. Binance.US orders already get a `kst-<tag>-<n>` client order ID
-      (the tag is random per process), but `myTrades` does not return client
-      order IDs, so `account_fills.client_order_id` is always empty. Record
-      the exchange order ID of every order Kestrel places, with its run (and
-      make the tag the run ID), so `account_fills` can be joined on
-      `order_id`. The startup cancel does not need this: it clears every
-      open order on the configured symbols by design (see docs/running.md,
-      "One trader per account").
-- [ ] Then backfill the order IDs of older history once, by looking each
-      order up (weight 4 each, about 800 for the 197 orders stored so far).
+- [ ] Roll out migration 14 on `cpp-dev` once its build is updated: run
+      `kestrel_app -c config/kestrel.toml init-db` (or let the next binary
+      start apply it; creates `run_orders` and adds metadata-only
+      `account_fills.order_checked` with zero locks on `bars`, `quotes` or
+      `market_trades`), restart running `kestrel_app run` processes on the new
+      build, and run `kestrel_app -c config/kestrel.toml account
+      --backfill-orders` (with live `binanceus` credentials, e.g. `live.toml`)
+      once to look up and record the ~197 older Binance.US orders stored in
+      `account_fills` (weight 4 each, about 800 weight total; idempotent).
 - [ ] Persist orders and strategy decisions to the database (fills and P&L
       snapshots are recorded with `[recording]`; see `RunRecorder`). Store
       Kestrel's own orders with their final state, not the venue's whole order
@@ -771,10 +768,12 @@ the header of the code concerned.
 
 ### Run recording (`strategy/run_recorder.hpp`)
 - Fills are recorded as the runner delivers them (pushed, or polled), so a
-  fill the venue reports after the final poll at shutdown is missed. Fills and snapshots are written
-  on the strategy thread, so a slow database delays the strategy.
-- Unwritten fills are kept in memory (up to 100k) while the database is down;
-  a snapshot that fails is skipped. A process that dies loses what was queued.
+  fill the venue reports after the final poll at shutdown is missed. Orders,
+  fills and snapshots are written on the strategy thread, so a slow database
+  delays the strategy.
+- Unwritten orders and fills are kept in memory (up to 100k each) while the
+  database is down; a snapshot that fails is skipped. A process that dies loses
+  what was queued.
 - P&L is only as good as the start: if the venue's positions (or, on spot,
   `account_fills` and balances) cannot be read at startup the recorder warns
   and counts from zero, and coins older than the stored `account_fills` are
@@ -1463,6 +1462,26 @@ the header of the code concerned.
       fill model
 
 ### Operations
+- [x] Kestrel's order IDs recorded per run (`run_orders` and
+      `account_fills.order_checked`, migration 14; `TradeStore::WriteOrders`,
+      `RunRecorder::NoteOrder`, `SetRunId`, `ClientOrderIdPrefix`,
+      `AccountFillStore::LoadWithRuns`, `kestrel_app account
+      --backfill-orders`): recorded runs on Binance.US and Kraken tag client
+      order IDs with `run_id` and a 4-character per-process random tag
+      (`kst-<run_id>-<tag4>-<n>`, fitting Kraken's 18-character and
+      Binance.US's 36-character limits cleanly across databases, with a
+      once-only warning fallback to the random tag if exceeded, plus a
+      `not_before` time guard on Binance.US post-timeout `origClientOrderId`
+      lookups; recorded paper runs scope `order_id` to
+      `PAPER-<run_id>-O000001`); every acknowledged strategy order, OCO leg,
+      risk-gate market close and one-shot `order --confirm` (`run_id` NULL) is
+      recorded in `run_orders` keyed by `(venue, symbol, order_id)`;
+      `AccountFillStore` left-joins `run_orders` to populate missing
+      `client_order_id`s and report Kestrel ownership and `run_id`; and
+      `account --backfill-orders` idempotently looks up unchecked Binance.US
+      `account_fills` orders via `GET /api/v3/order` (weight 4 each, verifying
+      `runs.venue` and timestamp plausibility before linking `run_id` and
+      marking `order_checked = TRUE` without polluting `client_order_id`)
 - [x] Starting cost basis from `account_fills` for the P&L of live spot runs:
       at startup the runner syncs `account_fills` from the venue, and
       `ReconcileStartingPositions` replays it through `PnlTracker` (coins

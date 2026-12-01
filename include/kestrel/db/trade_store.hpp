@@ -20,6 +20,9 @@ struct RunInfo {
 // What a run leaves in the database, while it runs and afterwards:
 //   runs           one row per run; ended_at stays NULL until a clean finish,
 //                  so a NULL on an old run means the process died
+//   run_orders     every order Kestrel placed, keyed by
+//                  (venue, symbol, order_id), with run_id (NULL for one-shot
+//                  `order --confirm` or unmatched historical backfills)
 //   fills          every fill of the run
 //   pnl_snapshots  per symbol and snapshot time: position, mark, realized and
 //                  unrealized P&L
@@ -32,6 +35,18 @@ struct RunInfo {
 //       SELECT window_start, calls, p50_ms, p99_ms FROM venue_latency
 //        WHERE run_id = 3 AND endpoint LIKE 'GET %/account' ORDER BY 1;
 //
+// Upserts Kestrel-placed orders into `run_orders` directly (used by
+// TradeStore::WriteOrders, `kestrel_app order --confirm` and
+// `kestrel_app account --backfill-orders`).
+types::Result<void> SaveRunOrders(Database& database,
+                                  std::span<const types::RecordedOrder> orders);
+types::Result<void> RecordPlacedOrder(
+    Database& database, std::string_view venue,
+    const types::OrderRequest& request, const types::OrderAcknowledgement& ack,
+    std::optional<std::int64_t> run_id = std::nullopt);
+types::Result<std::vector<types::RecordedOrder>> LoadRunOrders(
+    Database& database, const std::string& venue);
+
 // One TradeStore is one run: StartRun creates the row and the object writes
 // under its id.
 class TradeStore : public trading::TradeLog {
@@ -44,9 +59,11 @@ class TradeStore : public trading::TradeLog {
     static types::Result<std::unique_ptr<TradeStore>> StartRun(
         std::shared_ptr<Database> database, const RunInfo& info);
 
-    std::int64_t RunId() const { return mRunId; }
+    std::optional<std::int64_t> RunId() const override { return mRunId; }
 
     types::Result<void> WriteFills(std::span<const types::Fill> fills) override;
+    types::Result<void> WriteOrders(
+        std::span<const types::RecordedOrder> orders) override;
     types::Result<void> WritePnl(
         types::Timestamp time, std::span<const trading::PnlRow> rows) override;
     types::Result<void> WriteLatency(
@@ -62,6 +79,7 @@ class TradeStore : public trading::TradeLog {
 
     // This run's rows, oldest first.
     types::Result<std::vector<types::Fill>> LoadFills() const;
+    types::Result<std::vector<types::RecordedOrder>> LoadOrders() const;
     types::Result<std::vector<StoredPnl>> LoadPnl() const;
     types::Result<std::vector<StoredLatency>> LoadLatency() const;
 

@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstdint>
 #include <optional>
 #include <string>
 #include <vector>
@@ -68,6 +69,22 @@ struct OcoRequest {
 struct OcoAcknowledgement {
     OrderAcknowledgement limit;
     OrderAcknowledgement stop;
+};
+
+// An order Kestrel placed on a venue, stored in `run_orders` so account-wide
+// fills that carry no client order ID (Binance.US myTrades) can be tied back
+// to Kestrel and the run that placed them. `run_id` is unset for one-shot
+// `kestrel_app order --confirm` orders and historical backfilled orders with
+// no matching `runs` row.
+struct RecordedOrder {
+    std::string venue;
+    std::string order_id;
+    std::optional<std::int64_t> run_id;
+    std::string client_order_id;
+    Symbol symbol;
+    Side side = Side::kBuy;
+    OrderType type = OrderType::kMarket;
+    Timestamp placed_at;
 };
 
 struct OrderStatus {

@@ -263,6 +263,8 @@ class RecordingVenue : public trading::TradingVenue {
 // once the run has ended.
 class FakeTradeLog : public trading::TradeLog {
    public:
+    std::optional<std::int64_t> RunId() const override { return run_id; }
+
     types::Result<void> WriteFills(
         std::span<const types::Fill> batch) override {
         std::lock_guard lock(mMutex);
@@ -271,6 +273,16 @@ class FakeTradeLog : public trading::TradeLog {
             return types::MakeError(types::ErrorCategory::kNetwork, "down");
         }
         fills.insert(fills.end(), batch.begin(), batch.end());
+        return {};
+    }
+    types::Result<void> WriteOrders(
+        std::span<const types::RecordedOrder> batch) override {
+        std::lock_guard lock(mMutex);
+        ++order_writes;
+        if (fail_orders) {
+            return types::MakeError(types::ErrorCategory::kNetwork, "down");
+        }
+        orders.insert(orders.end(), batch.begin(), batch.end());
         return {};
     }
     types::Result<void> WritePnl(
@@ -304,12 +316,20 @@ class FakeTradeLog : public trading::TradeLog {
         std::lock_guard lock(mMutex);
         return snapshots.size();
     }
+    std::size_t OrderCount() const {
+        std::lock_guard lock(mMutex);
+        return orders.size();
+    }
 
+    std::optional<std::int64_t> run_id;
     bool fail_fills = false;
+    bool fail_orders = false;
     bool fail_pnl = false;
     bool fail_latency = false;
     int fill_writes = 0;
+    int order_writes = 0;
     std::vector<types::Fill> fills;
+    std::vector<types::RecordedOrder> orders;
     std::vector<std::pair<types::Timestamp, std::vector<trading::PnlRow>>>
         snapshots;
     struct LatencyWindow {

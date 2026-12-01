@@ -197,6 +197,11 @@ class PaperTradingVenue : public TradingVenue {
     // Thread-safe.
     void SetDeferMatching(bool defer);
 
+    // Scopes generated order IDs to `runs.run_id` (`PAPER-<run_id>-O000001`) so
+    // recorded paper runs do not overwrite each other's `run_orders` rows.
+    void SetRunId(std::int64_t run_id);
+
+    using TradingVenue::GetOrder;
     std::string_view Name() const override { return "paper"; }
     types::Result<types::OrderAcknowledgement> PlaceOrder(
         const types::OrderRequest& request) override;
@@ -208,7 +213,6 @@ class PaperTradingVenue : public TradingVenue {
         const std::string& order_id) override;
     types::Result<std::vector<std::string>> CancelAll() override;
     types::Result<std::vector<types::OrderStatus>> GetOpenOrders() override;
-    using TradingVenue::GetOrder;
     types::Result<types::OrderStatus> GetOrder(
         const std::string& order_id) override;
     types::Result<std::vector<types::Fill>> GetFills(
@@ -351,6 +355,7 @@ class PaperTradingVenue : public TradingVenue {
     std::map<std::string, types::Decimal> mCollateral;
     PnlTracker mPnl;  // positions and realized P&L, from the fills
     std::map<types::Symbol, types::Quote> mQuotes;
+    std::int64_t mRunId = 0;
     std::uint64_t mNextOrder = 1;
     std::uint64_t mNextFill = 1;
     // Queued for Deliver(), with the time each is due (report_latency).

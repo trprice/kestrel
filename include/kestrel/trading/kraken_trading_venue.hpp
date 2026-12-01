@@ -56,9 +56,9 @@ types::Result<std::string> SignKrakenRequest(std::string_view uri_path,
 // Every order also carries oflags=fciq, so the fee is taken in the quote
 // asset, as fills report it (Kraken's default takes a sell's fee in the base
 // asset). Day orders are kUnsupported. Each order carries `cl_ord_id` (the
-// caller's, or a generated "kst<tag><n>" alphanumeric ID of at most 18
-// characters). TestOrder sends the same request with `validate=true`, so Kraken
-// checks parameters, permissions and funds without placing the order.
+// caller's, or a generated "kst-<run_id>-<tag4>-<n>" / "kst<tag><n>" ID of at
+// most 18 characters). TestOrder sends the same request with `validate=true`,
+// so Kraken checks parameters, permissions and funds without placing the order.
 //
 // PlaceOco is not implemented: Kraken's conditional close attaches one closing
 // order to an entry, not a take-profit and stop-loss pair on a held position.
@@ -136,6 +136,11 @@ class KrakenTradingVenue : public TradingVenue {
 
     std::string_view Name() const override { return "kraken"; }
 
+    // Tags generated client order IDs with `run_id` plus a 4-char random
+    // process tag ("kst-<run_id>-<tag4>-<seq>", falling back with a warning if
+    // it would exceed Kraken's 18-character limit). Ignored if `run_id <= 0`.
+    void SetRunId(std::int64_t run_id);
+
     // Sends AddOrder with validate=true: Kraken validates the order without
     // placing it.
     types::Result<void> TestOrder(const types::OrderRequest& request);
@@ -144,13 +149,13 @@ class KrakenTradingVenue : public TradingVenue {
     // with kInvalidArgument when `symbols` is empty.
     types::Result<Fees> GetFees(const std::vector<types::Symbol>& symbols);
 
+    using TradingVenue::GetOrder;
     types::Result<types::OrderAcknowledgement> PlaceOrder(
         const types::OrderRequest& request) override;
     types::Result<CancelOutcome> CancelOrder(
         const std::string& order_id) override;
     types::Result<std::vector<std::string>> CancelAll() override;
     types::Result<std::vector<types::OrderStatus>> GetOpenOrders() override;
-    using TradingVenue::GetOrder;
     types::Result<types::OrderStatus> GetOrder(
         const std::string& order_id) override;
     // Pages /0/private/TradesHistory (`with_cursor=true`, `limit=100`,
@@ -162,9 +167,7 @@ class KrakenTradingVenue : public TradingVenue {
     types::Result<std::vector<types::Position>> GetPositions() override;
     types::Result<std::vector<types::Balance>> GetBalances() override;
     bool HasSharedAccountFills() const override { return true; }
-    std::string ClientOrderIdPrefix() const override {
-        return "kst" + mClientTag;
-    }
+    std::string ClientOrderIdPrefix() const override;
 
    private:
     enum class Bucket { kCounter, kOrder };
@@ -189,6 +192,9 @@ class KrakenTradingVenue : public TradingVenue {
     types::Result<Params> OrderParams(const types::OrderRequest& request,
                                       std::string& client_id,
                                       types::OrderRequest* ruled_out = nullptr);
+    std::string_view RunTag() const {
+        return std::string_view(mClientTag).substr(0, 4);
+    }
     std::string NextClientOrderId();
     types::Result<types::OrderStatus> LookupClientOrder(
         const std::string& client_id,
@@ -234,6 +240,9 @@ class KrakenTradingVenue : public TradingVenue {
     std::uint64_t mLastNonce = 0;
 
     std::string mClientTag;
+    std::atomic<std::int64_t> mRunId{0};
+    std::atomic<bool> mRunIdOverflowed{false};
+    std::atomic<bool> mWarnedRunIdFallback{false};
     std::atomic<std::uint64_t> mNextClientId{1};
 
     std::mutex mRememberMutex;

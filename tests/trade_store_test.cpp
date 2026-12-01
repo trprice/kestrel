@@ -39,13 +39,16 @@ class TradeStoreTest : public ::testing::Test {
 
     // Everything these tests wrote, children first.
     void Clean() {
-        for (const char* table : {"fills", "pnl_snapshots", "venue_latency"}) {
+        for (const char* table :
+             {"run_orders", "fills", "pnl_snapshots", "venue_latency"}) {
             (void)mDatabase->Query(
                 std::string("DELETE FROM ") + table +
                     " WHERE run_id IN (SELECT run_id FROM runs WHERE "
                     "strategy = $1)",
                 {kStrategy});
         }
+        (void)mDatabase->Query("DELETE FROM run_orders WHERE venue = $1",
+                               {"trade-store-manual"});
         (void)mDatabase->Query("DELETE FROM runs WHERE strategy = $1",
                                {kStrategy});
     }
@@ -152,7 +155,7 @@ TEST_F(TradeStoreTest, TheTotalsViewSumsTheSymbols) {
                                std::vector<trading::PnlRow>{a, b}));
     auto rows = mDatabase->Query(
         "SELECT realized, unrealized, total FROM pnl_totals WHERE run_id = $1",
-        {std::to_string(mStore->RunId())});
+        {std::to_string(*mStore->RunId())});
     ASSERT_OK(rows);
     ASSERT_EQ(rows->size(), 1u);
     EXPECT_EQ(D((*rows)[0][0]->c_str()), D("0.5"));
@@ -204,16 +207,99 @@ TEST_F(TradeStoreTest, LatencyWindowsRoundTrip) {
 TEST_F(TradeStoreTest, FinishSetsTheEndTime) {
     auto before =
         mDatabase->Query("SELECT ended_at IS NULL FROM runs WHERE run_id = $1",
-                         {std::to_string(mStore->RunId())});
+                         {std::to_string(*mStore->RunId())});
     ASSERT_OK(before);
     EXPECT_EQ(*(*before)[0][0], "t");
     ASSERT_OK(mStore->Finish(types::FromEpochSeconds(1'700'000'500)));
     auto after = mDatabase->Query(
         "SELECT (extract(epoch FROM ended_at))::bigint FROM runs "
         "WHERE run_id = $1",
-        {std::to_string(mStore->RunId())});
+        {std::to_string(*mStore->RunId())});
     ASSERT_OK(after);
     EXPECT_EQ(*(*after)[0][0], "1700000500");
+}
+
+TEST_F(TradeStoreTest, RunOrdersRoundTripUpsertAndKeepManualNullRunIds) {
+    types::RecordedOrder first;
+    first.venue = "trade-store-manual";
+    first.order_id = "ord-2";
+    first.client_order_id = "kst-2";
+    first.symbol = "ZEC/USDT";
+    first.side = types::Side::kSell;
+    first.type = types::OrderType::kStop;
+    first.placed_at = types::FromEpochSeconds(1'700'000'020);
+
+    types::RecordedOrder second = first;
+    second.order_id = "ord-1";
+    second.client_order_id = "kst-1";
+    second.side = types::Side::kBuy;
+    second.type = types::OrderType::kLimit;
+    second.placed_at = types::FromEpochSeconds(1'700'000'010);
+
+    // Duplicate key in one batch merges using COALESCE / non-empty rules; a
+    // different symbol sharing the same numeric order_id stays distinct.
+    types::RecordedOrder updated_second = second;
+    updated_second.client_order_id = "kst-1-updated";
+    types::RecordedOrder blank_second = second;
+    blank_second.run_id.reset();
+    blank_second.client_order_id.clear();
+    types::RecordedOrder same_id_other_symbol = second;
+    same_id_other_symbol.symbol = "BTC/USDT";
+    same_id_other_symbol.client_order_id = "kst-btc-1";
+    ASSERT_OK(db::SaveRunOrders(
+        *mDatabase,
+        std::vector<types::RecordedOrder>{
+            first, second, updated_second, blank_second,
+            same_id_other_symbol}));
+    ASSERT_OK(mStore->WriteOrders(
+        std::vector<types::RecordedOrder>{first, blank_second}));
+    // Idempotent repeat.
+    ASSERT_OK(mStore->WriteOrders(std::vector<types::RecordedOrder>{first}));
+
+    types::RecordedOrder missing_symbol = first;
+    missing_symbol.symbol.clear();
+    auto bad = db::SaveRunOrders(
+        *mDatabase, std::span<const types::RecordedOrder>(&missing_symbol, 1));
+    ASSERT_FALSE(bad.has_value());
+    EXPECT_EQ(bad.error().category, types::ErrorCategory::kInvalidArgument);
+
+    auto loaded = mStore->LoadOrders();
+    ASSERT_OK(loaded);
+    ASSERT_EQ(loaded->size(), 2u);
+    EXPECT_EQ((*loaded)[0].order_id, "ord-1");
+    EXPECT_EQ((*loaded)[0].symbol, "ZEC/USDT");
+    EXPECT_EQ((*loaded)[0].run_id, mStore->RunId());
+    EXPECT_EQ((*loaded)[0].client_order_id, "kst-1-updated");
+    EXPECT_EQ((*loaded)[0].side, types::Side::kBuy);
+    EXPECT_EQ((*loaded)[0].type, types::OrderType::kLimit);
+    EXPECT_EQ((*loaded)[1].order_id, "ord-2");
+    EXPECT_EQ((*loaded)[1].type, types::OrderType::kStop);
+
+    // One-shot `order --confirm` records with run_id = NULL.
+    types::OrderRequest manual_req;
+    manual_req.symbol = "zec/usdt";
+    manual_req.side = types::Side::kBuy;
+    manual_req.type = types::OrderType::kMarket;
+    manual_req.quantity = D("0.01");
+    types::OrderAcknowledgement manual_ack{
+        "ord-manual", "kst-manual-1", types::OrderState::kFilled,
+        types::FromEpochSeconds(1'700'000'030)};
+    ASSERT_OK(db::RecordPlacedOrder(*mDatabase, "trade-store-manual",
+                                    manual_req, manual_ack));
+
+    auto venue_orders = db::LoadRunOrders(*mDatabase, "trade-store-manual");
+    ASSERT_OK(venue_orders);
+    ASSERT_EQ(venue_orders->size(), 4u);
+    EXPECT_EQ((*venue_orders)[0].symbol, "BTC/USDT");
+    EXPECT_EQ((*venue_orders)[0].order_id, "ord-1");
+    EXPECT_FALSE((*venue_orders)[0].run_id.has_value());
+    EXPECT_EQ((*venue_orders)[0].client_order_id, "kst-btc-1");
+    EXPECT_EQ((*venue_orders)[1].symbol, "ZEC/USDT");
+    EXPECT_EQ((*venue_orders)[1].order_id, "ord-1");
+    EXPECT_EQ((*venue_orders)[1].run_id, mStore->RunId());
+    EXPECT_EQ((*venue_orders)[3].order_id, "ord-manual");
+    EXPECT_FALSE((*venue_orders)[3].run_id.has_value());
+    EXPECT_EQ((*venue_orders)[3].symbol, "ZEC/USDT");
 }
 
 TEST_F(TradeStoreTest, OpenTradeLogStartsARunFromTheConfiguration) {

@@ -7,11 +7,16 @@
 #include <fstream>
 #include <thread>
 
+#include "binanceus_trading_test_support.hpp"
 #include "kestrel/backtest/replay_data_source.hpp"
 #include "kestrel/config/configuration.hpp"
 #include "kestrel/config/schwab_token_store.hpp"
 #include "kestrel/db/database.hpp"
 #include "kestrel/factory.hpp"
+#include "kestrel/trading/binanceus_trading_venue.hpp"
+#include "kestrel/trading/kraken_trading_venue.hpp"
+#include "kestrel/trading/paper_trading_venue.hpp"
+#include "kestrel/trading/client_order_id.hpp"
 #include "strategy_fakes.hpp"
 #include "test_helpers.hpp"
 
@@ -1608,6 +1613,9 @@ struct FakeComponents {
         types::Result<std::vector<types::Balance>> GetBalances() override {
             return mVenue->GetBalances();
         }
+        std::string ClientOrderIdPrefix() const override {
+            return mVenue->ClientOrderIdPrefix();
+        }
 
        private:
         std::shared_ptr<trading::TradingVenue> mVenue;
@@ -2345,6 +2353,194 @@ TEST(Factory, AcquireLiveRunLockBlocksConcurrentSameAccountAndSymbolOnly) {
     EXPECT_EQ(fake.built, 1);
 
     std::filesystem::remove_all(dir);
+}
+
+TEST(Factory, CreateRunnerWiresTradeLogRunIdIntoBinanceUSAndKrakenClientTags) {
+    const auto env = NoEnv(
+        {{"KESTREL_BINANCEUS_API_KEY", "k"},
+         {"KESTREL_BINANCEUS_API_SECRET", "s"},
+         {"KESTREL_KRAKEN_API_KEY", "k"},
+         {"KESTREL_KRAKEN_API_SECRET",
+          "kQH5HW/8p1uGOVjbgWA7FunAmGO8lsSUXNsu3eow76sz84Q18fWxnyRzBHCd3pd5nE9q"
+          "a99HAZtuZuj6F1huXg=="}});
+
+    auto ds = std::make_shared<backtest::ReplayDataSource>();
+    ds->SetSymbolInfo({"BTC/USD", D("0.01"), D("0.001"), D("0.001"), D("1")});
+
+    // 1. Binance.US with [recording] enabled sets kst-<run_id>-<tag4>-1.
+    auto binance_cfg = config::BinanceUSConfiguration::Parse(
+        WithTables(std::string(kSmaParams) + "[risk]\nmax_open_orders=5\n"
+                                             "[recording]\nenabled=true\n",
+                   "live"),
+        env);
+    ASSERT_OK(binance_cfg);
+    auto binance_http = std::make_shared<kestrel::testing::RoutedHttp>();
+    binance_http->Push("/api/v3/time", "{\"serverTime\":1700000000000}");
+
+    trading::BinanceUSTradingVenue* raw_binance = nullptr;
+    auto log = std::make_shared<kestrel::testing::FakeTradeLog>();
+    log->run_id = 77;
+    auto runner = CreateRunner(
+        "ma_crossover", *binance_cfg,
+        [&](const config::Configuration&) -> types::Result<Components> {
+            trading::BinanceUSApi::Options opts;
+            opts.weight_per_second = 100'000;
+            opts.weight_burst = 100'000;
+            opts.orders_per_second = 100'000;
+            opts.order_burst = 100'000;
+            auto v = std::make_unique<trading::BinanceUSTradingVenue>(
+                config::BinanceUSCredentials{"k", "s"}, ds,
+                std::vector<types::Symbol>{"BTC/USD"}, binance_http, opts);
+            raw_binance = v.get();
+            return Components{ds, std::move(v)};
+        },
+        [&](const config::Configuration&, const std::string&,
+            const std::string&) {
+            return types::Result<std::shared_ptr<trading::TradeLog>>(log);
+        },
+        [](const config::Configuration&, const std::string&) {
+            return types::Result<std::shared_ptr<strategy::StateStore>>{};
+        },
+        [](const config::Configuration&, const std::string&) {
+            return types::Result<strategy::RunnerOptions::StartingFillsLoader>(
+                types::MakeError(types::ErrorCategory::kNotFound, "none"));
+        });
+    ASSERT_OK(runner);
+    ASSERT_NE(raw_binance, nullptr);
+    const std::string binance_prefix = raw_binance->ClientOrderIdPrefix();
+    EXPECT_EQ(binance_prefix.rfind("kst-77-", 0), 0u);
+    EXPECT_EQ(binance_prefix.size(), 12u);  // "kst-77-" + 4-char tag + "-"
+    // Answered once the prefix is known: the acknowledgement must echo the
+    // client order ID that was sent.
+    binance_http->Push(
+        "/api/v3/order",
+        "{\"symbol\":\"BTCUSD\",\"orderId\":10,\"clientOrderId\":\"" +
+            binance_prefix +
+            "1\",\"price\":\"100.00\",\"origQty\":\"0.010\","
+            "\"executedQty\":\"0\",\"cummulativeQuoteQty\":\"0\","
+            "\"status\":\"NEW\",\"timeInForce\":\"GTC\",\"type\":\"LIMIT\","
+            "\"side\":\"BUY\",\"stopPrice\":\"0.00\","
+            "\"time\":1700000000000,\"updateTime\":1700000000000}");
+    types::OrderRequest limit;
+    limit.symbol = "BTC/USD";
+    limit.side = types::Side::kBuy;
+    limit.type = types::OrderType::kLimit;
+    limit.quantity = D("0.01");
+    limit.limit_price = D("100");
+    ASSERT_OK(raw_binance->PlaceOrder(limit));
+    const std::string sent_binance_cid = kestrel::testing::QueryValue(
+        binance_http->To("/api/v3/order")[0].raw_query, "newClientOrderId");
+    EXPECT_EQ(sent_binance_cid, binance_prefix + "1");
+    EXPECT_EQ(trading::ParseClientOrderRunId(sent_binance_cid), 77);
+
+    // 2. Kraken with [recording] enabled sets kst-<run_id>-<tag4>-1
+    // (<= 18 chars).
+    auto kraken_cfg = config::KrakenConfiguration::Parse(
+        "[general]\nprovider='kraken'\nmode='live'\nsymbols=['BTC/USD']\n" +
+            std::string(kSmaParams) +
+            "[kraken]\nlive_trading=true\n[risk]\nmax_open_orders=5\n"
+            "[recording]\nenabled=true\n",
+        env);
+    ASSERT_OK(kraken_cfg);
+    auto kraken_http = std::make_shared<kestrel::testing::RoutedHttp>();
+    // ResetDailyBaseline calls GetPositions (empty on spot, no HTTP), then we
+    // place one order on raw_kraken.
+    kraken_http->Push("/0/private/AddOrder",
+                      R"({"error":[],"result":{"txid":["OKRK-1"]}})");
+    trading::KrakenTradingVenue* raw_kraken = nullptr;
+    auto kraken_log = std::make_shared<kestrel::testing::FakeTradeLog>();
+    kraken_log->run_id = 88;
+    auto kraken_runner = CreateRunner(
+        "ma_crossover", *kraken_cfg,
+        [&](const config::Configuration&) -> types::Result<Components> {
+            trading::KrakenTradingVenue::Options opts;
+            opts.counter_per_second = 100'000;
+            opts.counter_burst = 100'000;
+            opts.orders_per_second = 100'000;
+            opts.order_burst = 100'000;
+            auto v = std::make_unique<trading::KrakenTradingVenue>(
+                *kraken_cfg->Credentials(), ds,
+                std::vector<types::Symbol>{"BTC/USD"}, kraken_http, opts);
+            raw_kraken = v.get();
+            return Components{ds, std::move(v)};
+        },
+        [&](const config::Configuration&, const std::string&,
+            const std::string&) {
+            return types::Result<std::shared_ptr<trading::TradeLog>>(
+                kraken_log);
+        },
+        [](const config::Configuration&, const std::string&) {
+            return types::Result<std::shared_ptr<strategy::StateStore>>{};
+        },
+        [](const config::Configuration&, const std::string&) {
+            return types::Result<strategy::RunnerOptions::StartingFillsLoader>(
+                types::MakeError(types::ErrorCategory::kNotFound, "none"));
+        });
+    ASSERT_OK(kraken_runner);
+    ASSERT_NE(raw_kraken, nullptr);
+    const std::string kraken_prefix = raw_kraken->ClientOrderIdPrefix();
+    EXPECT_EQ(kraken_prefix.rfind("kst-88-", 0), 0u);
+    EXPECT_EQ(kraken_prefix.size(), 12u);
+    auto krk_ack = raw_kraken->PlaceOrder(limit);
+    ASSERT_OK(krk_ack);
+    EXPECT_EQ(krk_ack->client_order_id, kraken_prefix + "1");
+    EXPECT_LE(krk_ack->client_order_id.size(), 18u);
+    EXPECT_EQ(trading::ParseClientOrderRunId(krk_ack->client_order_id), 88);
+
+    // 3. PaperTradingVenue with [recording] enabled scopes order_id (and its
+    // fills) to PAPER-<run_id>-O000001; unrecorded paper runs keep
+    // PAPER-O000001.
+    auto paper_cfg = config::BinanceUSConfiguration::Parse(
+        WithTables(std::string(kSmaParams) + "[recording]\nenabled=true\n"),
+        NoEnv());
+    ASSERT_OK(paper_cfg);
+    trading::PaperTradingVenue* raw_paper = nullptr;
+    auto paper_log = std::make_shared<kestrel::testing::FakeTradeLog>();
+    paper_log->run_id = 55;
+    auto paper_runner = CreateRunner(
+        "ma_crossover", *paper_cfg,
+        [&](const config::Configuration&) -> types::Result<Components> {
+            trading::PaperOptions popts;
+            popts.initial_balances = {{"USD", D("10000")}};
+            auto v = std::make_unique<trading::PaperTradingVenue>(ds, popts);
+            raw_paper = v.get();
+            return Components{ds, std::move(v)};
+        },
+        [&](const config::Configuration&, const std::string&,
+            const std::string&) {
+            return types::Result<std::shared_ptr<trading::TradeLog>>(paper_log);
+        },
+        [](const config::Configuration&, const std::string&) {
+            return types::Result<std::shared_ptr<strategy::StateStore>>{};
+        });
+    ASSERT_OK(paper_runner);
+    ASSERT_NE(raw_paper, nullptr);
+    types::Quote q;
+    q.symbol = "BTC/USD";
+    q.bid = D("99");
+    q.ask = D("100");
+    q.received_time = types::FromEpochSeconds(1'700'000'000);
+    raw_paper->OnQuote(q);
+    types::OrderRequest market_buy;
+    market_buy.symbol = "BTC/USD";
+    market_buy.side = types::Side::kBuy;
+    market_buy.type = types::OrderType::kMarket;
+    market_buy.quantity = D("1");
+    auto paper_ack = raw_paper->PlaceOrder(market_buy);
+    ASSERT_OK(paper_ack);
+    EXPECT_EQ(paper_ack->order_id, "PAPER-55-O000001");
+    auto paper_fills = raw_paper->GetFills(types::Timestamp{});
+    ASSERT_OK(paper_fills);
+    ASSERT_EQ(paper_fills->size(), 1u);
+    EXPECT_EQ((*paper_fills)[0].order_id, "PAPER-55-O000001");
+
+    trading::PaperOptions unrecorded_opts;
+    unrecorded_opts.initial_balances = {{"USD", D("10000")}};
+    trading::PaperTradingVenue unrecorded_paper(ds, unrecorded_opts);
+    unrecorded_paper.OnQuote(q);
+    auto plain_ack = unrecorded_paper.PlaceOrder(market_buy);
+    ASSERT_OK(plain_ack);
+    EXPECT_EQ(plain_ack->order_id, "PAPER-O000001");
 }
 
 }  // namespace

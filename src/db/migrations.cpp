@@ -207,6 +207,32 @@ ALTER TABLE bar_flags
     ADD CONSTRAINT bar_flags_kind_check
         CHECK (kind IN ('bad', 'wick', 'missing'));
 )sql"},
+        // Every order Kestrel places, keyed by (venue, symbol, order_id)
+        // because Binance.US `orderId` is per-symbol, so `account_fills` rows
+        // whose venue returns no client order ID on trades (Binance.US
+        // myTrades) can still be distinguished from manual or external orders
+        // and tied back to the run that placed them. `run_id` is nullable for
+        // one-shot `kestrel_app order --confirm` placements and backfilled
+        // `kst-...` orders with no local `runs` row. `account_fills` also gets
+        // `order_checked` so `account --backfill-orders` remembers looked-up
+        // non-Kestrel orders whose venue `clientOrderId` was empty without
+        // storing a marker string inside `client_order_id`.
+        {14, "create run orders table", R"sql(
+CREATE TABLE run_orders (
+    venue           TEXT        NOT NULL,
+    order_id        TEXT        NOT NULL,
+    run_id          BIGINT      REFERENCES runs (run_id),
+    client_order_id TEXT        NOT NULL,
+    symbol          TEXT        NOT NULL,
+    side            TEXT        NOT NULL,
+    order_type      TEXT        NOT NULL,
+    placed_at       TIMESTAMPTZ NOT NULL,
+    PRIMARY KEY (venue, symbol, order_id)
+);
+CREATE INDEX run_orders_run_id ON run_orders (run_id);
+ALTER TABLE account_fills
+    ADD COLUMN order_checked BOOLEAN NOT NULL DEFAULT FALSE;
+)sql"},
     };
     return kMigrations;
 }
