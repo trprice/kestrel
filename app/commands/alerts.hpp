@@ -1,6 +1,9 @@
 #pragma once
 
+#include <chrono>
+#include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 
@@ -9,16 +12,18 @@
 
 namespace kestrel::app {
 
-// An Alerter for the configured Discord webhook, its messages headed with
-// the [alerts] name and what is running (`strategy`, if any), and every
-// credential in the configuration masked. Null when no webhook is
-// configured; [alerts] enabled is the caller's to check.
+// An Alerter for the configured Discord webhook and/or heartbeat, its
+// messages headed with the [alerts] name and what is running (`strategy`, if
+// any), and every credential in the configuration masked. Null when neither
+// Discord nor a heartbeat is configured; [alerts] enabled is the caller's to
+// check.
 std::unique_ptr<net::Alerter> MakeAlerter(const config::Configuration& config,
                                           std::string_view strategy);
 
 // Alerts for one command (`run`, or `stream`/`bars` with `--store`): error
-// lines from the log, util::Notice's notices (a risk-gate halt, say), and
-// notices when it starts and stops ([alerts] lifecycle). Make it after
+// lines from the log, util::Notice's notices (a risk-gate halt, say), notices
+// when it starts and stops ([alerts] lifecycle), and a periodic heartbeat
+// while the command's loop invokes LoopCallback(). Make it after
 // BlockStopSignals, so the worker thread inherits the blocked signals, and
 // before anything else starts a thread, since spdlog's list of sinks is not
 // safe to change while another thread logs.
@@ -34,6 +39,15 @@ class AlertSession {
 
     void Started(std::string_view what);
     void Stopped(std::string_view how);
+    // Callback for a supervised loop (`Runner::SetLoopCallback` or `stream
+    // --store`); empty when no heartbeat is active.
+    std::function<void()> LoopCallback();
+    // Maximum idle wait for a supervised loop so a healthy idle loop stamps
+    // at least four times per heartbeat interval.
+    std::chrono::milliseconds MaxIdleSleep(
+        std::chrono::milliseconds cap =
+            std::chrono::seconds(30)) const noexcept;
+
     // Posts that the command ended unexpectedly, if Stopped was never
     // called, and what is still queued (for up to 10 s); later lines and
     // notices are not sent. Call it while the StopSignalWatcher is still
@@ -41,8 +55,13 @@ class AlertSession {
     void Close();
 
    private:
-    // Shared with the notice handler.
+    // Shared with the notice and loop handlers.
     std::shared_ptr<net::Alerter> mAlerter;
+    std::optional<std::string> mRedactedHeartbeat;
+    std::chrono::milliseconds mHeartbeatInterval{std::chrono::minutes(2)};
+    bool mHasDiscord = false;
+    bool mHasHeartbeat = false;
+    bool mHeartbeatLogged = false;
     bool mLifecycle = false;
     bool mStopped = false;
 };

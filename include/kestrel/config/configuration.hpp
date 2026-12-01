@@ -61,17 +61,42 @@ struct HttpOptions {
     std::chrono::milliseconds slow_request{2000};
 };
 
-// The [alerts] table, and the webhook from the secrets: `run` posts its
-// error lines, and a notice when it starts and stops, to Discord (see
-// net::Alerter). Off when no webhook is configured.
+// The [alerts] table, and the webhook / ping key from the secrets: `run`
+// posts its error lines and start/stop notices to Discord and pings a
+// dead-man's-switch heartbeat while its loop is turning (see net::Alerter).
 struct AlertSettings {
     bool enabled = true;    // false: configured but muted
     bool lifecycle = true;  // also post when `run` starts and stops
     // What the messages call this process; default the config file's name.
     std::string name;
-    // Env KESTREL_ALERTS_DISCORD_WEBHOOK_URL, or [alerts]
-    // discord_webhook_url in the secrets file.
+    // Per-process check slug (e.g. "zec-mm-live"); absent: no heartbeat.
+    std::optional<std::string> heartbeat_slug;
+    std::chrono::milliseconds heartbeat_interval{120'000};
+    std::string heartbeat_base_url = "https://hc-ping.com";
+    // Env KESTREL_ALERTS_DISCORD_WEBHOOK_URL /
+    // KESTREL_ALERTS_HEARTBEAT_PING_KEY, or [alerts] discord_webhook_url /
+    // heartbeat_ping_key in the secrets file.
     std::optional<AlertCredentials> credentials;
+
+    // <heartbeat_base_url>/<heartbeat_ping_key>/<heartbeat_slug> when both
+    // heartbeat_slug and heartbeat_ping_key are set.
+    std::optional<std::string> HeartbeatUrl() const {
+        if (!heartbeat_slug || !credentials ||
+            credentials->heartbeat_ping_key.empty()) {
+            return std::nullopt;
+        }
+        return heartbeat_base_url + "/" + credentials->heartbeat_ping_key +
+               "/" + *heartbeat_slug;
+    }
+
+    // Same URL with the ping key masked, safe for log and CLI output.
+    std::optional<std::string> RedactedHeartbeatUrl() const {
+        if (!heartbeat_slug || !credentials ||
+            credentials->heartbeat_ping_key.empty()) {
+            return std::nullopt;
+        }
+        return heartbeat_base_url + "/<secret>/" + *heartbeat_slug;
+    }
 };
 
 // Settings shared by every provider.

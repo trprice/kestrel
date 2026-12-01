@@ -174,6 +174,8 @@ Runner::Runner(std::shared_ptr<data::DataSource> data_source,
       mVenue(std::move(venue)),
       mStrategy(std::move(strategy)),
       mOptions(std::move(options)),
+      mOnLoopTurn(mOptions.on_loop_turn),
+      mMaxIdleSleep(mOptions.max_idle_sleep),
       mClock(std::move(clock)),
       mLog(mOptions.log.Strategy().empty()
                ? mOptions.log.WithStrategy(mStrategy->Name())
@@ -936,6 +938,12 @@ void Runner::End() {
     }
 }
 
+void Runner::SetLoopCallback(std::function<void()> callback,
+                             std::chrono::milliseconds max_idle_sleep) {
+    mOnLoopTurn = std::move(callback);
+    mMaxIdleSleep = max_idle_sleep;
+}
+
 types::Result<void> Runner::Run() {
     if (auto begun = Begin(); !begun) {
         return begun;
@@ -952,6 +960,9 @@ types::Result<void> Runner::Run() {
     }
     mWatchingStreams = true;
     mNextBarDue = NextBarDue();
+    if (mOnLoopTurn) {
+        mOnLoopTurn();
+    }
     for (bool running = true; running;) {
         // The deadline paces the recorder's ticks when nothing arrives, and
         // wakes the loop for the next session hook.
@@ -959,6 +970,10 @@ types::Result<void> Runner::Run() {
         std::optional<SteadyTime> deadline;
         if (polling) {
             deadline = steady + interval;
+        }
+        if (mOnLoopTurn && mMaxIdleSleep > std::chrono::milliseconds::zero()) {
+            const SteadyTime idle = steady + mMaxIdleSleep;
+            deadline = deadline ? std::min(*deadline, idle) : idle;
         }
         if (mQuoteFeed || (!mLastQuote.empty() &&
                            (mOptions.stale_quote_warning >
@@ -1007,6 +1022,9 @@ types::Result<void> Runner::Run() {
         CheckStreams(mClock());
         if (mRecorder) {
             mRecorder->Tick(mClock());
+        }
+        if (running && mOnLoopTurn) {
+            mOnLoopTurn();
         }
     }
 

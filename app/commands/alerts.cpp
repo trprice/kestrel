@@ -50,37 +50,78 @@ std::vector<std::string> Credentials(const config::Configuration& config) {
         databento && databento->Credentials()) {
         secrets.push_back(databento->Credentials()->api_key);
     }
+    if (const auto& alerts = config.GetAlerts(); alerts.credentials) {
+        secrets.push_back(alerts.credentials->heartbeat_ping_key);
+    }
     return secrets;
 }
 
 class AlertCommand : public Command {
    public:
-    explicit AlertCommand(std::string message) : mMessage(std::move(message)) {}
+    AlertCommand(std::optional<std::string> message, bool heartbeat)
+        : mMessage(std::move(message)), mHeartbeat(heartbeat) {}
 
     int Run(const config::Configuration& config) override {
-        auto alerter = MakeAlerter(config, "");
-        if (!alerter) {
+        const auto& settings = config.GetAlerts();
+        const bool send_discord = !mHeartbeat || mMessage.has_value();
+        const std::string text =
+            mMessage.value_or("test alert from kestrel_app");
+        const bool has_discord =
+            settings.credentials &&
+            !settings.credentials->discord_webhook_url.empty();
+        if (send_discord && !has_discord) {
             spdlog::error(
                 "alert: no Discord webhook: set discord_webhook_url in the "
                 "secrets file's [alerts], or "
                 "KESTREL_ALERTS_DISCORD_WEBHOOK_URL");
             return 1;
         }
-        if (!config.GetAlerts().enabled) {
+        if (mHeartbeat) {
+            if (!settings.heartbeat_slug) {
+                spdlog::error(
+                    "alert: no heartbeat configured: set heartbeat_slug in "
+                    "[alerts]");
+                return 1;
+            }
+            if (!settings.credentials ||
+                settings.credentials->heartbeat_ping_key.empty()) {
+                spdlog::error(
+                    "alert: no heartbeat ping key: set heartbeat_ping_key in "
+                    "the secrets file's [alerts], or "
+                    "KESTREL_ALERTS_HEARTBEAT_PING_KEY");
+                return 1;
+            }
+        }
+        auto alerter = MakeAlerter(config, "");
+        if (!alerter) {
+            return 1;
+        }
+        if (!settings.enabled) {
             spdlog::warn(
                 "alert: [alerts] enabled = false, so commands send nothing; "
                 "sending this test anyway");
         }
-        if (auto sent = alerter->SendNow(mMessage); !sent) {
-            spdlog::error("alert: {}", sent.error().ToString());
-            return 1;
+        if (send_discord) {
+            if (auto sent = alerter->SendNow(text); !sent) {
+                spdlog::error("alert: {}", sent.error().ToString());
+                return 1;
+            }
+            std::cout << "sent\n";
         }
-        std::cout << "sent\n";
+        if (mHeartbeat) {
+            if (auto sent = alerter->SendHeartbeat(); !sent) {
+                spdlog::error("alert: {}", sent.error().ToString());
+                return 1;
+            }
+            std::cout << "heartbeat sent to "
+                      << *settings.RedactedHeartbeatUrl() << '\n';
+        }
         return 0;
     }
 
    private:
-    std::string mMessage;
+    std::optional<std::string> mMessage;
+    bool mHeartbeat = false;
 };
 
 }  // namespace
@@ -88,7 +129,10 @@ class AlertCommand : public Command {
 std::unique_ptr<net::Alerter> MakeAlerter(const config::Configuration& config,
                                           std::string_view strategy) {
     const auto& alerts = config.GetAlerts();
-    if (!alerts.credentials) {
+    const std::string webhook =
+        alerts.credentials ? alerts.credentials->discord_webhook_url : "";
+    const auto heartbeat = alerts.HeartbeatUrl();
+    if (webhook.empty() && !heartbeat) {
         return nullptr;
     }
     std::string what;
@@ -101,29 +145,42 @@ std::unique_ptr<net::Alerter> MakeAlerter(const config::Configuration& config,
     options.header =
         alerts.name.empty() ? what : alerts.name + " (" + what + ")";
     options.secrets = Credentials(config);
+    if (heartbeat) {
+        options.heartbeat_url = *heartbeat;
+        options.heartbeat_interval = alerts.heartbeat_interval;
+    }
     return std::make_unique<net::Alerter>(
-        std::make_shared<net::CprHttpClient>(std::chrono::seconds(3)),
-        alerts.credentials->discord_webhook_url, std::move(options));
+        std::make_shared<net::CprHttpClient>(std::chrono::seconds(3)), webhook,
+        std::move(options));
 }
 
 AlertSession::AlertSession(const config::Configuration& config,
                            std::string_view strategy) {
-    if (!config.GetAlerts().enabled) {
+    const auto& alerts = config.GetAlerts();
+    if (!alerts.enabled) {
         return;
     }
     mAlerter = MakeAlerter(config, strategy);
     if (!mAlerter) {
         return;
     }
-    mLifecycle = config.GetAlerts().lifecycle;
-    auto sink = mAlerter->Sink();
-    sink->set_level(spdlog::level::err);
-    // Never removed: other threads may still log while the run stops, and
-    // the sink drops what it gets once the Alerter has closed.
-    spdlog::default_logger()->sinks().push_back(std::move(sink));
-    util::SetNoticeHandler(
-        [alerter = mAlerter](std::string_view text) { alerter->Notify(text); });
-    spdlog::info("alerts: error lines and notices go to Discord");
+    mHasDiscord =
+        alerts.credentials && !alerts.credentials->discord_webhook_url.empty();
+    mRedactedHeartbeat = alerts.RedactedHeartbeatUrl();
+    mHasHeartbeat = mRedactedHeartbeat.has_value();
+    mHeartbeatInterval = alerts.heartbeat_interval;
+    if (mHasDiscord) {
+        mLifecycle = alerts.lifecycle;
+        auto sink = mAlerter->Sink();
+        sink->set_level(spdlog::level::err);
+        // Never removed: other threads may still log while the run stops, and
+        // the sink drops what it gets once the Alerter has closed.
+        spdlog::default_logger()->sinks().push_back(std::move(sink));
+        util::SetNoticeHandler([alerter = mAlerter](std::string_view text) {
+            alerter->Notify(text);
+        });
+        spdlog::info("alerts: error lines and notices go to Discord");
+    }
 }
 
 AlertSession::~AlertSession() { Close(); }
@@ -132,36 +189,66 @@ void AlertSession::Close() {
     if (!mAlerter) {
         return;
     }
-    util::SetNoticeHandler({});
-    if (!mStopped && mLifecycle) {
-        mAlerter->Notify("stopped unexpectedly (see the log)");
+    if (mHasDiscord) {
+        util::SetNoticeHandler({});
+        if (!mStopped && mLifecycle) {
+            mAlerter->Notify("stopped unexpectedly (see the log)");
+        }
     }
     mAlerter->Close();
     mAlerter.reset();
 }
 
 void AlertSession::Started(std::string_view what) {
-    if (mAlerter && mLifecycle) {
+    if (mAlerter && mHasDiscord && mLifecycle) {
         mAlerter->Notify("started: " + std::string(what));
     }
 }
 
 void AlertSession::Stopped(std::string_view how) {
     mStopped = true;
-    if (mAlerter && mLifecycle) {
+    if (mAlerter && mHasDiscord && mLifecycle) {
         mAlerter->Notify(how);
     }
+}
+
+std::function<void()> AlertSession::LoopCallback() {
+    if (!mAlerter || !mHasHeartbeat) {
+        return {};
+    }
+    if (!mHeartbeatLogged && mRedactedHeartbeat) {
+        mHeartbeatLogged = true;
+        spdlog::info("alerts: heartbeat pings {} every {} ms",
+                     *mRedactedHeartbeat, mHeartbeatInterval.count());
+    }
+    return [alerter = mAlerter] { alerter->NoteAlive(); };
+}
+
+std::chrono::milliseconds AlertSession::MaxIdleSleep(
+    std::chrono::milliseconds cap) const noexcept {
+    if (!mHasHeartbeat) {
+        return cap;
+    }
+    const auto quarter =
+        std::max(std::chrono::milliseconds(1), mHeartbeatInterval / 4);
+    return std::min(cap, quarter);
 }
 
 void AddAlertCommand(CLI::App& app, CommandSlot& slot) {
     auto* sub = AddSubcommand(
         app, "alert",
-        "Post a test message to the Discord webhook in the secrets file "
-        "([alerts] discord_webhook_url), to check it before a run");
-    auto message = std::make_shared<std::string>("test alert from kestrel_app");
-    sub->add_option("message", *message, "What to post");
-    sub->callback(
-        [&slot, message] { slot = std::make_unique<AlertCommand>(*message); });
+        "Post a test message to the Discord webhook ([alerts] "
+        "discord_webhook_url) or send one test ping to the heartbeat URL "
+        "(--heartbeat), to check them before a run");
+    auto message = std::make_shared<std::optional<std::string>>();
+    auto heartbeat = std::make_shared<bool>(false);
+    sub->add_option("message", *message, "What to post to Discord");
+    sub->add_flag("--heartbeat", *heartbeat,
+                  "Send a test ping to <heartbeat_base_url>/<ping_key>/"
+                  "<heartbeat_slug>");
+    sub->callback([&slot, message, heartbeat] {
+        slot = std::make_unique<AlertCommand>(*message, *heartbeat);
+    });
 }
 
 }  // namespace kestrel::app

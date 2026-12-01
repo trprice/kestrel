@@ -6,6 +6,7 @@
 #include <chrono>
 #include <cstddef>
 #include <deque>
+#include <functional>
 #include <map>
 #include <memory>
 #include <optional>
@@ -32,6 +33,17 @@ namespace kestrel::net {
 // <id>/<token>, or the canary. or ptb. host. Redirects are refused (see
 // CprHttpClient), so an old discordapp.com URL would fail every post.
 bool IsDiscordWebhookUrl(std::string_view url);
+
+// Whether `url` is an https:// URL (or http:// on 127.0.0.1, localhost or
+// [::1], for local test servers) with a host, an optional port, a path of
+// letters, digits and "_.~-/" (no "//"; at least "/x" when `require_path`),
+// and no credentials, query or fragment.
+bool IsHttpsOrLoopbackUrl(std::string_view url, bool require_path);
+
+// Whether `url` is a valid dead-man's-switch target: an https:// URL (or
+// http:// on loopback for tests) with a host, a non-empty path, and no
+// credentials, query or fragment.
+bool IsHeartbeatUrl(std::string_view url);
 
 // What may not leave the machine, masked in every message: each of
 // `secrets` as given (an API key, the webhook), any run of 32 or more
@@ -115,8 +127,8 @@ struct AlerterOptions {
     // Bold first line of every message: which process this is, e.g.
     // "trend-paper (trend_ensemble, paper, binanceus)".
     std::string header;
-    // Masked wherever they appear (see RedactAlert); the webhook URL is
-    // always added.
+    // Masked wherever they appear (see RedactAlert); the webhook and
+    // heartbeat URLs are always added.
     std::vector<std::string> secrets;
     // Between posts, so a burst arrives as one message and stays under
     // Discord's limit of 5 posts in 2 s per webhook.
@@ -127,10 +139,21 @@ struct AlerterOptions {
     std::size_t max_message_bytes = 1900;
     // How long Close() keeps posting what is left.
     std::chrono::milliseconds close_timeout{std::chrono::seconds(10)};
+    // Dead-man's-switch URL (e.g. https://hc-ping.com/<key>/<slug>); empty:
+    // no heartbeat.
+    std::string heartbeat_url;
+    std::chrono::milliseconds heartbeat_interval{std::chrono::minutes(2)};
+    // Maximum age of the last NoteAlive() stamp before heartbeat pings pause;
+    // zero uses heartbeat_interval.
+    std::chrono::milliseconds heartbeat_max_lag{0};
+    // Clock for heartbeat and batch timing; empty uses steady_clock::now.
+    std::function<std::chrono::steady_clock::time_point()> clock;
 };
 
 class Alerter {
    public:
+    // At least one of `webhook_url` and `options.heartbeat_url` must be
+    // non-empty.
     Alerter(std::shared_ptr<HttpClient> http, std::string webhook_url,
             AlerterOptions options);
     // Close()s.
@@ -147,18 +170,30 @@ class Alerter {
     // Queues a notice to post as it is (not deduplicated), e.g. "started".
     void Notify(std::string_view text) noexcept;
 
+    // Stamps that the supervised loop just turned. Lock-free on steady-state
+    // passes; wakes the worker on the first stamp and after a stall so pings
+    // go out only while the loop keeps turning.
+    void NoteAlive() noexcept;
+
+    // Wakes the worker after a test advances options.clock.
+    void Wake() noexcept;
+
     // Posts what is queued, with the summaries of repeats, for up to
     // close_timeout (less if a retry would come after it), and stops the
     // worker, logging how many lines went unsent. Afterwards nothing is
-    // queued.
+    // queued and no heartbeats are sent.
     void Close();
 
     // Posts `text` now, on the calling thread, redacted, under the header;
     // for `kestrel_app alert`. Independent of the worker, but not to be
     // called alongside Close(), which releases the HTTP client: Close(),
-    // the destructor and SendNow() belong to the thread that owns the
-    // Alerter.
+    // the destructor, SendNow() and SendHeartbeat() belong to the thread that
+    // owns the Alerter.
     types::Result<void> SendNow(std::string_view text);
+
+    // Sends one synchronous GET to options.heartbeat_url (`kestrel_app alert
+    // --heartbeat`).
+    types::Result<void> SendHeartbeat();
 
     struct Core;
 

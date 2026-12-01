@@ -14,30 +14,28 @@ the reference sections, Known limitations and Done.
 
 From the Nov 20 2026 reviews of this list (GLM-5.3, then Gemini, checked
 against the code by Claude), renumbered on Nov 22 once the first three and
-half of the sixth were done (see Done). Each step's details are in its item
-under Projects; the live checks are under In progress.
+half of the sixth were done, and on Nov 30 once the alerts heartbeat was done
+(see Done). Each step's details are in its item under Projects; the live
+checks are under In progress.
 
-1. Alerts (Operations): the heartbeat that catches a dead process (the
-   Discord alerts for error lines, notices and outages are done). Before
-   any live run is left unattended.
-2. Checks on what the venue answers (Risk), added Nov 30 2026: the
+1. Checks on what the venue answers (Risk), added Nov 30 2026: the
    acknowledgement against the request, fills with impossible values,
    strategies' holdings against the account, an overdue fill for an order
    acknowledged as filled, and fills from another run. Before more live
    trading.
-3. The real-account checks for Kraken and Schwab, then `live_trading` on by
+2. The real-account checks for Kraken and Schwab, then `live_trading` on by
    default (In progress), when live trading there is planned.
-4. Binance.US pushed executions: its user-data stream (Venues), on a
+3. Binance.US pushed executions: its user-data stream (Venues), on a
    WebSocket host shared by its bar, quote and user-data streams, built
    first.
-5. Schwab pushed executions: `ACCT_ACTIVITY` (Venues).
-6. Kraken pushed executions: the v2 `executions` channel (In progress).
-7. The small engineering items (Engineering), each on its own.
-8. Kestrel's order IDs recorded per run (Operations).
-9. The `Migrate()` failure tests (Engineering), then quote retention by venue
+4. Schwab pushed executions: `ACCT_ACTIVITY` (Venues).
+5. Kraken pushed executions: the v2 `executions` channel (In progress).
+6. The small engineering items (Engineering), each on its own.
+7. Kestrel's order IDs recorded per run (Operations).
+8. The `Migrate()` failure tests (Engineering), then quote retention by venue
    (Operations).
-10. Continuous crypto recording (Operations), once retention is in.
-11. Research: backtest-against-live checks, `backtest --sweep`, the pair
+9. Continuous crypto recording (Operations), once retention is in.
+10. Research: backtest-against-live checks, `backtest --sweep`, the pair
     scanner (Backtesting and research).
 
 Not now: new strategies, the indicator backlog, MSVC, paper shorting fees.
@@ -221,16 +219,6 @@ Sections in priority order: safety first, then what is in use.
       Kestrel's own orders with their final state, not the venue's whole order
       history: a market maker cancels most of what it places (about 125k
       orders a day at the paper run's pace), which would outgrow `quotes`.
-- [ ] Alerts: a heartbeat. Ping a dead-man's-switch URL (healthchecks.io, or
-      ntfy with a cron check) every few minutes, so a crash, an OOM kill or
-      a VM restart, which log nothing, is noticed when the pings stop. One
-      check per process: processes sharing a secrets file would otherwise
-      ping one check, and a dead one would go unnoticed while the rest
-      ping. Healthchecks.io's ping key in the secrets file plus a check name
-      (slug) per config does it (`https://hc-ping.com/<key>/<slug>`). Ping
-      from the alerter's thread only while the runner's loop is turning
-      (a timestamp it stamps each pass), so a hung strategy thread stops the
-      pings too.
 - [ ] Health checks: stream reconnect counts and a clock-skew warning
       (stale feeds are already logged; see Done)
 - [ ] Run several strategies in one process, sharing data subscriptions
@@ -928,6 +916,15 @@ the header of the code concerned.
       passes, `momentum_rotation` fails), the bad-print scan and the
       breakout as one account the same day, and the breakout's paper run on
       Binance.US started Nov 28 2026 (runs 52–58, one process per pair)
+- [x] Alerts: a heartbeat (`[alerts] heartbeat_slug`, `heartbeat_interval_ms`,
+      `heartbeat_base_url`, with `heartbeat_ping_key` in the secrets file;
+      `net::Alerter`, `kestrel_app alert --heartbeat`): `run` and `stream
+      --store` ping `<base_url>/<ping_key>/<slug>` (default
+      `https://hc-ping.com`, Healthchecks.io's per-slug URL so processes
+      sharing `secrets.toml` each have their own check) from the alerter
+      thread only while the main loop's lock-free timestamp keeps turning,
+      pausing pings (and posting one Discord notice when configured) if the
+      loop stalls (Nov 30 2026)
 - [x] Alerts for outages and the risk gate: no quote for any symbol for 5
       minutes of open market (`run`, `stream`) and a daily bar 30 minutes
       late (`run`) log one error each; the risk gate's halts, closes,

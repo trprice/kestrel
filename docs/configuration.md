@@ -43,10 +43,11 @@ warns if other users can read it):
 | Schwab | `KESTREL_SCHWAB_APP_KEY`, `KESTREL_SCHWAB_APP_SECRET` | `[schwab] app_key`, `app_secret` |
 | Databento | `KESTREL_DATABENTO_API_KEY` | `[databento] api_key` |
 | Database | `KESTREL_DATABASE_PASSWORD` | `[database] password` |
-| Alerts | `KESTREL_ALERTS_DISCORD_WEBHOOK_URL` | `[alerts] discord_webhook_url` |
+| Alerts | `KESTREL_ALERTS_DISCORD_WEBHOOK_URL`, `KESTREL_ALERTS_HEARTBEAT_PING_KEY` | `[alerts] discord_webhook_url`, `heartbeat_ping_key` |
 
-Environment variables win over the file, and a key and its secret must both be
-given. `KESTREL_SECRETS_FILE` or `[general] secrets_file` points at a different
+Environment variables win over the file, and a venue key and its secret must
+both be given (the two `[alerts]` credentials are independent).
+`KESTREL_SECRETS_FILE` or `[general] secrets_file` points at a different
 file. Kraken and Binance.US market data need no credentials, so paper mode on
 them needs none at all. Schwab's market data is behind OAuth, so Schwab needs
 its app key and secret, and tokens, in paper mode too. Live mode without
@@ -230,58 +231,116 @@ Whether `run` stores what it does in the `[database]`; see
 
 ## `[alerts]`
 
-`run`, and `stream` and `bars` when recording (`--store`, as the Schwab
-quote recorder does), post their error lines, and a notice when they start
-and stop, to a Discord webhook. Looking at quotes or bars without `--store`
-posts nothing. The webhook URL holds its token, so it is a credential:
-`[alerts] discord_webhook_url` in the secrets file, or
-`KESTREL_ALERTS_DISCORD_WEBHOOK_URL` (it must be
-`https://discord.com/api/webhooks/<id>/<token>`; a URL in the main config is
-refused, as is any other key in the secrets file's `[alerts]`). With no
-webhook, alerts are off, with a warning if `[alerts]` is in the config. Make one in Discord under the
-channel's Edit Channel → Integrations → Webhooks, and check it with
-`kestrel_app alert` before a run.
+`[alerts]` drives two independent channels on one background thread:
+
+- **Discord webhook:** `run`, and `stream` and `bars` when recording
+  (`--store`, as the Schwab quote recorder does), post their error lines,
+  notices, and a message when they start and stop. Looking at quotes or bars
+  without `--store` posts nothing. Make a webhook in Discord under Edit
+  Channel → Integrations → Webhooks, put it in `[alerts] discord_webhook_url`
+  in the secrets file or `KESTREL_ALERTS_DISCORD_WEBHOOK_URL` (it must be
+  `https://discord.com/api/webhooks/<id>/<token>`), and check it with
+  `kestrel_app -c config/kestrel.toml alert`.
+- **Dead-man's-switch heartbeat:** `run` and `stream --store` send `GET
+  <heartbeat_base_url>/<heartbeat_ping_key>/<heartbeat_slug>` (by default
+  `https://hc-ping.com/<key>/<slug>`, Healthchecks.io's per-slug URL) every
+  `heartbeat_interval_ms`, so a crash, `SIGKILL`, out-of-memory kill or VM
+  restart is caught when the pings stop. Put the project's ping key in
+  `[alerts] heartbeat_ping_key` in the secrets file or
+  `KESTREL_ALERTS_HEARTBEAT_PING_KEY` (1-128 ASCII letters, digits, `_` or
+  `-`), set a distinct `heartbeat_slug` in each process's config file, and
+  check it with `kestrel_app -c config/kestrel.toml alert --heartbeat`.
+
+Why `heartbeat_slug` goes in each config rather than the secrets file:
+processes on one host often share `secrets.toml`. Sharing one check URL would
+let surviving processes mask a dead one; pairing the shared
+`heartbeat_ping_key` with a per-config `heartbeat_slug` gives each process its
+own check, and leaves ad-hoc configs without `heartbeat_slug` quiet.
+
+Set the checks up in Healthchecks.io before the run:
+
+- **Create a check for each slug** (in the project whose ping key is in the
+  secrets file, with the slug as its name or slug). A ping to a slug with no
+  check gets a 404, which stops the heartbeat for the run; with a webhook
+  configured, Discord gets a notice saying so, but Healthchecks itself never
+  reports a check that does not exist. `alert --heartbeat` shows the 404
+  before a run.
+- **Set its period to `heartbeat_interval_ms`** (2 minutes by default) and a
+  grace time of a few minutes. A new Healthchecks.io check defaults to a
+  1-day period and 1-hour grace, which would report a dead process up to a
+  day late.
+- **Pause the check before a planned stop or restart.** A stop ends the
+  pings like a crash does, so an unpaused check goes down after its grace
+  time; the first ping after the restart resumes it.
+
+Credentials (`discord_webhook_url`, `webhook_url`, `heartbeat_ping_key`,
+`ping_key`, `heartbeat_url`) are refused in the main config, as are unknown
+keys in the secrets file's `[alerts]`. Either channel can run without the
+other, or both together. When `enabled` is `true`, setting `heartbeat_slug`
+without `heartbeat_ping_key` logs a warning and leaves the heartbeat off; an
+`[alerts]` table with neither a webhook nor a configured heartbeat warns too.
 
 | Key | Meaning |
 |---|---|
-| `enabled` | default `true`; `false` mutes a configured webhook |
-| `lifecycle` | also post when the command starts and stops (default `true`); a start with no stop before it means the process died |
-| `name` | what the messages call this process: 1-100 bytes on one line (default the config file's name, e.g. `trend-paper`) |
+| `enabled` | default `true`; `false` mutes both a configured webhook and heartbeat |
+| `lifecycle` | Discord: also post when the command starts and stops (default `true`); a start with no stop before it means the process died |
+| `name` | Discord: what the messages call this process: 1-100 bytes on one line (default the config file's name, e.g. `trend-paper`) |
+| `heartbeat_slug` | Heartbeat: this process's check slug (1-100 of `a-z`, `0-9`, `_`, `-`); omit for no heartbeat |
+| `heartbeat_interval_ms` | Heartbeat: period between pings in ms (default 120000, 2 minutes; 5000–3600000) |
+| `heartbeat_base_url` | Heartbeat: `https://` base URL without credentials, query or fragment (default `"https://hc-ping.com"`; one trailing `/` is stripped, and `//` is refused) |
 
-Each message is headed with the name, the strategy, the mode and the
+Each Discord message is headed with the name, the strategy, the mode and the
 provider. Lines are sent at most once in 5 minutes: repeats (lines that
 differ only in their digits) are counted and summarised when the 5 minutes
 are up. A burst goes out as one message, at most one post every 2 seconds.
 Logging never waits for Discord: up to 64 lines wait to be posted, and the
 rest are counted and reported as dropped. When Discord refuses the webhook
-(401, 403 or 404), alerts stop for the rest of the run, with a warning in the
-log; a message it rejects (another 4xx, such as a 400) is dropped, with a
-warning, and the next is sent; a 429 is retried after the wait Discord asks
-for, other failures after 5 seconds, doubling to a minute. Stopping posts what
-is left, a post every half second, for up to 10 seconds (less when a retry
-would come after that), and logs how many lines it could not send.
+(401, 403 or 404), Discord alerts stop for the rest of the run, with a warning
+in the log, without affecting the heartbeat; a message Discord rejects
+(another 4xx, such as a 400) is dropped, with a warning, and the next is sent;
+a 429 is retried after the wait Discord asks for, other failures after 5
+seconds, doubling to a minute. Stopping posts what is left, a post every half
+second, for up to 10 seconds (less when a retry would come after that), and
+logs how many lines it could not send.
 
-Before a message leaves the machine, every credential in the configuration,
+Before a message leaves the machine, every credential in the configuration
+(`heartbeat_ping_key` included, even when shorter than 32 characters),
 the Schwab account number and the webhook (and its token on its own) are
 masked, as is any run of 32 or more letters and digits (a
 Schwab account hash, a token) and the amount after "balance of", "balance
 is", "balance is still" and "equity" (in any case, with or without a `$`).
 The amounts are matched by wording, so a new log line that prints a balance
 another way is not masked. Prices, quantities, P&L and order IDs are kept. A
-line is cut at 4 KB, after the masking.
+line is cut at 4 KB, after the masking. Heartbeat HTTP errors label the
+request `"heartbeat"` and redact any error body, never logging
+`<heartbeat_ping_key>`.
 
 Besides the error lines, these are posted as notices (logged as warnings):
 what the risk gate does on its own (a halt, a close at market, a symbol
 paused for the day, and a loss limit's refusal of an order that adds to a
-position, once a day) and a database disk nearly full at startup (see
-`[database]`). Some problems log an error so that they reach Discord: no
-quote for any symbol for 5 minutes of regular open market (`run`, and `stream
---store`; plain `stream` logs it locally; the stream is down, where one quiet
-symbol only warns), and a daily bar 30 minutes late (`run`; the bar stream may
-be down). Each is posted once, and its end is logged.
+position, once a day), a stalled main loop (below), and a database disk
+nearly full at startup (see `[database]`). Some problems log an error so that
+they reach Discord: no quote for any symbol for 5 minutes of regular open
+market (`run`, and `stream --store`; plain `stream` logs it locally; the
+stream is down, where one quiet symbol only warns), and a daily bar 30
+minutes late (`run`; the bar stream may be down). Each is posted once, and
+its end is logged.
 
-Alerts cannot report a process that has died (a kill, an out-of-memory
-kill, a VM restart); a heartbeat for that is on the TODO.
+**Dead processes and hung loops.** The alerter sends heartbeats only after the
+main loop stamps a lock-free liveness timestamp (`Runner::Run` on each pass,
+waking at least four times per `heartbeat_interval_ms` even on an idle 24/7
+feed, and `stream --store` every `min(10 s, heartbeat_interval_ms / 4)` when
+its duration is above zero; one-shot `bars --store` never stamps and never
+pings) and stops scheduling them as soon as shutdown begins. If the loop has
+not turned within `heartbeat_interval_ms`, the alerter withholds the ping so
+the external check goes late, logs a warning once (and queues one Discord
+notice if a webhook is active), and resumes pinging immediately when the loop
+turns again. When the heartbeat server refuses the check (400, 401, 403 or
+404), heartbeats stop for the rest of the run: the alerter logs an error and,
+with a webhook, posts a Discord notice that the process is not monitored
+(Discord alerts carry on). 408s, 429s, 5xx responses and network failures
+back off up to `heartbeat_interval_ms` (honoring `Retry-After`) and log when
+pings recover.
 
 ## `[database]`
 

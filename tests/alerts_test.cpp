@@ -70,6 +70,26 @@ TEST(Alerts, RecognisesDiscordWebhookUrls) {
         "https://discord.com/api/webhooks/1/abc/extra"));
 }
 
+TEST(Alerts, RecognisesHeartbeatUrls) {
+    EXPECT_TRUE(net::IsHeartbeatUrl("https://hc-ping.com/key-123/zec-mm"));
+    EXPECT_TRUE(
+        net::IsHeartbeatUrl("https://hc.example.com:8443/ping/key/slug"));
+    EXPECT_TRUE(net::IsHeartbeatUrl("http://127.0.0.1:18080/key/slug"));
+    EXPECT_TRUE(net::IsHeartbeatUrl("http://localhost:8080/key/slug"));
+    EXPECT_TRUE(net::IsHeartbeatUrl("http://[::1]:8080/key/slug"));
+
+    EXPECT_FALSE(net::IsHeartbeatUrl("http://hc-ping.com/key/slug"));
+    EXPECT_FALSE(net::IsHeartbeatUrl("https://hc-ping.com"));
+    EXPECT_FALSE(net::IsHeartbeatUrl("https://hc-ping.com/"));
+    EXPECT_FALSE(net::IsHeartbeatUrl("https://user:pw@hc-ping.com/key/slug"));
+    EXPECT_FALSE(net::IsHeartbeatUrl("https://hc-ping.com/key/slug?x=1"));
+    EXPECT_FALSE(net::IsHeartbeatUrl("https://hc-ping.com/key/slug#frag"));
+    EXPECT_FALSE(net::IsHeartbeatUrl("https://hc-ping.com//key/slug"));
+    EXPECT_FALSE(net::IsHeartbeatUrl("https://[not_an_ip!]/key/slug"));
+    EXPECT_FALSE(net::IsHeartbeatUrl("https://[deadbeef]/key/slug"));
+    EXPECT_FALSE(net::IsHeartbeatUrl(""));
+}
+
 TEST(Alerts, AmountsNeedTheWholeWordAndANumber) {
     EXPECT_EQ(net::RedactAlert("noequity 12", {}), "noequity 12");
     EXPECT_EQ(net::RedactAlert("the balance is low at 12", {}),
@@ -437,6 +457,13 @@ class WarningSink final : public spdlog::sinks::base_sink<std::mutex> {
         });
     }
 
+    bool Saw(std::string_view text) {
+        std::lock_guard lock(mMutex);
+        return std::ranges::any_of(mLines, [&](const std::string& line) {
+            return line.find(text) != std::string::npos;
+        });
+    }
+
    protected:
     void sink_it_(const spdlog::details::log_msg& msg) override {
         {
@@ -453,10 +480,28 @@ class WarningSink final : public spdlog::sinks::base_sink<std::mutex> {
     std::vector<std::string> mLines;
 };
 
+// Attaches a sink before Alerter starts its worker thread and removes it
+// after Alerter closes, even if an assertion aborts early.
+class ScopedLogSink {
+   public:
+    explicit ScopedLogSink(std::shared_ptr<spdlog::sinks::sink> sink)
+        : mSink(std::move(sink)) {
+        spdlog::default_logger()->sinks().push_back(mSink);
+    }
+    ~ScopedLogSink() {
+        auto& sinks = spdlog::default_logger()->sinks();
+        std::erase(sinks, mSink);
+    }
+    ScopedLogSink(const ScopedLogSink&) = delete;
+    ScopedLogSink& operator=(const ScopedLogSink&) = delete;
+
+   private:
+    std::shared_ptr<spdlog::sinks::sink> mSink;
+};
+
 TEST(Alerter, StopsForGoodWhenDiscordRefusesTheWebhook) {
     auto warnings = std::make_shared<WarningSink>();
-    auto& sinks = spdlog::default_logger()->sinks();
-    sinks.push_back(warnings);
+    ScopedLogSink sink_guard(warnings);
     auto http = std::make_shared<FakeWebhook>();
     http->failures.push_back(Fail(types::ErrorCategory::kNotFound));
     net::Alerter alerter(http, kWebhook, Fast());
@@ -466,7 +511,6 @@ TEST(Alerter, StopsForGoodWhenDiscordRefusesTheWebhook) {
     const bool stopped = warnings->WaitFor("no more alerts this run");
     logger->error("two");
     alerter.Close();
-    std::erase(sinks, warnings);
     ASSERT_TRUE(stopped);
     EXPECT_EQ(http->Count(), 1u);
 }
@@ -658,6 +702,296 @@ TEST(HttpError, RetryAfterKeepsItsFraction) {
     EXPECT_EQ(after("0"), std::nullopt);
     EXPECT_EQ(after("soon"), std::nullopt);
     EXPECT_EQ(after("1e9"), std::chrono::milliseconds(86'400'000));
+}
+
+// Synthetic steady_clock starting at epoch 0 so tests cover the zero-epoch
+// sentinel edge case without sleeping.
+class FakeClock {
+   public:
+    using Time = std::chrono::steady_clock::time_point;
+
+    Time Now() const {
+        return Time(std::chrono::nanoseconds(
+            mTicks.load(std::memory_order_seq_cst)));
+    }
+    void Advance(std::chrono::milliseconds delta) {
+        mTicks.fetch_add(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(delta).count(),
+            std::memory_order_seq_cst);
+    }
+
+   private:
+    std::atomic<std::int64_t> mTicks{0};
+};
+
+TEST(Alerter, PingsHeartbeatWhileLoopTurnsAndPausesWhenStalled) {
+    FakeClock clock;
+    auto warnings = std::make_shared<WarningSink>();
+    ScopedLogSink sink_guard(warnings);
+    auto http = std::make_shared<FakeWebhook>();
+    auto options = Fast();
+    options.heartbeat_url = "https://hc-ping.com/short-ping-key-22chars/zec-mm";
+    options.secrets = {"short-ping-key-22chars"};
+    options.heartbeat_interval = 2min;
+    options.clock = [&clock] { return clock.Now(); };
+
+    net::Alerter alerter(http, kWebhook, options);
+    // Wake() synchronises a full worker pass: before NoteAlive() is ever
+    // called, no heartbeat goes out.
+    alerter.Wake();
+    EXPECT_EQ(http->Count(), 0u);
+
+    // First turn at epoch 0 sends an immediate GET with label "heartbeat".
+    alerter.NoteAlive();
+    ASSERT_TRUE(http->WaitForPosts(1));
+    EXPECT_EQ(http->requests[0].method, net::HttpMethod::kGet);
+    EXPECT_EQ(http->requests[0].url, options.heartbeat_url);
+    EXPECT_EQ(http->requests[0].label, "heartbeat");
+    EXPECT_TRUE(http->requests[0].body.empty());
+
+    // Healthy loop turning through the 2-minute interval triggers ping #2.
+    clock.Advance(1min);
+    alerter.NoteAlive();
+    clock.Advance(1min);
+    alerter.NoteAlive();
+    alerter.Wake();
+    ASSERT_TRUE(http->WaitForPosts(2));
+    EXPECT_EQ(http->requests[1].method, net::HttpMethod::kGet);
+
+    // Simulate a hung strategy thread: time passes past heartbeat_interval
+    // with no NoteAlive(). Ping #3 is withheld and one Discord notice is sent.
+    clock.Advance(2min + 1s);
+    alerter.Wake();
+    ASSERT_TRUE(warnings->WaitFor("pausing heartbeat"));
+    ASSERT_TRUE(http->WaitForPosts(3));
+    EXPECT_EQ(http->requests[2].method, net::HttpMethod::kPost);
+    EXPECT_NE(
+        http->Content(2).find("heartbeat paused: main loop has not turned"),
+        std::string::npos);
+
+    // Remaining stalled for another 10 minutes sends neither pings nor repeat
+    // stall notices (Wake() blocks until the worker pass finishes).
+    clock.Advance(10min);
+    alerter.Wake();
+    EXPECT_EQ(http->Count(), 3u);
+
+    // Loop turns again: recovery logs and sends a fresh GET immediately.
+    alerter.NoteAlive();
+    ASSERT_TRUE(warnings->WaitFor("resuming heartbeat"));
+    ASSERT_TRUE(http->WaitForPosts(4));
+    EXPECT_EQ(http->requests[3].method, net::HttpMethod::kGet);
+
+    alerter.Close();
+    EXPECT_EQ(http->Count(), 4u);
+}
+
+// A check that does not exist (404) is never reported by Healthchecks, so
+// the refusal must reach Discord, though the worker's own log lines do not.
+TEST(Alerter, ARefusedHeartbeatIsPostedToDiscord) {
+    FakeClock clock;
+    auto warnings = std::make_shared<WarningSink>();
+    ScopedLogSink sink_guard(warnings);
+    auto http = std::make_shared<FakeWebhook>();
+    auto options = Fast();
+    options.heartbeat_url = "https://hc-ping.com/short-ping-key-22chars/zec-mm";
+    options.secrets = {"short-ping-key-22chars"};
+    options.heartbeat_interval = 2min;
+    options.clock = [&clock] { return clock.Now(); };
+    types::Error not_found = Fail(types::ErrorCategory::kNotFound);
+    not_found.http_status = 404;
+    not_found.message = "not found: /short-ping-key-22chars/zec-mm";
+    http->failures.push_back(not_found);
+
+    net::Alerter alerter(http, kWebhook, options);
+    alerter.NoteAlive();
+    ASSERT_TRUE(warnings->WaitFor("no more heartbeats this run"));
+    ASSERT_TRUE(http->WaitForPosts(2));
+    EXPECT_EQ(http->requests[0].method, net::HttpMethod::kGet);
+    EXPECT_EQ(http->requests[1].method, net::HttpMethod::kPost);
+    const std::string posted = http->Content(1);
+    EXPECT_NE(posted.find("heartbeat refused"), std::string::npos) << posted;
+    EXPECT_NE(posted.find("not monitored"), std::string::npos) << posted;
+    EXPECT_EQ(posted.find("short-ping-key-22chars"), std::string::npos)
+        << posted;
+
+    // No more pings, and no repeat of the notice.
+    clock.Advance(10min);
+    alerter.NoteAlive();
+    alerter.Wake();
+    EXPECT_EQ(http->Count(), 2u);
+    alerter.Close();
+}
+
+TEST(Alerter, HeartbeatOnlyModeWorksWithoutDiscordWebhook) {
+    FakeClock clock;
+    auto http = std::make_shared<FakeWebhook>();
+    net::AlerterOptions options;
+    options.heartbeat_url = "http://127.0.0.1:18080/ping-key/zec-paper";
+    options.heartbeat_interval = 30s;
+    options.clock = [&clock] { return clock.Now(); };
+
+    net::Alerter alerter(http, "", options);
+    auto logger = LoggerFor(alerter);
+    logger->error("ignored without webhook");
+    alerter.Notify("also ignored");
+    EXPECT_FALSE(alerter.SendNow("no discord").has_value());
+
+    ASSERT_TRUE(alerter.SendHeartbeat().has_value());
+    ASSERT_EQ(http->Count(), 1u);
+    EXPECT_EQ(http->requests[0].method, net::HttpMethod::kGet);
+
+    alerter.NoteAlive();
+    ASSERT_TRUE(http->WaitForPosts(2));
+    EXPECT_EQ(http->requests[1].method, net::HttpMethod::kGet);
+
+    alerter.Close();
+    EXPECT_FALSE(alerter.SendHeartbeat().has_value());
+    EXPECT_EQ(http->Count(), 2u);
+}
+
+TEST(Alerter, HeartbeatAndDiscordFailuresAreIndependentAndRedactPingKey) {
+    FakeClock clock;
+    auto warnings = std::make_shared<WarningSink>();
+    ScopedLogSink sink_guard(warnings);
+    auto http = std::make_shared<FakeWebhook>();
+
+    auto options = Fast();
+    options.heartbeat_url = "https://hc-ping.com/my-22-char-ping-key-01/slug";
+    options.secrets = {"my-22-char-ping-key-01"};
+    options.heartbeat_interval = 1min;
+    options.clock = [&clock] { return clock.Now(); };
+
+    // 1) 429 with retry_after = 0ms clamps to >= 1s; 2) 408 Request Timeout
+    // retries with 10s backoff (does NOT permanently disable); 3) 200 recovery;
+    // 4) Discord 404 disables webhook; 5) Heartbeat still pings at +1min!
+    http->failures.push_back(Fail(types::ErrorCategory::kRateLimit, 0ms));
+    types::Error timeout_408 = Fail(types::ErrorCategory::kRejected);
+    timeout_408.http_status = 408;
+    timeout_408.message = "408 timeout for my-22-char-ping-key-01";
+    http->failures.push_back(timeout_408);
+    http->failures.push_back(std::nullopt);
+    http->failures.push_back(Fail(types::ErrorCategory::kNotFound));
+
+    net::Alerter alerter(http, kWebhook, options);
+    alerter.NoteAlive();
+    ASSERT_TRUE(warnings->WaitFor("heartbeat failed"));
+    ASSERT_EQ(http->Count(), 1u);
+
+    // Zero retry_after was clamped to 1s: at +500ms no retry fires yet.
+    clock.Advance(500ms);
+    alerter.Wake();
+    EXPECT_EQ(http->Count(), 1u);
+
+    // At +1s retry #1 fires and hits 408, scheduling 10s backoff.
+    clock.Advance(500ms);
+    alerter.NoteAlive();
+    alerter.Wake();
+    ASSERT_EQ(http->Count(), 2u);
+
+    clock.Advance(10s);
+    alerter.NoteAlive();
+    alerter.Wake();
+    ASSERT_TRUE(warnings->WaitFor("heartbeat recovered"));
+    ASSERT_TRUE(http->WaitForPosts(3));
+    EXPECT_EQ(http->requests[2].method, net::HttpMethod::kGet);
+
+    // Discord fails with 404 and disables itself.
+    alerter.Notify("trigger discord 404");
+    ASSERT_TRUE(warnings->WaitFor("no more alerts this run"));
+    ASSERT_TRUE(http->WaitForPosts(4));
+    EXPECT_EQ(http->requests[3].method, net::HttpMethod::kPost);
+
+    // Heartbeat continues unaffected when the next interval elapses.
+    clock.Advance(1min);
+    alerter.NoteAlive();
+    alerter.Wake();
+    ASSERT_TRUE(http->WaitForPosts(5));
+    EXPECT_EQ(http->requests[4].method, net::HttpMethod::kGet);
+
+    // Synchronous SendHeartbeat() redacts ping keys echoed in error bodies.
+    types::Error echoed_400 = Fail(types::ErrorCategory::kRejected);
+    echoed_400.http_status = 400;
+    echoed_400.message = "bad request: /my-22-char-ping-key-01/slug (key "
+                         "my-22-char-ping-key-01)";
+    http->failures.push_back(echoed_400);
+    const auto sync_err = alerter.SendHeartbeat();
+    ASSERT_FALSE(sync_err.has_value());
+    EXPECT_EQ(sync_err.error().message.find("my-22-char-ping-key-01"),
+              std::string::npos)
+        << sync_err.error().message;
+    EXPECT_NE(sync_err.error().message.find("<secret>"), std::string::npos);
+
+    // Worker 400 permanently disables heartbeat and redacts the warning log.
+    http->failures.push_back(echoed_400);
+    clock.Advance(1min);
+    alerter.NoteAlive();
+    alerter.Wake();
+    ASSERT_TRUE(warnings->WaitFor("no more heartbeats this run"));
+    EXPECT_FALSE(warnings->Saw("my-22-char-ping-key-01"));
+
+    // Subsequent intervals send no more heartbeats once disabled by 400.
+    const std::size_t after_disable = http->Count();
+    clock.Advance(5min);
+    alerter.NoteAlive();
+    alerter.Wake();
+    EXPECT_EQ(http->Count(), after_disable);
+
+    alerter.Close();
+
+    // Short (<32 char) ping key and full heartbeat URL are masked in alerts.
+    const std::vector<std::string> secrets = {"my-22-char-ping-key-01",
+                                              options.heartbeat_url};
+    EXPECT_EQ(net::RedactAlert("key my-22-char-ping-key-01 and url " +
+                                   options.heartbeat_url,
+                               secrets),
+              "key <secret> and url <secret>");
+}
+
+TEST(Alerter, RejectsInvalidConstructorArguments) {
+    auto http = std::make_shared<FakeWebhook>();
+    EXPECT_THROW(net::Alerter(nullptr, kWebhook, Fast()),
+                 std::invalid_argument);
+    EXPECT_THROW(net::Alerter(http, "", Fast()), std::invalid_argument);
+    EXPECT_THROW(net::Alerter(http, "http://evil.example/hook", Fast()),
+                 std::invalid_argument);
+    auto bad_url = Fast();
+    bad_url.heartbeat_url = "http://hc-ping.com/key/slug";
+    EXPECT_THROW(net::Alerter(http, "", bad_url), std::invalid_argument);
+    auto bad_interval = Fast();
+    bad_interval.heartbeat_url = "https://hc-ping.com/key/slug";
+    bad_interval.heartbeat_interval = 0ms;
+    EXPECT_THROW(net::Alerter(http, "", bad_interval), std::invalid_argument);
+}
+
+TEST(Alerter, WakeWorksWithDefaultClockAndShortPathDoesNotOverRedact) {
+    auto http = std::make_shared<FakeWebhook>();
+    auto options = Fast();
+    options.heartbeat_url = "https://hc-ping.com/a";
+    options.heartbeat_interval = 1h;
+
+    net::Alerter alerter(http, kWebhook, options);
+    const auto start = std::chrono::steady_clock::now();
+    // Idle with !until on the default steady_clock: Wake() returns at once.
+    alerter.Wake();
+    EXPECT_EQ(http->Count(), 0u);
+
+    // With until = now + 1h in wait_until(), Wake() still returns at once.
+    alerter.NoteAlive();
+    ASSERT_TRUE(http->WaitForPosts(1));
+    alerter.Wake();
+    EXPECT_LT(std::chrono::steady_clock::now() - start, 2s);
+
+    // Short path "/a" (< 6 chars) does not mask "/api" in unrelated alerts,
+    // while the full heartbeat URL is still masked.
+    alerter.Notify("GET /api/v3/order on https://hc-ping.com/a");
+    ASSERT_TRUE(http->WaitForPosts(2));
+    EXPECT_NE(http->Content(1).find("GET /api/v3/order on <secret>"),
+              std::string::npos)
+        << http->Content(1);
+
+    alerter.Close();
+    // Wake() after Close() returns immediately too.
+    alerter.Wake();
 }
 
 }  // namespace

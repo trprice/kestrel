@@ -59,6 +59,9 @@ class RunCommand : public Command {
             alerts.Stopped("stopped early, on a signal");
             return 0;
         }
+        if (auto loop = alerts.LoopCallback()) {
+            (*runner)->SetLoopCallback(std::move(loop), alerts.MaxIdleSleep());
+        }
         spdlog::info("running {} mode={}", mName,
                      config::ToString(config.GetMode()));
         alerts.Started("running " + mName);

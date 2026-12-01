@@ -140,20 +140,31 @@ class StreamQuotesCommand : public Command {
                 "recording quotes for {} symbols for {}",
                 config.GetSymbols().size(), FormatDuration(mSeconds)));
         }
+        auto heartbeat = alerts && mSeconds > 0 && !stop.Stopping()
+                             ? alerts->LoopCallback()
+                             : nullptr;
+        const auto idle =
+            alerts ? alerts->MaxIdleSleep(std::chrono::seconds(10))
+                   : std::chrono::seconds(10);
+        if (heartbeat) {
+            heartbeat();
+        }
         const auto end =
             std::chrono::steady_clock::now() + std::chrono::seconds(mSeconds);
         // At least one Wait, so a signal already here counts (0 seconds).
         bool signalled = false;
         do {
-            signalled =
-                stop.Wait(std::min(end, std::chrono::steady_clock::now() +
-                                            std::chrono::seconds(10)));
+            signalled = stop.Wait(
+                std::min(end, std::chrono::steady_clock::now() + idle));
             if (const auto quiet = feed.Check(types::Now())) {
                 spdlog::error(
                     "stream: no quotes for any symbol for {} s of open "
                     "market; the stream may be down",
                     std::chrono::duration_cast<std::chrono::seconds>(*quiet)
                         .count());
+            }
+            if (heartbeat && !signalled) {
+                heartbeat();
             }
         } while (!signalled && std::chrono::steady_clock::now() < end);
         (*sub)->Stop();

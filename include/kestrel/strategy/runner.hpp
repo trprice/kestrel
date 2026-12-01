@@ -135,6 +135,12 @@ struct RunnerOptions {
     // of being valued again on the strategy's pair. Empty defaults to the
     // strategy's symbols.
     std::vector<types::Symbol> account_symbols;
+    // Run() only: called once right before the event loop starts and at the
+    // end of each pass through it (never in Drain()), so an external
+    // heartbeat knows the strategy thread is still turning. While set, Pop()
+    // waits at most max_idle_sleep even when nothing else is scheduled.
+    std::function<void()> on_loop_turn;
+    std::chrono::milliseconds max_idle_sleep{std::chrono::seconds(30)};
 };
 
 // Which of `open` (the orders open on the venue) are entries, to cancel when a
@@ -247,6 +253,11 @@ class Runner : private Context {
 
     // The strategy's structured log context.
     const LogContext& Log() const override { return mLog; }
+
+    // Sets the loop-turn callback and maximum idle sleep before Run() starts.
+    void SetLoopCallback(
+        std::function<void()> callback,
+        std::chrono::milliseconds max_idle_sleep = std::chrono::seconds(30));
 
     // Run() in pieces, for a driver that supplies events itself on one thread
     // and wants deterministic processing (see backtest::RunBacktest).
@@ -454,6 +465,8 @@ class Runner : private Context {
     std::shared_ptr<trading::TradingVenue> mVenue;
     std::unique_ptr<Strategy> mStrategy;
     const RunnerOptions mOptions;
+    std::function<void()> mOnLoopTurn;
+    std::chrono::milliseconds mMaxIdleSleep{std::chrono::seconds(30)};
     std::function<types::Timestamp()> mClock;
     // Set in the constructor (and in Begin() before any stream or poller
     // starts), so the poller and stream threads can log with it without

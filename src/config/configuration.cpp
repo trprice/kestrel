@@ -646,8 +646,38 @@ class ConfigParser {
         return d;
     }
 
-    // The [alerts] table, with the webhook from the environment or the
-    // secrets file. The URL is checked against Discord's form, never echoed.
+    static bool IsHeartbeatSlug(std::string_view slug) {
+        return !slug.empty() && slug.size() <= 100 &&
+               std::ranges::all_of(slug, [](char c) {
+                   return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+                          c == '_' || c == '-';
+               });
+    }
+
+    static bool IsHeartbeatPingKey(std::string_view key) {
+        return !key.empty() && key.size() <= 128 &&
+               std::ranges::all_of(key, [](char c) {
+                   return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                          (c >= '0' && c <= '9') || c == '_' || c == '-';
+               });
+    }
+
+    // https:// only (no loopback http), checked as net::IsHttpsOrLoopbackUrl
+    // checks the heartbeat URL, without its trailing '/'.
+    static std::optional<std::string> NormalizeHeartbeatBaseUrl(
+        std::string_view raw) {
+        if (!raw.starts_with("https://") ||
+            !net::IsHttpsOrLoopbackUrl(raw, false)) {
+            return std::nullopt;
+        }
+        if (raw.ends_with('/')) {
+            raw.remove_suffix(1);
+        }
+        return std::string(raw);
+    }
+
+    // The [alerts] table, with the webhook and ping key from the environment
+    // or the secrets file. Secrets are checked for form and never echoed.
     static Result<AlertSettings> Alerts(const toml::table& root,
                                         const LoadOptions& o) {
         AlertSettings a;
@@ -662,19 +692,22 @@ class ConfigParser {
         }
         if (section) {
             for (const char* key :
-                 {"discord_webhook_url", "webhook_url", "heartbeat_url"}) {
+                 {"discord_webhook_url", "webhook_url", "heartbeat_url",
+                  "heartbeat_ping_key", "ping_key"}) {
                 if (section->contains(key)) {
                     return MakeError(
                         ErrorCategory::kInvalidArgument,
                         std::string("[alerts] contains '") + key +
-                            "': a webhook URL is a credential and must come "
-                            "from the environment or the secrets file, never "
-                            "the main config");
+                            "': alert credentials must come from the "
+                            "environment or the secrets file, never the main "
+                            "config");
                 }
             }
         }
-        if (auto ok = RejectUnknownKeys(section, "alerts",
-                                        {"enabled", "lifecycle", "name"});
+        if (auto ok = RejectUnknownKeys(
+                section, "alerts",
+                {"enabled", "lifecycle", "name", "heartbeat_slug",
+                 "heartbeat_interval_ms", "heartbeat_base_url"});
             !ok) {
             return std::unexpected(ok.error());
         }
@@ -704,6 +737,41 @@ class ConfigParser {
                 }
                 a.name = *name;
             }
+            if (const auto* node = section->get("heartbeat_slug")) {
+                const auto slug = node->value<std::string>();
+                if (!node->is_string() || !slug || !IsHeartbeatSlug(*slug)) {
+                    return MakeError(
+                        ErrorCategory::kInvalidArgument,
+                        "[alerts] heartbeat_slug must be 1-100 characters of "
+                        "a-z, 0-9, '_' or '-'");
+                }
+                a.heartbeat_slug = *slug;
+            }
+            if (const auto* node = section->get("heartbeat_interval_ms")) {
+                const auto ms = node->is_integer() ? node->value<std::int64_t>()
+                                                   : std::nullopt;
+                if (!ms || *ms < 5'000 || *ms > 3'600'000) {
+                    return MakeError(
+                        ErrorCategory::kInvalidArgument,
+                        "[alerts] heartbeat_interval_ms must be a whole number "
+                        "of milliseconds between 5000 and 3600000");
+                }
+                a.heartbeat_interval = std::chrono::milliseconds(*ms);
+            }
+            if (const auto* node = section->get("heartbeat_base_url")) {
+                const auto raw = node->value<std::string>();
+                const auto normalized =
+                    node->is_string() && raw
+                        ? NormalizeHeartbeatBaseUrl(*raw)
+                        : std::nullopt;
+                if (!normalized) {
+                    return MakeError(
+                        ErrorCategory::kInvalidArgument,
+                        "[alerts] heartbeat_base_url must be an https:// URL "
+                        "with a host and no credentials, query or fragment");
+                }
+                a.heartbeat_base_url = *normalized;
+            }
         }
         auto secrets = Secrets(root, o);
         if (!secrets) {
@@ -718,7 +786,8 @@ class ConfigParser {
             }
             if (const auto* table = node.as_table()) {
                 for (const auto& [key, value] : *table) {
-                    if (key.str() != "discord_webhook_url") {
+                    if (key.str() != "discord_webhook_url" &&
+                        key.str() != "heartbeat_ping_key") {
                         return MakeError(ErrorCategory::kInvalidArgument,
                                          "the secrets file's [alerts] has an "
                                          "unknown key '" +
@@ -726,27 +795,58 @@ class ConfigParser {
                     }
                     if (!value.is_string()) {
                         return MakeError(ErrorCategory::kInvalidArgument,
-                                         "the secrets file's [alerts] "
-                                         "discord_webhook_url must be a "
-                                         "string");
+                                         "the secrets file's [alerts] " +
+                                             std::string(key.str()) +
+                                             " must be a string");
                     }
                 }
             }
         }
-        if (auto url = Secret(o, *secrets, "alerts", "discord_webhook_url",
-                              "KESTREL_ALERTS_DISCORD_WEBHOOK_URL")) {
-            if (!net::IsDiscordWebhookUrl(*url)) {
-                return MakeError(
-                    ErrorCategory::kInvalidArgument,
-                    "the alerts discord_webhook_url is not a Discord webhook "
-                    "URL (https://discord.com/api/webhooks/<id>/<token>)");
+        const auto url = Secret(o, *secrets, "alerts", "discord_webhook_url",
+                                "KESTREL_ALERTS_DISCORD_WEBHOOK_URL");
+        if (url && !net::IsDiscordWebhookUrl(*url)) {
+            return MakeError(
+                ErrorCategory::kInvalidArgument,
+                "the alerts discord_webhook_url is not a Discord webhook "
+                "URL (https://discord.com/api/webhooks/<id>/<token>)");
+        }
+        const auto ping_key =
+            Secret(o, *secrets, "alerts", "heartbeat_ping_key",
+                   "KESTREL_ALERTS_HEARTBEAT_PING_KEY");
+        if (ping_key && !IsHeartbeatPingKey(*ping_key)) {
+            return MakeError(
+                ErrorCategory::kInvalidArgument,
+                "the alerts heartbeat_ping_key must be 1-128 characters of "
+                "A-Z, a-z, 0-9, '_' or '-'");
+        }
+        if (url || ping_key) {
+            a.credentials =
+                AlertCredentials{url.value_or(""), ping_key.value_or("")};
+        }
+        if (section && a.enabled) {
+            const bool discord_keys =
+                section->contains("lifecycle") || section->contains("name");
+            const bool heartbeat_tuning =
+                section->contains("heartbeat_interval_ms") ||
+                section->contains("heartbeat_base_url");
+            if (a.heartbeat_slug && !ping_key) {
+                spdlog::warn(
+                    "[alerts] heartbeat_slug is set but no heartbeat_ping_key "
+                    "was found (the secrets file's [alerts], or "
+                    "KESTREL_ALERTS_HEARTBEAT_PING_KEY): heartbeat is off");
+            } else if (!a.heartbeat_slug && heartbeat_tuning) {
+                spdlog::warn(
+                    "[alerts] sets heartbeat options without heartbeat_slug: "
+                    "heartbeat is off");
             }
-            a.credentials = AlertCredentials{std::move(*url)};
-        } else if (section && a.enabled) {
-            spdlog::warn(
-                "[alerts] is set but no discord_webhook_url was found (the "
-                "secrets file's [alerts], or "
-                "KESTREL_ALERTS_DISCORD_WEBHOOK_URL): alerts are off");
+            if (!url &&
+                (discord_keys || (!a.heartbeat_slug && !heartbeat_tuning))) {
+                spdlog::warn(
+                    "[alerts] is set but no discord_webhook_url was found (the "
+                    "secrets file's [alerts], or "
+                    "KESTREL_ALERTS_DISCORD_WEBHOOK_URL): Discord alerts are "
+                    "off");
+            }
         }
         return a;
     }

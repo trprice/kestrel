@@ -87,7 +87,7 @@ order, on one thread and a simulated clock.
 | `Strategy` / `Context` (`strategy/`) | A strategy implements the hooks (`OnStart`, `OnBar`, `OnQuote`, `OnFill`, `OnOrderUpdate`, `OnSessionOpen`, `OnSessionClosing`, `OnTimer`, `OnStop`) and declares `Requirements`. `Context` is what it can see: the clock, its venue, symbol info, its bar history, the market's hours and, if asked for, its state store. Four are included: `MaCrossover` (SMA or EMA crossover), `MarketMaker` (quotes both sides from the quote stream), `Breakout` (bar-pattern setups from `patterns.hpp`, with an optional trend filter and ATR stop) and `MomentumRotation` (several symbols at once); each is described in [strategies/](strategies/README.md). |
 | `Runner` | Owns one strategy, run on one thread, with venue polling on a second. Cancels every order already open on the venue's symbols before the strategy starts (it assumes sole control of the account's orders), and with `cancel_entries_on_stop` (`run`) cancels the entries left open when it stops, keeping the orders that close a position. Queues events (conflating quotes per symbol; at most `max_queued_bars` bars, past which a bar is dropped and later backfilled), runs the strategy on one thread, calls its timer, takes fills and order updates pushed by the venue or polls for them, and puts the order tracker and risk gate between the strategy and the venue. `Begin`/`Drain`/`End` let a backtest drive it step by step. |
 | `TimedHttpClient` (`net/`) | Wraps any `HttpClient` and times each call into `LatencyStats`, per endpoint. The factory wraps every client it builds, so all venue traffic is measured. |
-| `Alerter` (`net/`) / `Notice` (`util/`) | Posts error-level log lines and `util::Notice` messages (risk-gate actions, low database disk, start/stop) to a Discord webhook on a background thread, batching bursts, deduplicating repeated errors, and redacting credentials, hashes and balances. |
+| `Alerter` (`net/`) / `Notice` (`util/`) | Posts error-level log lines and `util::Notice` messages (risk-gate actions, low database disk, start/stop, stalled main loop) to a Discord webhook and pings a dead-man's-switch heartbeat URL while the main loop stamps liveness (`NoteAlive`), all on one background thread, batching bursts, deduplicating repeated errors, and redacting credentials, hashes and balances. |
 | `FeedWatch` (`data/`) | Tracks open-market silence across a whole quote stream so `Runner` and `stream` log one error when the stream is down and one info line when quotes return. |
 | `RunRecorder` | Inside the runner. Tracks P&L from the fills the runner sees and the latest marks, and writes fills, periodic snapshots and response-time windows to a `TradeLog`. Failures are logged and retried, never fatal. |
 | `StateStore` / `StrategyStateStore` | A key-value store a strategy keeps state in across restarts (`Context::State`, when `Requirements::state` asks); `StrategyStateStore` implements it on the `strategy_state` table, scoped by provider and mode. |
@@ -121,8 +121,10 @@ provider; the providers know nothing about strategies.
   signal stops cleanly and a second exits immediately.
 - **Quote writer thread** (`--store` only): inserts buffered quotes in batches.
 - **Alert worker thread** (`run`, `stream --store`, `bars --store`, when a
-  Discord webhook is configured): redacts, batches and posts queued error lines
-  and notices to Discord without blocking callers.
+  Discord webhook or heartbeat is configured): redacts, batches and posts
+  queued error lines and notices to Discord, and (`run`, `stream --store`)
+  pings the heartbeat URL while the main loop's atomic liveness timestamp stays
+  fresh, without blocking callers.
 
 ## Design notes
 
@@ -173,7 +175,8 @@ provider; the providers know nothing about strategies.
 include/kestrel/   public headers, one directory per area:
   types/             Decimal, Symbol, Timeframe, orders, errors, latency
   util/              retry, rate limiter, HMAC, JSON, notices
-  net/               HTTP client, its timing wrapper, Discord alerter
+  net/               HTTP client, its timing wrapper, Discord and heartbeat
+                     alerter
   config/            configuration, credentials, Schwab token store
   data/              DataSource and the provider data sources, streams,
                      FeedWatch

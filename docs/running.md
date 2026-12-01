@@ -47,13 +47,13 @@ for the config file.
 | Subcommand | Does |
 |---|---|
 | `bars <timeframe> <count> [--store]` | the last `count` completed bars per symbol, preceded by symbol info and followed by the venue's balances; with `--store` and a Discord webhook, posts its error lines and a notice when it starts and finishes |
-| `stream <seconds> [--store]` | live quotes for that many seconds; Ctrl-C or SIGTERM stops it early, with the quotes stored; with `--store` and a Discord webhook, posts its error lines and a notice when it starts and stops |
+| `stream <seconds> [--store]` | live quotes for that many seconds; Ctrl-C or SIGTERM stops it early, with the quotes stored; with `--store`, posts its error lines and start/stop notices to a configured Discord webhook and pings a configured heartbeat |
 | `stream-bars <timeframe> <seconds> [--store]` | completed bars as they close, for that many seconds (providers that offer it) |
 | `init-db` | creates or updates the database schema |
 | `backtest <strategy> --from <date> --to <date> [--quotes-from-trades] [--bars-from-database] [--keep-flagged-bars] [--fill-at-close] [--fill-timeframe TF [--fill-delay TF]] [--equity-csv FILE [--equity-interval TF]]` | replays a strategy over stored bars and quotes (or quotes rebuilt from stored trades) and prints a P&L summary; `--bars-from-database` never fetches bars from the provider; `--keep-flagged-bars` leaves bars marked `bad` or `wick` in `bar_flags` untouched instead of dropping or clamping them; `--fill-at-close` fills orders placed on a bar's close at that close; `--fill-timeframe` fills on finer bars (e.g. `1m`) than the strategy's; `--fill-delay` holds the orders placed on a close for that fixed timeframe (e.g. `4h`, a whole number of `--fill-timeframe` bars and shorter than the strategy's; not with `--fill-at-close` or daily bars on a closing market) before they fill; `--equity-csv` also writes the equity curve, sampled every `--equity-interval` (default `1m`; use `1h` or `1d` for a backtest of years); without it only the curve's ends are kept |
 | `trades --from <date> --to <date> [--store]` | the venue's public trades per symbol, a day at a time (Binance.US); `--store` saves them for `backtest --quotes-from-trades` |
-| `run <strategy>` | trades a strategy on live data, through the paper or live venue; with a Discord webhook configured, posts its error lines and a notice when it starts and stops (see [configuration.md](configuration.md#alerts)) |
-| `alert [message]` | posts a test message to the Discord webhook, to check it before a run |
+| `run <strategy>` | trades a strategy on live data, through the paper or live venue; with `[alerts]` configured, posts error lines, notices and start/stop messages to Discord and pings a dead-man's-switch heartbeat while the runner's loop turns (see [configuration.md](configuration.md#alerts)) |
+| `alert [message] [--heartbeat]` | sends a test message to the Discord webhook, a test ping to the configured heartbeat (`--heartbeat`), or both, to check `[alerts]` before a run |
 | `account [--days N] [--order ID] [--store]` | the venue's balances, positions, open orders and the fills of the last `N` days (default 7), and one order by ID; on Kraken, also the account's maker and taker fees on the `[general] symbols`; read-only on the venue |
 | `order <buy\|sell> <symbol> <quantity> [--limit P \| --stop P] [--tif gtc\|ioc\|fok\|day] [--post-only] [--client-id ID] [--no-risk] (--test \| --confirm)` | one order on the live venue, checked against the `[risk]` limits that apply to one order; Binance.US refuses `day`, and a stop order must be `gtc` (the default); `--post-only` makes a limit order refused rather than take liquidity |
 | `cancel <order_id> \| --all --confirm` | cancels one order, or every open order on the configured symbols, on the live venue |
@@ -265,10 +265,14 @@ refresh token had expired or been refused); there is no need to restart them.
   error when no quote has come for any symbol for 5 minutes of regular open
   market time (`stream` does too) or when a daily (or longer) bar is 30
   minutes late, and logs when each returns; see
-  [configuration.md](configuration.md#alerts). Every stream pings its
-  WebSocket every 20 s and reconnects one whose reply does not come back by
-  the next ping; Schwab's streamer also reconnects a connection that has sent
-  nothing, not even a heartbeat, for 60 s.
+  [configuration.md](configuration.md#alerts). With `[alerts] heartbeat_slug`
+  and `heartbeat_ping_key` configured, `run` (and `stream --store`) also pings
+  the dead-man's-switch heartbeat while its loop keeps turning; check Discord
+  and the heartbeat beforehand with `kestrel_app -c config/kestrel.toml alert`
+  and `kestrel_app -c config/kestrel.toml alert --heartbeat`. Every stream
+  pings its WebSocket every 20 s and reconnects one whose reply does not come
+  back by the next ping; Schwab's streamer also reconnects a connection that
+  has sent nothing, not even a heartbeat, for 60 s.
 
 The strategies, with their parameters, are described in
 [strategies/](strategies/README.md), and the risk limits in

@@ -4,11 +4,14 @@
 #include <spdlog/spdlog.h>
 
 #include <algorithm>
+#include <atomic>
 #include <condition_variable>
+#include <cstdint>
 #include <format>
 #include <functional>
 #include <mutex>
 #include <nlohmann/json.hpp>
+#include <stdexcept>
 #include <utility>
 
 namespace kestrel::net {
@@ -182,6 +185,105 @@ bool IsDiscordWebhookUrl(std::string_view url) {
     }
     const auto token = [](char c) { return IsWordChar(c) || c == '-'; };
     return take_while(token) > 0 && url.empty();
+}
+
+bool IsHttpsOrLoopbackUrl(std::string_view url, bool require_path) {
+    bool https = false;
+    if (url.starts_with("https://")) {
+        https = true;
+        url.remove_prefix(8);
+    } else if (url.starts_with("http://")) {
+        url.remove_prefix(7);
+    } else {
+        return false;
+    }
+    for (const unsigned char c : url) {
+        if (c <= 0x20 || c >= 0x7f || c == '@' || c == '?' || c == '#' ||
+            c == '\\') {
+            return false;
+        }
+    }
+    const auto slash = url.find('/');
+    const std::string_view authority =
+        slash == std::string_view::npos ? url : url.substr(0, slash);
+    const std::string_view path =
+        slash == std::string_view::npos ? "" : url.substr(slash);
+    if (authority.empty()) {
+        return false;
+    }
+    std::string_view host = authority;
+    std::string_view port;
+    if (authority.starts_with('[')) {
+        const auto close = authority.find(']');
+        if (close == std::string_view::npos || close == 1) {
+            return false;
+        }
+        const std::string_view ipv6 = authority.substr(1, close - 1);
+        if (ipv6.find(':') == std::string_view::npos ||
+            !std::ranges::all_of(ipv6, [](char c) {
+                return IsDigit(c) || (c >= 'a' && c <= 'f') ||
+                       (c >= 'A' && c <= 'F') || c == ':';
+            })) {
+            return false;
+        }
+        host = authority.substr(0, close + 1);
+        if (close + 1 < authority.size()) {
+            if (authority[close + 1] != ':') {
+                return false;
+            }
+            port = authority.substr(close + 2);
+            if (port.empty()) {
+                return false;
+            }
+        }
+    } else {
+        const auto colon = authority.find(':');
+        if (colon != std::string_view::npos) {
+            host = authority.substr(0, colon);
+            port = authority.substr(colon + 1);
+            if (port.empty() || port.find(':') != std::string_view::npos) {
+                return false;
+            }
+        }
+        if (host.empty() || host.front() == '.' || host.back() == '.' ||
+            host.front() == '-' || host.back() == '-' ||
+            host.find("..") != std::string_view::npos ||
+            !std::ranges::all_of(host, [](char c) {
+                return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                       (c >= '0' && c <= '9') || c == '.' || c == '-';
+            })) {
+            return false;
+        }
+    }
+    if (!https && host != "127.0.0.1" && host != "localhost" &&
+        host != "[::1]") {
+        return false;
+    }
+    if (!port.empty()) {
+        if (port.size() > 5 || !std::ranges::all_of(port, IsDigit)) {
+            return false;
+        }
+        int value = 0;
+        for (const char c : port) {
+            value = value * 10 + (c - '0');
+        }
+        if (value < 1 || value > 65535) {
+            return false;
+        }
+    }
+    if (require_path && path.size() < 2) {
+        return false;
+    }
+    if (path.find("//") != std::string_view::npos) {
+        return false;
+    }
+    return std::ranges::all_of(path, [](char c) {
+        return IsWordChar(c) || c == '.' || c == '~' || c == '-' || c == '/';
+    });
+}
+
+bool IsHeartbeatUrl(std::string_view url) {
+    return IsHttpsOrLoopbackUrl(url, true);
 }
 
 std::string RedactAlert(std::string_view text,
@@ -412,18 +514,45 @@ struct Alerter::Core {
     std::string url;
     AlerterOptions options;
 
-    std::mutex mutex;  // guards intake, dropped and closed
+    // Guards intake, dropped, closed, webhook_disabled and wakeup flags.
+    std::mutex mutex;
     std::condition_variable wake;
+    std::condition_variable nudge_ack;
     std::deque<Item> intake;
     std::size_t dropped = 0;
     bool closed = false;
+    bool webhook_disabled = false;
+    bool heartbeat_wake = false;
+    bool nudged = false;
+    bool worker_done = false;
+    std::uint64_t nudge_seq = 0;
+    std::uint64_t nudge_done = 0;
+
+    std::atomic<std::int64_t> last_alive_ticks{0};
+    std::atomic<bool> alive_seen{false};
+    std::atomic<bool> alive_stalled{false};
+
+    Clock::time_point Now() const {
+        return options.clock ? options.clock() : Clock::now();
+    }
+
+    Clock::time_point LastAlive() const noexcept {
+        return Clock::time_point(Clock::duration(
+            last_alive_ticks.load(std::memory_order_seq_cst)));
+    }
+
+    std::chrono::milliseconds MaxLag() const noexcept {
+        return options.heartbeat_max_lag > std::chrono::milliseconds::zero()
+                   ? options.heartbeat_max_lag
+                   : options.heartbeat_interval;
+    }
 
     // Never blocks for long, never throws: called while logging.
     void Queue(std::string text, bool dedup) noexcept {
         try {
             {
                 std::lock_guard lock(mutex);
-                if (closed) {
+                if (closed || webhook_disabled) {
                     return;
                 }
                 if (intake.size() >= options.queue_capacity) {
@@ -456,7 +585,24 @@ struct Alerter::Core {
             DiscordWebhookBody(FormatAlertMessage(options.header, lines));
         auto sent = http->Send(request);
         if (!sent) {
-            return std::unexpected(sent.error());
+            types::Error error = sent.error();
+            error.message = RedactAlert(error.message, options.secrets);
+            return std::unexpected(std::move(error));
+        }
+        return {};
+    }
+
+    types::Result<void> Ping() {
+        HttpRequest request;
+        request.method = HttpMethod::kGet;
+        request.url = options.heartbeat_url;
+        // Errors and logs name the request by this, never by the URL.
+        request.label = "heartbeat";
+        auto sent = http->Send(request);
+        if (!sent) {
+            types::Error error = sent.error();
+            error.message = RedactAlert(error.message, options.secrets);
+            return std::unexpected(std::move(error));
         }
         return {};
     }
@@ -480,6 +626,17 @@ struct Alerter::Core {
 };
 
 void Alerter::Core::Run() {
+    struct ExitGuard {
+        Core& core;
+        ~ExitGuard() {
+            {
+                std::lock_guard lock(core.mutex);
+                core.worker_done = true;
+            }
+            core.nudge_ack.notify_all();
+        }
+    } on_exit{*this};
+
     tOnAlertWorker = true;
     AlertBatch batch(options.dedup_window);
     Clock::time_point next_post{};
@@ -490,44 +647,213 @@ void Alerter::Core::Run() {
     bool failing = false;
     bool seen_close = false;
     Clock::time_point close_deadline{};
+
+    bool heartbeat_disabled = options.heartbeat_url.empty();
+    bool heartbeat_started = false;
+    bool heartbeat_stalled = false;
+    bool heartbeat_failing = false;
+    std::chrono::milliseconds heartbeat_backoff{0};
+    Clock::time_point next_heartbeat{};
+    const auto max_lag = MaxLag();
+    std::uint64_t ack_nudge = 0;
+    // A notice from this thread straight into the batch (Discord only):
+    // the sink drops what this thread logs.
+    const auto notice = [&](std::string text, Clock::time_point at) {
+        if (webhook_disabled) {
+            return;
+        }
+        try {
+            batch.Add(RedactAlert(text, options.secrets), false, at);
+        } catch (...) {
+            batch.NoteDropped(1);
+        }
+    };
+
     for (;;) {
-        if (seen_close && batch.Empty()) {
+        if (seen_close && (webhook_disabled || batch.Empty())) {
             return;  // all posted; nothing more can be queued
         }
         std::deque<Item> items;
         std::size_t lost = 0;
         {
             std::unique_lock lock(mutex);
+            if (nudge_done < ack_nudge) {
+                nudge_done = ack_nudge;
+                nudge_ack.notify_all();
+            }
+            if (webhook_disabled && heartbeat_disabled) {
+                return;
+            }
+            if (!heartbeat_disabled && !seen_close) {
+                if (!heartbeat_started &&
+                    alive_seen.load(std::memory_order_acquire)) {
+                    heartbeat_started = true;
+                    next_heartbeat = Now();
+                } else if (heartbeat_started && heartbeat_stalled &&
+                           Now() - LastAlive() <= max_lag) {
+                    next_heartbeat = Now();
+                }
+            }
             std::optional<Clock::time_point> until;
-            if (!batch.Empty()) {
+            if (!webhook_disabled && !batch.Empty()) {
                 until = next_post;
             }
-            if (const auto expiry = batch.NextExpiry()) {
-                until = until ? std::min(*until, *expiry) : *expiry;
+            if (!webhook_disabled) {
+                if (const auto expiry = batch.NextExpiry()) {
+                    until = until ? std::min(*until, *expiry) : *expiry;
+                }
+            }
+            if (!heartbeat_disabled && !seen_close && heartbeat_started &&
+                (!heartbeat_stalled || Now() - LastAlive() <= max_lag)) {
+                until =
+                    until ? std::min(*until, next_heartbeat) : next_heartbeat;
             }
             if (seen_close) {
                 until =
                     until ? std::min(*until, close_deadline) : close_deadline;
             }
             const auto ready = [&] {
-                return !intake.empty() || (closed && !seen_close);
+                return !intake.empty() || (closed && !seen_close) ||
+                       heartbeat_wake || nudged || (until && Now() >= *until);
             };
-            if (until) {
-                wake.wait_until(lock, *until, ready);
-            } else {
+            if (options.clock || !until) {
                 wake.wait(lock, ready);
+            } else {
+                wake.wait_until(lock, *until, ready);
             }
+            ack_nudge = nudge_seq;
+            heartbeat_wake = false;
+            nudged = false;
             items.swap(intake);
             lost = std::exchange(dropped, 0);
             if (closed && !seen_close) {
                 seen_close = true;
-                close_deadline = Clock::now() + options.close_timeout;
+                close_deadline = Now() + options.close_timeout;
                 if (gap_only) {
                     next_post = {};
                 }
             }
         }
-        const auto now = Clock::now();
+
+        auto now = Now();
+        if (!heartbeat_disabled && !seen_close) {
+            if (!heartbeat_started &&
+                alive_seen.load(std::memory_order_acquire)) {
+                heartbeat_started = true;
+                next_heartbeat = now;
+            }
+            if (heartbeat_stalled && now - LastAlive() <= max_lag) {
+                heartbeat_stalled = false;
+                alive_stalled.store(false, std::memory_order_seq_cst);
+                spdlog::info(
+                    "alerts: main loop turned again; resuming heartbeat");
+                next_heartbeat = now;
+            }
+            if (heartbeat_started && !heartbeat_stalled &&
+                now >= next_heartbeat) {
+                const auto age = now - LastAlive();
+                if (age > max_lag) {
+                    alive_stalled.store(true, std::memory_order_seq_cst);
+                    if (now - LastAlive() > max_lag) {
+                        heartbeat_stalled = true;
+                        const auto secs =
+                            std::chrono::duration_cast<std::chrono::seconds>(
+                                age)
+                                .count();
+                        spdlog::warn(
+                            "alerts: main loop has not turned for {} s; "
+                            "pausing heartbeat",
+                            secs);
+                        notice(std::format("heartbeat paused: main loop "
+                                           "has not turned for {} s",
+                                           secs),
+                               now);
+                    } else {
+                        alive_stalled.store(false, std::memory_order_seq_cst);
+                    }
+                }
+                if (!heartbeat_stalled) {
+                    const auto pinged = Ping();
+                    now = Now();
+                    if (pinged) {
+                        if (heartbeat_failing) {
+                            heartbeat_failing = false;
+                            spdlog::info("alerts: heartbeat recovered");
+                        }
+                        heartbeat_backoff = std::chrono::milliseconds::zero();
+                        next_heartbeat = now + options.heartbeat_interval;
+                    } else {
+                        const types::Error& error = pinged.error();
+                        if (error.category == types::ErrorCategory::kAuth ||
+                            error.category == types::ErrorCategory::kNotFound ||
+                            (error.category ==
+                                 types::ErrorCategory::kRejected &&
+                             error.http_status && *error.http_status == 400)) {
+                            // Logged, and queued as a notice too, because
+                            // the sink ignores what this thread logs.
+                            // A 404 is usually a check that does not exist,
+                            // which Healthchecks will never report.
+                            spdlog::error(
+                                "alerts: heartbeat refused ({}); no more "
+                                "heartbeats this run",
+                                error.ToString());
+                            notice(std::format(
+                                       "heartbeat refused ({}): no more "
+                                       "heartbeats this run, so this process "
+                                       "is not monitored; check "
+                                       "heartbeat_slug, heartbeat_ping_key "
+                                       "and that the check exists",
+                                       error.ToString()),
+                                   now);
+                            heartbeat_disabled = true;
+                            alive_stalled.store(false,
+                                                std::memory_order_relaxed);
+                        } else {
+                            std::chrono::milliseconds wait;
+                            if (error.category ==
+                                types::ErrorCategory::kRateLimit) {
+                                const auto floor =
+                                    std::min<std::chrono::milliseconds>(
+                                        std::chrono::seconds(1),
+                                        options.heartbeat_interval);
+                                wait = std::clamp(
+                                    error.retry_after.value_or(
+                                        std::chrono::seconds(10)),
+                                    floor, options.heartbeat_interval);
+                            } else {
+                                const auto base =
+                                    std::min<std::chrono::milliseconds>(
+                                        std::chrono::seconds(10),
+                                        options.heartbeat_interval);
+                                heartbeat_backoff =
+                                    heartbeat_backoff ==
+                                            std::chrono::milliseconds::zero()
+                                        ? base
+                                        : std::min<std::chrono::milliseconds>(
+                                              heartbeat_backoff * 2,
+                                              options.heartbeat_interval);
+                                wait = heartbeat_backoff;
+                            }
+                            if (!heartbeat_failing) {
+                                heartbeat_failing = true;
+                                spdlog::warn(
+                                    "alerts: heartbeat failed ({}); retrying",
+                                    error.ToString());
+                            }
+                            next_heartbeat = now + wait;
+                        }
+                    }
+                }
+            }
+        }
+
+        if (webhook_disabled) {
+            if (seen_close || heartbeat_disabled) {
+                return;
+            }
+            continue;
+        }
+
         batch.NoteDropped(lost);
         for (auto& item : items) {
             try {
@@ -555,7 +881,7 @@ void Alerter::Core::Run() {
         }
         auto lines = batch.Take(Budget());
         const auto posted = Post(lines);
-        const auto after = Clock::now();
+        const auto after = Now();
         if (posted) {
             if (failing) {
                 failing = false;
@@ -574,19 +900,24 @@ void Alerter::Core::Run() {
             std::size_t unsent = lines.size() + batch.Size();
             {
                 std::lock_guard lock(mutex);
-                closed = true;
+                webhook_disabled = true;
                 unsent += intake.size() + dropped;
                 intake.clear();
+                dropped = 0;
             }
+            batch = AlertBatch(options.dedup_window);
             spdlog::warn(
                 "alerts: Discord refused the webhook ({}); no more alerts this "
                 "run ({} line(s) not sent)",
                 error.ToString(), unsent);
-            return;
+            if (seen_close || heartbeat_disabled) {
+                return;
+            }
+            continue;
         }
         if (error.category == types::ErrorCategory::kRejected &&
             error.http_status && *error.http_status >= 400 &&
-            *error.http_status < 500) {
+            *error.http_status < 500 && *error.http_status != 408) {
             // Discord refused this message itself (a 400: too long, say):
             // the same post would fail forever and hold back every line
             // behind it, so it is dropped and the next is tried.
@@ -660,19 +991,55 @@ class AlertSink final : public spdlog::sinks::base_sink<std::mutex> {
 Alerter::Alerter(std::shared_ptr<HttpClient> http, std::string webhook_url,
                  AlerterOptions options)
     : mCore(std::make_shared<Core>()) {
+    if (!http) {
+        throw std::invalid_argument("alerts: http client is null");
+    }
+    if (webhook_url.empty() && options.heartbeat_url.empty()) {
+        throw std::invalid_argument(
+            "alerts: neither webhook_url nor heartbeat_url is set");
+    }
+    if (!webhook_url.empty() && !IsHttpsOrLoopbackUrl(webhook_url, true)) {
+        throw std::invalid_argument("alerts: invalid webhook URL");
+    }
+    if (!options.heartbeat_url.empty()) {
+        if (!IsHeartbeatUrl(options.heartbeat_url)) {
+            throw std::invalid_argument("alerts: invalid heartbeat URL");
+        }
+        if (options.heartbeat_interval <= std::chrono::milliseconds::zero()) {
+            throw std::invalid_argument(
+                "alerts: heartbeat_interval must be positive");
+        }
+    }
     std::erase_if(options.secrets,
                   [](const std::string& secret) { return secret.empty(); });
-    options.secrets.push_back(webhook_url);
-    // And its parts, should a line quote the token or <id>/<token> alone.
-    if (const auto at = webhook_url.find("/webhooks/");
-        at != std::string::npos) {
-        const std::string path = webhook_url.substr(at + 10);
-        options.secrets.push_back(path);
-        if (const auto slash = path.find('/'); slash != std::string::npos) {
-            options.secrets.push_back(path.substr(slash + 1));
+    if (!webhook_url.empty()) {
+        options.secrets.push_back(webhook_url);
+        // And its parts, should a line quote the token or <id>/<token> alone.
+        if (const auto at = webhook_url.find("/webhooks/");
+            at != std::string::npos) {
+            const std::string path = webhook_url.substr(at + 10);
+            options.secrets.push_back(path);
+            if (const auto slash = path.find('/'); slash != std::string::npos) {
+                options.secrets.push_back(path.substr(slash + 1));
+            }
+        }
+    }
+    if (!options.heartbeat_url.empty()) {
+        options.secrets.push_back(options.heartbeat_url);
+        const auto scheme = options.heartbeat_url.find("://");
+        if (scheme != std::string::npos) {
+            if (const auto slash =
+                    options.heartbeat_url.find('/', scheme + 3);
+                slash != std::string::npos) {
+                const std::string path = options.heartbeat_url.substr(slash);
+                if (path.size() >= 6) {
+                    options.secrets.push_back(path);
+                }
+            }
         }
     }
     mCore->http = std::move(http);
+    mCore->webhook_disabled = webhook_url.empty();
     mCore->url = std::move(webhook_url);
     mCore->options = std::move(options);
     mWorker = std::thread([core = mCore] { core->Run(); });
@@ -691,6 +1058,37 @@ void Alerter::Notify(std::string_view text) noexcept {
     }
 }
 
+void Alerter::NoteAlive() noexcept {
+    try {
+        const auto ticks = mCore->Now().time_since_epoch().count();
+        mCore->last_alive_ticks.store(ticks, std::memory_order_seq_cst);
+        const bool first =
+            !mCore->alive_seen.load(std::memory_order_relaxed) &&
+            !mCore->alive_seen.exchange(true, std::memory_order_acq_rel);
+        if (first || mCore->alive_stalled.load(std::memory_order_seq_cst)) {
+            {
+                std::lock_guard lock(mCore->mutex);
+                mCore->heartbeat_wake = true;
+            }
+            mCore->wake.notify_one();
+        }
+    } catch (...) {
+    }
+}
+
+void Alerter::Wake() noexcept {
+    std::unique_lock lock(mCore->mutex);
+    if (mCore->worker_done) {
+        return;
+    }
+    const std::uint64_t target = ++mCore->nudge_seq;
+    mCore->nudged = true;
+    mCore->wake.notify_one();
+    mCore->nudge_ack.wait(lock, [&] {
+        return mCore->worker_done || mCore->nudge_done >= target;
+    });
+}
+
 void Alerter::Close() {
     {
         std::lock_guard lock(mCore->mutex);
@@ -704,6 +1102,7 @@ void Alerter::Close() {
         // secrets now, while main() runs, not in static destruction.
         mCore->http.reset();
         mCore->url.clear();
+        mCore->options.heartbeat_url.clear();
         mCore->options.secrets.clear();
     }
 }
@@ -713,9 +1112,25 @@ types::Result<void> Alerter::SendNow(std::string_view text) {
         return types::MakeError(types::ErrorCategory::kInvalidArgument,
                                 "alerts: closed");
     }
+    if (mCore->url.empty()) {
+        return types::MakeError(types::ErrorCategory::kInvalidArgument,
+                                "alerts: no Discord webhook configured");
+    }
     AlertBatch one(std::chrono::milliseconds::zero());
-    one.Add(RedactAlert(text, mCore->options.secrets), false, Clock::now());
+    one.Add(RedactAlert(text, mCore->options.secrets), false, mCore->Now());
     return mCore->Post(one.Take(mCore->Budget()));
+}
+
+types::Result<void> Alerter::SendHeartbeat() {
+    if (!mCore->http) {
+        return types::MakeError(types::ErrorCategory::kInvalidArgument,
+                                "alerts: closed");
+    }
+    if (mCore->options.heartbeat_url.empty()) {
+        return types::MakeError(types::ErrorCategory::kInvalidArgument,
+                                "alerts: no heartbeat URL configured");
+    }
+    return mCore->Ping();
 }
 
 }  // namespace kestrel::net

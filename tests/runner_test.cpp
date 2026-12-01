@@ -2772,4 +2772,40 @@ TEST_F(RunnerTest, TrackOrderDeliversUpdatesForAdoptedOrders) {
     runner->End();
 }
 
+TEST_F(RunnerTest, DrainNeverInvokesLoopCallback) {
+    std::atomic<int> turns{0};
+    options.max_idle_sleep = std::chrono::milliseconds(5);
+    options.on_loop_turn = [&turns] {
+        turns.fetch_add(1, std::memory_order_relaxed);
+    };
+    Build();
+    ASSERT_OK(runner->Begin());
+    data->Close(5);
+    EXPECT_TRUE(runner->Drain());
+    runner->End();
+    EXPECT_EQ(turns.load(), 0);
+}
+
+TEST_F(RunnerTest, RunStampsLoopCallbackWhileIdleOn24x7Market) {
+    std::atomic<int> turns{0};
+    options.fill_poll_interval = std::chrono::milliseconds::zero();
+    options.fill_backstop_interval = std::chrono::milliseconds::zero();
+    options.quote_stream_down = std::chrono::milliseconds::zero();
+    options.stale_quote_warning = std::chrono::milliseconds::zero();
+    options.late_bar_error = std::chrono::milliseconds::zero();
+    Build();
+    runner->SetLoopCallback(
+        [&turns] { turns.fetch_add(1, std::memory_order_relaxed); },
+        std::chrono::milliseconds(5));
+
+    auto started = strategy->started.get_future();
+    thread = std::thread([this] { result = runner->Run(); });
+    started.wait();
+    for (int i = 0; i < 500 && turns.load() < 4; ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+    Finish();
+    EXPECT_GE(turns.load(), 4);
+}
+
 }  // namespace

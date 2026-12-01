@@ -28,9 +28,11 @@ struct DatabentoCredentials {
 };
 
 // A Discord webhook URL holds its token in the path
-// (https://discord.com/api/webhooks/<id>/<token>): whoever has it can post.
+// (https://discord.com/api/webhooks/<id>/<token>), and a Healthchecks ping
+// key lets anyone ping or create checks in the project.
 struct AlertCredentials {
     std::string discord_webhook_url;
+    std::string heartbeat_ping_key;
 };
 
 }  // namespace kestrel::config

@@ -208,6 +208,8 @@ if(KESTREL_BUILD_APP)
       "backtest_bars_from_database_needs_one|${_good}|1|--bars-from-database: no database|backtest,ma_crossover,--from,2026-01-01,--to,2026-02-01,--bars-from-database"
       "backtest_keep_flagged_bars_accepted|${_good}|1|--bars-from-database: no database|backtest,ma_crossover,--from,2026-01-01,--to,2026-02-01,--bars-from-database,--keep-flagged-bars"
       "run_live_without_risk|${_live}|1|live mode needs a [risk]|run,ma_crossover"
+      "alert_no_discord|${_good}|1|no Discord webhook|alert"
+      "alert_heartbeat_no_slug|${_good}|1|set heartbeat_slug|alert,--heartbeat"
       "databento_wrong_provider|${_good}|2|provider = \"databento\"|databento,--schema,ohlcv-1m,--file,/tmp/x.csv"
       "databento_bad_schema|${_databento}|105|unknown Databento schema|databento,--schema,mbo,--file,/tmp/x.csv"
       "databento_needs_cost_guard|${_databento}|2|--dry-run|databento,--schema,ohlcv-1m,--from,2025-01-02,--to,2025-01-03"

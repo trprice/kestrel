@@ -1,3 +1,6 @@
+#include <spdlog/sinks/ringbuffer_sink.h>
+#include <spdlog/spdlog.h>
+
 #include <atomic>
 #include <filesystem>
 #include <fstream>
@@ -477,7 +480,8 @@ TEST(Config, AlertsRefuseABadWebhookWithoutEchoingIt) {
 
 TEST(Config, AlertsRefuseAWebhookInTheMainFile) {
     for (const char* key :
-         {"discord_webhook_url", "webhook_url", "heartbeat_url", "token"}) {
+         {"discord_webhook_url", "webhook_url", "heartbeat_url",
+          "heartbeat_ping_key", "ping_key", "token"}) {
         auto cfg = config::KrakenConfiguration::Parse(
             std::string(kKrakenToml) + "\n[alerts]\n" + key + " = 'x'\n",
             NoEnv());
@@ -485,6 +489,182 @@ TEST(Config, AlertsRefuseAWebhookInTheMainFile) {
         EXPECT_NE(cfg.error().message.find("never the main config"),
                   std::string::npos)
             << key;
+    }
+}
+
+// Only one trailing '/' is stripped; "//" anywhere is refused (above).
+TEST(Config, AlertsHeartbeatBaseUrlLosesItsTrailingSlash) {
+    auto parsed = config::KrakenConfiguration::Parse(
+        std::string(kKrakenToml) +
+            "\n[alerts]\nheartbeat_base_url = 'https://hc-ping.com/'\n",
+        NoEnv());
+    ASSERT_OK(parsed);
+    EXPECT_EQ(parsed->GetAlerts().heartbeat_base_url, "https://hc-ping.com");
+}
+
+TEST(Config, AlertsTakeHeartbeatSettingsAndPingKeyFromSecretsAndEnv) {
+    const std::string toml =
+        std::string(kKrakenToml) +
+        "\n[alerts]\nheartbeat_slug = 'zec_mm-live1'\n"
+        "heartbeat_interval_ms = 60000\n"
+        "heartbeat_base_url = 'https://hc.example.com:8443/ping/'\n";
+    const auto dir =
+        std::filesystem::temp_directory_path() / "kestrel-alerts-hb-test";
+    std::filesystem::create_directories(dir);
+    {
+        std::ofstream(dir / "secrets.toml")
+            << "[alerts]\nheartbeat_ping_key = 'file-key_123'\n";
+    }
+    std::filesystem::permissions(dir / "secrets.toml",
+                                 std::filesystem::perms::owner_read |
+                                     std::filesystem::perms::owner_write);
+    auto o = NoEnv();
+    o.base_dir = dir;
+    auto from_file = config::KrakenConfiguration::Parse(toml, o);
+    ASSERT_OK(from_file);
+    const auto& alerts = from_file->GetAlerts();
+    EXPECT_EQ(alerts.heartbeat_slug, "zec_mm-live1");
+    EXPECT_EQ(alerts.heartbeat_interval, std::chrono::milliseconds(60'000));
+    EXPECT_EQ(alerts.heartbeat_base_url, "https://hc.example.com:8443/ping");
+    ASSERT_TRUE(alerts.credentials.has_value());
+    EXPECT_TRUE(alerts.credentials->discord_webhook_url.empty());
+    EXPECT_EQ(alerts.credentials->heartbeat_ping_key, "file-key_123");
+    EXPECT_EQ(alerts.HeartbeatUrl(),
+              "https://hc.example.com:8443/ping/file-key_123/zec_mm-live1");
+    EXPECT_EQ(alerts.RedactedHeartbeatUrl(),
+              "https://hc.example.com:8443/ping/<secret>/zec_mm-live1");
+
+    auto from_env = config::KrakenConfiguration::Parse(
+        toml,
+        [&] {
+            auto env =
+                NoEnv({{"KESTREL_ALERTS_HEARTBEAT_PING_KEY", "env-key_999"}});
+            env.base_dir = dir;
+            return env;
+        }());
+    std::filesystem::remove_all(dir);
+    ASSERT_OK(from_env);
+    EXPECT_EQ(from_env->GetAlerts().HeartbeatUrl(),
+              "https://hc.example.com:8443/ping/env-key_999/zec_mm-live1");
+}
+
+TEST(Config, AlertsDecoupleDiscordAndHeartbeatWarnings) {
+    const auto capture = [](auto fn) {
+        auto sink = std::make_shared<spdlog::sinks::ringbuffer_sink_mt>(16);
+        sink->set_level(spdlog::level::warn);
+        auto& sinks = spdlog::default_logger()->sinks();
+        sinks.push_back(sink);
+        fn();
+        std::erase(sinks, sink);
+        std::string joined;
+        for (const auto& line : sink->last_formatted()) {
+            joined += line;
+        }
+        return joined;
+    };
+
+    // Heartbeat-only config with ping key: no missing-Discord warning.
+    const std::string hb_only = capture([] {
+        auto cfg = config::KrakenConfiguration::Parse(
+            std::string(kKrakenToml) + "\n[alerts]\nheartbeat_slug = 'btc'\n",
+            NoEnv({{"KESTREL_ALERTS_HEARTBEAT_PING_KEY", "ping-key-22"}}));
+        ASSERT_OK(cfg);
+    });
+    EXPECT_EQ(hb_only, "");
+
+    // Heartbeat slug without ping key: warns about ping key, not Discord.
+    const std::string missing_key = capture([] {
+        auto cfg = config::KrakenConfiguration::Parse(
+            std::string(kKrakenToml) + "\n[alerts]\nheartbeat_slug = 'btc'\n",
+            NoEnv());
+        ASSERT_OK(cfg);
+        EXPECT_FALSE(cfg->GetAlerts().HeartbeatUrl().has_value());
+    });
+    EXPECT_NE(missing_key.find("no heartbeat_ping_key"), std::string::npos)
+        << missing_key;
+    EXPECT_EQ(missing_key.find("discord_webhook_url"), std::string::npos)
+        << missing_key;
+
+    // Heartbeat + Discord-only key (`name`) without Discord webhook: warns on
+    // missing Discord webhook.
+    const std::string missing_discord = capture([] {
+        auto cfg = config::KrakenConfiguration::Parse(
+            std::string(kKrakenToml) +
+                "\n[alerts]\nname = 'desk'\nheartbeat_slug = 'btc'\n",
+            NoEnv({{"KESTREL_ALERTS_HEARTBEAT_PING_KEY", "ping-key-22"}}));
+        ASSERT_OK(cfg);
+    });
+    EXPECT_NE(missing_discord.find("no discord_webhook_url"),
+              std::string::npos)
+        << missing_discord;
+
+    // Heartbeat interval without heartbeat_slug: warns clearly.
+    const std::string missing_slug = capture([] {
+        auto cfg = config::KrakenConfiguration::Parse(
+            std::string(kKrakenToml) +
+                "\n[alerts]\nheartbeat_interval_ms = 60000\n",
+            NoEnv());
+        ASSERT_OK(cfg);
+    });
+    EXPECT_NE(missing_slug.find("without heartbeat_slug"), std::string::npos)
+        << missing_slug;
+}
+
+TEST(Config, AlertsValidateHeartbeatFieldsWithoutEchoingSecrets) {
+    for (const std::string& bad_key :
+         {std::string(""), std::string("bad/secret-key"),
+          std::string("bad space"), std::string(129, 'k')}) {
+        auto cfg = config::KrakenConfiguration::Parse(
+            kKrakenToml,
+            NoEnv({{"KESTREL_ALERTS_HEARTBEAT_PING_KEY", bad_key}}));
+        ASSERT_FALSE(cfg.has_value()) << bad_key;
+        if (!bad_key.empty()) {
+            EXPECT_EQ(cfg.error().message.find(bad_key), std::string::npos);
+        }
+    }
+
+    const auto dir =
+        std::filesystem::temp_directory_path() / "kestrel-alerts-hb-bad-sec";
+    std::filesystem::create_directories(dir);
+    {
+        std::ofstream(dir / "secrets.toml")
+            << "[alerts]\nheartbeat_ping_key = 42\n";
+    }
+    std::filesystem::permissions(dir / "secrets.toml",
+                                 std::filesystem::perms::owner_read |
+                                     std::filesystem::perms::owner_write);
+    auto o = NoEnv();
+    o.base_dir = dir;
+    auto non_string = config::KrakenConfiguration::Parse(kKrakenToml, o);
+    std::filesystem::remove_all(dir);
+    EXPECT_FALSE(non_string.has_value());
+
+    for (const std::string& bad :
+         {std::string("heartbeat_slug = ''"),
+          std::string("heartbeat_slug = 'Upper'"),
+          std::string("heartbeat_slug = 'a/b'"),
+          "heartbeat_slug = '" + std::string(101, 'a') + "'",
+          std::string("heartbeat_slug = 7"),
+          std::string("heartbeat_interval_ms = 4999"),
+          std::string("heartbeat_interval_ms = 3600001"),
+          std::string("heartbeat_interval_ms = 5000.5"),
+          std::string("heartbeat_interval_ms = '5000'"),
+          std::string("heartbeat_base_url = 'http://hc-ping.com'"),
+          std::string("heartbeat_base_url = 'https://'"),
+          std::string("heartbeat_base_url = 'https://u:p@hc-ping.com'"),
+          std::string("heartbeat_base_url = 'https://hc-ping.com?x=1'"),
+          std::string("heartbeat_base_url = 'https://hc-ping.com#frag'"),
+          std::string("heartbeat_base_url = 'https://hc-ping.com//p'"),
+          std::string("heartbeat_base_url = 'https://hc-ping.com//'"),
+          std::string("heartbeat_base_url = 'https://hc-ping.com:0'"),
+          std::string("heartbeat_base_url = 'https://hc-ping.com:65536'"),
+          std::string("heartbeat_base_url = 'https://[deadbeef]'"),
+          std::string("heartbeat_base_url = 'https://[not_an_ip!]'")}) {
+        EXPECT_FALSE(
+            config::KrakenConfiguration::Parse(
+                std::string(kKrakenToml) + "\n[alerts]\n" + bad + "\n", NoEnv())
+                .has_value())
+            << bad;
     }
 }
 

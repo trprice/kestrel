@@ -53,6 +53,14 @@ limit_fill_model = "cross"
 [http]                         # optional
 # slow_request_ms = 2000       # warn about calls at least this slow
 
+[alerts]                       # optional; needs secrets in secrets.toml or env
+# enabled   = true             # false mutes both Discord and heartbeat
+# lifecycle = true             # post start and stop notices to Discord
+# name      = "kestrel"        # default: this config file's name
+# heartbeat_slug        = "btc-paper"          # one check slug per process
+# heartbeat_interval_ms = 120000               # ping period (5000..3600000)
+# heartbeat_base_url    = "https://hc-ping.com"
+
 [strategy]                     # parameters for the run / backtest subcommands
 # ma_crossover's are shown; docs/strategies/ describes every strategy's.
 # symbol      = "BTC/USD"      # must be in [general] symbols
