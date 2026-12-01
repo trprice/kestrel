@@ -814,6 +814,112 @@ TEST(BinanceUSOrders, PlacesAnOcoWithBothLegsRounded) {
     EXPECT_EQ(venue->CancelOrder("11"), CancelOutcome::kCancelled);
 }
 
+TEST(BinanceUSOrders, ParsesOrderListIdIntoOcoIdAndRejectsInvalidListIds) {
+    Fixture f;
+    auto venue = f.Venue();
+    const auto with_list = [](std::string json_str,
+                              const std::string& list_field) {
+        json_str.pop_back();
+        return json_str + "," + list_field + "}";
+    };
+    f.http->Push(
+        "/api/v3/openOrders",
+        "[" +
+            with_list(Order("ZECUSDT", 11, "NEW", "STOP_LOSS", "SELL", "0.00",
+                            "0.010", "0", "0", "650.00"),
+                      "\"orderListId\":3") +
+            "," +
+            with_list(Order("ZECUSDT", 12, "NEW", "LIMIT_MAKER", "SELL",
+                            "750.00", "0.010", "0", "0"),
+                      "\"orderListId\":3") +
+            "," +
+            with_list(Order("ZECUSDT", 13, "NEW", "LIMIT", "BUY", "600.00",
+                            "0.010", "0", "0"),
+                      "\"orderListId\":-1") +
+            "]");
+    auto open = venue->GetOpenOrders();
+    ASSERT_OK(open);
+    ASSERT_EQ(open->size(), 3u);
+    EXPECT_EQ((*open)[0].oco_id, "3");
+    EXPECT_EQ((*open)[1].oco_id, "3");
+    EXPECT_TRUE((*open)[2].oco_id.empty());
+
+    // Invalid orderListId (< -1 or non-integer) fails with kParse.
+    f.http->Push(
+        "/api/v3/openOrders",
+        "[" +
+            with_list(Order("ZECUSDT", 14, "NEW", "LIMIT", "BUY", "600.00",
+                            "0.010", "0", "0"),
+                      "\"orderListId\":-2") +
+            "]");
+    auto bad_neg = venue->GetOpenOrders();
+    ASSERT_FALSE(bad_neg);
+    EXPECT_EQ(bad_neg.error().category, types::ErrorCategory::kParse);
+
+    f.http->Push(
+        "/api/v3/openOrders",
+        "[" +
+            with_list(Order("ZECUSDT", 15, "NEW", "LIMIT", "BUY", "600.00",
+                            "0.010", "0", "0"),
+                      "\"orderListId\":\"three\"") +
+            "]");
+    auto bad_str = venue->GetOpenOrders();
+    ASSERT_FALSE(bad_str);
+    EXPECT_EQ(bad_str.error().category, types::ErrorCategory::kParse);
+
+    // PlaceOco where legs report distinct orderListIds fails with AckMismatch
+    // and cancels both active legs.
+    f.http->PushBodyFn("/api/v3/order/oco", [&](const net::HttpRequest& r) {
+        const auto& q = r.raw_query;
+        return "{\"orderListId\":3,\"contingencyType\":\"OCO\","
+               "\"transactionTime\":1700000000123,\"orderReports\":[" +
+               with_list(
+                   Order("ZECUSDT", 21, "NEW", "STOP_LOSS", "SELL", "0.00",
+                         "0.010", "0", "0", "650.00",
+                         QueryValue(q, "stopClientOrderId")),
+                   "\"orderListId\":3") +
+               "," +
+               with_list(
+                   Order("ZECUSDT", 22, "NEW", "LIMIT_MAKER", "SELL", "750.00",
+                         "0.010", "0", "0", "0.00000000",
+                         QueryValue(q, "limitClientOrderId")),
+                   "\"orderListId\":4") +
+               "]}";
+    });
+    f.http->Push("/api/v3/order", "{}");
+    f.http->Push("/api/v3/order", "{}");
+    auto split_list = venue->PlaceOco(SellOco("0.01", "750", "650"));
+    ASSERT_FALSE(split_list);
+    EXPECT_TRUE(IsAckMismatch(split_list.error()));
+    EXPECT_EQ(f.http->To("/api/v3/order").size(), 2u);
+
+    // Half-unlinked OCO (one leg has orderListId 3, the other -1) also fails
+    // with AckMismatch and cancels both active legs.
+    f.http->PushBodyFn("/api/v3/order/oco", [&](const net::HttpRequest& r) {
+        const auto& q = r.raw_query;
+        return "{\"orderListId\":3,\"contingencyType\":\"OCO\","
+               "\"transactionTime\":1700000000123,\"orderReports\":[" +
+               with_list(
+                   Order("ZECUSDT", 23, "NEW", "STOP_LOSS", "SELL", "0.00",
+                         "0.010", "0", "0", "650.00",
+                         QueryValue(q, "stopClientOrderId")),
+                   "\"orderListId\":3") +
+               "," +
+               with_list(
+                   Order("ZECUSDT", 24, "NEW", "LIMIT_MAKER", "SELL", "750.00",
+                         "0.010", "0", "0", "0.00000000",
+                         QueryValue(q, "limitClientOrderId")),
+                   "\"orderListId\":-1") +
+               "]}";
+    });
+    f.http->Push("/api/v3/order", "{}");
+    f.http->Push("/api/v3/order", "{}");
+    auto half_list = venue->PlaceOco(SellOco("0.01", "750", "650"));
+    ASSERT_FALSE(half_list);
+    EXPECT_TRUE(IsAckMismatch(half_list.error()));
+    EXPECT_EQ(f.http->To("/api/v3/order").size(), 4u);
+}
+
 TEST(BinanceUSOrders, AnUnansweredOcoIsLookedUpByItsLegs) {
     Fixture f;
     auto venue = f.Venue();

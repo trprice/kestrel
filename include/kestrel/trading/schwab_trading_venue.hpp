@@ -167,9 +167,11 @@ class SchwabTradingVenue : public TradingVenue {
     void RecordScan(types::Timestamp time, types::Timestamp oldest_working);
 
     void RememberOrder(const std::string& order_id,
-                       const std::string& client_order_id);
+                       const std::string& client_order_id,
+                       const std::string& oco_id = {});
     void ClaimOrder(const std::string& order_id,
-                    const std::string& client_order_id);
+                    const std::string& client_order_id,
+                    const std::string& oco_id = {});
     // Claims `order_id` unless a placement or recovery here already has.
     // Claims are kept apart from the known orders, so that a poll seeing the
     // new order during a timed-out placement does not stop recovery from
@@ -180,6 +182,7 @@ class SchwabTradingVenue : public TradingVenue {
                               const std::string& limit_id,
                               const std::string& stop_id);
     std::string ClientOrderIdFor(const std::string& order_id) const;
+    std::string OcoIdFor(const std::string& order_id) const;
     ClientIdLookup ClientIds() const;
     std::unordered_set<std::string> KnownOrdersSnapshot() const;
     std::unordered_set<std::string> ClaimedOrdersSnapshot() const;
@@ -216,6 +219,7 @@ class SchwabTradingVenue : public TradingVenue {
     std::unordered_set<std::string> mKnownOrders;
     std::unordered_set<std::string> mClaimedOrders;
     std::unordered_map<std::string, std::string> mClientOrderIds;
+    std::unordered_map<std::string, std::string> mOcoIds;
     std::deque<OrderScan> mScans;  // oldest first
     mutable BadFillTracker mBadFills;
 };

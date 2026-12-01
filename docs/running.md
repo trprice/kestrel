@@ -249,14 +249,16 @@ refresh token had expired or been refused); there is no need to restart them.
   `OnStop`, `run` cancels the orders open on its symbols that would open or
   add to a position (a breakout's buy-stop, a resting buy) and leaves those
   that close one: sells up to what is held when long (buys when short),
-  stops first. So a position keeps its protective stop while nothing runs,
-  and no entry fills unwatched. An entry that filled first still reaches the
-  strategy's `OnFill`, which places its stop, before `OnStop`. It logs what
-  it cancelled and what it left, and warns about a symbol held with no
-  closing order left. A sell beyond what is held is cancelled. If the
-  holdings cannot be read, it keeps every sell and cancels every buy. The next
-  `run` cancels what was left before it starts, and does not know the position
-  it protected: close that position or watch it.
+  stops first, with the two legs of a one-cancels-other pair (`OrderStatus::
+  oco_id`) kept or cancelled together and their quantity counted once. So a
+  position keeps its protective stop (and a resting OCO target paired with it)
+  while nothing runs, and no entry fills unwatched. An entry that filled first
+  still reaches the strategy's `OnFill`, which places its stop, before
+  `OnStop`. It logs what it cancelled and what it left, and warns about a
+  symbol held with no closing order left. A sell beyond what is held is
+  cancelled. If the holdings cannot be read, it keeps every sell and cancels
+  every buy. The next `run` cancels what was left before it starts, and does
+  not know the position it protected: close that position or watch it.
 - **Checks on venue answers and holdings.** Binance.US (`PlaceOrder` and
   `PlaceOco`), Schwab `PlaceOco` (which `GET`s the placed order), and all three
   live venues' `LookUpPlaced` recovery paths compare `order_id`,

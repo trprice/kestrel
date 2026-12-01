@@ -1174,6 +1174,24 @@ TEST(Breakout, LeavesAnUnansweredClosersOrdersAloneWhileClosed) {
     EXPECT_TRUE(context.venue.ocos.empty());
 }
 
+TEST(Breakout, CancelsUnansweredLimitAndStopWithMismatchedOcoIds) {
+    Breakout strategy(WithTarget());
+    FakeContext context;
+    LongWithAnUnansweredPair(strategy, context, types::ErrorCategory::kParse);
+    auto lim =
+        OpenOrder("unlinked-limit", Side::kSell, types::OrderType::kLimit, "1",
+                  "15.01");
+    auto stp = OpenOrder("oco-stop", Side::kSell, types::OrderType::kStop, "1",
+                         "10.98");
+    stp.oco_id = "7000";
+    context.venue.open_orders = {lim, stp};
+    context.venue.cancel_result = trading::CancelOutcome::kCancelled;
+    Feed(strategy, context, kQuietBar);
+    EXPECT_EQ(context.venue.cancels,
+              (std::vector<std::string>{"unlinked-limit", "oco-stop"}));
+    EXPECT_EQ(context.venue.ocos.size(), 1u);
+}
+
 // Long with resting_target and breakeven_r 0.5, the pair (order-2 and
 // order-3) resting; then a close raises the stop to 13.01 and the new pair
 // gets no answer.

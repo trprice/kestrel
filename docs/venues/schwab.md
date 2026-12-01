@@ -277,7 +277,8 @@ The fields Kestrel writes when it places an order and reads back:
   `IMMEDIATE_OR_CANCEL`, `FILL_OR_KILL`);
 - `orderStrategyType`: `SINGLE` for one order, `OCO` for a
   one-cancels-other pair, whose two orders are its
-  `childOrderStrategies`;
+  `childOrderStrategies` (read back with the parent's `orderId` in
+  `OrderStatus::oco_id`);
 - `orderLegCollection`: the order's legs, each with an `instruction`
   (`BUY`, `SELL`, ...), a quantity and an `instrument` (a symbol and an
   `assetType`: `EQUITY` for a stock, `COLLECTIVE_INVESTMENT` for some ETFs);

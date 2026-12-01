@@ -90,6 +90,9 @@ struct RecordedOrder {
 struct OrderStatus {
     std::string order_id;
     std::string client_order_id;
+    // Shared by the legs of one OCO (Schwab's OCO parent orderId, Binance.US's
+    // orderListId, the paper venue's pair); empty on a standalone order.
+    std::string oco_id;
     Symbol symbol;
     Side side = Side::kBuy;
     OrderType type = OrderType::kMarket;

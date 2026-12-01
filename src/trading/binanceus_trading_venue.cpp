@@ -251,6 +251,18 @@ Result<types::OrderStatus> ParseOrder(const json& order) {
     types::OrderStatus out;
     out.order_id = std::to_string(*id);
     out.client_order_id = OptionalText(order, "clientOrderId");
+    if (order.contains("orderListId") && !order["orderListId"].is_null()) {
+        auto list_id = IntegerMember(order, "orderListId");
+        if (!list_id) {
+            return std::unexpected(list_id.error());
+        }
+        if (*list_id < -1) {
+            return std::unexpected(Malformed("invalid \"orderListId\""));
+        }
+        if (*list_id >= 0) {
+            out.oco_id = std::to_string(*list_id);
+        }
+    }
     out.symbol = *symbol;
     out.side = *parsed_side;
     out.type = *parsed_type;
@@ -818,6 +830,10 @@ Result<types::OcoAcknowledgement> BinanceUSTradingVenue::PlaceOco(
         if (!bad && lim.order_id == stp.order_id) {
             bad =
                 "OCO limit and stop legs share order_id '" + lim.order_id + "'";
+        }
+        if (!bad && lim.oco_id != stp.oco_id) {
+            bad = "OCO limit and stop legs have mismatched orderListId ('" +
+                  lim.oco_id + "' vs '" + stp.oco_id + "')";
         }
         if (!bad) {
             return std::nullopt;

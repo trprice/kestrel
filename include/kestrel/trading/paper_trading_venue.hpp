@@ -287,6 +287,7 @@ class PaperTradingVenue : public TradingVenue {
     types::Result<void> CheckFunds(const Order& order,
                                    const types::Decimal& needed);
     std::string NextOrderId();
+    std::string NextOcoId();
     // Reserves for and books an order with its ID, sending it on its way with
     // order_latency; without, the caller enters it.
     Order& Book(Order order);
@@ -357,6 +358,7 @@ class PaperTradingVenue : public TradingVenue {
     std::map<types::Symbol, types::Quote> mQuotes;
     std::int64_t mRunId = 0;
     std::uint64_t mNextOrder = 1;
+    std::uint64_t mNextOco = 1;
     std::uint64_t mNextFill = 1;
     // Queued for Deliver(), with the time each is due (report_latency).
     std::deque<std::pair<types::Timestamp, ExecutionUpdate>> mNotices;

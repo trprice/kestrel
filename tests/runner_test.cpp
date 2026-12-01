@@ -1316,6 +1316,148 @@ TEST(EntriesToCancelTest, SharedBaseAssetBalanceIsNotCountedTwiceAcrossPairs) {
     EXPECT_TRUE(kept.unprotected.empty());
 }
 
+TEST(EntriesToCancelTest, KeepsBothLegsOfAClosingOcoAndCountsItsQuantityOnce) {
+    auto oco_limit = OpenOrder("oco-limit", Side::kSell, OrderType::kLimit, "1",
+                               0);
+    oco_limit.oco_id = "7000";
+    auto oco_stop = OpenOrder("oco-stop", Side::kSell, OrderType::kStop, "1",
+                              0);
+    oco_stop.oco_id = "7000";
+    const auto entry = OpenOrder("entry", Side::kBuy, OrderType::kStop, "1", 1);
+    const auto extra_sell =
+        OpenOrder("extra-sell", Side::kSell, OrderType::kLimit, "1", -1);
+
+    // Long 1 under an OCO (limit + stop) plus a buy entry and an older
+    // standalone sell limit: the OCO has a stop, sorts ahead of the standalone
+    // limit, keeps both OCO legs for 1 unit total, and cancels the entry and
+    // extra sell.
+    const auto long_plan = strategy::EntriesToCancel(
+        {oco_limit, entry, oco_stop, extra_sell}, {kSymbol},
+        std::vector{PositionOf("1")}, std::vector<types::Balance>{});
+    EXPECT_EQ(long_plan.ids, (Ids{"entry", "extra-sell"}));
+    EXPECT_TRUE(long_plan.unprotected.empty());
+
+    // Short 1 under a closing buy OCO: both buy legs stay, sell entry cancels.
+    auto cover_limit =
+        OpenOrder("cover-limit", Side::kBuy, OrderType::kLimit, "1", 0);
+    cover_limit.oco_id = "8000";
+    auto cover_stop =
+        OpenOrder("cover-stop", Side::kBuy, OrderType::kStop, "1", 0);
+    cover_stop.oco_id = "8000";
+    const auto more_short =
+        OpenOrder("more-short", Side::kSell, OrderType::kStop, "1", 1);
+    const auto short_plan = strategy::EntriesToCancel(
+        {cover_limit, cover_stop, more_short}, {kSymbol},
+        std::vector{PositionOf("-1")}, std::vector<types::Balance>{});
+    EXPECT_EQ(short_plan.ids, (Ids{"more-short"}));
+    EXPECT_TRUE(short_plan.unprotected.empty());
+
+    // Oversized OCO (2 > 1 held) and mixed-side OCO: both legs cancel and the
+    // held share is reported unprotected.
+    auto big_limit = oco_limit;
+    auto big_stop = oco_stop;
+    big_limit.quantity = kestrel::testing::D("2");
+    big_stop.quantity = kestrel::testing::D("2");
+    const auto big_plan = strategy::EntriesToCancel(
+        {big_limit, big_stop}, {kSymbol}, std::vector{PositionOf("1")},
+        std::vector<types::Balance>{});
+    EXPECT_EQ(big_plan.ids, (Ids{"oco-limit", "oco-stop"}));
+    EXPECT_EQ(big_plan.unprotected, std::vector<types::Symbol>{kSymbol});
+
+    auto mixed_buy = oco_limit;
+    mixed_buy.side = Side::kBuy;
+    const auto mixed_plan = strategy::EntriesToCancel(
+        {mixed_buy, oco_stop}, {kSymbol}, std::vector{PositionOf("1")},
+        std::vector<types::Balance>{});
+    EXPECT_EQ(mixed_plan.ids, (Ids{"oco-limit", "oco-stop"}));
+    EXPECT_EQ(mixed_plan.unprotected, std::vector<types::Symbol>{kSymbol});
+
+    // Shared spot base balance (2 ZEC): a 1-ZEC OCO on ZEC/USD consumes 1 ZEC
+    // (not 2), leaving room for a 1-ZEC stop on ZEC/USDT.
+    auto usd_lim =
+        OpenOrder("usd-lim", Side::kSell, OrderType::kLimit, "1", 0, "ZEC/USD");
+    auto usd_stp =
+        OpenOrder("usd-stp", Side::kSell, OrderType::kStop, "1", 0, "ZEC/USD");
+    usd_lim.oco_id = "9000";
+    usd_stp.oco_id = "9000";
+    const auto usdt_stp = OpenOrder("usdt-stp", Side::kSell, OrderType::kStop,
+                                    "1", 1, "ZEC/USDT");
+    types::Balance zec{
+        "ZEC", kestrel::testing::D("2"), kestrel::testing::D("2"), {}};
+    const auto spot_plan = strategy::EntriesToCancel(
+        {usd_lim, usd_stp, usdt_stp}, {"ZEC/USD", "ZEC/USDT"},
+        std::vector<types::Position>{}, std::vector{zec});
+    EXPECT_TRUE(spot_plan.ids.empty());
+    EXPECT_TRUE(spot_plan.unprotected.empty());
+}
+
+// End-to-end regression for the Dec 1 2026 live bug: on a venue where
+// cancelling either OCO leg cancels both (PaperTradingVenue, Schwab,
+// Binance.US), stopping the runner with a held position under a closing OCO
+// leaves both OCO legs resting and cancels only open entries.
+TEST_F(RunnerTest,
+       StoppingWithHeldPositionUnderPaperOcoKeepsStopAndTargetOpen) {
+    using kestrel::testing::D;
+    trading::PaperOptions paper_opts;
+    paper_opts.initial_balances["USD"] = D("50000");
+    auto paper = std::make_shared<trading::PaperTradingVenue>(
+        data, paper_opts, [] { return Hour(5); });
+    ASSERT_OK(paper->Start({kSymbol}));
+
+    types::Quote q;
+    q.symbol = kSymbol;
+    q.bid = D("100");
+    q.ask = D("100.10");
+    q.received_time = Hour(5);
+    data->quote_callback(q);
+
+    // Buy 1 BTC so the venue reports a 1-BTC long position, start the runner
+    // with cancel_entries_on_stop, then rest a closing sell OCO (target 110,
+    // stop 95) alongside a buy-limit entry (90).
+    types::OrderRequest buy;
+    buy.symbol = kSymbol;
+    buy.side = Side::kBuy;
+    buy.type = OrderType::kMarket;
+    buy.quantity = D("1");
+    ASSERT_OK(paper->PlaceOrder(buy));
+
+    options.cancel_entries_on_stop = true;
+    runner = std::make_unique<strategy::Runner>(
+        data, paper, std::move(strategy_owner), options,
+        [] { return Hour(5); });
+    ASSERT_OK(runner->Begin());
+
+    types::OcoRequest oco;
+    oco.symbol = kSymbol;
+    oco.side = Side::kSell;
+    oco.quantity = D("1");
+    oco.limit_price = D("110");
+    oco.stop_price = D("95");
+    auto oco_ack = paper->PlaceOco(oco);
+    ASSERT_OK(oco_ack);
+
+    types::OrderRequest entry;
+    entry.symbol = kSymbol;
+    entry.side = Side::kBuy;
+    entry.type = OrderType::kLimit;
+    entry.quantity = D("1");
+    entry.limit_price = D("90");
+    auto entry_ack = paper->PlaceOrder(entry);
+    ASSERT_OK(entry_ack);
+
+    runner->End();
+    EXPECT_EQ(paper->GetOrder(entry_ack->order_id)->state,
+              types::OrderState::kCancelled);
+    EXPECT_EQ(paper->GetOrder(oco_ack->stop.order_id)->state,
+              types::OrderState::kNew);
+    EXPECT_EQ(paper->GetOrder(oco_ack->limit.order_id)->state,
+              types::OrderState::kNew);
+    const auto open = paper->GetOpenOrders();
+    ASSERT_OK(open);
+    EXPECT_EQ(open->size(), 2u);
+    paper->Stop();
+}
+
 TEST_F(RunnerTest,
        StartingFillsSeedTheRecorderNotTheGateAndDeduplicateBoundaryFills) {
     using kestrel::testing::D;

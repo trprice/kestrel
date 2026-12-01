@@ -33,19 +33,42 @@ constexpr std::chrono::minutes kCloseInterval{1};
 // Binance.US is one request a day of history.
 constexpr std::chrono::hours kFillLookback{1};
 
+// Remaining open quantity on `symbol` and `side`, counting the legs of one OCO
+// (`oco_id`) once: only one leg can fill, so the larger remaining leg bounds
+// what the pair can trade.
+Decimal OpenSideQuantity(const types::Symbol& symbol,
+                         const std::vector<types::OrderStatus>& open,
+                         Side side) {
+    Decimal total;
+    std::map<std::string, Decimal> by_oco;
+    for (const auto& order : open) {
+        if (order.symbol != symbol || order.side != side) {
+            continue;
+        }
+        const Decimal remaining =
+            std::max(Decimal(), order.quantity - order.filled_quantity);
+        if (order.oco_id.empty()) {
+            total += remaining;
+        } else {
+            auto& slot = by_oco[order.oco_id];
+            slot = std::max(slot, remaining);
+        }
+    }
+    for (const auto& [oco_id, qty] : by_oco) {
+        (void)oco_id;
+        total += qty;
+    }
+    return total;
+}
+
 // What `side` would hold of `symbol` if every open order of that side and
 // `extra` filled: a buy's side is the long, held plus open buys; with
 // shorts, a sell's side is the short, what is short plus open sells.
 Decimal SideExposure(const types::Symbol& symbol, const Decimal& held,
                      const std::vector<types::OrderStatus>& open, Side side,
                      const Decimal& extra) {
-    Decimal quantity = (side == Side::kBuy ? held : -held) + extra;
-    for (const auto& order : open) {
-        if (order.symbol == symbol && order.side == side) {
-            quantity += order.quantity - order.filled_quantity;
-        }
-    }
-    return quantity;
+    return (side == Side::kBuy ? held : -held) + extra +
+           OpenSideQuantity(symbol, open, side);
 }
 
 }  // namespace
@@ -1056,13 +1079,8 @@ types::Result<void> RiskGatedVenue::Admit(const types::OrderRequest& request,
                 "risk: could not read open orders while checking an exit: {}",
                 fetched.error().ToString());
         } else {
-            Decimal working;
-            for (const auto& order : *fetched) {
-                if (order.symbol == request.symbol &&
-                    order.side == request.side) {
-                    working += order.quantity - order.filled_quantity;
-                }
-            }
+            const Decimal working =
+                OpenSideQuantity(request.symbol, *fetched, request.side);
             if (request.quantity + working > held.Abs()) {
                 return Reject(*blocked + "; open orders already exit " +
                               working.ToString() + " of the " +

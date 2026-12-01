@@ -162,10 +162,12 @@ struct RunnerOptions {
 // for either means it could not be read, and then every sell is taken to reduce
 // and every buy is an entry (a spot account cannot be short). Orders that
 // reduce it (sells when long, buys when short) are kept while their remaining
-// quantities fit within it, stops first, then oldest first; the rest are
-// entries too. `unprotected` lists each held position with no closing order
-// kept, and each balance-derived base asset once (under its first symbol) when
-// coins remain and no closing order was kept on any symbol of that base.
+// quantities fit within it, stops first, then oldest first, with the legs of
+// one OCO (`OrderStatus::oco_id`) kept or cancelled together and their
+// quantity counted once; the rest are entries too. `unprotected` lists each
+// held position with no closing order kept, and each balance-derived base asset
+// once (under its first symbol) when coins remain and no closing order was kept
+// on any symbol of that base.
 struct EntryCancels {
     std::vector<std::string> ids;
     std::vector<types::Symbol> unprotected;

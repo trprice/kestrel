@@ -1244,6 +1244,19 @@ std::string PaperTradingVenue::NextOrderId() {
     return id;
 }
 
+std::string PaperTradingVenue::NextOcoId() {
+    char id[64];
+    if (mRunId > 0) {
+        std::snprintf(id, sizeof id, "PAPER-%lld-OCO%06llu",
+                      static_cast<long long>(mRunId),
+                      static_cast<unsigned long long>(mNextOco++));
+    } else {
+        std::snprintf(id, sizeof id, "PAPER-OCO%06llu",
+                      static_cast<unsigned long long>(mNextOco++));
+    }
+    return id;
+}
+
 PaperTradingVenue::Order& PaperTradingVenue::Book(Order order) {
     Adjust(Locks(order), order.reserve_asset,
            Reserve(order, order.Remaining()));
@@ -1418,6 +1431,8 @@ Result<types::OcoAcknowledgement> PaperTradingVenue::PlaceOco(
     }
     limit->status.order_id = NextOrderId();
     stop->status.order_id = NextOrderId();
+    limit->status.oco_id = NextOcoId();
+    stop->status.oco_id = limit->status.oco_id;
     limit->linked = stop->status.order_id;
     stop->linked = limit->status.order_id;
 

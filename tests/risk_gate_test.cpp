@@ -1520,4 +1520,44 @@ TEST_F(RiskGateTest, SharedAccountVenueIgnoresForeignAndImpossibleFills) {
     ExpectRejected(Market(Side::kBuy, "1", kSymbol));
 }
 
+TEST_F(RiskGateTest, OpenOcoQuantityCountsOnceInExposureAndHaltedExits) {
+    limits.shorts = true;
+    limits.max_position_notional = D("200");
+    Build();
+    gate->NoteReferencePrice(kSymbol, D("100"));
+
+    // Open buy OCO of 1 BTC (two resting legs sharing oco_id "oco-1"):
+    // SideExposure counts 1 BTC (100 notional), leaving room for another 1 BTC
+    // buy (total 200 <= 200), whereas counting both legs would reject at 300.
+    types::OrderStatus oco_buy_lim;
+    oco_buy_lim.order_id = "b-lim";
+    oco_buy_lim.oco_id = "oco-1";
+    oco_buy_lim.symbol = kSymbol;
+    oco_buy_lim.side = Side::kBuy;
+    oco_buy_lim.type = OrderType::kLimit;
+    oco_buy_lim.quantity = D("1");
+    types::OrderStatus oco_buy_stp = oco_buy_lim;
+    oco_buy_stp.order_id = "b-stp";
+    oco_buy_stp.type = OrderType::kStop;
+    venue->open_orders = {oco_buy_lim, oco_buy_stp};
+    ASSERT_OK(gate->PlaceOrder(Limit(Side::kBuy, "1", "100")));
+    ExpectRejected(Limit(Side::kBuy, "1.1", "100"));
+
+    // Halted with 2 BTC held and a 1-BTC closing sell OCO resting: the OCO
+    // exits at most 1 BTC, so selling the remaining 1 BTC passes, while 1.1 is
+    // refused.
+    ASSERT_OK(gate->Halt("manual"));
+    venue->positions = {{kSymbol, D("2"), D("100"), D("0")}};
+    types::OrderStatus oco_sell_lim = oco_buy_lim;
+    oco_sell_lim.order_id = "s-lim";
+    oco_sell_lim.oco_id = "oco-sell";
+    oco_sell_lim.side = Side::kSell;
+    types::OrderStatus oco_sell_stp = oco_sell_lim;
+    oco_sell_stp.order_id = "s-stp";
+    oco_sell_stp.type = OrderType::kStop;
+    venue->open_orders = {oco_sell_lim, oco_sell_stp};
+    ASSERT_OK(gate->PlaceOrder(Market(Side::kSell, "1")));
+    ExpectRejected(Market(Side::kSell, "1.1"));
+}
+
 }  // namespace

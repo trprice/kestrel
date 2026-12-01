@@ -1305,23 +1305,59 @@ EntryCancels EntriesToCancel(
                 }
             }
         }
+        // Legs of one OCO (`oco_id`) stand or fall together (cancelling one on
+        // the venue cancels the other) and can fill at most once between them.
+        struct OrderGroup {
+            std::vector<const types::OrderStatus*> legs;
+            bool has_stop = false;
+            types::Timestamp created_time{};
+        };
+        std::vector<OrderGroup> groups;
+        std::map<std::string, std::size_t> by_oco;
+        for (const types::OrderStatus* order : orders) {
+            const bool is_stop = order->type == types::OrderType::kStop;
+            if (order->oco_id.empty()) {
+                groups.push_back(OrderGroup{{order}, is_stop,
+                                            order->created_time});
+                continue;
+            }
+            const auto [it, inserted] =
+                by_oco.try_emplace(order->oco_id, groups.size());
+            if (inserted) {
+                groups.push_back(OrderGroup{{order}, is_stop,
+                                            order->created_time});
+            } else {
+                OrderGroup& g = groups[it->second];
+                g.legs.push_back(order);
+                g.has_stop = g.has_stop || is_stop;
+                g.created_time = std::min(g.created_time, order->created_time);
+            }
+        }
         // Stops first (the protection), then oldest first.
-        std::ranges::stable_sort(orders, [](const types::OrderStatus* a,
-                                            const types::OrderStatus* b) {
-            const bool a_stop = a->type == types::OrderType::kStop;
-            const bool b_stop = b->type == types::OrderType::kStop;
-            return a_stop != b_stop ? a_stop
-                                    : a->created_time < b->created_time;
+        std::ranges::stable_sort(groups, [](const OrderGroup& a,
+                                            const OrderGroup& b) {
+            return a.has_stop != b.has_stop
+                       ? a.has_stop
+                       : a.created_time < b.created_time;
         });
         Decimal room = held ? held->Abs() : Decimal();
         const auto reducing = !held              ? types::Side::kSell
                               : held->Sign() < 0 ? types::Side::kBuy
                                                  : types::Side::kSell;
         bool closing = false;
-        for (const types::OrderStatus* order : orders) {
-            const Decimal remaining = order->quantity - order->filled_quantity;
+        for (const OrderGroup& group : groups) {
+            bool all_reducing = !held || held->Sign() != 0;
+            Decimal remaining;
+            for (const types::OrderStatus* leg : group.legs) {
+                if (leg->side != reducing) {
+                    all_reducing = false;
+                }
+                remaining = std::max(
+                    remaining,
+                    std::max(Decimal(), leg->quantity - leg->filled_quantity));
+            }
             bool keep = false;
-            if (order->side == reducing && (!held || held->Sign() != 0)) {
+            if (all_reducing) {
                 if (!held) {
                     keep = true;
                 } else if (remaining <= room) {
@@ -1332,7 +1368,9 @@ EntryCancels EntriesToCancel(
             if (keep) {
                 closing = true;
             } else {
-                result.ids.push_back(order->order_id);
+                for (const types::OrderStatus* leg : group.legs) {
+                    result.ids.push_back(leg->order_id);
+                }
             }
         }
         if (from_balance && held && held->Sign() > 0) {

@@ -34,6 +34,9 @@ void PrintOrder(const types::OrderStatus& o) {
     if (!o.client_order_id.empty()) {
         std::cout << " client_id=" << o.client_order_id;
     }
+    if (!o.oco_id.empty()) {
+        std::cout << " oco=" << o.oco_id;
+    }
     if (o.reason) {
         std::cout << " reason=\"" << *o.reason << "\"";
     }

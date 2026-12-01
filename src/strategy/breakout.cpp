@@ -890,7 +890,8 @@ Breakout::ReconcileOutcome Breakout::ReconcileUnansweredClosers(
                 stop = order;
             }
         }
-        if (limit && stop && limit->filled_quantity.IsZero() &&
+        if (limit && stop && limit->oco_id == stop->oco_id &&
+            limit->filled_quantity.IsZero() &&
             stop->filled_quantity.IsZero() &&
             limit->quantity == expected_quantity &&
             stop->quantity == expected_quantity) {

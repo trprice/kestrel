@@ -19,19 +19,17 @@ Dec 1 once the venue-answer checks, the small engineering items and the run
 order IDs were done (see Done). Each step's details are in its item under
 Projects; the live checks are under In progress.
 
-1. Stopping a run cancels an OCO's protection (Risk), found Dec 1 2026.
-   Before any live run with `resting_target`.
-2. The real-account checks for Kraken and Schwab, then `live_trading` on by
+1. The real-account checks for Kraken and Schwab, then `live_trading` on by
    default (In progress), when live trading there is planned.
-3. Binance.US pushed executions: its user-data stream (Venues), on a
+2. Binance.US pushed executions: its user-data stream (Venues), on a
    WebSocket host shared by its bar, quote and user-data streams, built
    first.
-4. Schwab pushed executions: `ACCT_ACTIVITY` (Venues).
-5. Kraken pushed executions: the v2 `executions` channel (In progress).
-6. The `Migrate()` failure tests (Engineering), then quote retention by venue
+3. Schwab pushed executions: `ACCT_ACTIVITY` (Venues).
+4. Kraken pushed executions: the v2 `executions` channel (In progress).
+5. The `Migrate()` failure tests (Engineering), then quote retention by venue
    (Operations).
-7. Continuous crypto recording (Operations), once retention is in.
-8. Research: backtest-against-live checks, `backtest --sweep`, the pair
+6. Continuous crypto recording (Operations), once retention is in.
+7. Research: backtest-against-live checks, `backtest --sweep`, the pair
    scanner (Backtesting and research).
 
 Not now: new strategies, the indicator backlog, MSVC, paper shorting fees.
@@ -63,9 +61,7 @@ and what the live API showed beyond Schwab's documents, is in
         limit (12.27) and stop (12.16) legs rested together, and cancelling
         one leg took down both.
       Still to check:
-      - an OCO leg filling and Schwab cancelling the other (fix the
-        stop-time cancel under Risk first, or leave the run up until a leg
-        fills);
+      - an OCO leg filling and Schwab cancelling the other;
       - a margin account's balance fields, if one is to be traded.
 
 ### Kraken trading venue
@@ -114,18 +110,6 @@ for `order --test`, `CancelOrder`, symbol-scoped `CancelAll`, `OpenOrders`,
 Sections in priority order: safety first, then what is in use.
 
 ### Risk
-- [ ] **Stopping a run cancels an OCO's protection.** Found live on Schwab on
-      Dec 1 2026: `breakout` with `resting_target` held 1 F under an OCO
-      (sell limit 12.27, sell stop 12.16). On SIGTERM, `EntriesToCancel`
-      (runner.cpp) kept the stop, which used up the 1 share held, then
-      judged the 1-share limit leg a sell beyond the position (an "entry")
-      and cancelled it. Schwab then cancelled the whole OCO, stop included,
-      leaving the share unprotected (sold by hand). Any venue with OCOs is
-      affected (Binance.US runs live by default). `OrderStatus` does not say
-      which orders are legs of one OCO, so the fix needs that link (Schwab's
-      `childOrderStrategies`, Binance.US's `orderListId`, the paper venue's
-      pair) and `EntriesToCancel` counting a pair's quantity once. Add a test
-      with a held position under an OCO.
 - [ ] FIFO and specific-lot P&L options in `PnlTracker`, for venues and tax
       reports that use them
 
@@ -993,7 +977,12 @@ the header of the code concerned.
       backtests keep everything). `GetFills` already binary-searches by time.
 - [x] `run` cancels entries when it stops and keeps the orders that close a
       position, so a protective stop stays (`RunnerOptions::
-      cancel_entries_on_stop`, `EntriesToCancel`).
+      cancel_entries_on_stop`, `EntriesToCancel`); `OrderStatus::oco_id`
+      links the two legs of an OCO across Schwab (`childOrderStrategies`),
+      Binance.US (`orderListId`) and `PaperTradingVenue`, so `EntriesToCancel`
+      and `RiskGatedVenue`'s open-side quantity checks count an OCO pair's
+      quantity once instead of cancelling its target leg (and taking down its
+      stop with it) on shutdown (Dec 1 2026).
 - [x] `backtest --fill-timeframe 1m` (`BacktestOptions::fill_timeframe`):
       the paper venue walks finer bars than the strategy takes, so the path
       within a strategy bar is the recorded one rather than the open,

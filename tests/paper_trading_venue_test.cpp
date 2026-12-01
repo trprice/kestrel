@@ -1655,6 +1655,48 @@ TEST(PaperOco, CancellingEitherCancelsBoth) {
     }
 }
 
+TEST(PaperOco, OpenOrdersAndGetOrderCarrySharedOcoId) {
+    Fixture f;
+    f.options.initial_balances["BTC"] = D("3");
+    auto venue = f.Make();
+    venue->OnQuote(Q("50000.0", "50010.0"));
+
+    auto first = venue->PlaceOco(SellOco("1", "51000", "49000"));
+    ASSERT_OK(first);
+    venue->SetRunId(42);
+    auto second = venue->PlaceOco(SellOco("1", "52000", "48000"));
+    ASSERT_OK(second);
+    auto single =
+        venue->PlaceOrder(Order(Side::kSell, OrderType::kLimit, "1", "53000"));
+    ASSERT_OK(single);
+
+    auto first_lim = venue->GetOrder(first->limit.order_id);
+    auto first_stp = venue->GetOrder(first->stop.order_id);
+    auto second_lim = venue->GetOrder(second->limit.order_id);
+    auto second_stp = venue->GetOrder(second->stop.order_id);
+    auto single_ord = venue->GetOrder(single->order_id);
+    ASSERT_OK(first_lim);
+    ASSERT_OK(first_stp);
+    ASSERT_OK(second_lim);
+    ASSERT_OK(second_stp);
+    ASSERT_OK(single_ord);
+
+    EXPECT_EQ(first_lim->oco_id, "PAPER-OCO000001");
+    EXPECT_EQ(first_stp->oco_id, "PAPER-OCO000001");
+    EXPECT_EQ(second_lim->oco_id, "PAPER-42-OCO000002");
+    EXPECT_EQ(second_stp->oco_id, "PAPER-42-OCO000002");
+    EXPECT_TRUE(single_ord->oco_id.empty());
+
+    auto open = venue->GetOpenOrders();
+    ASSERT_OK(open);
+    ASSERT_EQ(open->size(), 5u);
+    EXPECT_EQ((*open)[0].oco_id, first_lim->oco_id);
+    EXPECT_EQ((*open)[1].oco_id, first_stp->oco_id);
+    EXPECT_EQ((*open)[2].oco_id, second_lim->oco_id);
+    EXPECT_EQ((*open)[3].oco_id, second_stp->oco_id);
+    EXPECT_TRUE((*open)[4].oco_id.empty());
+}
+
 TEST(PaperOco, APartFillOfTheLimitExpiresTheStop) {
     Fixture f;
     f.options.initial_balances["BTC"] = D("1");

@@ -722,8 +722,9 @@ Result<void> CollectOrdersFromJson(
     const json& order,
     const std::function<std::string(const std::string&)>& client_id_lookup,
     bool skip_unsupported, std::vector<OrderStatus>& out,
-    std::unordered_set<std::string>& seen_ids,
-    std::string_view target_order_id = {}) {
+    std::unordered_map<std::string, std::size_t>& seen_ids,
+    std::string_view target_order_id = {},
+    std::string_view inherited_oco_id = {}) {
     if (!order.is_object()) {
         return MakeError(ErrorCategory::kParse,
                          "schwab: order entry is not a JSON object");
@@ -745,6 +746,18 @@ Result<void> CollectOrdersFromJson(
                 ErrorCategory::kParse,
                 "schwab: order has neither legs nor childOrderStrategies");
         }
+    }
+
+    std::string children_oco_id;
+    if (OptionalText(order, "orderStrategyType") == "OCO") {
+        auto parent_id = IdMember(order, "orderId");
+        if (!parent_id || parent_id->empty() || *parent_id == "0" ||
+            parent_id->starts_with('-')) {
+            return MakeError(
+                ErrorCategory::kParse,
+                "schwab: OCO order has missing or invalid orderId");
+        }
+        children_oco_id = std::move(*parent_id);
     }
 
     if (has_legs) {
@@ -771,22 +784,37 @@ Result<void> CollectOrdersFromJson(
                 } else {
                     return std::unexpected(parsed.error());
                 }
-            } else if (seen_ids.insert(parsed->order_id).second) {
-                out.push_back(std::move(*parsed));
+            } else {
+                if (!inherited_oco_id.empty()) {
+                    parsed->oco_id = std::string(inherited_oco_id);
+                }
+                const auto [it, inserted] =
+                    seen_ids.try_emplace(parsed->order_id, out.size());
+                if (inserted) {
+                    out.push_back(std::move(*parsed));
+                } else if (out[it->second].oco_id.empty() &&
+                           !parsed->oco_id.empty()) {
+                    out[it->second].oco_id = std::move(parsed->oco_id);
+                }
             }
         }
     }
 
-    for (const auto* collection :
-         {has_children ? &(*children_it) : nullptr,
-          has_replacing ? &(*replacing_it) : nullptr}) {
-        if (!collection) {
-            continue;
+    if (has_children) {
+        for (const auto& child : *children_it) {
+            if (auto ok = CollectOrdersFromJson(
+                    child, client_id_lookup, skip_unsupported, out, seen_ids,
+                    target_order_id, children_oco_id);
+                !ok) {
+                return ok;
+            }
         }
-        for (const auto& child : *collection) {
-            if (auto ok = CollectOrdersFromJson(child, client_id_lookup,
-                                                skip_unsupported, out, seen_ids,
-                                                target_order_id);
+    }
+    if (has_replacing) {
+        for (const auto& child : *replacing_it) {
+            if (auto ok = CollectOrdersFromJson(
+                    child, client_id_lookup, skip_unsupported, out, seen_ids,
+                    target_order_id, inherited_oco_id);
                 !ok) {
                 return ok;
             }
@@ -1381,7 +1409,8 @@ void SchwabTradingVenue::Sleep(std::chrono::milliseconds duration) const {
 }
 
 void SchwabTradingVenue::RememberOrder(const std::string& order_id,
-                                       const std::string& client_order_id) {
+                                       const std::string& client_order_id,
+                                       const std::string& oco_id) {
     if (order_id.empty()) {
         return;
     }
@@ -1390,10 +1419,14 @@ void SchwabTradingVenue::RememberOrder(const std::string& order_id,
     if (!client_order_id.empty()) {
         mClientOrderIds[order_id] = client_order_id;
     }
+    if (!oco_id.empty()) {
+        mOcoIds[order_id] = oco_id;
+    }
 }
 
 void SchwabTradingVenue::ClaimOrder(const std::string& order_id,
-                                    const std::string& client_order_id) {
+                                    const std::string& client_order_id,
+                                    const std::string& oco_id) {
     if (order_id.empty()) {
         return;
     }
@@ -1402,6 +1435,9 @@ void SchwabTradingVenue::ClaimOrder(const std::string& order_id,
     mClaimedOrders.insert(order_id);
     if (!client_order_id.empty()) {
         mClientOrderIds[order_id] = client_order_id;
+    }
+    if (!oco_id.empty()) {
+        mOcoIds[order_id] = oco_id;
     }
 }
 
@@ -1439,6 +1475,8 @@ bool SchwabTradingVenue::TryClaimRecoveredOco(const std::string& parent_id,
     if (!parent_id.empty()) {
         mClaimedOrders.insert(parent_id);
         mKnownOrders.insert(parent_id);
+        mOcoIds[limit_id] = parent_id;
+        mOcoIds[stop_id] = parent_id;
     }
     return true;
 }
@@ -1448,6 +1486,12 @@ std::string SchwabTradingVenue::ClientOrderIdFor(
     std::lock_guard lock(mMutex);
     const auto it = mClientOrderIds.find(order_id);
     return it != mClientOrderIds.end() ? it->second : std::string{};
+}
+
+std::string SchwabTradingVenue::OcoIdFor(const std::string& order_id) const {
+    std::lock_guard lock(mMutex);
+    const auto it = mOcoIds.find(order_id);
+    return it != mOcoIds.end() ? it->second : std::string{};
 }
 
 SchwabTradingVenue::ClientIdLookup SchwabTradingVenue::ClientIds() const {
@@ -2117,7 +2161,7 @@ SchwabTradingVenue::RecoverPlacedOco(
                 continue;
             }
             std::vector<OrderStatus> children;
-            std::unordered_set<std::string> seen;
+            std::unordered_map<std::string, std::size_t> seen;
             if (auto ok = CollectOrdersFromJson(item, ClientIds(), true,
                                                 children, seen);
                 !ok) {
@@ -2282,7 +2326,7 @@ Result<types::OcoAcknowledgement> SchwabTradingVenue::PlaceOco(
     const std::string parent_id = ExtractOrderId(*response, &zero_parent_id);
     if (!parent_id.empty()) {
         std::vector<OrderStatus> children;
-        std::unordered_set<std::string> seen;
+        std::unordered_map<std::string, std::size_t> seen;
         if (auto detail = SendGet(
                 AccountUrl(*hash, "/orders/" + util::UrlEncode(parent_id)));
             detail) {
@@ -2339,8 +2383,8 @@ Result<types::OcoAcknowledgement> SchwabTradingVenue::PlaceOco(
                         return std::unexpected(
                             FailOco(*limit_child, *stop_child));
                     }
-                    ClaimOrder(limit_child->order_id, "");
-                    ClaimOrder(stop_child->order_id, "");
+                    ClaimOrder(limit_child->order_id, "", parent_id);
+                    ClaimOrder(stop_child->order_id, "", parent_id);
                     return types::OcoAcknowledgement{
                         AckFrom(*limit_child, placed_at),
                         AckFrom(*stop_child, placed_at)};
@@ -2474,13 +2518,13 @@ Result<std::vector<OrderStatus>> SchwabTradingVenue::GetOpenOrders() {
     }
 
     std::vector<OrderStatus> orders;
-    std::unordered_set<std::string> returned;
+    std::unordered_map<std::string, std::size_t> returned;
     types::Timestamp oldest_working = now;
     for (const auto& item : *parsed) {
         // Each item read in full, so that its own entry time counts even if
         // an order in it came up under an earlier one.
         std::vector<OrderStatus> nested;
-        std::unordered_set<std::string> seen;
+        std::unordered_map<std::string, std::size_t> seen;
         if (auto ok =
                 CollectOrdersFromJson(item, ClientIds(), true, nested, seen);
             !ok) {
@@ -2492,10 +2536,20 @@ Result<std::vector<OrderStatus>> SchwabTradingVenue::GetOpenOrders() {
             oldest_working = std::min(oldest_working, *since);
         }
         for (auto& order : nested) {
-            RememberOrder(order.order_id, "");
-            if (types::IsActive(order.state) &&
-                returned.insert(order.order_id).second) {
+            if (order.oco_id.empty()) {
+                order.oco_id = OcoIdFor(order.order_id);
+            }
+            RememberOrder(order.order_id, "", order.oco_id);
+            if (!types::IsActive(order.state)) {
+                continue;
+            }
+            const auto [it, inserted] =
+                returned.try_emplace(order.order_id, orders.size());
+            if (inserted) {
                 orders.push_back(std::move(order));
+            } else if (orders[it->second].oco_id.empty() &&
+                       !order.oco_id.empty()) {
+                orders[it->second].oco_id = order.oco_id;
             }
         }
     }
@@ -2520,14 +2574,17 @@ Result<OrderStatus> SchwabTradingVenue::GetOrder(const std::string& order_id) {
     // An unsupported sibling in an OCO is skipped, but the order asked for
     // fails if it is unsupported itself.
     std::vector<OrderStatus> collected;
-    std::unordered_set<std::string> seen;
+    std::unordered_map<std::string, std::size_t> seen;
     if (auto ok = CollectOrdersFromJson(*parsed, ClientIds(), true, collected,
                                         seen, order_id);
         !ok) {
         return std::unexpected(ok.error());
     }
     for (auto& candidate : collected) {
-        RememberOrder(candidate.order_id, "");
+        if (candidate.oco_id.empty()) {
+            candidate.oco_id = OcoIdFor(candidate.order_id);
+        }
+        RememberOrder(candidate.order_id, "", candidate.oco_id);
         if (candidate.order_id == order_id) {
             return candidate;
         }
@@ -2555,6 +2612,7 @@ Result<OrderStatus> SchwabTradingVenue::GetOrder(const std::string& order_id) {
         }
         parent.order_id = order_id;
         parent.client_order_id = ClientOrderIdFor(order_id);
+        parent.oco_id.clear();
         parent.filled_quantity = total_filled;
         parent.state = *state;
         RememberOrder(order_id, "");
@@ -2727,7 +2785,7 @@ Result<std::vector<types::Fill>> SchwabTradingVenue::FillsFromOrders(
             return std::unexpected(ok.error());
         }
         std::vector<OrderStatus> nested;
-        std::unordered_set<std::string> seen;  // each item in full
+        std::unordered_map<std::string, std::size_t> seen;  // each item in full
         if (auto ok =
                 CollectOrdersFromJson(item, client_ids, true, nested, seen);
             !ok) {

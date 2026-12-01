@@ -567,6 +567,293 @@ TEST_F(SchwabTradingVenueTest, PlacesOcoOrderAndExtractsChildAcknowledgements) {
     EXPECT_EQ(ack->stop.state, OrderState::kNew);
 }
 
+TEST_F(SchwabTradingVenueTest,
+       OcoChildrenCarryParentOcoIdAcrossOpenOrdersTriggerAndGetOrder) {
+    mHttp->reply = [](const net::HttpRequest& r) {
+        if (r.url.ends_with("/accounts/accountNumbers")) {
+            return Ok(kSingleAccount);
+        }
+        if (r.url.ends_with("/orders/5001")) {
+            // Bare child response without OCO wrapper: venue remembers 5000.
+            return Ok(R"({
+              "orderId": 5001,
+              "orderStrategyType": "SINGLE",
+              "orderType": "LIMIT",
+              "duration": "GOOD_TILL_CANCEL",
+              "status": "WORKING",
+              "quantity": 10,
+              "filledQuantity": 0,
+              "price": 550,
+              "enteredTime": "2026-11-05T15:00:00+0000",
+              "orderLegCollection": [{
+                "instruction": "SELL",
+                "quantity": 10,
+                "instrument": {"symbol": "SPY", "assetType": "EQUITY"}
+              }]
+            })");
+        }
+        if (r.url.ends_with("/orders/5000")) {
+            return Ok(R"({
+              "orderId": 5000,
+              "orderStrategyType": "OCO",
+              "status": "WORKING",
+              "childOrderStrategies": [{
+                "orderId": 5001,
+                "orderStrategyType": "SINGLE",
+                "orderType": "LIMIT",
+                "duration": "GOOD_TILL_CANCEL",
+                "status": "WORKING",
+                "quantity": 10,
+                "filledQuantity": 0,
+                "price": 550,
+                "orderLegCollection": [{
+                  "instruction": "SELL",
+                  "quantity": 10,
+                  "instrument": {"symbol": "SPY", "assetType": "EQUITY"}
+                }]
+              }]
+            })");
+        }
+        return Ok(R"([
+          {
+            "orderId": 4999,
+            "orderStrategyType": "SINGLE",
+            "orderType": "LIMIT",
+            "duration": "DAY",
+            "status": "WORKING",
+            "quantity": 5,
+            "filledQuantity": 0,
+            "price": 470,
+            "enteredTime": "2026-11-05T14:59:00+0000",
+            "orderLegCollection": [{
+              "instruction": "BUY",
+              "quantity": 5,
+              "instrument": {"symbol": "SPY", "assetType": "EQUITY"}
+            }]
+          },
+          {
+            "orderId": 5000,
+            "orderStrategyType": "OCO",
+            "status": "WORKING",
+            "enteredTime": "2026-11-05T15:00:00+0000",
+            "childOrderStrategies": [
+              {
+                "orderId": 5001,
+                "orderStrategyType": "SINGLE",
+                "orderType": "LIMIT",
+                "duration": "GOOD_TILL_CANCEL",
+                "status": "REPLACED",
+                "quantity": 10,
+                "filledQuantity": 0,
+                "price": 545,
+                "orderLegCollection": [{
+                  "instruction": "SELL",
+                  "quantity": 10,
+                  "instrument": {"symbol": "SPY", "assetType": "EQUITY"}
+                }],
+                "replacingOrderCollection": [{
+                  "orderId": 5003,
+                  "orderStrategyType": "SINGLE",
+                  "orderType": "LIMIT",
+                  "duration": "GOOD_TILL_CANCEL",
+                  "status": "WORKING",
+                  "quantity": 10,
+                  "filledQuantity": 0,
+                  "price": 550,
+                  "orderLegCollection": [{
+                    "instruction": "SELL",
+                    "quantity": 10,
+                    "instrument": {"symbol": "SPY", "assetType": "EQUITY"}
+                  }]
+                }]
+              },
+              {
+                "orderId": 5002,
+                "orderStrategyType": "SINGLE",
+                "orderType": "STOP",
+                "duration": "GOOD_TILL_CANCEL",
+                "status": "AWAITING_STOP_CONDITION",
+                "quantity": 10,
+                "filledQuantity": 0,
+                "stopPrice": 480,
+                "orderLegCollection": [{
+                  "instruction": "SELL",
+                  "quantity": 10,
+                  "instrument": {"symbol": "SPY", "assetType": "EQUITY"}
+                }]
+              }
+            ]
+          },
+          {
+            "orderId": 6000,
+            "orderStrategyType": "TRIGGER",
+            "orderType": "LIMIT",
+            "duration": "DAY",
+            "status": "WORKING",
+            "quantity": 2,
+            "filledQuantity": 0,
+            "price": 490,
+            "orderLegCollection": [{
+              "instruction": "BUY",
+              "quantity": 2,
+              "instrument": {"symbol": "SPY", "assetType": "EQUITY"}
+            }],
+            "childOrderStrategies": [{
+              "orderId": 6010,
+              "orderStrategyType": "OCO",
+              "status": "AWAITING_PARENT_ORDER",
+              "childOrderStrategies": [
+                {
+                  "orderId": 6011,
+                  "orderStrategyType": "SINGLE",
+                  "orderType": "LIMIT",
+                  "duration": "GOOD_TILL_CANCEL",
+                  "status": "AWAITING_PARENT_ORDER",
+                  "quantity": 2,
+                  "filledQuantity": 0,
+                  "price": 520,
+                  "orderLegCollection": [{
+                    "instruction": "SELL",
+                    "quantity": 2,
+                    "instrument": {"symbol": "SPY", "assetType": "EQUITY"}
+                  }]
+                },
+                {
+                  "orderId": 6012,
+                  "orderStrategyType": "SINGLE",
+                  "orderType": "STOP",
+                  "duration": "GOOD_TILL_CANCEL",
+                  "status": "AWAITING_PARENT_ORDER",
+                  "quantity": 2,
+                  "filledQuantity": 0,
+                  "stopPrice": 475,
+                  "orderLegCollection": [{
+                    "instruction": "SELL",
+                    "quantity": 2,
+                    "instrument": {"symbol": "SPY", "assetType": "EQUITY"}
+                  }]
+                }
+              ]
+            }]
+          }
+        ])");
+    };
+
+    auto venue = Venue("", {"SPY"});
+    auto open = venue.GetOpenOrders();
+    ASSERT_OK(open);
+    ASSERT_EQ(open->size(), 6u);
+    EXPECT_EQ((*open)[0].order_id, "4999");
+    EXPECT_TRUE((*open)[0].oco_id.empty());
+    EXPECT_EQ((*open)[1].order_id, "5003");  // replacement inherits 5000
+    EXPECT_EQ((*open)[1].oco_id, "5000");
+    EXPECT_EQ((*open)[2].order_id, "5002");
+    EXPECT_EQ((*open)[2].oco_id, "5000");
+    EXPECT_EQ((*open)[3].order_id, "6000");  // TRIGGER entry itself is not OCO
+    EXPECT_TRUE((*open)[3].oco_id.empty());
+    EXPECT_EQ((*open)[4].order_id, "6011");
+    EXPECT_EQ((*open)[4].oco_id, "6010");
+    EXPECT_EQ((*open)[5].order_id, "6012");
+    EXPECT_EQ((*open)[5].oco_id, "6010");
+
+    auto bare_child = venue.GetOrder("5001");
+    ASSERT_OK(bare_child);
+    EXPECT_EQ(bare_child->oco_id, "5000");
+
+    auto parent_summary = venue.GetOrder("5000");
+    ASSERT_OK(parent_summary);
+    EXPECT_TRUE(parent_summary->oco_id.empty());
+
+    // An OCO parent with orderId 0 fails with kParse.
+    mHttp->reply = [](const net::HttpRequest& r) {
+        if (r.url.ends_with("/accounts/accountNumbers")) {
+            return Ok(kSingleAccount);
+        }
+        return Ok(R"([{
+          "orderId": 0,
+          "orderStrategyType": "OCO",
+          "status": "WORKING",
+          "childOrderStrategies": []
+        }])");
+    };
+    auto bad_oco = venue.GetOpenOrders();
+    ASSERT_FALSE(bad_oco);
+    EXPECT_EQ(bad_oco.error().category, ErrorCategory::kParse);
+
+    // On a fresh venue (mOcoIds empty), if a bare SINGLE child item appears
+    // before its parent OCO in GET /orders, GetOpenOrders backfills oco_id onto
+    // the already-collected child so the pair stays linked.
+    mHttp->reply = [](const net::HttpRequest& r) {
+        if (r.url.ends_with("/accounts/accountNumbers")) {
+            return Ok(kSingleAccount);
+        }
+        return Ok(R"([
+          {
+            "orderId": 7201,
+            "orderStrategyType": "SINGLE",
+            "orderType": "LIMIT",
+            "duration": "GOOD_TILL_CANCEL",
+            "status": "WORKING",
+            "quantity": 10,
+            "filledQuantity": 0,
+            "price": 550,
+            "enteredTime": "2026-11-05T15:00:00+0000",
+            "orderLegCollection": [{
+              "instruction": "SELL",
+              "quantity": 10,
+              "instrument": {"symbol": "SPY", "assetType": "EQUITY"}
+            }]
+          },
+          {
+            "orderId": 7200,
+            "orderStrategyType": "OCO",
+            "status": "WORKING",
+            "enteredTime": "2026-11-05T15:00:00+0000",
+            "childOrderStrategies": [
+              {
+                "orderId": 7201,
+                "orderStrategyType": "SINGLE",
+                "orderType": "LIMIT",
+                "duration": "GOOD_TILL_CANCEL",
+                "status": "WORKING",
+                "quantity": 10,
+                "filledQuantity": 0,
+                "price": 550,
+                "orderLegCollection": [{
+                  "instruction": "SELL",
+                  "quantity": 10,
+                  "instrument": {"symbol": "SPY", "assetType": "EQUITY"}
+                }]
+              },
+              {
+                "orderId": 7202,
+                "orderStrategyType": "SINGLE",
+                "orderType": "STOP",
+                "duration": "GOOD_TILL_CANCEL",
+                "status": "AWAITING_STOP_CONDITION",
+                "quantity": 10,
+                "filledQuantity": 0,
+                "stopPrice": 480,
+                "orderLegCollection": [{
+                  "instruction": "SELL",
+                  "quantity": 10,
+                  "instrument": {"symbol": "SPY", "assetType": "EQUITY"}
+                }]
+              }
+            ]
+          }
+        ])");
+    };
+    auto fresh_venue = Venue("", {"SPY"});
+    auto backfilled = fresh_venue.GetOpenOrders();
+    ASSERT_OK(backfilled);
+    ASSERT_EQ(backfilled->size(), 2u);
+    EXPECT_EQ((*backfilled)[0].order_id, "7201");
+    EXPECT_EQ((*backfilled)[0].oco_id, "7200");
+    EXPECT_EQ((*backfilled)[1].order_id, "7202");
+    EXPECT_EQ((*backfilled)[1].oco_id, "7200");
+}
+
 TEST_F(SchwabTradingVenueTest, CancelOrderDistinguishesOutcomes) {
     std::string order_state = "FILLED";
     mHttp->reply = [&](const net::HttpRequest& r) {
