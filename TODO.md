@@ -56,8 +56,18 @@ and what the live API showed beyond Schwab's documents, is in
       - [x] an OCO placed by `breakout` with `resting_target` on 1 F: the
         limit (12.27) and stop (12.16) legs rested together, and cancelling
         one leg took down both.
+      - [x] an OCO leg filling and Schwab cancelling the other (Dec 2, on
+        the 2e78737 build): 1 F bought at 12.16, the stop leg filled at
+        12.08 at 15:09:05 UTC and Schwab cancelled the 12.21 limit leg a
+        second later; both legs read back with the same `oco_id`, and the
+        breakout logged the close and armed again. `account --order` on the
+        OCO's parent ID shows it as a filled sell limit; `account`'s open
+        orders and fills list only the legs.
       Still to check:
-      - an OCO leg filling and Schwab cancelling the other;
+      - a run stopped while holding a position under an OCO leaving both
+        legs open (the Dec 1 fix, 2e78737). The Dec 2 run's position closed
+        through its stop leg before it was stopped, and no second entry
+        filled by 10:20 ET;
       - `ACCT_ACTIVITY` pushed executions (`StreamExecutions`), including live
         `SchwabOrderID` extraction on a real trade;
       - a margin account's balance fields, if one is to be traded.
