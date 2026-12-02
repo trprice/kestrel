@@ -228,6 +228,7 @@ class KrakenConfiguration : public Configuration {
     Provider GetProvider() const override { return Provider::kKraken; }
     const std::string& RestUrl() const { return mRestUrl; }
     const std::string& WsUrl() const { return mWsUrl; }
+    const std::string& WsAuthUrl() const { return mWsAuthUrl; }
     // Env: KESTREL_KRAKEN_API_KEY / KESTREL_KRAKEN_API_SECRET, or [kraken] in
     // the secrets file. Empty when not configured; only live mode requires it.
     const std::optional<KrakenCredentials>& Credentials() const {
@@ -239,15 +240,18 @@ class KrakenConfiguration : public Configuration {
 
    private:
     KrakenConfiguration(CommonSettings c, std::string rest, std::string ws,
+                        std::string ws_auth,
                         std::optional<KrakenCredentials> cr, bool live_trading)
         : Configuration(std::move(c)),
           mRestUrl(std::move(rest)),
           mWsUrl(std::move(ws)),
+          mWsAuthUrl(std::move(ws_auth)),
           mCredentials(std::move(cr)),
           mLiveTrading(live_trading) {}
     friend class ConfigParser;
     std::string mRestUrl;
     std::string mWsUrl;
+    std::string mWsAuthUrl;
     std::optional<KrakenCredentials> mCredentials;
     bool mLiveTrading = false;
 };

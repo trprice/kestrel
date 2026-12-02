@@ -1110,7 +1110,8 @@ Result<KrakenConfiguration> KrakenConfiguration::Parse(std::string_view text,
         return std::unexpected(ok.error());
     }
     if (auto ok = ConfigParser::RejectUnknownKeys(
-            section, "kraken", {"rest_url", "ws_url", "live_trading"});
+            section, "kraken",
+            {"rest_url", "ws_url", "ws_auth_url", "live_trading"});
         !ok) {
         return std::unexpected(ok.error());
     }
@@ -1132,6 +1133,11 @@ Result<KrakenConfiguration> KrakenConfiguration::Parse(std::string_view text,
     if (!ws_url) {
         return std::unexpected(ws_url.error());
     }
+    auto ws_auth_url = ConfigParser::Str(section, "kraken", "ws_auth_url",
+                                         "wss://ws-auth.kraken.com/v2");
+    if (!ws_auth_url) {
+        return std::unexpected(ws_auth_url.error());
+    }
     bool live_trading = false;
     if (const auto* node = section ? section->get("live_trading") : nullptr) {
         if (!node->is_boolean()) {
@@ -1142,7 +1148,8 @@ Result<KrakenConfiguration> KrakenConfiguration::Parse(std::string_view text,
     }
     return KrakenConfiguration(std::move(common->settings),
                                std::move(*rest_url), std::move(*ws_url),
-                               std::move(*creds), live_trading);
+                               std::move(*ws_auth_url), std::move(*creds),
+                               live_trading);
 }
 
 Result<KrakenConfiguration> KrakenConfiguration::Load(

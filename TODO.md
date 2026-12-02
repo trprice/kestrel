@@ -14,18 +14,18 @@ the reference sections, Known limitations and Done.
 
 From the Nov 20 2026 reviews of this list (GLM-5.3, then Gemini, checked
 against the code by Claude), renumbered on Nov 22 once the first three and half
-of the sixth were done, on Nov 30 once the alerts heartbeat was done, and on
-Dec 1 once the venue-answer checks, the small engineering items and the run
-order IDs were done (see Done). Each step's details are in its item under
-Projects; the live checks are under In progress.
+of the sixth were done, on Nov 30 once the alerts heartbeat was done, on Dec 1
+once the venue-answer checks, the small engineering items and the run order IDs
+were done, and on Dec 2 once pushed executions on Binance.US, Schwab and Kraken
+were done (see Done). Each step's details are in its item under Projects; the
+live checks are under In progress.
 
 1. The real-account checks for Kraken and Schwab, then `live_trading` on by
    default (In progress), when live trading there is planned.
-2. Kraken pushed executions: the v2 `executions` channel (In progress).
-3. The `Migrate()` failure tests (Engineering), then quote retention by venue
+2. The `Migrate()` failure tests (Engineering), then quote retention by venue
    (Operations).
-4. Continuous crypto recording (Operations), once retention is in.
-5. Research: backtest-against-live checks, `backtest --sweep`, the pair
+3. Continuous crypto recording (Operations), once retention is in.
+4. Research: backtest-against-live checks, `backtest --sweep`, the pair
    scanner (Backtesting and research).
 
 Not now: new strategies, the indicator backlog, MSVC, paper shorting fees.
@@ -66,7 +66,8 @@ and what the live API showed beyond Schwab's documents, is in
 
 `KrakenTradingVenue` is written and unit-tested (`AddOrder`, `validate=true`
 for `order --test`, `CancelOrder`, symbol-scoped `CancelAll`, `OpenOrders`,
-`QueryOrders`, `TradesHistory` and `BalanceEx`, with unknown-outcome lookup by
+`QueryOrders`, `TradesHistory`, `BalanceEx` and `StreamExecutions` over the
+private v2 `executions` WebSocket, with unknown-outcome lookup by
 `cl_ord_id`). Live `run` stays off until `[kraken] live_trading = true`.
 
 #### Next steps
@@ -78,15 +79,17 @@ for `order --test`, `CancelOrder`, symbol-scoped `CancelAll`, `OpenOrders`,
 - [ ] The rest of the real-account check, then default `[kraken]
       live_trading` on. Blocked on Nov 30 2026: Kraken answered every signed
       call from the test machine with `EAPI:Invalid key`, so a new key (query
-      funds, orders and trades; create, modify and cancel orders) goes in its
-      `secrets.toml` first, with the account funded for a small fill:
+      funds, orders and trades; create, modify and cancel orders; WebSocket
+      interface) goes in its `secrets.toml` first, with the account funded for
+      a small fill:
       - `order --test` including `pair = "BTC/USD"` and `timeinforce =
         "FOK"`;
       - a small resting limit placed and cancelled;
       - a stop and a sell through `order --test` (both carry
         `oflags=fciq`);
       - a crossing `post_only` limit;
-      - a fill read back through `TradesHistory`;
+      - a fill and order update pushed over `StreamExecutions` (`executions` v2)
+        and read back through `TradesHistory` with matching `exec_id` fill ID;
       - `BalanceEx` with balances (and Kraken Rewards `.F` ones if used);
       - what a real cancel returns, for the `pending: true` item below.
 - [ ] `CancelOrder` answers `kCancelled` when Kraken replies `pending: true`
@@ -97,9 +100,6 @@ for `order --test`, `CancelOrder`, symbol-scoped `CancelAll`, `OpenOrders`,
 - [ ] The unknown-outcome lookup reads only the first page of
       `ClosedOrders`, so it misses an order only past 50 closed in its
       5-minute window: page with `ofs` if a strategy ever closes that many.
-- [ ] Kraken WebSocket v2 `executions` channel behind
-      `KrakenTradingVenue::StreamExecutions`, so fills and order changes are
-      pushed instead of polled every 15 s.
 - [ ] Batch cancels in `KrakenTradingVenue::CancelAll` via `CancelOrderBatch`
       (up to 50 IDs per call) if strategies with many open orders run on Kraken.
 
@@ -422,9 +422,10 @@ the header of the code concerned.
   past it is dropped, logged, and recovered by the gap backfill, but the
   newest one dropped in a quiet market is not seen until the next bar.
 - Fills and order changes are pushed only by venues that implement
-  `StreamExecutions` (today the paper and Schwab venues). Others are polled, so
-  `OnFill` can lag the fill by up to `fill_poll_interval` (default 1 s; 5 s
-  fallback on Schwab live when `StreamExecutions` is not live).
+  `StreamExecutions` (today the paper, Binance.US, Schwab and Kraken venues).
+  Others are polled, so `OnFill` can lag the fill by up to
+  `fill_poll_interval` (default 1 s), as it does on a live venue whose stream
+  is not live (1 s on Binance.US, 5 s on Schwab, 15 s on Kraken).
 - With pushes, the backstop poll looks back `Runner::kSeenFillHorizon`
   (10 minutes) behind the newest fill, and a pushed fill older than that is
   dropped as stale. The paper venue pushes at once unless `[paper]
@@ -786,16 +787,16 @@ the header of the code concerned.
   [docs/venues/schwab.md](docs/venues/schwab.md#known-limitations).
 - The Kraken trading venue (live `run` is off until `[kraken] live_trading =
   true`):
-  - Polling: fills every 15 s and the risk gate's loss watch every 30 s, to
-    stay inside the Starter tier's counter decay of 0.33/s (`TradesHistory`
-    costs 2).
+  - Polling: 30 s REST backstop while the v2 `executions` stream is live (15 s
+    while not live), and the risk gate's loss watch every 30 s, to stay inside
+    the Starter tier's counter decay of 0.33/s (`TradesHistory` costs 2).
   - Fill reads page by cursor (`with_cursor=true`). If a later page fails or
     the cursor stalls, the whole read fails, since callers move their fill
     cursor to the newest fill returned and a partial read would skip the
     older pages.
-  - A crossing post-only order shows as rejected only at the next poll, up to
-    15 s later, so `market_maker` is not practical live until executions are
-    pushed.
+  - A crossing post-only order is accepted with a `txid` and cancelled at once
+    with reason `"Post only order"`, mapped to `kRejected` on the `executions`
+    stream and on REST order polls.
   - Fees: `TradesHistory` reports `fee` in the quote asset. Kestrel's orders
     set `fciq`, so it is paid in the quote asset too; a sell placed elsewhere
     pays in the base asset by default.
@@ -1148,6 +1149,8 @@ the header of the code concerned.
       `userDataStream` (`[binanceus] ws_api_url`), with liveness and catch-up.
 - [x] Schwab `StreamExecutions` over `ACCT_ACTIVITY` on `SchwabStreamer`'s
       shared connection, reconciling bursts via `GET /orders/{id}`.
+- [x] Kraken pushed executions: `KrakenTradingVenue::StreamExecutions` over
+      the v2 `executions` WebSocket (`GetWebSocketsToken`, `ws_auth_url`).
 - [x] HTTP response-time recording: `TimedHttpClient` on every factory HTTP
       client, a summary when `run` stops, and one-minute rollups in
       `venue_latency` with `[recording]`. `[http] slow_request_ms` sets the

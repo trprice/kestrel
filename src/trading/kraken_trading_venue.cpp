@@ -1,11 +1,17 @@
 #include "kestrel/trading/kraken_trading_venue.hpp"
 
+#include <ixwebsocket/IXWebSocket.h>
 #include <spdlog/spdlog.h>
 
 #include <algorithm>
+#include <cctype>
 #include <chrono>
+#include <condition_variable>
 #include <random>
+#include <thread>
+#include <unordered_map>
 
+#include "kestrel/data/guarded_callback.hpp"
 #include "kestrel/data/kraken_data_source.hpp"
 #include "kestrel/data/symbols.hpp"
 #include "kestrel/net/timed_http_client.hpp"
@@ -238,13 +244,17 @@ Result<types::OrderType> OrderTypeFrom(const std::string& type) {
 }
 
 Result<types::TimeInForce> TimeInForceFrom(const std::string& tif) {
-    if (tif.empty() || tif == "GTC" || tif == "GTD") {
+    std::string upper = tif;
+    for (char& c : upper) {
+        c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+    }
+    if (upper.empty() || upper == "GTC" || upper == "GTD") {
         return types::TimeInForce::kGtc;
     }
-    if (tif == "IOC") {
+    if (upper == "IOC") {
         return types::TimeInForce::kIoc;
     }
-    if (tif == "FOK") {
+    if (upper == "FOK") {
         return types::TimeInForce::kFok;
     }
     return std::unexpected(Malformed("unknown time in force \"" + tif + "\""));
@@ -1474,6 +1484,1466 @@ Result<KrakenTradingVenue::Fees> KrakenTradingVenue::GetFees(
     }
     std::ranges::sort(out.pairs, {}, &PairFees::symbol);
     return out;
+}
+
+namespace {
+
+bool JsonBool(const json& obj, const char* key, bool fallback = false) {
+    const auto it = obj.find(key);
+    return it != obj.end() && it->is_boolean() ? it->get<bool>() : fallback;
+}
+
+std::string RedactToken(std::string text, std::string_view token) {
+    if (token.empty()) {
+        return text;
+    }
+    std::size_t pos = 0;
+    while ((pos = text.find(token, pos)) != std::string::npos) {
+        text.replace(pos, token.size(), "<redacted>");
+        pos += 10;
+    }
+    return text;
+}
+
+std::string StripUrlQuery(std::string_view url) {
+    const auto cut = url.find_first_of("?#");
+    return std::string(url.substr(0, cut));
+}
+
+Result<types::OrderState> WsOrderStateFrom(
+    const std::string& status, const std::string& exec_type,
+    const types::Decimal& filled,
+    const std::optional<types::Decimal>& order_qty,
+    std::optional<types::OrderState> fallback) {
+    const auto active_state = [&] {
+        if (filled.IsZero()) {
+            return types::OrderState::kNew;
+        }
+        return (order_qty && filled >= *order_qty)
+                   ? types::OrderState::kFilled
+                   : types::OrderState::kPartiallyFilled;
+    };
+    if (status == "pending_new" || status == "new") {
+        return active_state();
+    }
+    if (status == "partially_filled") {
+        return types::OrderState::kPartiallyFilled;
+    }
+    if (status == "filled") {
+        return types::OrderState::kFilled;
+    }
+    if (status == "canceled" || status == "cancelled") {
+        return types::OrderState::kCancelled;
+    }
+    if (status == "expired") {
+        return types::OrderState::kExpired;
+    }
+    if (status == "rejected") {
+        return types::OrderState::kRejected;
+    }
+    if (status.empty()) {
+        if (exec_type == "trade" && !filled.IsZero()) {
+            return (order_qty && filled >= *order_qty)
+                       ? types::OrderState::kFilled
+                       : types::OrderState::kPartiallyFilled;
+        }
+        if (exec_type == "pending_new" || exec_type == "new") {
+            return active_state();
+        }
+        if (exec_type == "filled") {
+            return types::OrderState::kFilled;
+        }
+        if (exec_type == "canceled") {
+            return types::OrderState::kCancelled;
+        }
+        if (exec_type == "expired") {
+            return types::OrderState::kExpired;
+        }
+        if (fallback) {
+            return *fallback;
+        }
+    }
+    return std::unexpected(
+        Malformed("unknown ws order_status \"" + status + "\""));
+}
+
+class IxKrakenAuthSocket final : public data::KrakenQuoteSocket {
+   public:
+    IxKrakenAuthSocket()
+        : mState(std::make_shared<State>()),
+          mSocket(std::make_unique<ix::WebSocket>()) {}
+    ~IxKrakenAuthSocket() override { Stop(); }
+
+    void Start(const std::string& url, Handler handler) override {
+        std::lock_guard lock(mMutex);
+        if (!mSocket || mState->stopped.load(std::memory_order_acquire)) {
+            return;
+        }
+        mSocket->setUrl(url);
+        mSocket->setPingInterval(20);
+        mSocket->enableAutomaticReconnection();
+        mSocket->setMinWaitBetweenReconnectionRetries(500);
+        mSocket->setMaxWaitBetweenReconnectionRetries(30'000);
+        mSocket->setOnMessageCallback(
+            [state = mState, handler = std::move(handler)](
+                const ix::WebSocketMessagePtr& msg) {
+                if (state->stopped.load(std::memory_order_acquire)) {
+                    return;
+                }
+                state->handler_thread.store(std::this_thread::get_id(),
+                                            std::memory_order_relaxed);
+                struct ClearThread {
+                    std::shared_ptr<State> state;
+                    ~ClearThread() {
+                        state->handler_thread.store(std::thread::id{},
+                                                    std::memory_order_relaxed);
+                    }
+                } guard{state};
+
+                if (state->stopped.load(std::memory_order_acquire)) {
+                    return;
+                }
+                switch (msg->type) {
+                    case ix::WebSocketMessageType::Open:
+                        handler(Event::kOpen, "");
+                        break;
+                    case ix::WebSocketMessageType::Message:
+                        handler(Event::kMessage, msg->str);
+                        break;
+                    case ix::WebSocketMessageType::Close:
+                        handler(Event::kClose,
+                                std::to_string(msg->closeInfo.code) + " " +
+                                    msg->closeInfo.reason);
+                        break;
+                    case ix::WebSocketMessageType::Error:
+                        spdlog::warn(
+                            "kraken executions ws: error: {} (retries {}, wait "
+                            "{} ms)",
+                            msg->errorInfo.reason, msg->errorInfo.retries,
+                            msg->errorInfo.wait_time);
+                        break;
+                    default:
+                        break;
+                }
+            });
+        mSocket->start();
+    }
+
+    void Send(const std::string& text) override {
+        std::lock_guard lock(mMutex);
+        if (mSocket && !mState->stopped.load(std::memory_order_acquire)) {
+            mSocket->send(text);
+        }
+    }
+
+    void Close() override {
+        std::lock_guard lock(mMutex);
+        if (mSocket && !mState->stopped.load(std::memory_order_acquire)) {
+            mSocket->close();
+        }
+    }
+
+    void Stop() override {
+        mState->stopped.store(true, std::memory_order_release);
+        std::unique_ptr<ix::WebSocket> sock;
+        {
+            std::lock_guard lock(mMutex);
+            sock = std::move(mSocket);
+        }
+        if (!sock) {
+            return;
+        }
+        if (mState->handler_thread.load(std::memory_order_relaxed) ==
+            std::this_thread::get_id()) {
+            // Re-entrant Stop() from inside IXWebSocket's own callback thread:
+            // joining that thread here would deadlock, so close now and join
+            // asynchronously once the callback unwinds.
+            sock->disableAutomaticReconnection();
+            sock->close();
+            std::thread([s = std::move(sock)]() mutable { s->stop(); })
+                .detach();
+            return;
+        }
+        sock->stop();
+    }
+
+   private:
+    struct State {
+        std::atomic<std::thread::id> handler_thread{};
+        std::atomic<bool> stopped{false};
+    };
+
+    std::shared_ptr<State> mState;
+    std::mutex mMutex;
+    std::unique_ptr<ix::WebSocket> mSocket;
+};
+
+std::unique_ptr<data::KrakenQuoteSocket> MakeKrakenAuthSocket() {
+    return std::make_unique<IxKrakenAuthSocket>();
+}
+
+}  // namespace
+
+class KrakenTradingVenue::ExecutionStream
+    : public std::enable_shared_from_this<ExecutionStream> {
+   public:
+    ExecutionStream(KrakenTradingVenue& venue, std::string url,
+                    std::string initial_token, ExecutionCallback callback,
+                    std::chrono::milliseconds silence_timeout,
+                    std::chrono::milliseconds failure_backoff,
+                    std::shared_ptr<data::KrakenQuoteSocket> socket,
+                    std::shared_ptr<net::LatencyStats> latency)
+        : mVenue(venue),
+          mUrl(std::move(url)),
+          mLatencyEndpoint("WS " + StripUrlQuery(mUrl) + " executions"),
+          mInitialToken(std::move(initial_token)),
+          mCallback(std::move(callback)),
+          mSilenceTimeout(silence_timeout),
+          mFailureBackoff(failure_backoff),
+          mSocket(std::move(socket)),
+          mLatency(std::move(latency)) {}
+
+    ~ExecutionStream() { Stop(); }
+
+    void Start() {
+        if (IsStopped()) {
+            return;
+        }
+        {
+            std::lock_guard watch_lock(mWatchMutex);
+            if (mStopping) {
+                return;
+            }
+        }
+        std::shared_ptr<data::KrakenQuoteSocket> socket;
+        {
+            std::lock_guard stop_lock(mStopMutex);
+            if (mTeardownClaimed || !mSocket) {
+                return;
+            }
+            socket = mSocket;
+        }
+        socket->Start(
+            mUrl, [weak = weak_from_this()](
+                      data::KrakenQuoteSocket::Event event,
+                      const std::string& text) {
+                if (auto self = weak.lock()) {
+                    self->OnEvent(event, text);
+                }
+            });
+        if (mSilenceTimeout.count() > 0 || mFailureBackoff.count() > 0) {
+            bool stopping = false;
+            {
+                std::lock_guard watch_lock(mWatchMutex);
+                stopping = mStopping;
+            }
+            if (!stopping && !IsStopped()) {
+                std::lock_guard stop_lock(mStopMutex);
+                if (!mTeardownClaimed && !mWatchdog.joinable()) {
+                    mWatchdog = std::thread([this] { WatchLoop(); });
+                }
+            }
+        }
+    }
+
+    void Stop() {
+        {
+            std::lock_guard lock(mWatchMutex);
+            mStopping = true;
+            mConnected = false;
+            mLive = false;
+            mPendingCloseDeadline.reset();
+            mBackoffUntil.reset();
+        }
+        mWatchWake.notify_all();
+
+        const auto self = std::this_thread::get_id();
+        bool reentrant = false;
+        ExecutionCallback stale_cb;
+        {
+            std::unique_lock lock(mCallbackMutex);
+            mStopped = true;
+            reentrant = std::ranges::find(mEventThreads, self) !=
+                        mEventThreads.end();
+            if (!reentrant) {
+                mCallbackDone.wait(lock, [this] {
+                    return mActiveEvents == 0 && mActiveCallbacks == 0;
+                });
+            }
+        }
+
+        bool claim_teardown = false;
+        std::thread watchdog;
+        std::shared_ptr<data::KrakenQuoteSocket> socket;
+        {
+            std::unique_lock lock(mStopMutex);
+            if (!mTeardownClaimed) {
+                mTeardownClaimed = true;
+                claim_teardown = true;
+                watchdog = std::move(mWatchdog);
+                socket = std::move(mSocket);
+            } else if (!reentrant) {
+                mTeardownCv.wait(lock, [this] { return mTeardownDone; });
+            }
+        }
+        if (claim_teardown) {
+            if (watchdog.joinable()) {
+                watchdog.join();
+            }
+            if (socket) {
+                socket->Stop();
+            }
+            {
+                std::lock_guard lock(mStopMutex);
+                mTeardownDone = true;
+            }
+            mTeardownCv.notify_all();
+        }
+
+        if (!reentrant) {
+            std::unique_lock lock(mCallbackMutex);
+            mCallbackDone.wait(lock, [this] {
+                return mActiveEvents == 0 && mActiveCallbacks == 0;
+            });
+            stale_cb = std::move(mCallback);
+        }
+    }
+
+   private:
+    struct CachedOrder {
+        bool ignored_symbol = false;
+        std::optional<types::Symbol> symbol;
+        std::optional<types::Side> side;
+        std::optional<types::OrderType> type;
+        std::string raw_type;
+        types::TimeInForce time_in_force = types::TimeInForce::kGtc;
+        std::optional<types::Decimal> quantity;
+        types::Decimal filled_quantity;
+        std::optional<types::Decimal> limit_price;
+        std::optional<types::Decimal> stop_price;
+        std::optional<types::Decimal> avg_price;
+        std::optional<types::OrderState> state;
+        std::string client_order_id;
+        types::Timestamp created_time{};
+    };
+
+    bool IsStopped() const {
+        std::lock_guard lock(mCallbackMutex);
+        return mStopped;
+    }
+
+    void TouchActivity() {
+        mLastActivity.store(
+            std::chrono::steady_clock::now().time_since_epoch().count());
+    }
+
+    bool MarkDisconnected() {
+        std::lock_guard lock(mWatchMutex);
+        mConnected = false;
+        mPendingCloseDeadline.reset();
+        const bool emit_down = mLive && !mStopping;
+        mLive = false;
+        return emit_down;
+    }
+
+    void SendSocket(const std::string& payload) {
+        std::shared_ptr<data::KrakenQuoteSocket> socket;
+        {
+            std::lock_guard lock(mStopMutex);
+            socket = mSocket;
+        }
+        if (socket) {
+            socket->Send(payload);
+        }
+    }
+
+    void CloseSocket() {
+        std::shared_ptr<data::KrakenQuoteSocket> socket;
+        {
+            std::lock_guard lock(mStopMutex);
+            socket = mSocket;
+        }
+        if (socket) {
+            socket->Close();
+        }
+    }
+
+    void ClearOrderCache() {
+        std::lock_guard lock(mCacheMutex);
+        mOrderCache.clear();
+        mCacheOrder.clear();
+    }
+
+    std::string RedactCurrentToken(std::string text) const {
+        std::string token;
+        {
+            std::lock_guard lock(mCacheMutex);
+            token = mLastSentToken;
+        }
+        return RedactToken(std::move(text), token);
+    }
+
+    CachedOrder& LookupOrCreateOrderLocked(const std::string& order_id) {
+        auto [it, inserted] = mOrderCache.try_emplace(order_id);
+        if (inserted) {
+            mCacheOrder.push_back(order_id);
+            if (mCacheOrder.size() > kRememberedOrders) {
+                mOrderCache.erase(mCacheOrder.front());
+                mCacheOrder.pop_front();
+            }
+        }
+        return it->second;
+    }
+
+    void Dispatch(const ExecutionUpdate& update) {
+        ExecutionCallback cb;
+        {
+            std::lock_guard lock(mCallbackMutex);
+            if (mStopped || !mCallback) {
+                return;
+            }
+            cb = mCallback;
+            ++mActiveCallbacks;
+        }
+        data::CallGuarded("kraken executions ws: callback", cb, update);
+        ExecutionCallback stale;
+        {
+            std::lock_guard lock(mCallbackMutex);
+            --mActiveCallbacks;
+            if (mStopped && mActiveEvents == 0 && mActiveCallbacks == 0) {
+                stale = std::move(mCallback);
+            }
+        }
+        mCallbackDone.notify_all();
+    }
+
+    void OnEvent(data::KrakenQuoteSocket::Event event,
+                 const std::string& text) {
+        const auto self = std::this_thread::get_id();
+        {
+            std::lock_guard lock(mCallbackMutex);
+            if (mStopped) {
+                return;
+            }
+            ++mActiveEvents;
+            mEventThreads.push_back(self);
+        }
+        struct EventGuard {
+            ExecutionStream& stream;
+            std::thread::id tid;
+            ~EventGuard() {
+                ExecutionCallback stale;
+                {
+                    std::lock_guard lock(stream.mCallbackMutex);
+                    const auto it = std::ranges::find(stream.mEventThreads,
+                                                      tid);
+                    if (it != stream.mEventThreads.end()) {
+                        stream.mEventThreads.erase(it);
+                    }
+                    --stream.mActiveEvents;
+                    if (stream.mStopped && stream.mActiveEvents == 0 &&
+                        stream.mActiveCallbacks == 0) {
+                        stale = std::move(stream.mCallback);
+                    }
+                }
+                stream.mCallbackDone.notify_all();
+            }
+        } guard{*this, self};
+
+        switch (event) {
+            case data::KrakenQuoteSocket::Event::kOpen:
+                OnOpen();
+                break;
+            case data::KrakenQuoteSocket::Event::kMessage:
+                TouchActivity();
+                OnMessage(text);
+                break;
+            case data::KrakenQuoteSocket::Event::kClose: {
+                const bool emit_down = MarkDisconnected();
+                ClearOrderCache();
+                spdlog::warn("kraken executions ws: closed ({})",
+                             RedactCurrentToken(text));
+                mWatchWake.notify_all();
+                if (emit_down) {
+                    Dispatch(ExecutionUpdate{.live = false});
+                }
+                break;
+            }
+        }
+    }
+
+    void DropWithCatchUp(std::string_view reason) {
+        spdlog::warn("kraken executions ws: {}", reason);
+        Dispatch(ExecutionUpdate{.catch_up = true});
+    }
+
+    void HandleHandshakeFailure(std::string_view prefix,
+                                const std::string& detail, bool is_auth) {
+        using SteadyClock = std::chrono::steady_clock;
+        bool log_error = false;
+        bool close_now = false;
+        {
+            std::lock_guard lock(mWatchMutex);
+            if (mStopping) {
+                return;
+            }
+            mConnected = false;
+            mLive = false;
+            const std::size_t streak = ++mFailureStreak;
+            if (is_auth && !mFailureAlerted) {
+                mFailureAlerted = true;
+                log_error = true;
+            }
+            if (streak >= 2 && mFailureBackoff.count() > 0) {
+                const unsigned shift =
+                    static_cast<unsigned>(std::min<std::size_t>(streak - 2, 5));
+                const auto max_backoff = std::chrono::milliseconds(30'000);
+                const auto scale = std::chrono::milliseconds::rep{1} << shift;
+                const auto delay = std::min<std::chrono::milliseconds>(
+                    mFailureBackoff * scale, max_backoff);
+                const auto deadline = SteadyClock::now() + delay;
+                mBackoffUntil = deadline;
+                mPendingCloseDeadline = deadline;
+            } else {
+                mBackoffUntil.reset();
+                mPendingCloseDeadline.reset();
+                close_now = true;
+            }
+        }
+        if (log_error) {
+            spdlog::error("{}: {}", prefix, detail);
+        } else {
+            spdlog::warn("{}: {}", prefix, detail);
+        }
+        if (close_now) {
+            CloseSocket();
+        } else {
+            mWatchWake.notify_all();
+        }
+    }
+
+    void OnOpen() {
+        using SteadyClock = std::chrono::steady_clock;
+        spdlog::info("kraken executions ws: connected to {}", mUrl);
+        ClearOrderCache();
+        std::optional<std::string> token;
+        bool emit_down = false;
+        bool wait_for_backoff = false;
+        {
+            std::lock_guard lock(mWatchMutex);
+            if (mStopping) {
+                return;
+            }
+            emit_down = std::exchange(mLive, false);
+            mConnected = false;
+            const auto now = SteadyClock::now();
+            if (mBackoffUntil && now < *mBackoffUntil) {
+                mPendingCloseDeadline = *mBackoffUntil;
+                wait_for_backoff = true;
+            } else {
+                mBackoffUntil.reset();
+                mPendingCloseDeadline.reset();
+                if (mInitialToken) {
+                    token = std::move(*mInitialToken);
+                    mInitialToken.reset();
+                }
+            }
+        }
+        mWatchWake.notify_all();
+        if (emit_down) {
+            Dispatch(ExecutionUpdate{.live = false});
+            if (IsStopped()) {
+                return;
+            }
+        }
+        if (wait_for_backoff) {
+            return;
+        }
+
+        if (!token) {
+            auto fetched = mVenue.GetWebSocketsToken();
+            if (IsStopped()) {
+                return;
+            }
+            if (!fetched) {
+                HandleHandshakeFailure(
+                    "kraken executions ws: cannot fetch WebSocket token",
+                    fetched.error().ToString(),
+                    fetched.error().category == ErrorCategory::kAuth);
+                return;
+            }
+            token = std::move(*fetched);
+        }
+        if (IsStopped()) {
+            return;
+        }
+        {
+            std::lock_guard lock(mCacheMutex);
+            mLastSentToken = *token;
+        }
+        TouchActivity();
+        {
+            std::lock_guard lock(mWatchMutex);
+            if (mStopping) {
+                return;
+            }
+            mConnected = true;
+        }
+        mWatchWake.notify_all();
+
+        const json subscribe = {{"method", "subscribe"},
+                                {"params",
+                                 {{"channel", "executions"},
+                                  {"token", *token},
+                                  {"snap_orders", true},
+                                  {"snap_trades", false}}}};
+        SendSocket(subscribe.dump());
+    }
+
+    void WatchLoop() {
+        using SteadyClock = std::chrono::steady_clock;
+        std::unique_lock lock(mWatchMutex);
+        while (!mStopping) {
+            std::optional<SteadyClock::time_point> next_wake;
+            if (mPendingCloseDeadline) {
+                next_wake = *mPendingCloseDeadline;
+            }
+            if (mConnected && mSilenceTimeout.count() > 0) {
+                const SteadyClock::time_point last{
+                    SteadyClock::duration{mLastActivity.load()}};
+                const auto silence_deadline = last + mSilenceTimeout;
+                if (!next_wake || silence_deadline < *next_wake) {
+                    next_wake = silence_deadline;
+                }
+            }
+            if (!next_wake) {
+                mWatchWake.wait(lock, [this] {
+                    return mStopping || mPendingCloseDeadline.has_value() ||
+                           (mConnected && mSilenceTimeout.count() > 0);
+                });
+                continue;
+            }
+            const auto now = SteadyClock::now();
+            if (now < *next_wake) {
+                mWatchWake.wait_until(lock, *next_wake);
+                continue;
+            }
+            if (mPendingCloseDeadline && now >= *mPendingCloseDeadline) {
+                mPendingCloseDeadline.reset();
+                mBackoffUntil.reset();
+                lock.unlock();
+                CloseSocket();
+                lock.lock();
+                continue;
+            }
+            if (mConnected && mSilenceTimeout.count() > 0) {
+                const SteadyClock::time_point last{
+                    SteadyClock::duration{mLastActivity.load()}};
+                if (now >= last + mSilenceTimeout) {
+                    spdlog::warn(
+                        "kraken executions ws: nothing from Kraken for {} s, "
+                        "not even a heartbeat; reconnecting",
+                        std::chrono::duration_cast<std::chrono::seconds>(
+                            mSilenceTimeout)
+                            .count());
+                    mConnected = false;
+                    mLastActivity.store(now.time_since_epoch().count());
+                    lock.unlock();
+                    CloseSocket();
+                    lock.lock();
+                }
+            }
+        }
+    }
+
+    void OnMessage(const std::string& text) {
+        auto parsed = util::ParseJson(text);
+        if (!parsed) {
+            DropWithCatchUp(RedactCurrentToken("unparseable message: " +
+                                               parsed.error().message));
+            return;
+        }
+        const json& msg = *parsed;
+        if (!msg.is_object()) {
+            DropWithCatchUp("message is not a JSON object");
+            return;
+        }
+        if (OptionalText(msg, "method") == "subscribe") {
+            if (const auto res = msg.find("result");
+                res != msg.end() && res->is_object()) {
+                const std::string ch = OptionalText(*res, "channel");
+                if (!ch.empty() && ch != "executions") {
+                    return;
+                }
+            }
+            if (!JsonBool(msg, "success", false)) {
+                std::string err = OptionalText(msg, "error");
+                if (err.empty()) {
+                    err = "unknown error";
+                }
+                bool emit_down = false;
+                {
+                    std::lock_guard lock(mWatchMutex);
+                    if (!mStopping) {
+                        mLive = false;
+                        emit_down = true;
+                    }
+                }
+                if (emit_down) {
+                    Dispatch(ExecutionUpdate{.live = false});
+                }
+                HandleHandshakeFailure(
+                    "kraken executions ws: subscription rejected",
+                    RedactCurrentToken(std::move(err)), true);
+                return;
+            }
+            bool emit_live = false;
+            {
+                std::lock_guard lock(mWatchMutex);
+                if (!mStopping) {
+                    mFailureStreak = 0;
+                    mFailureAlerted = false;
+                    mBackoffUntil.reset();
+                    mPendingCloseDeadline.reset();
+                    mLive = true;
+                    emit_live = true;
+                }
+            }
+            if (emit_live) {
+                Dispatch(ExecutionUpdate{.live = true});
+            }
+            return;
+        }
+
+        if (OptionalText(msg, "channel") != "executions") {
+            return;
+        }
+        const std::string msg_type = OptionalText(msg, "type");
+        if (msg_type != "snapshot" && msg_type != "update") {
+            DropWithCatchUp("unknown executions type '" + msg_type + "'");
+            return;
+        }
+        const auto data = msg.find("data");
+        if (data == msg.end() || !data->is_array()) {
+            DropWithCatchUp("executions \"data\" is not an array");
+            return;
+        }
+        const types::Timestamp received = mVenue.mOptions.clock();
+        for (const auto& item : *data) {
+            if (IsStopped()) {
+                return;
+            }
+            HandleExecutionItem(item, msg_type, received);
+        }
+    }
+
+    void HandleExecutionItem(const json& item, const std::string& msg_type,
+                             types::Timestamp received) {
+        if (!item.is_object()) {
+            DropWithCatchUp("execution item is not an object");
+            return;
+        }
+        const std::string exec_type = OptionalText(item, "exec_type");
+        const std::string order_id = OptionalText(item, "order_id");
+
+        if (!ValidOrderId(order_id)) {
+            if (const auto sym_it = item.find("symbol");
+                sym_it != item.end() && !sym_it->is_null()) {
+                if (!sym_it->is_string()) {
+                    DropWithCatchUp("\"symbol\" is not a string");
+                    return;
+                }
+                auto sym = mVenue.OurSymbol(
+                    sym_it->get_ref<const std::string&>(), "executions");
+                if (sym && !*sym) {
+                    return;
+                }
+                if (exec_type == "trade" && sym && *sym) {
+                    types::Timestamp ts = received;
+                    if (const auto ts_it = item.find("timestamp");
+                        ts_it != item.end() && ts_it->is_string()) {
+                        if (auto p = types::ParseIso8601(
+                                ts_it->get_ref<const std::string&>())) {
+                            ts = *p;
+                        }
+                    }
+                    const std::string exec_id = OptionalText(item, "exec_id");
+                    const std::string bad_key =
+                        !exec_id.empty()
+                            ? exec_id
+                            : ("<empty>:" + order_id + ":" +
+                               std::to_string(types::ToEpochMillis(ts)));
+                    const std::string why =
+                        order_id.empty()
+                            ? "empty order_id"
+                            : ("invalid order_id '" + order_id + "'");
+                    mVenue.mBadFills.ReportOnce("kraken", bad_key, **sym, why);
+                    Dispatch(ExecutionUpdate{.catch_up = true});
+                    return;
+                }
+            }
+            DropWithCatchUp("invalid order_id '" + order_id + "'");
+            return;
+        }
+
+        // Short-circuit symbol scoping before parsing order/trade fields so an
+        // unconfigured pair on the shared account never warns on unfamiliar
+        // fields or subsequent symbol-less deltas.
+        if (const auto sym_it = item.find("symbol");
+            sym_it != item.end() && !sym_it->is_null()) {
+            if (!sym_it->is_string()) {
+                DropWithCatchUp("\"symbol\" is not a string");
+                return;
+            }
+            auto our_sym = mVenue.OurSymbol(
+                sym_it->get_ref<const std::string&>(), "executions");
+            if (!our_sym) {
+                DropWithCatchUp(our_sym.error().message);
+                return;
+            }
+            std::lock_guard lock(mCacheMutex);
+            CachedOrder& cached = LookupOrCreateOrderLocked(order_id);
+            if (!*our_sym) {
+                cached.ignored_symbol = true;
+                return;
+            }
+            cached.ignored_symbol = false;
+            cached.symbol = std::move(**our_sym);
+        } else {
+            bool uncached = false;
+            {
+                std::lock_guard lock(mCacheMutex);
+                const auto it = mOrderCache.find(order_id);
+                if (it != mOrderCache.end() && it->second.ignored_symbol) {
+                    return;
+                }
+                if (it == mOrderCache.end() || !it->second.symbol) {
+                    uncached = true;
+                }
+            }
+            if (uncached) {
+                DropWithCatchUp("order " + order_id +
+                                " delta has no cached symbol");
+                return;
+            }
+        }
+
+        std::optional<types::Timestamp> event_time;
+        if (const auto ts_it = item.find("timestamp");
+            ts_it != item.end() && !ts_it->is_null()) {
+            if (!ts_it->is_string()) {
+                DropWithCatchUp("\"timestamp\" is not a string");
+                return;
+            }
+            auto parsed_ts =
+                types::ParseIso8601(ts_it->get_ref<const std::string&>());
+            if (!parsed_ts) {
+                DropWithCatchUp(parsed_ts.error().message);
+                return;
+            }
+            event_time = *parsed_ts;
+        }
+        const types::Timestamp ts = event_time.value_or(received);
+
+        std::optional<types::Side> parsed_side;
+        if (const auto it = item.find("side");
+            it != item.end() && !it->is_null()) {
+            if (!it->is_string()) {
+                DropWithCatchUp("\"side\" is not a string");
+                return;
+            }
+            auto s = SideFrom(it->get<std::string>());
+            if (!s) {
+                DropWithCatchUp(s.error().message);
+                return;
+            }
+            parsed_side = *s;
+        }
+
+        std::optional<types::OrderType> parsed_type;
+        std::string parsed_raw_type;
+        if (const auto it = item.find("order_type");
+            it != item.end() && !it->is_null()) {
+            if (!it->is_string()) {
+                DropWithCatchUp("\"order_type\" is not a string");
+                return;
+            }
+            parsed_raw_type = it->get<std::string>();
+            auto t = OrderTypeFrom(parsed_raw_type);
+            if (!t) {
+                DropWithCatchUp(t.error().message);
+                return;
+            }
+            parsed_type = *t;
+        }
+
+        std::optional<types::TimeInForce> parsed_tif;
+        if (const auto it = item.find("time_in_force");
+            it != item.end() && !it->is_null()) {
+            if (!it->is_string()) {
+                DropWithCatchUp("\"time_in_force\" is not a string");
+                return;
+            }
+            auto tif = TimeInForceFrom(it->get<std::string>());
+            if (!tif) {
+                DropWithCatchUp(tif.error().message);
+                return;
+            }
+            parsed_tif = *tif;
+        }
+
+        auto parsed_order_qty = NullableDecimal(item, "order_qty");
+        if (!parsed_order_qty) {
+            DropWithCatchUp(parsed_order_qty.error().message);
+            return;
+        }
+        if (*parsed_order_qty && (*parsed_order_qty)->Sign() <= 0) {
+            DropWithCatchUp("non-positive order_qty");
+            return;
+        }
+
+        auto parsed_limit_price = NullableDecimal(item, "limit_price");
+        if (!parsed_limit_price) {
+            DropWithCatchUp(parsed_limit_price.error().message);
+            return;
+        }
+        if (*parsed_limit_price && (*parsed_limit_price)->Sign() < 0) {
+            DropWithCatchUp("negative limit_price");
+            return;
+        }
+
+        std::optional<types::Decimal> parsed_stop_price;
+        bool has_stop_field = false;
+        if (const auto trig = item.find("triggers");
+            trig != item.end() && !trig->is_null()) {
+            if (!trig->is_object()) {
+                DropWithCatchUp("\"triggers\" is not an object");
+                return;
+            }
+            auto tp = NullableDecimal(*trig, "price");
+            if (!tp) {
+                DropWithCatchUp(tp.error().message);
+                return;
+            }
+            if (*tp) {
+                if ((*tp)->Sign() < 0) {
+                    DropWithCatchUp("negative triggers.price");
+                    return;
+                }
+                has_stop_field = true;
+                if ((*tp)->Sign() > 0) {
+                    parsed_stop_price = **tp;
+                }
+            }
+        }
+        if (const auto sp_it = item.find("stop_price");
+            sp_it != item.end() && !sp_it->is_null()) {
+            auto sp = DecimalMember(item, "stop_price");
+            if (!sp) {
+                DropWithCatchUp(sp.error().message);
+                return;
+            }
+            if (sp->Sign() < 0) {
+                DropWithCatchUp("negative stop_price");
+                return;
+            }
+            has_stop_field = true;
+            if (sp->Sign() > 0) {
+                parsed_stop_price = *sp;
+            }
+        }
+
+        auto parsed_cum_qty = NullableDecimal(item, "cum_qty");
+        if (!parsed_cum_qty) {
+            DropWithCatchUp(parsed_cum_qty.error().message);
+            return;
+        }
+        if (*parsed_cum_qty && (*parsed_cum_qty)->Sign() < 0) {
+            DropWithCatchUp("negative cum_qty");
+            return;
+        }
+
+        auto parsed_avg_price = NullableDecimal(item, "avg_price");
+        if (!parsed_avg_price) {
+            DropWithCatchUp(parsed_avg_price.error().message);
+            return;
+        }
+        if (*parsed_avg_price && (*parsed_avg_price)->Sign() < 0) {
+            DropWithCatchUp("negative avg_price");
+            return;
+        }
+
+        auto parsed_cum_cost = NullableDecimal(item, "cum_cost");
+        if (!parsed_cum_cost) {
+            DropWithCatchUp(parsed_cum_cost.error().message);
+            return;
+        }
+        if (*parsed_cum_cost && (*parsed_cum_cost)->Sign() < 0) {
+            DropWithCatchUp("negative cum_cost");
+            return;
+        }
+
+        // Validate trade-specific fields before mutating mOrderCache so an
+        // impossible fill is skipped cleanly without corrupting cached state.
+        std::string exec_id;
+        types::Decimal last_qty;
+        types::Decimal last_price;
+        types::Decimal total_fee;
+        std::string explicit_fee_asset;
+        types::Liquidity liquidity = types::Liquidity::kTaker;
+        bool bad_trade_fields = false;
+        std::string bad_trade_reason;
+
+        if (exec_type == "trade") {
+            exec_id = OptionalText(item, "exec_id");
+            auto lq = DecimalMember(item, "last_qty");
+            auto lp = DecimalMember(item, "last_price");
+            if (!lq) {
+                DropWithCatchUp(lq.error().message);
+                return;
+            }
+            if (!lp) {
+                DropWithCatchUp(lp.error().message);
+                return;
+            }
+            last_qty = *lq;
+            last_price = *lp;
+
+            bool negative_fee = false;
+            std::string negative_fee_text;
+            bool explicit_fee_nonzero = false;
+            if (const auto fees_it = item.find("fees");
+                fees_it != item.end() && !fees_it->is_null()) {
+                if (!fees_it->is_array()) {
+                    DropWithCatchUp("\"fees\" is not an array");
+                    return;
+                }
+                for (const auto& fee_entry : *fees_it) {
+                    if (!fee_entry.is_object()) {
+                        DropWithCatchUp("fee entry is not an object");
+                        return;
+                    }
+                    auto fee_qty = DecimalMember(fee_entry, "qty");
+                    if (!fee_qty) {
+                        DropWithCatchUp(fee_qty.error().message);
+                        return;
+                    }
+                    if (fee_qty->Sign() < 0 && !negative_fee) {
+                        negative_fee = true;
+                        negative_fee_text = fee_qty->ToString();
+                    }
+                    const std::string raw_asset =
+                        OptionalText(fee_entry, "asset");
+                    const std::string norm_asset =
+                        raw_asset.empty() ? std::string{}
+                                          : data::FromKrakenAsset(raw_asset);
+                    if (!norm_asset.empty()) {
+                        if (explicit_fee_asset.empty() ||
+                            (!explicit_fee_nonzero && fee_qty->Sign() > 0)) {
+                            explicit_fee_asset = norm_asset;
+                        } else if (fee_qty->Sign() > 0 &&
+                                   norm_asset != explicit_fee_asset) {
+                            spdlog::warn(
+                                "kraken executions ws: mixed fee assets '{}' "
+                                "and '{}' on {}",
+                                explicit_fee_asset, norm_asset, exec_id);
+                            continue;
+                        }
+                    }
+                    if (fee_qty->Sign() > 0 && !explicit_fee_asset.empty()) {
+                        explicit_fee_nonzero = true;
+                    }
+                    total_fee = total_fee + *fee_qty;
+                }
+            }
+
+            const std::string liq = OptionalText(item, "liquidity_ind");
+            if (liq == "m" || liq == "maker") {
+                liquidity = types::Liquidity::kMaker;
+            } else if (liq.empty() || liq == "t" || liq == "taker") {
+                liquidity = types::Liquidity::kTaker;
+            } else {
+                DropWithCatchUp("unknown liquidity_ind '" + liq + "'");
+                return;
+            }
+
+            if (exec_id.empty()) {
+                bad_trade_fields = true;
+                bad_trade_reason = "empty exec_id";
+            } else if (last_price.Sign() <= 0) {
+                bad_trade_fields = true;
+                bad_trade_reason =
+                    "non-positive last_price " + last_price.ToString();
+            } else if (last_qty.Sign() <= 0) {
+                bad_trade_fields = true;
+                bad_trade_reason =
+                    "non-positive last_qty " + last_qty.ToString();
+            } else if (negative_fee || total_fee.Sign() < 0) {
+                bad_trade_fields = true;
+                bad_trade_reason =
+                    "negative fee " +
+                    (negative_fee ? negative_fee_text : total_fee.ToString());
+            }
+        }
+
+        std::optional<types::Fill> fill_out;
+        std::optional<types::OrderStatus> order_out;
+        bool need_catch_up = false;
+        std::optional<std::string> warn_after_unlock;
+        std::optional<std::pair<types::Symbol, std::string>> bad_fill_report;
+        {
+            std::lock_guard lock(mCacheMutex);
+            CachedOrder& cached = LookupOrCreateOrderLocked(order_id);
+            if (cached.ignored_symbol) {
+                return;
+            }
+            if (!cached.symbol) {
+                warn_after_unlock =
+                    "order " + order_id + " delta has no cached symbol";
+                need_catch_up = true;
+            } else {
+                if (msg_type == "update" && event_time && mLatency) {
+                    const auto delta = received - *event_time;
+                    if (delta >= std::chrono::milliseconds::zero() &&
+                        delta <= std::chrono::hours(1)) {
+                        mLatency->Record(
+                            mLatencyEndpoint,
+                            std::chrono::duration_cast<
+                                std::chrono::microseconds>(delta),
+                            true, 200);
+                    } else if (delta < std::chrono::milliseconds::zero() &&
+                               delta >= -std::chrono::minutes(1)) {
+                        mLatency->Record(mLatencyEndpoint,
+                                         std::chrono::microseconds::zero(),
+                                         true, 200);
+                    }
+                }
+
+                if (bad_trade_fields) {
+                    bad_fill_report.emplace(*cached.symbol, bad_trade_reason);
+                    need_catch_up = true;
+                } else {
+                    const std::string raw_cid = OptionalText(item, "cl_ord_id");
+                    if (!raw_cid.empty()) {
+                        cached.client_order_id = raw_cid;
+                        mVenue.Remember(order_id, raw_cid);
+                    } else if (cached.client_order_id.empty()) {
+                        cached.client_order_id = mVenue.ClientIdOf(order_id);
+                    }
+
+                    if (parsed_side) {
+                        cached.side = parsed_side;
+                    }
+                    if (parsed_type) {
+                        cached.type = parsed_type;
+                        cached.raw_type = std::move(parsed_raw_type);
+                    }
+                    if (parsed_tif) {
+                        cached.time_in_force = *parsed_tif;
+                    }
+                    if (*parsed_order_qty) {
+                        cached.quantity = **parsed_order_qty;
+                    }
+                    if (*parsed_limit_price &&
+                        (**parsed_limit_price).Sign() > 0) {
+                        cached.limit_price = **parsed_limit_price;
+                    }
+                    if (has_stop_field && parsed_stop_price) {
+                        cached.stop_price = parsed_stop_price;
+                    }
+                    const types::Decimal prev_filled = cached.filled_quantity;
+                    if (*parsed_cum_qty) {
+                        cached.filled_quantity = **parsed_cum_qty;
+                    } else if (exec_type == "trade") {
+                        cached.filled_quantity =
+                            cached.filled_quantity + last_qty;
+                    }
+                    if (*parsed_avg_price && (**parsed_avg_price).Sign() > 0) {
+                        cached.avg_price = **parsed_avg_price;
+                    } else if (!cached.filled_quantity.IsZero() &&
+                               *parsed_cum_cost &&
+                               (**parsed_cum_cost).Sign() > 0) {
+                        cached.avg_price = types::Decimal::Divide(
+                            **parsed_cum_cost, cached.filled_quantity, 8,
+                            types::Rounding::kNearest);
+                    } else if (exec_type == "trade" &&
+                               !cached.filled_quantity.IsZero()) {
+                        if (prev_filled.IsZero()) {
+                            cached.avg_price = last_price;
+                        } else if (cached.avg_price) {
+                            cached.avg_price = types::Decimal::Divide(
+                                prev_filled * *cached.avg_price +
+                                    last_qty * last_price,
+                                cached.filled_quantity, 8,
+                                types::Rounding::kNearest);
+                        }
+                    }
+                    if (cached.created_time == types::Timestamp{} &&
+                        event_time) {
+                        cached.created_time = *event_time;
+                    }
+
+                    if (exec_type == "trade" && !cached.side) {
+                        warn_after_unlock = "trade " + exec_id + " on order " +
+                                            order_id + " has no side";
+                        need_catch_up = true;
+                    } else {
+                        if (exec_type == "trade") {
+                            std::string fee_asset = explicit_fee_asset;
+                            if (fee_asset.empty()) {
+                                if (const auto parts =
+                                        types::SplitSymbol(*cached.symbol);
+                                    parts && parts->quote) {
+                                    fee_asset = *parts->quote;
+                                }
+                            }
+                            types::Fill fill;
+                            fill.fill_id = exec_id;
+                            fill.order_id = order_id;
+                            fill.client_order_id = cached.client_order_id;
+                            fill.symbol = *cached.symbol;
+                            fill.side = *cached.side;
+                            fill.quantity = last_qty;
+                            fill.price = last_price;
+                            fill.fee = total_fee;
+                            fill.fee_asset = std::move(fee_asset);
+                            fill.liquidity = liquidity;
+                            fill.time = ts;
+                            fill_out = std::move(fill);
+                        }
+
+                        const std::string raw_status =
+                            OptionalText(item, "order_status");
+                        std::string reason = OptionalText(item, "reason");
+                        if (reason.empty()) {
+                            reason = OptionalText(item, "cancel_reason");
+                        }
+                        auto state = WsOrderStateFrom(
+                            raw_status, exec_type, cached.filled_quantity,
+                            cached.quantity, cached.state);
+                        if (!state) {
+                            warn_after_unlock = state.error().message;
+                            need_catch_up = true;
+                        } else if (cached.side && cached.type &&
+                                   cached.quantity) {
+                            types::OrderState resolved_state = *state;
+                            if (resolved_state ==
+                                    types::OrderState::kCancelled &&
+                                cached.filled_quantity.IsZero() &&
+                                reason.starts_with("Post only")) {
+                                resolved_state = types::OrderState::kRejected;
+                            }
+                            cached.state = resolved_state;
+
+                            types::OrderStatus status;
+                            status.order_id = order_id;
+                            status.client_order_id = cached.client_order_id;
+                            status.symbol = *cached.symbol;
+                            status.side = *cached.side;
+                            status.type = *cached.type;
+                            status.time_in_force = cached.time_in_force;
+                            status.quantity = *cached.quantity;
+                            status.filled_quantity = cached.filled_quantity;
+                            if (*cached.type == types::OrderType::kLimit &&
+                                cached.limit_price) {
+                                status.limit_price = cached.limit_price;
+                            } else if (*cached.type ==
+                                       types::OrderType::kStop) {
+                                status.stop_price = cached.stop_price;
+                                if ((cached.raw_type == "stop-loss-limit" ||
+                                     cached.raw_type == "take-profit-limit" ||
+                                     cached.raw_type ==
+                                         "trailing-stop-limit") &&
+                                    cached.limit_price) {
+                                    status.limit_price = cached.limit_price;
+                                }
+                            }
+                            if (!cached.filled_quantity.IsZero() &&
+                                cached.avg_price) {
+                                status.average_fill_price = cached.avg_price;
+                            }
+                            status.state = resolved_state;
+                            status.created_time =
+                                cached.created_time != types::Timestamp{}
+                                    ? cached.created_time
+                                    : ts;
+                            status.updated_time = ts;
+                            if (!reason.empty()) {
+                                status.reason = reason;
+                            }
+                            order_out = std::move(status);
+                        } else {
+                            warn_after_unlock =
+                                "incomplete order fields for " + order_id;
+                            need_catch_up = true;
+                        }
+                    }
+                }
+            }
+        }
+
+        if (bad_fill_report) {
+            const std::string bad_key =
+                !exec_id.empty()
+                    ? exec_id
+                    : ("<empty>:" + order_id + ":" +
+                       std::to_string(types::ToEpochMillis(ts)));
+            mVenue.mBadFills.ReportOnce("kraken", bad_key,
+                                        bad_fill_report->first,
+                                        bad_fill_report->second);
+        }
+        if (warn_after_unlock) {
+            spdlog::warn("kraken executions ws: {}", *warn_after_unlock);
+        }
+        if (fill_out || order_out || need_catch_up) {
+            Dispatch(ExecutionUpdate{
+                .fill = std::move(fill_out),
+                .order = std::move(order_out),
+                .live = std::nullopt,
+                .catch_up = need_catch_up,
+            });
+        }
+    }
+
+    KrakenTradingVenue& mVenue;
+    std::string mUrl;
+    std::string mLatencyEndpoint;
+    std::optional<std::string> mInitialToken;
+    ExecutionCallback mCallback;
+    std::chrono::milliseconds mSilenceTimeout;
+    std::chrono::milliseconds mFailureBackoff;
+
+    std::mutex mStopMutex;
+    std::condition_variable mTeardownCv;
+    bool mTeardownClaimed = false;
+    bool mTeardownDone = false;
+    std::shared_ptr<data::KrakenQuoteSocket> mSocket;
+    std::thread mWatchdog;
+
+    std::shared_ptr<net::LatencyStats> mLatency;
+
+    mutable std::mutex mCallbackMutex;
+    std::condition_variable mCallbackDone;
+    bool mStopped = false;
+    std::size_t mActiveEvents = 0;
+    std::size_t mActiveCallbacks = 0;
+    std::vector<std::thread::id> mEventThreads;
+
+    std::mutex mWatchMutex;
+    std::condition_variable mWatchWake;
+    bool mStopping = false;
+    bool mConnected = false;
+    bool mLive = false;
+    std::size_t mFailureStreak = 0;
+    bool mFailureAlerted = false;
+    std::optional<std::chrono::steady_clock::time_point> mPendingCloseDeadline;
+    std::optional<std::chrono::steady_clock::time_point> mBackoffUntil;
+    std::atomic<std::chrono::steady_clock::rep> mLastActivity{0};
+
+    mutable std::mutex mCacheMutex;
+    std::string mLastSentToken;
+    std::unordered_map<std::string, CachedOrder> mOrderCache;
+    std::deque<std::string> mCacheOrder;
+};
+
+class KrakenTradingVenue::ExecutionSubscription final
+    : public data::Subscription {
+   public:
+    explicit ExecutionSubscription(std::shared_ptr<ExecutionStream> stream)
+        : mStream(std::move(stream)) {}
+    ~ExecutionSubscription() override { Stop(); }
+
+    void Stop() override {
+        std::shared_ptr<ExecutionStream> stream;
+        {
+            std::lock_guard lock(mMutex);
+            stream = mStream;
+        }
+        if (stream) {
+            stream->Stop();
+        }
+    }
+
+   private:
+    std::mutex mMutex;
+    std::shared_ptr<ExecutionStream> mStream;
+};
+
+KrakenTradingVenue::~KrakenTradingVenue() {
+    std::vector<std::shared_ptr<ExecutionStream>> active;
+    {
+        std::lock_guard lock(mStreamsMutex);
+        for (const auto& weak : mStreams) {
+            if (auto stream = weak.lock()) {
+                active.push_back(std::move(stream));
+            }
+        }
+        mStreams.clear();
+    }
+    for (const auto& stream : active) {
+        stream->Stop();
+    }
+}
+
+Result<std::string> KrakenTradingVenue::GetWebSocketsToken() {
+    auto result = PostPrivate("GetWebSocketsToken", {}, kWsTokenCall, true);
+    if (!result) {
+        return std::unexpected(result.error());
+    }
+    if (!result->is_object()) {
+        return std::unexpected(
+            Malformed("GetWebSocketsToken is not an object"));
+    }
+    auto token = TextMember(*result, "token");
+    if (!token) {
+        return std::unexpected(token.error());
+    }
+    if (token->empty()) {
+        return std::unexpected(
+            Malformed("GetWebSocketsToken: empty \"token\""));
+    }
+    return *token;
+}
+
+Result<std::unique_ptr<data::Subscription>>
+KrakenTradingVenue::StreamExecutions(ExecutionCallback callback) {
+    if (!callback) {
+        return MakeError(ErrorCategory::kInvalidArgument,
+                         "kraken: empty execution callback");
+    }
+    if (mOptions.ws_auth_url.empty()) {
+        return MakeError(ErrorCategory::kInvalidArgument,
+                         "kraken: empty ws_auth_url");
+    }
+    auto token = GetWebSocketsToken();
+    if (!token) {
+        return std::unexpected(token.error());
+    }
+    std::unique_ptr<data::KrakenQuoteSocket> raw_socket =
+        mOptions.make_socket ? mOptions.make_socket() : MakeKrakenAuthSocket();
+    if (!raw_socket) {
+        return MakeError(ErrorCategory::kInternal,
+                         "kraken: socket factory returned null");
+    }
+    std::shared_ptr<net::LatencyStats> latency =
+        mOptions.latency
+            ? mOptions.latency
+            : std::shared_ptr<net::LatencyStats>(&net::HttpLatency(),
+                                                 [](net::LatencyStats*) {});
+    auto stream = std::make_shared<ExecutionStream>(
+        *this, mOptions.ws_auth_url, std::move(*token), std::move(callback),
+        mOptions.ws_silence_timeout, mOptions.ws_failure_backoff,
+        std::move(raw_socket), std::move(latency));
+    {
+        std::lock_guard lock(mStreamsMutex);
+        std::erase_if(mStreams, [](const std::weak_ptr<ExecutionStream>& w) {
+            return w.expired();
+        });
+        mStreams.push_back(stream);
+    }
+    stream->Start();
+    return std::unique_ptr<data::Subscription>(
+        std::make_unique<ExecutionSubscription>(std::move(stream)));
 }
 
 }  // namespace kestrel::trading

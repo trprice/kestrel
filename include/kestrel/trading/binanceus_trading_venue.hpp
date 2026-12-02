@@ -63,8 +63,8 @@ namespace kestrel::trading {
 // (`userDataStream.subscribe.signature` on Options::ws_api_url) with the API
 // key and HMAC-SHA256 signature, pushing fills and order state transitions for
 // `symbols`, reporting stream liveness (`live = true` / `false`), and
-// requesting immediate REST catch-up (`catch_up = true`) if a frame is
-// malformed or a trade fill fails validation.
+// requesting a REST catch-up (`catch_up = true`) if a frame is malformed or a
+// trade fill fails validation.
 //
 // Positions: spot has none, and the venue cannot tell what the account held
 // before it started, so GetPositions returns an empty list, as the paper venue

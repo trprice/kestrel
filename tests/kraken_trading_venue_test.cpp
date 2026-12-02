@@ -1,6 +1,7 @@
 #include "kestrel/trading/kraken_trading_venue.hpp"
 
 #include <atomic>
+#include <condition_variable>
 #include <deque>
 #include <limits>
 #include <map>
@@ -13,6 +14,7 @@
 #include "kestrel/backtest/replay_data_source.hpp"
 #include "kestrel/trading/order_recovery.hpp"
 #include "kestrel/trading/client_order_id.hpp"
+#include "kestrel/util/json.hpp"
 #include "kestrel/util/url.hpp"
 #include "test_helpers.hpp"
 
@@ -48,7 +50,23 @@ class FakeHttp : public net::HttpClient {
         mRequests.clear();
     }
 
+    void PushDelay(std::chrono::milliseconds delay) {
+        std::lock_guard lock(mMutex);
+        mDelays.push_back(delay);
+    }
+
     types::Result<net::HttpResponse> Send(const net::HttpRequest& r) override {
+        std::chrono::milliseconds delay{0};
+        {
+            std::lock_guard lock(mMutex);
+            if (!mDelays.empty()) {
+                delay = mDelays.front();
+                mDelays.pop_front();
+            }
+        }
+        if (delay.count() > 0) {
+            std::this_thread::sleep_for(delay);
+        }
         std::lock_guard lock(mMutex);
         mRequests.push_back(r);
         if (mScript.empty()) {
@@ -63,6 +81,7 @@ class FakeHttp : public net::HttpClient {
    private:
     mutable std::mutex mMutex;
     std::deque<types::Result<net::HttpResponse>> mScript;
+    std::deque<std::chrono::milliseconds> mDelays;
     std::vector<net::HttpRequest> mRequests;
 };
 
@@ -1257,6 +1276,1610 @@ TEST_F(KrakenTradingVenueTest, OwnsBothClientIdFormsAcrossAMidRunFallback) {
     fill.price = D("50000");
     EXPECT_EQ(owned.Classify(fill, *venue).ownership,
               trading::FillOwnership::kOwned);
+}
+
+struct ExecWire {
+    using Event = data::KrakenQuoteSocket::Event;
+    std::mutex mutex;
+    std::condition_variable cv;
+    std::string url;
+    data::KrakenQuoteSocket::Handler handler;
+    std::vector<nlohmann::json> sent;
+    int started = 0;
+    int closes = 0;
+    int stopped = 0;
+
+    void Fire(Event event, const std::string& text = "") {
+        data::KrakenQuoteSocket::Handler h;
+        {
+            std::lock_guard lock(mutex);
+            h = handler;
+        }
+        if (h) {
+            h(event, text);
+        }
+    }
+
+    std::vector<nlohmann::json> Sent() {
+        std::lock_guard lock(mutex);
+        return sent;
+    }
+
+    bool WaitForCloses(int target, std::chrono::milliseconds timeout = 2s) {
+        std::unique_lock lock(mutex);
+        return cv.wait_for(lock, timeout, [&] { return closes >= target; });
+    }
+};
+
+class FakeExecSocket final : public data::KrakenQuoteSocket {
+   public:
+    explicit FakeExecSocket(std::shared_ptr<ExecWire> wire)
+        : mWire(std::move(wire)) {}
+
+    void Start(const std::string& url, Handler handler) override {
+        std::lock_guard lock(mWire->mutex);
+        mWire->url = url;
+        mWire->handler = std::move(handler);
+        ++mWire->started;
+    }
+
+    void Send(const std::string& text) override {
+        auto parsed = util::ParseJson(text);
+        ASSERT_OK(parsed);
+        std::lock_guard lock(mWire->mutex);
+        mWire->sent.push_back(std::move(*parsed));
+    }
+
+    void Close() override {
+        {
+            std::lock_guard lock(mWire->mutex);
+            ++mWire->closes;
+        }
+        mWire->cv.notify_all();
+    }
+
+    void Stop() override {
+        std::lock_guard lock(mWire->mutex);
+        ++mWire->stopped;
+    }
+
+   private:
+    std::shared_ptr<ExecWire> mWire;
+};
+
+class AllLogLines {
+   public:
+    AllLogLines() : mSink(std::make_shared<Sink>()) {
+        mSink->set_level(spdlog::level::trace);
+        spdlog::default_logger()->sinks().push_back(mSink);
+    }
+    ~AllLogLines() { std::erase(spdlog::default_logger()->sinks(), mSink); }
+
+    std::size_t CountAtOrAbove(spdlog::level::level_enum min_level,
+                               std::string_view needle = "") const {
+        std::lock_guard lock(mSink->mutex());
+        std::size_t hits = 0;
+        for (const auto& [lvl, line] : mSink->entries) {
+            if (lvl >= min_level &&
+                (needle.empty() || line.find(needle) != std::string::npos)) {
+                ++hits;
+            }
+        }
+        return hits;
+    }
+
+    bool Contains(std::string_view needle) const {
+        return CountAtOrAbove(spdlog::level::trace, needle) > 0;
+    }
+
+   private:
+    struct Sink final : spdlog::sinks::base_sink<std::mutex> {
+        std::vector<std::pair<spdlog::level::level_enum, std::string>> entries;
+        std::mutex& mutex() { return mutex_; }
+        void sink_it_(const spdlog::details::log_msg& msg) override {
+            entries.emplace_back(
+                msg.level, std::string(msg.payload.data(), msg.payload.size()));
+        }
+        void flush_() override {}
+    };
+    std::shared_ptr<Sink> mSink;
+};
+
+class KrakenExecutionsTest : public KrakenTradingVenueTest {
+   protected:
+    std::shared_ptr<ExecWire> wire = std::make_shared<ExecWire>();
+    std::shared_ptr<net::LatencyStats> latency =
+        std::make_shared<net::LatencyStats>();
+    std::chrono::milliseconds failure_backoff{0};
+
+    std::unique_ptr<trading::KrakenTradingVenue> MakeWs(
+        std::vector<types::Symbol> symbols = {"BTC/USD"},
+        std::chrono::milliseconds silence = 60s,
+        config::KrakenCredentials creds = {kTestKey, kTestSecret},
+        std::string ws_auth_url = "wss://ws-auth.kraken.test/v2") {
+        trading::KrakenTradingVenue::Options opts;
+        opts.rest_base_url = "https://api.kraken.test";
+        opts.ws_auth_url = std::move(ws_auth_url);
+        opts.ws_silence_timeout = silence;
+        opts.ws_failure_backoff = failure_backoff;
+        opts.make_socket = [w = wire] {
+            return std::make_unique<FakeExecSocket>(w);
+        };
+        opts.latency = latency;
+        opts.counter_per_second = 10'000;
+        opts.counter_burst = 10'000;
+        opts.orders_per_second = 10'000;
+        opts.order_burst = 10'000;
+        opts.retry.initial_delay = 5ms;
+        opts.retry.jitter = 0;
+        opts.clock = [this] { return now; };
+        opts.sleeper = [this](std::chrono::milliseconds d) {
+            sleeps.push_back(d);
+        };
+        return std::make_unique<trading::KrakenTradingVenue>(
+            std::move(creds), data, std::move(symbols), http, std::move(opts));
+    }
+};
+
+TEST_F(KrakenExecutionsTest,
+       FetchesTokenSubscribesWithInitialLiveTrueAndNeverLogsSecrets) {
+    AllLogLines logs;
+    // Empty callback and empty ws_auth_url fail without network I/O.
+    auto venue_empty_url = MakeWs({"BTC/USD"}, 60s, {kTestKey, kTestSecret},
+                                  "");
+    EXPECT_EQ(
+        venue_empty_url
+            ->StreamExecutions([](const trading::ExecutionUpdate&) {})
+            .error()
+            .category,
+        types::ErrorCategory::kInvalidArgument);
+
+    auto venue = MakeWs({"BTC/USD"}, 0ms);
+    EXPECT_EQ(venue->StreamExecutions({}).error().category,
+              types::ErrorCategory::kInvalidArgument);
+    EXPECT_TRUE(http->Requests().empty());
+
+    // GetWebSocketsToken is idempotent: transient network failure retries.
+    constexpr const char* kSecretWsToken = "ws-secret-token-value-998877";
+    http->PushError({types::ErrorCategory::kNetwork, "reset", std::nullopt,
+                     std::nullopt, std::nullopt});
+    http->Push(std::string(R"({"error":[],"result":{"token":")") +
+               kSecretWsToken + R"(","expires":900}})");
+
+    std::vector<trading::ExecutionUpdate> updates;
+    auto sub = venue->StreamExecutions(
+        [&](const trading::ExecutionUpdate& u) { updates.push_back(u); });
+    ASSERT_OK(sub);
+
+    const auto reqs = http->Requests();
+    ASSERT_EQ(reqs.size(), 2u);
+    EXPECT_EQ(reqs[1].method, net::HttpMethod::kPost);
+    EXPECT_EQ(reqs[1].url,
+              "https://api.kraken.test/0/private/GetWebSocketsToken");
+    EXPECT_EQ(reqs[1].headers.at("API-Key"), kTestKey);
+    const auto form = ParseForm(reqs[1].body);
+    auto expected_sig = trading::SignKrakenRequest(
+        "/0/private/GetWebSocketsToken", form.at("nonce"), reqs[1].body,
+        kTestSecret);
+    ASSERT_OK(expected_sig);
+    EXPECT_EQ(reqs[1].headers.at("API-Sign"), *expected_sig);
+
+    EXPECT_EQ(wire->url, "wss://ws-auth.kraken.test/v2");
+    wire->Fire(ExecWire::Event::kOpen);
+    const auto sent = wire->Sent();
+    ASSERT_EQ(sent.size(), 1u);
+    EXPECT_EQ(sent[0]["method"], "subscribe");
+    EXPECT_EQ(sent[0]["params"]["channel"], "executions");
+    EXPECT_EQ(sent[0]["params"]["token"], kSecretWsToken);
+    EXPECT_EQ(sent[0]["params"]["snap_orders"], true);
+    EXPECT_EQ(sent[0]["params"]["snap_trades"], false);
+
+    // Bare kOpen does not emit live = true yet; initial subscribe ack does!
+    EXPECT_TRUE(updates.empty());
+    wire->Fire(ExecWire::Event::kMessage,
+               R"({"method":"subscribe","result":{"channel":"executions",)"
+               R"("snap_orders":true,"snap_trades":false},"success":true})");
+    ASSERT_EQ(updates.size(), 1u);
+    EXPECT_EQ(updates[0].live, true);
+    EXPECT_FALSE(updates[0].catch_up);
+    EXPECT_FALSE(updates[0].fill.has_value());
+    EXPECT_FALSE(updates[0].order.has_value());
+
+    // Rejected subscribe emits live = false; even if a server error or close
+    // reason echoes the token, it is redacted.
+    wire->Fire(ExecWire::Event::kMessage,
+               std::string(R"({"method":"subscribe","success":false,)") +
+                   R"("error":"bad )" + kSecretWsToken + R"("})");
+    ASSERT_EQ(updates.size(), 2u);
+    EXPECT_EQ(updates[1].live, false);
+    EXPECT_FALSE(updates[1].catch_up);
+    wire->Fire(ExecWire::Event::kClose,
+               std::string("1008 closed ") + kSecretWsToken);
+    EXPECT_EQ(updates.size(), 2u);
+
+    (*sub)->Stop();
+    EXPECT_FALSE(logs.Contains(kSecretWsToken));
+    EXPECT_FALSE(logs.Contains(kTestKey));
+    EXPECT_FALSE(logs.Contains(kTestSecret));
+}
+
+TEST_F(KrakenExecutionsTest,
+       SnapshotCachesStaticOrderFieldsForIncrementalDeltaUpdatesAndLatency) {
+    // Place an order first so ClientIdOf fallback is also exercised when WS
+    // frames omit cl_ord_id.
+    auto venue = MakeWs({"BTC/USD"}, 0ms);
+    http->Push(R"({"error":[],"result":{"txid":["O-STOP-1"]}})");
+    types::OrderRequest stop_req;
+    stop_req.symbol = "BTC/USD";
+    stop_req.side = types::Side::kSell;
+    stop_req.type = types::OrderType::kStop;
+    stop_req.quantity = D("0.05");
+    stop_req.stop_price = D("49000.0");
+    stop_req.client_order_id = "kst-stop-1";
+    ASSERT_OK(venue->PlaceOrder(stop_req));
+
+    http->Push(R"({"error":[],"result":{"token":"tok-1","expires":900}})");
+    std::vector<trading::ExecutionUpdate> updates;
+    auto sub = venue->StreamExecutions(
+        [&](const trading::ExecutionUpdate& u) { updates.push_back(u); });
+    ASSERT_OK(sub);
+
+    now = types::FromEpochMillis(1'700'000'100'250);
+    wire->Fire(ExecWire::Event::kOpen);
+    wire->Fire(ExecWire::Event::kMessage,
+               R"({"method":"subscribe","result":{"channel":"executions"},)"
+               R"("success":true})");
+    ASSERT_EQ(updates.size(), 1u);
+    EXPECT_EQ(updates[0].live, true);
+    updates.clear();
+
+    // 1. Snapshot carries resting limit order O-LIM-1 (with cl_ord_id) and
+    // resting stop-loss order O-STOP-1 (triggers.price, omitting cl_ord_id so
+    // ClientIdOf fills it in). Snapshot timestamps are old and must NOT be
+    // recorded as live update latency.
+    wire->Fire(ExecWire::Event::kMessage, R"({
+        "channel":"executions",
+        "type":"snapshot",
+        "data":[
+            {
+                "order_id":"O-LIM-1",
+                "cl_ord_id":"kst-lim-1",
+                "exec_type":"new",
+                "order_status":"new",
+                "symbol":"XBT/USD",
+                "side":"buy",
+                "order_type":"limit",
+                "time_in_force":"GTC",
+                "order_qty":0.10,
+                "limit_price":50000.5,
+                "cum_qty":0,
+                "timestamp":"2023-11-14T22:13:20.000000Z"
+            },
+            {
+                "order_id":"O-STOP-1",
+                "exec_type":"new",
+                "order_status":"new",
+                "symbol":"BTC/USD",
+                "side":"sell",
+                "order_type":"stop-loss",
+                "order_qty":0.05,
+                "triggers":{"price":49000.0,"reference":"last"},
+                "cum_qty":0,
+                "timestamp":"2023-11-14T22:13:21.000000Z"
+            }
+        ]
+    })");
+    ASSERT_EQ(updates.size(), 2u);
+    EXPECT_FALSE(updates[0].fill.has_value());
+    ASSERT_TRUE(updates[0].order.has_value());
+    EXPECT_EQ(updates[0].order->order_id, "O-LIM-1");
+    EXPECT_EQ(updates[0].order->client_order_id, "kst-lim-1");
+    EXPECT_EQ(updates[0].order->symbol, "BTC/USD");
+    EXPECT_EQ(updates[0].order->side, types::Side::kBuy);
+    EXPECT_EQ(updates[0].order->type, types::OrderType::kLimit);
+    EXPECT_EQ(updates[0].order->quantity, D("0.10"));
+    EXPECT_EQ(*updates[0].order->limit_price, D("50000.5"));
+    EXPECT_EQ(updates[0].order->state, types::OrderState::kNew);
+
+    ASSERT_TRUE(updates[1].order.has_value());
+    EXPECT_EQ(updates[1].order->order_id, "O-STOP-1");
+    EXPECT_EQ(updates[1].order->client_order_id, "kst-stop-1");
+    EXPECT_EQ(updates[1].order->type, types::OrderType::kStop);
+    EXPECT_EQ(*updates[1].order->stop_price, D("49000.0"));
+    EXPECT_TRUE(latency->Summarize(false).empty());
+
+    // 2. Delta "trade" update on O-LIM-1 omitting symbol, side, order_type,
+    // order_qty, limit_price, time_in_force, and cl_ord_id.
+    // timestamp = 1700000100.200Z -> 50 ms before `now` (1700000100.250Z).
+    updates.clear();
+    wire->Fire(ExecWire::Event::kMessage, R"({
+        "channel":"executions",
+        "type":"update",
+        "data":[
+            {
+                "order_id":"O-LIM-1",
+                "exec_id":"TGBB7L-HT5LX-J3BZ4A",
+                "trade_id":62887576,
+                "exec_type":"trade",
+                "order_status":"partially_filled",
+                "last_qty":0.04,
+                "last_price":50000.5,
+                "cum_qty":0.04,
+                "avg_price":50000.5,
+                "liquidity_ind":"m",
+                "fees":[{"asset":"USD","qty":0.3458}],
+                "timestamp":"2023-11-14T22:15:00.200456Z"
+            }
+        ]
+    })");
+    ASSERT_EQ(updates.size(), 1u);
+    EXPECT_FALSE(updates[0].live.has_value());
+    EXPECT_FALSE(updates[0].catch_up);
+    ASSERT_TRUE(updates[0].fill.has_value());
+    EXPECT_EQ(updates[0].fill->fill_id, "TGBB7L-HT5LX-J3BZ4A");
+    EXPECT_EQ(updates[0].fill->order_id, "O-LIM-1");
+    EXPECT_EQ(updates[0].fill->client_order_id, "kst-lim-1");
+    EXPECT_EQ(updates[0].fill->symbol, "BTC/USD");
+    EXPECT_EQ(updates[0].fill->side, types::Side::kBuy);
+    EXPECT_EQ(updates[0].fill->quantity, D("0.04"));
+    EXPECT_EQ(updates[0].fill->price, D("50000.5"));
+    EXPECT_EQ(updates[0].fill->fee, D("0.3458"));
+    EXPECT_EQ(updates[0].fill->fee_asset, "USD");
+    EXPECT_EQ(updates[0].fill->liquidity, types::Liquidity::kMaker);
+    EXPECT_EQ(updates[0].fill->time, types::FromEpochMillis(1'700'000'100'200));
+
+    ASSERT_TRUE(updates[0].order.has_value());
+    EXPECT_EQ(updates[0].order->order_id, "O-LIM-1");
+    EXPECT_EQ(updates[0].order->client_order_id, "kst-lim-1");
+    EXPECT_EQ(updates[0].order->symbol, "BTC/USD");
+    EXPECT_EQ(updates[0].order->side, types::Side::kBuy);
+    EXPECT_EQ(updates[0].order->type, types::OrderType::kLimit);
+    EXPECT_EQ(updates[0].order->time_in_force, types::TimeInForce::kGtc);
+    EXPECT_EQ(updates[0].order->quantity, D("0.10"));
+    EXPECT_EQ(updates[0].order->filled_quantity, D("0.04"));
+    EXPECT_EQ(*updates[0].order->limit_price, D("50000.5"));
+    EXPECT_EQ(*updates[0].order->average_fill_price, D("50000.5"));
+    EXPECT_EQ(updates[0].order->state, types::OrderState::kPartiallyFilled);
+    EXPECT_EQ(updates[0].order->created_time,
+              types::FromEpochMillis(1'700'000'000'000));
+    EXPECT_EQ(updates[0].order->updated_time,
+              types::FromEpochMillis(1'700'000'100'200));
+
+    const auto lat = latency->Summarize(false);
+    ASSERT_EQ(lat.size(), 1u);
+    EXPECT_EQ(lat[0].endpoint,
+              "WS wss://ws-auth.kraken.test/v2 executions");
+    EXPECT_EQ(lat[0].count, 1u);
+    EXPECT_DOUBLE_EQ(lat[0].min_ms, 50.0);
+    EXPECT_DOUBLE_EQ(lat[0].max_ms, 50.0);
+
+    // 3. Delta "canceled" update on O-STOP-1 omitting all static fields; also
+    // verify non-trade exec_types ("filled", "expired") emit no Fill.
+    updates.clear();
+    wire->Fire(ExecWire::Event::kMessage, R"({
+        "channel":"executions",
+        "type":"update",
+        "data":[
+            {
+                "order_id":"O-STOP-1",
+                "exec_type":"canceled",
+                "order_status":"canceled",
+                "cum_qty":0,
+                "reason":"User requested",
+                "timestamp":"2023-11-14T22:15:00.220000Z"
+            },
+            {
+                "order_id":"O-LIM-1",
+                "exec_type":"expired",
+                "order_status":"expired",
+                "cum_qty":0.04,
+                "timestamp":"2023-11-14T22:15:00.230000Z"
+            }
+        ]
+    })");
+    ASSERT_EQ(updates.size(), 2u);
+    EXPECT_FALSE(updates[0].fill.has_value());
+    ASSERT_TRUE(updates[0].order.has_value());
+    EXPECT_EQ(updates[0].order->order_id, "O-STOP-1");
+    EXPECT_EQ(updates[0].order->type, types::OrderType::kStop);
+    EXPECT_EQ(*updates[0].order->stop_price, D("49000.0"));
+    EXPECT_EQ(updates[0].order->state, types::OrderState::kCancelled);
+    EXPECT_EQ(updates[0].order->reason, "User requested");
+
+    EXPECT_FALSE(updates[1].fill.has_value());
+    ASSERT_TRUE(updates[1].order.has_value());
+    EXPECT_EQ(updates[1].order->state, types::OrderState::kExpired);
+
+    (*sub)->Stop();
+}
+
+TEST_F(KrakenExecutionsTest,
+       ExecIdMatchesGetFillsAndNormalizesFeeQtyAndThirdAssetFees) {
+    auto venue = MakeWs({"BTC/USD", "ETH/USD"}, 0ms);
+    http->Push(R"({"error":[],"result":{"token":"tok-parity","expires":900}})");
+    std::vector<trading::ExecutionUpdate> updates;
+    auto sub = venue->StreamExecutions(
+        [&](const trading::ExecutionUpdate& u) { updates.push_back(u); });
+    ASSERT_OK(sub);
+
+    wire->Fire(ExecWire::Event::kOpen);
+    wire->Fire(ExecWire::Event::kMessage,
+               R"({"method":"subscribe","success":true})");
+    ASSERT_EQ(updates.size(), 1u);
+    EXPECT_EQ(updates[0].live, true);
+    updates.clear();
+
+    // Push 3 trades:
+    // 1. TGBB7L-HT5LX-J3BZ4A with multiple ZUSD/USD fees summed (0.20 + 0.1458)
+    //    and cl_ord_id remembered for subsequent GetFills().
+    // 2. T-KFEE-1 with third-asset fee (KFEE) and taker liquidity_ind "t".
+    // 3. T-BASE-1 with legacy Kraken asset code XXBT -> normalized to "BTC".
+    // 4. T-NO-FEES with omitted fees[] -> 0 USD fallback.
+    wire->Fire(ExecWire::Event::kMessage, R"({
+        "channel":"executions",
+        "type":"update",
+        "data":[
+            {
+                "order_id":"O-PAR-1",
+                "cl_ord_id":"kst-par-1",
+                "exec_id":"TGBB7L-HT5LX-J3BZ4A",
+                "trade_id":62887576,
+                "exec_type":"trade",
+                "order_status":"filled",
+                "symbol":"XBT/USD",
+                "side":"buy",
+                "order_type":"limit",
+                "order_qty":0.01,
+                "limit_price":50000.0,
+                "last_qty":0.01,
+                "last_price":50000.0,
+                "cum_qty":0.01,
+                "avg_price":50000.0,
+                "liquidity_ind":"m",
+                "fees":[
+                    {"asset":"ZUSD","qty":0.20},
+                    {"asset":"USD","qty":0.1458}
+                ],
+                "timestamp":"2023-11-14T22:13:25.000000Z"
+            },
+            {
+                "order_id":"O-PAR-2",
+                "exec_id":"T-KFEE-1",
+                "trade_id":62887577,
+                "exec_type":"trade",
+                "order_status":"filled",
+                "symbol":"ETH/USD",
+                "side":"sell",
+                "order_type":"market",
+                "order_qty":1.0,
+                "last_qty":1.0,
+                "last_price":2000.0,
+                "cum_qty":1.0,
+                "avg_price":2000.0,
+                "liquidity_ind":"t",
+                "fees":[{"asset":"KFEE","qty":250}],
+                "timestamp":"2023-11-14T22:13:26.000000Z"
+            },
+            {
+                "order_id":"O-PAR-3",
+                "exec_id":"T-BASE-1",
+                "trade_id":62887578,
+                "exec_type":"trade",
+                "order_status":"filled",
+                "symbol":"BTC/USD",
+                "side":"sell",
+                "order_type":"market",
+                "order_qty":0.02,
+                "last_qty":0.02,
+                "last_price":50100.0,
+                "cum_qty":0.02,
+                "liquidity_ind":"t",
+                "fees":[{"asset":"XXBT","qty":"0.00005"}],
+                "timestamp":"2023-11-14T22:13:27.000000Z"
+            },
+            {
+                "order_id":"O-PAR-4",
+                "exec_id":"T-NO-FEES",
+                "trade_id":62887579,
+                "exec_type":"trade",
+                "order_status":"filled",
+                "symbol":"BTC/USD",
+                "side":"buy",
+                "order_type":"market",
+                "order_qty":0.01,
+                "last_qty":0.01,
+                "last_price":50200.0,
+                "cum_qty":0.01,
+                "timestamp":"2023-11-14T22:13:28.000000Z"
+            }
+        ]
+    })");
+    ASSERT_EQ(updates.size(), 4u);
+    ASSERT_TRUE(updates[0].fill.has_value());
+    EXPECT_EQ(updates[0].fill->fill_id, "TGBB7L-HT5LX-J3BZ4A");
+    EXPECT_EQ(updates[0].fill->fee, D("0.3458"));
+    EXPECT_EQ(updates[0].fill->fee_asset, "USD");
+    EXPECT_EQ(updates[0].fill->liquidity, types::Liquidity::kMaker);
+
+    ASSERT_TRUE(updates[1].fill.has_value());
+    EXPECT_EQ(updates[1].fill->fill_id, "T-KFEE-1");
+    EXPECT_EQ(updates[1].fill->fee, D("250"));
+    EXPECT_EQ(updates[1].fill->fee_asset, "KFEE");
+    EXPECT_EQ(updates[1].fill->liquidity, types::Liquidity::kTaker);
+
+    ASSERT_TRUE(updates[2].fill.has_value());
+    EXPECT_EQ(updates[2].fill->fee, D("0.00005"));
+    EXPECT_EQ(updates[2].fill->fee_asset, "BTC");
+
+    ASSERT_TRUE(updates[3].fill.has_value());
+    EXPECT_EQ(updates[3].fill->fee, D("0"));
+    EXPECT_EQ(updates[3].fill->fee_asset, "USD");
+
+    // Poll the exact same trade via REST TradesHistory: fill_id and remembered
+    // client_order_id match 1:1 for Runner::mSeenFills deduplication!
+    http->Push(R"({"error":[],"result":{"trades":{
+        "TGBB7L-HT5LX-J3BZ4A":{
+            "ordertxid":"O-PAR-1",
+            "pair":"XXBTZUSD",
+            "time":1700000005.0,
+            "type":"buy",
+            "ordertype":"limit",
+            "price":"50000.0",
+            "vol":"0.01",
+            "fee":"0.3458",
+            "maker":true
+        }
+    }}})");
+    auto polled = venue->GetFills(types::FromEpochSeconds(1'700'000'000));
+    ASSERT_OK(polled);
+    ASSERT_EQ(polled->size(), 1u);
+    EXPECT_EQ((*polled)[0].fill_id, updates[0].fill->fill_id);
+    EXPECT_EQ((*polled)[0].client_order_id, "kst-par-1");
+
+    (*sub)->Stop();
+}
+
+TEST_F(KrakenExecutionsTest,
+       PostOnlyCancelMapsToRejectedAndSymbolScopingIgnoresOtherPairs) {
+    auto venue = MakeWs({"BTC/USD"}, 0ms);
+    http->Push(R"({"error":[],"result":{"token":"tok-post","expires":900}})");
+    std::vector<trading::ExecutionUpdate> updates;
+    auto sub = venue->StreamExecutions(
+        [&](const trading::ExecutionUpdate& u) { updates.push_back(u); });
+    ASSERT_OK(sub);
+
+    wire->Fire(ExecWire::Event::kOpen);
+    wire->Fire(ExecWire::Event::kMessage,
+               R"({"method":"subscribe","success":true})");
+    ASSERT_EQ(updates.size(), 1u);
+    EXPECT_EQ(updates[0].live, true);
+    updates.clear();
+
+    // 1. Unconfigured symbol (DOGE/USD / XDG/USD) in snapshot + trade +
+    // symbol-less cancel delta is completely ignored.
+    wire->Fire(ExecWire::Event::kMessage, R"({
+        "channel":"executions",
+        "type":"snapshot",
+        "data":[
+            {
+                "order_id":"O-DOGE-1",
+                "exec_type":"new",
+                "order_status":"new",
+                "symbol":"XDG/USD",
+                "side":"buy",
+                "order_type":"limit",
+                "order_qty":100,
+                "limit_price":0.10,
+                "timestamp":"2023-11-14T22:13:20.000000Z"
+            }
+        ]
+    })");
+    wire->Fire(ExecWire::Event::kMessage, R"({
+        "channel":"executions",
+        "type":"update",
+        "data":[
+            {
+                "order_id":"O-DOGE-1",
+                "exec_type":"canceled",
+                "order_status":"canceled",
+                "cum_qty":0,
+                "timestamp":"2023-11-14T22:13:21.000000Z"
+            }
+        ]
+    })");
+    EXPECT_TRUE(updates.empty());
+
+    // 2. Crossing post-only order on BTC/USD: accepted as "new" then cancelled
+    // with cum_qty == 0 and reason "Post only order" -> OrderState::kRejected!
+    wire->Fire(ExecWire::Event::kMessage, R"({
+        "channel":"executions",
+        "type":"update",
+        "data":[
+            {
+                "order_id":"O-POST-1",
+                "cl_ord_id":"kst-post-1",
+                "exec_type":"new",
+                "order_status":"new",
+                "symbol":"BTC/USD",
+                "side":"buy",
+                "order_type":"limit",
+                "order_qty":0.01,
+                "limit_price":51000.0,
+                "cum_qty":0,
+                "timestamp":"2023-11-14T22:13:22.000000Z"
+            },
+            {
+                "order_id":"O-POST-1",
+                "exec_type":"canceled",
+                "order_status":"canceled",
+                "cum_qty":0,
+                "reason":"Post only order",
+                "timestamp":"2023-11-14T22:13:22.001000Z"
+            }
+        ]
+    })");
+    ASSERT_EQ(updates.size(), 2u);
+    EXPECT_EQ(updates[0].order->state, types::OrderState::kNew);
+    EXPECT_EQ(updates[1].order->state, types::OrderState::kRejected);
+    EXPECT_EQ(updates[1].order->reason, "Post only order");
+
+    (*sub)->Stop();
+}
+
+TEST_F(KrakenExecutionsTest,
+       SkipsImpossibleWsFillsOnceViaBadFillTrackerWithoutCorruptingCache) {
+    kestrel::testing::ErrorLines errors;
+    kestrel::testing::Notices notices;
+
+    auto venue = MakeWs({"BTC/USD"}, 0ms);
+    http->Push(R"({"error":[],"result":{"token":"tok-bad","expires":900}})");
+    std::vector<trading::ExecutionUpdate> updates;
+    auto sub = venue->StreamExecutions(
+        [&](const trading::ExecutionUpdate& u) { updates.push_back(u); });
+    ASSERT_OK(sub);
+
+    wire->Fire(ExecWire::Event::kOpen);
+    wire->Fire(ExecWire::Event::kMessage,
+               R"({"method":"subscribe","success":true})");
+    ASSERT_EQ(updates.size(), 1u);
+    EXPECT_EQ(updates[0].live, true);
+    updates.clear();
+
+    wire->Fire(ExecWire::Event::kMessage, R"({
+        "channel":"executions",
+        "type":"snapshot",
+        "data":[{
+            "order_id":"O-BAD-1",
+            "exec_type":"new",
+            "order_status":"new",
+            "symbol":"BTC/USD",
+            "side":"buy",
+            "order_type":"limit",
+            "order_qty":0.10,
+            "limit_price":50000.0,
+            "cum_qty":0,
+            "timestamp":"2023-11-14T22:13:20.000000Z"
+        }]
+    })");
+    updates.clear();
+
+    const char* bad_batch = R"({
+        "channel":"executions",
+        "type":"update",
+        "data":[
+            {
+                "order_id":"O-BAD-1",
+                "exec_id":"T-BAD-PRICE",
+                "exec_type":"trade",
+                "order_status":"partially_filled",
+                "last_qty":0.01,
+                "last_price":0,
+                "cum_qty":0.01,
+                "timestamp":"2023-11-14T22:13:21.000000Z"
+            },
+            {
+                "order_id":"O-BAD-1",
+                "exec_id":"T-BAD-QTY",
+                "exec_type":"trade",
+                "order_status":"partially_filled",
+                "last_qty":0,
+                "last_price":50000.0,
+                "cum_qty":0.01,
+                "timestamp":"2023-11-14T22:13:21.000000Z"
+            },
+            {
+                "order_id":"O-BAD-1",
+                "exec_id":"T-BAD-FEE",
+                "exec_type":"trade",
+                "order_status":"partially_filled",
+                "last_qty":0.01,
+                "last_price":50000.0,
+                "fees":[{"asset":"USD","qty":-0.25}],
+                "cum_qty":0.01,
+                "timestamp":"2023-11-14T22:13:21.000000Z"
+            },
+            {
+                "order_id":"O-BAD-1",
+                "exec_id":"",
+                "exec_type":"trade",
+                "order_status":"partially_filled",
+                "last_qty":0.01,
+                "last_price":50000.0,
+                "timestamp":"2023-11-14T22:13:21.000000Z"
+            },
+            {
+                "order_id":"",
+                "exec_id":"T-BAD-ORD",
+                "symbol":"BTC/USD",
+                "exec_type":"trade",
+                "order_status":"partially_filled",
+                "last_qty":0.01,
+                "last_price":50000.0,
+                "timestamp":"2023-11-14T22:13:21.000000Z"
+            },
+            {
+                "order_id":"O-BAD-1",
+                "exec_id":"T-GOOD-1",
+                "exec_type":"trade",
+                "order_status":"partially_filled",
+                "last_qty":0.02,
+                "last_price":50000.0,
+                "fees":[{"asset":"USD","qty":0.10}],
+                "timestamp":"2023-11-14T22:13:22.000000Z"
+            }
+        ]
+    })";
+
+    wire->Fire(ExecWire::Event::kMessage, bad_batch);
+    ASSERT_EQ(updates.size(), 6u);
+    for (std::size_t i = 0; i < 5; ++i) {
+        EXPECT_TRUE(updates[i].catch_up) << i;
+        EXPECT_FALSE(updates[i].live.has_value()) << i;
+        EXPECT_FALSE(updates[i].fill.has_value()) << i;
+        EXPECT_FALSE(updates[i].order.has_value()) << i;
+    }
+    EXPECT_FALSE(updates[5].catch_up);
+    EXPECT_FALSE(updates[5].live.has_value());
+    ASSERT_TRUE(updates[5].fill.has_value());
+    EXPECT_EQ(updates[5].fill->fill_id, "T-GOOD-1");
+    // Corrupt frames did not advance cached cum_qty before T-GOOD-1!
+    EXPECT_EQ(updates[5].order->filled_quantity, D("0.02"));
+    EXPECT_EQ(errors.Count("skipping impossible fill"), 5u);
+    EXPECT_EQ(notices.Count("skipping impossible fill"), 5u);
+
+    // Repeating the same bad IDs does not duplicate error/notice alerts.
+    wire->Fire(ExecWire::Event::kMessage, bad_batch);
+    EXPECT_EQ(errors.Count("skipping impossible fill"), 5u);
+    EXPECT_EQ(notices.Count("skipping impossible fill"), 5u);
+
+    (*sub)->Stop();
+}
+
+TEST_F(KrakenExecutionsTest,
+       WatchdogReconnectFetchesFreshTokenClearsCacheAndTracksLiveness) {
+    auto venue = MakeWs({"BTC/USD"}, 250ms);
+    http->Push(R"({"error":[],"result":{"token":"tok-conn-1","expires":900}})");
+
+    std::mutex mu;
+    std::vector<trading::ExecutionUpdate> updates;
+    auto sub = venue->StreamExecutions([&](const trading::ExecutionUpdate& u) {
+        std::lock_guard lock(mu);
+        updates.push_back(u);
+    });
+    ASSERT_OK(sub);
+
+    wire->Fire(ExecWire::Event::kOpen);
+    wire->Fire(ExecWire::Event::kMessage,
+               R"({"method":"subscribe","success":true})");
+    {
+        std::lock_guard lock(mu);
+        ASSERT_EQ(updates.size(), 1u);
+        EXPECT_EQ(updates[0].live, true);
+        updates.clear();
+    }
+    wire->Fire(ExecWire::Event::kMessage, R"({
+        "channel":"executions",
+        "type":"snapshot",
+        "data":[{
+            "order_id":"O-STALE-CACHE",
+            "exec_type":"new",
+            "order_status":"new",
+            "symbol":"BTC/USD",
+            "side":"buy",
+            "order_type":"limit",
+            "order_qty":0.01,
+            "limit_price":50000.0,
+            "timestamp":"2023-11-14T22:13:20.000000Z"
+        }]
+    })");
+    {
+        std::lock_guard lock(mu);
+        ASSERT_EQ(updates.size(), 1u);
+        updates.clear();
+    }
+
+    // Heartbeats keep the 250 ms watchdog alive across 400 ms.
+    for (int i = 0; i < 8; ++i) {
+        std::this_thread::sleep_for(50ms);
+        wire->Fire(ExecWire::Event::kMessage, R"({"channel":"heartbeat"})");
+    }
+    {
+        std::lock_guard lock(wire->mutex);
+        EXPECT_EQ(wire->closes, 0);
+    }
+
+    // Complete silence triggers watchdog Close(), and kClose emits live=false.
+    EXPECT_TRUE(wire->WaitForCloses(1));
+    wire->Fire(ExecWire::Event::kClose, "1006 silence");
+    {
+        std::lock_guard lock(mu);
+        ASSERT_EQ(updates.size(), 1u);
+        EXPECT_EQ(updates[0].live, false);
+        EXPECT_FALSE(updates[0].catch_up);
+        updates.clear();
+    }
+
+    // Reconnect fetches a FRESH GetWebSocketsToken ("tok-conn-2").
+    http->Push(R"({"error":[],"result":{"token":"tok-conn-2","expires":900}})");
+    wire->Fire(ExecWire::Event::kOpen);
+
+    const auto sent = wire->Sent();
+    ASSERT_EQ(sent.size(), 2u);
+    EXPECT_EQ(sent[0]["params"]["token"], "tok-conn-1");
+    EXPECT_EQ(sent[1]["params"]["token"], "tok-conn-2");
+    EXPECT_EQ(http->Requests().size(), 2u);
+
+    // Not live yet on bare kOpen!
+    {
+        std::lock_guard lock(mu);
+        EXPECT_TRUE(updates.empty());
+    }
+
+    // An orphan delta for O-STALE-CACHE proves the cache was cleared on close
+    // and requests an immediate catch-up poll instead of emitting an order.
+    wire->Fire(ExecWire::Event::kMessage, R"({
+        "channel":"executions",
+        "type":"update",
+        "data":[{
+            "order_id":"O-STALE-CACHE",
+            "exec_type":"canceled",
+            "order_status":"canceled",
+            "cum_qty":0,
+            "timestamp":"2023-11-14T22:13:25.000000Z"
+        }]
+    })");
+    {
+        std::lock_guard lock(mu);
+        ASSERT_EQ(updates.size(), 1u);
+        EXPECT_TRUE(updates[0].catch_up);
+        EXPECT_FALSE(updates[0].live.has_value());
+        EXPECT_FALSE(updates[0].order.has_value());
+        updates.clear();
+    }
+
+    // 2nd subscribe success: true emits ExecutionUpdate{.live = true}!
+    wire->Fire(ExecWire::Event::kMessage,
+               R"({"method":"subscribe","result":{"channel":"executions"},)"
+               R"("success":true})");
+    {
+        std::lock_guard lock(mu);
+        ASSERT_EQ(updates.size(), 1u);
+        EXPECT_EQ(updates[0].live, true);
+        EXPECT_FALSE(updates[0].catch_up);
+        EXPECT_FALSE(updates[0].fill.has_value());
+        EXPECT_FALSE(updates[0].order.has_value());
+    }
+
+    (*sub)->Stop();
+    EXPECT_EQ(wire->stopped, 1);
+}
+
+TEST_F(KrakenExecutionsTest,
+       StopDrainsCrossThreadCallbackAndAllowsReentrantSelfStop) {
+    // 1. Cross-thread Stop() blocks until an in-flight callback finishes.
+    auto venue = MakeWs({"BTC/USD"}, 0ms);
+    http->Push(R"({"error":[],"result":{"token":"tok-drain","expires":900}})");
+
+    std::mutex sync;
+    std::condition_variable cv;
+    bool callback_entered = false;
+    bool release_callback = false;
+    std::atomic<bool> callback_finished{false};
+    std::atomic<bool> stop_returned{false};
+    std::atomic<int> seen{0};
+
+    auto sub = venue->StreamExecutions([&](const trading::ExecutionUpdate& u) {
+        if (!u.fill && !u.order) {
+            return;
+        }
+        ++seen;
+        {
+            std::unique_lock lock(sync);
+            callback_entered = true;
+            cv.notify_all();
+            cv.wait(lock, [&] { return release_callback; });
+        }
+        std::this_thread::sleep_for(20ms);
+        callback_finished.store(true);
+    });
+    ASSERT_OK(sub);
+
+    wire->Fire(ExecWire::Event::kOpen);
+    wire->Fire(ExecWire::Event::kMessage,
+               R"({"method":"subscribe","success":true})");
+
+    std::thread sender([&] {
+        wire->Fire(ExecWire::Event::kMessage, R"({
+            "channel":"executions",
+            "type":"update",
+            "data":[{
+                "order_id":"O-DRAIN-1",
+                "exec_type":"new",
+                "order_status":"new",
+                "symbol":"BTC/USD",
+                "side":"buy",
+                "order_type":"limit",
+                "order_qty":0.01,
+                "limit_price":50000.0,
+                "timestamp":"2023-11-14T22:13:20.000000Z"
+            }]
+        })");
+    });
+
+    {
+        std::unique_lock lock(sync);
+        ASSERT_TRUE(cv.wait_for(lock, 2s, [&] { return callback_entered; }));
+    }
+
+    std::thread stopper([&] {
+        (*sub)->Stop();
+        stop_returned.store(true);
+    });
+
+    std::this_thread::sleep_for(30ms);
+    EXPECT_FALSE(stop_returned.load());
+
+    {
+        std::lock_guard lock(sync);
+        release_callback = true;
+    }
+    cv.notify_all();
+
+    stopper.join();
+    sender.join();
+    EXPECT_TRUE(callback_finished.load());
+    EXPECT_TRUE(stop_returned.load());
+    EXPECT_EQ(seen.load(), 1);
+
+    // After Stop(), firing another message delivers nothing.
+    wire->Fire(ExecWire::Event::kMessage, R"({
+        "channel":"executions",
+        "type":"update",
+        "data":[{
+            "order_id":"O-DRAIN-2",
+            "exec_type":"new",
+            "order_status":"new",
+            "symbol":"BTC/USD",
+            "side":"buy",
+            "order_type":"limit",
+            "order_qty":0.01,
+            "limit_price":50000.0,
+            "timestamp":"2023-11-14T22:13:21.000000Z"
+        }]
+    })");
+    EXPECT_EQ(seen.load(), 1);
+
+    // 2. Re-entrant Stop() and reset() from inside the callback itself neither
+    // deadlock nor deliver trailing items in the same `data` array.
+    auto wire2 = std::make_shared<ExecWire>();
+    wire = wire2;
+    auto venue2 = MakeWs({"BTC/USD"}, 250ms);
+    http->Push(R"({"error":[],"result":{"token":"tok-reent","expires":900}})");
+
+    std::unique_ptr<data::Subscription> reent_sub;
+    int reent_calls = 0;
+    auto created =
+        venue2->StreamExecutions([&](const trading::ExecutionUpdate& u) {
+            if (!u.fill && !u.order) {
+                return;
+            }
+            ++reent_calls;
+            reent_sub->Stop();
+            reent_sub.reset();
+        });
+    ASSERT_OK(created);
+    reent_sub = std::move(*created);
+
+    wire2->Fire(ExecWire::Event::kOpen);
+    wire2->Fire(ExecWire::Event::kMessage,
+                R"({"method":"subscribe","success":true})");
+    wire2->Fire(ExecWire::Event::kMessage, R"({
+        "channel":"executions",
+        "type":"update",
+        "data":[
+            {
+                "order_id":"O-REENT-1",
+                "exec_type":"new",
+                "order_status":"new",
+                "symbol":"BTC/USD",
+                "side":"buy",
+                "order_type":"limit",
+                "order_qty":0.01,
+                "limit_price":50000.0,
+                "timestamp":"2023-11-14T22:13:20.000000Z"
+            },
+            {
+                "order_id":"O-REENT-2",
+                "exec_type":"new",
+                "order_status":"new",
+                "symbol":"BTC/USD",
+                "side":"buy",
+                "order_type":"limit",
+                "order_qty":0.01,
+                "limit_price":50000.0,
+                "timestamp":"2023-11-14T22:13:21.000000Z"
+            }
+        ]
+    })");
+    EXPECT_EQ(reent_calls, 1);
+    EXPECT_EQ(wire2->stopped, 1);
+
+    // 3. Re-entrant Stop() racing with a cross-thread Stop(): the cross-thread
+    // caller must STILL block until the in-flight callback exits!
+    auto wire3 = std::make_shared<ExecWire>();
+    wire = wire3;
+    auto venue3 = MakeWs({"BTC/USD"}, 0ms);
+    http->Push(R"({"error":[],"result":{"token":"tok-race","expires":900}})");
+
+    std::unique_ptr<data::Subscription> race_sub;
+    std::mutex race_mu;
+    std::condition_variable race_cv;
+    bool reentrant_stopped = false;
+    bool allow_callback_exit = false;
+    std::atomic<bool> race_cb_exited{false};
+    std::atomic<bool> external_stop_done{false};
+
+    auto created3 =
+        venue3->StreamExecutions([&](const trading::ExecutionUpdate& u) {
+            if (!u.fill && !u.order) {
+                return;
+            }
+            race_sub->Stop();  // re-entrant: returns immediately
+            {
+                std::unique_lock lock(race_mu);
+                reentrant_stopped = true;
+                race_cv.notify_all();
+                race_cv.wait(lock, [&] { return allow_callback_exit; });
+            }
+            std::this_thread::sleep_for(25ms);
+            race_cb_exited.store(true);
+        });
+    ASSERT_OK(created3);
+    race_sub = std::move(*created3);
+
+    wire3->Fire(ExecWire::Event::kOpen);
+    wire3->Fire(ExecWire::Event::kMessage,
+                R"({"method":"subscribe","success":true})");
+
+    std::thread cb_thread([&] {
+        wire3->Fire(ExecWire::Event::kMessage, R"({
+            "channel":"executions",
+            "type":"update",
+            "data":[{
+                "order_id":"O-RACE-1",
+                "exec_type":"new",
+                "order_status":"new",
+                "symbol":"BTC/USD",
+                "side":"buy",
+                "order_type":"limit",
+                "order_qty":0.01,
+                "limit_price":50000.0,
+                "timestamp":"2023-11-14T22:13:20.000000Z"
+            }]
+        })");
+    });
+
+    {
+        std::unique_lock lock(race_mu);
+        ASSERT_TRUE(
+            race_cv.wait_for(lock, 2s, [&] { return reentrant_stopped; }));
+    }
+
+    std::thread ext_stopper([&] {
+        race_sub->Stop();
+        external_stop_done.store(true);
+    });
+
+    std::this_thread::sleep_for(30ms);
+    EXPECT_FALSE(external_stop_done.load());
+
+    {
+        std::lock_guard lock(race_mu);
+        allow_callback_exit = true;
+    }
+    race_cv.notify_all();
+
+    ext_stopper.join();
+    cb_thread.join();
+    EXPECT_TRUE(race_cb_exited.load());
+    EXPECT_TRUE(external_stop_done.load());
+}
+
+TEST_F(KrakenExecutionsTest,
+       OrderStatusLessTradesInferStateAvgPriceLowercaseTifAndCancelReason) {
+    AllLogLines logs;
+    auto venue = MakeWs({"BTC/USD"}, 0ms);
+    http->Push(R"({"error":[],"result":{"token":"tok-delta","expires":900}})");
+    std::vector<trading::ExecutionUpdate> updates;
+    auto sub = venue->StreamExecutions(
+        [&](const trading::ExecutionUpdate& u) { updates.push_back(u); });
+    ASSERT_OK(sub);
+
+    wire->Fire(ExecWire::Event::kOpen);
+    wire->Fire(ExecWire::Event::kMessage,
+               R"({"method":"subscribe","success":true})");
+    ASSERT_EQ(updates.size(), 1u);
+    EXPECT_EQ(updates[0].live, true);
+    updates.clear();
+
+    // 1. Unconfigured symbol with exotic/invalid fields + symbol-less delta
+    // short-circuits immediately with zero warnings.
+    wire->Fire(ExecWire::Event::kMessage, R"({
+        "channel":"executions",
+        "type":"snapshot",
+        "data":[{
+            "order_id":"O-FOREIGN-EXOTIC",
+            "symbol":"XDG/USD",
+            "side":"invalid_side",
+            "order_type":"future_exotic_order_type",
+            "time_in_force":"weird_tif",
+            "order_qty":-99
+        }]
+    })");
+    wire->Fire(ExecWire::Event::kMessage, R"({
+        "channel":"executions",
+        "type":"update",
+        "data":[{
+            "order_id":"O-FOREIGN-EXOTIC",
+            "exec_type":"canceled",
+            "order_qty":-99
+        }]
+    })");
+    EXPECT_TRUE(updates.empty());
+    EXPECT_EQ(logs.CountAtOrAbove(spdlog::level::warn), 0u);
+
+    // 2. Resting limit order with lowercase "gtc", followed by two Kraken WS v2
+    // trade updates that omit `order_status`, `cum_qty`, and `avg_price`.
+    wire->Fire(ExecWire::Event::kMessage, R"({
+        "channel":"executions",
+        "type":"update",
+        "data":[{
+            "order_id":"O-NOSTAT-1",
+            "cl_ord_id":"kst-nostat-1",
+            "exec_type":"new",
+            "order_status":"new",
+            "symbol":"BTC/USD",
+            "side":"buy",
+            "order_type":"limit",
+            "time_in_force":"gtc",
+            "order_qty":0.10,
+            "limit_price":50100.0,
+            "timestamp":"2023-11-14T22:13:20.000000Z"
+        }]
+    })");
+    ASSERT_EQ(updates.size(), 1u);
+    EXPECT_EQ(updates[0].order->state, types::OrderState::kNew);
+    EXPECT_EQ(updates[0].order->time_in_force, types::TimeInForce::kGtc);
+    updates.clear();
+
+    // First partial fill (0.04 of 0.10 @ 50000.0): no order_status/cum_qty/avg.
+    wire->Fire(ExecWire::Event::kMessage, R"({
+        "channel":"executions",
+        "type":"update",
+        "data":[{
+            "order_id":"O-NOSTAT-1",
+            "exec_id":"T-NOSTAT-A",
+            "exec_type":"trade",
+            "last_qty":0.04,
+            "last_price":50000.0,
+            "cost":2000.0,
+            "fees":[{"asset":"USD","qty":0.10}],
+            "liquidity_ind":"m",
+            "timestamp":"2023-11-14T22:13:21.000000Z"
+        }]
+    })");
+    ASSERT_EQ(updates.size(), 1u);
+    ASSERT_TRUE(updates[0].fill.has_value());
+    ASSERT_TRUE(updates[0].order.has_value());
+    EXPECT_EQ(updates[0].order->state, types::OrderState::kPartiallyFilled);
+    EXPECT_EQ(updates[0].order->filled_quantity, D("0.04"));
+    ASSERT_TRUE(updates[0].order->average_fill_price.has_value());
+    EXPECT_EQ(*updates[0].order->average_fill_price, D("50000.0"));
+    updates.clear();
+
+    // Second fill completing the order (0.06 @ 50100.0 -> total 0.10 == qty):
+    // weighted avg_price = (0.04*50000 + 0.06*50100) / 0.10 = 50060.
+    wire->Fire(ExecWire::Event::kMessage, R"({
+        "channel":"executions",
+        "type":"update",
+        "data":[{
+            "order_id":"O-NOSTAT-1",
+            "exec_id":"T-NOSTAT-B",
+            "exec_type":"trade",
+            "last_qty":0.06,
+            "last_price":50100.0,
+            "fees":[{"asset":"USD","qty":0.15}],
+            "liquidity_ind":"m",
+            "timestamp":"2023-11-14T22:13:22.000000Z"
+        }]
+    })");
+    ASSERT_EQ(updates.size(), 1u);
+    ASSERT_TRUE(updates[0].order.has_value());
+    EXPECT_EQ(updates[0].order->state, types::OrderState::kFilled);
+    EXPECT_EQ(updates[0].order->filled_quantity, D("0.10"));
+    ASSERT_TRUE(updates[0].order->average_fill_price.has_value());
+    EXPECT_EQ(*updates[0].order->average_fill_price, D("50060"));
+    updates.clear();
+
+    // 3. Lowercase "ioc" and deprecated `cancel_reason: "Post only order"`
+    // fallback map cleanly to kIoc and OrderState::kRejected.
+    wire->Fire(ExecWire::Event::kMessage, R"({
+        "channel":"executions",
+        "type":"update",
+        "data":[
+            {
+                "order_id":"O-LOWER-POST",
+                "exec_type":"new",
+                "order_status":"new",
+                "symbol":"BTC/USD",
+                "side":"sell",
+                "order_type":"limit",
+                "time_in_force":"ioc",
+                "order_qty":0.02,
+                "limit_price":49900.0,
+                "timestamp":"2023-11-14T22:13:23.000000Z"
+            },
+            {
+                "order_id":"O-LOWER-POST",
+                "exec_type":"canceled",
+                "order_status":"canceled",
+                "cum_qty":0,
+                "cancel_reason":"Post only order",
+                "timestamp":"2023-11-14T22:13:23.001000Z"
+            }
+        ]
+    })");
+    ASSERT_EQ(updates.size(), 2u);
+    EXPECT_EQ(updates[0].order->time_in_force, types::TimeInForce::kIoc);
+    EXPECT_EQ(updates[1].order->state, types::OrderState::kRejected);
+    EXPECT_EQ(updates[1].order->reason, "Post only order");
+
+    (*sub)->Stop();
+}
+
+TEST_F(KrakenExecutionsTest,
+       WatchdogArmsAfterTokenFetchAndDeduplicatesHandshakeFailureAlerts) {
+    AllLogLines logs;
+    failure_backoff = 60ms;
+    auto venue = MakeWs({"BTC/USD"}, 150ms);
+    http->Push(R"({"error":[],"result":{"token":"tok-init","expires":900}})");
+
+    auto sub = venue->StreamExecutions([](const trading::ExecutionUpdate&) {});
+    ASSERT_OK(sub);
+
+    wire->Fire(ExecWire::Event::kOpen);
+    wire->Fire(ExecWire::Event::kMessage,
+               R"({"method":"subscribe","success":true})");
+    wire->Fire(ExecWire::Event::kClose, "1006 drop");
+
+    // 1. Slow token fetch (240 ms > 150 ms silence timeout) on reconnect must
+    // NOT be prematurely closed by the watchdog before subscribe is sent!
+    http->PushDelay(240ms);
+    http->Push(R"({"error":[],"result":{"token":"tok-slow","expires":900}})");
+    wire->Fire(ExecWire::Event::kOpen);
+    {
+        std::lock_guard lock(wire->mutex);
+        EXPECT_EQ(wire->closes, 0);
+        ASSERT_EQ(wire->sent.size(), 2u);
+        EXPECT_EQ(wire->sent[1]["params"]["token"], "tok-slow");
+    }
+    // Now that subscribe is sent, post-subscribe silence closes after 150 ms.
+    EXPECT_TRUE(wire->WaitForCloses(1));
+    wire->Fire(ExecWire::Event::kClose, "1006 silence");
+
+    // 2. Consecutive handshake failures (subscribe rejection + kAuth token
+    // failures) log spdlog::error only ONCE, downgrading repeats to warn, and
+    // pace 2nd+ failures on the watchdog thread without blocking socket
+    // callbacks!
+    http->Push(R"({"error":[],"result":{"token":"tok-rej-1","expires":900}})");
+    wire->Fire(ExecWire::Event::kOpen);
+    wire->Fire(ExecWire::Event::kMessage,
+               R"({"method":"subscribe","success":false,)"
+               R"("error":"ESession:Invalid session"})");
+    EXPECT_TRUE(wire->WaitForCloses(2));
+    EXPECT_EQ(logs.CountAtOrAbove(spdlog::level::err), 1u);
+
+    wire->Fire(ExecWire::Event::kClose, "1008 rejected");
+    http->Push(R"({"error":["EAPI:Invalid key"]})");
+    const auto t0 = std::chrono::steady_clock::now();
+    wire->Fire(ExecWire::Event::kOpen);
+    const auto cb_elapsed = std::chrono::steady_clock::now() - t0;
+    EXPECT_LT(cb_elapsed, 40ms);
+    EXPECT_TRUE(wire->WaitForCloses(3));
+    const auto close_elapsed = std::chrono::steady_clock::now() - t0;
+    EXPECT_GE(close_elapsed, 50ms);
+    // Still only 1 error log across the consecutive failure streak!
+    EXPECT_EQ(logs.CountAtOrAbove(spdlog::level::err), 1u);
+
+    // Recovery resets the failure alert latch so a future distinct failure logs
+    // one fresh error.
+    wire->Fire(ExecWire::Event::kClose, "1008 retry");
+    http->Push(R"({"error":[],"result":{"token":"tok-ok","expires":900}})");
+    wire->Fire(ExecWire::Event::kOpen);
+    wire->Fire(ExecWire::Event::kMessage,
+               R"({"method":"subscribe","success":true})");
+
+    wire->Fire(ExecWire::Event::kClose, "1006 later");
+    http->Push(R"({"error":["EAPI:Invalid key"]})");
+    wire->Fire(ExecWire::Event::kOpen);
+    EXPECT_EQ(logs.CountAtOrAbove(spdlog::level::err), 2u);
+
+    (*sub)->Stop();
+}
+
+TEST_F(KrakenExecutionsTest,
+       StreamLivenessTransitionsAndNonBlockingHandshakeBackoff) {
+    failure_backoff = 80ms;
+    // Silence timeout is disabled (0ms), proving the watchdog still runs
+    // non-blocking handshake-failure backoff and cancels promptly on Stop().
+    auto venue = MakeWs({"BTC/USD"}, 0ms);
+    http->Push(R"({"error":[],"result":{"token":"tok-live-1","expires":900}})");
+
+    std::mutex mu;
+    std::vector<trading::ExecutionUpdate> updates;
+    auto sub = venue->StreamExecutions([&](const trading::ExecutionUpdate& u) {
+        std::lock_guard lock(mu);
+        updates.push_back(u);
+    });
+    ASSERT_OK(sub);
+
+    // 1. Initial kOpen has not subscribed yet; initial subscribe ack emits
+    // live = true.
+    wire->Fire(ExecWire::Event::kOpen);
+    {
+        std::lock_guard lock(mu);
+        EXPECT_TRUE(updates.empty());
+    }
+    wire->Fire(ExecWire::Event::kMessage,
+               R"({"method":"subscribe","result":{"channel":"executions"},)"
+               R"("success":true})");
+    {
+        std::lock_guard lock(mu);
+        ASSERT_EQ(updates.size(), 1u);
+        EXPECT_EQ(updates[0].live, true);
+        EXPECT_FALSE(updates[0].catch_up);
+        updates.clear();
+    }
+
+    // 2. Closing a live subscribed socket emits live = false; a duplicate close
+    // while already down does not re-emit live = false.
+    wire->Fire(ExecWire::Event::kClose, "1006 network drop");
+    wire->Fire(ExecWire::Event::kClose, "1006 duplicate");
+    {
+        std::lock_guard lock(mu);
+        ASSERT_EQ(updates.size(), 1u);
+        EXPECT_EQ(updates[0].live, false);
+        EXPECT_FALSE(updates[0].catch_up);
+        updates.clear();
+    }
+
+    // 3. Reconnect + rejected subscribe emits live = false (1st failure closes
+    // immediately); 2nd consecutive rejected subscribe ALSO emits live = false
+    // and returns from on_message immediately while scheduling the 80 ms close
+    // backoff on the watchdog thread!
+    http->Push(R"({"error":[],"result":{"token":"tok-rej-a","expires":900}})");
+    wire->Fire(ExecWire::Event::kOpen);
+    wire->Fire(ExecWire::Event::kMessage,
+               R"({"method":"subscribe","success":false,)"
+               R"("error":"ESession:Invalid session"})");
+    EXPECT_TRUE(wire->WaitForCloses(1));
+    {
+        std::lock_guard lock(mu);
+        ASSERT_EQ(updates.size(), 1u);
+        EXPECT_EQ(updates[0].live, false);
+        updates.clear();
+    }
+
+    wire->Fire(ExecWire::Event::kClose, "1008 rejected");
+    http->Push(R"({"error":[],"result":{"token":"tok-rej-b","expires":900}})");
+    wire->Fire(ExecWire::Event::kOpen);
+    const auto t0 = std::chrono::steady_clock::now();
+    wire->Fire(ExecWire::Event::kMessage,
+               R"({"method":"subscribe","success":false,)"
+               R"("error":"ESession:Invalid session"})");
+    const auto msg_elapsed = std::chrono::steady_clock::now() - t0;
+    EXPECT_LT(msg_elapsed, 40ms);
+    {
+        std::lock_guard lock(wire->mutex);
+        EXPECT_EQ(wire->closes, 1);
+    }
+    {
+        std::lock_guard lock(mu);
+        ASSERT_EQ(updates.size(), 1u);
+        EXPECT_EQ(updates[0].live, false);
+        updates.clear();
+    }
+    EXPECT_TRUE(wire->WaitForCloses(2));
+    EXPECT_GE(std::chrono::steady_clock::now() - t0, 65ms);
+
+    // 4. Reconnect + subscribe success: true emits live = true again!
+    wire->Fire(ExecWire::Event::kClose, "1008 retry");
+    http->Push(R"({"error":[],"result":{"token":"tok-live-2","expires":900}})");
+    wire->Fire(ExecWire::Event::kOpen);
+    wire->Fire(ExecWire::Event::kMessage,
+               R"({"method":"subscribe","success":true})");
+    {
+        std::lock_guard lock(mu);
+        ASSERT_EQ(updates.size(), 1u);
+        EXPECT_EQ(updates[0].live, true);
+        EXPECT_FALSE(updates[0].catch_up);
+    }
+    (*sub)->Stop();
+
+    // 5. Stop() during a multi-second failure backoff cancels immediately.
+    auto wire2 = std::make_shared<ExecWire>();
+    wire = wire2;
+    failure_backoff = 10s;
+    auto venue2 = MakeWs({"BTC/USD"}, 0ms);
+    http->Push(R"({"error":[],"result":{"token":"tok-s1","expires":900}})");
+    auto sub2 =
+        venue2->StreamExecutions([](const trading::ExecutionUpdate&) {});
+    ASSERT_OK(sub2);
+    wire2->Fire(ExecWire::Event::kOpen);
+    wire2->Fire(ExecWire::Event::kMessage,
+                R"({"method":"subscribe","success":false,"error":"bad"})");
+    wire2->Fire(ExecWire::Event::kClose, "1008");
+    http->Push(R"({"error":[],"result":{"token":"tok-s2","expires":900}})");
+    wire2->Fire(ExecWire::Event::kOpen);
+    wire2->Fire(ExecWire::Event::kMessage,
+                R"({"method":"subscribe","success":false,"error":"bad"})");
+    const auto stop_t0 = std::chrono::steady_clock::now();
+    (*sub2)->Stop();
+    EXPECT_LT(std::chrono::steady_clock::now() - stop_t0, 250ms);
+}
+
+TEST_F(KrakenExecutionsTest,
+       DroppedExecutionFramesEmitCatchUpExceptIgnoredForeignSymbols) {
+    AllLogLines logs;
+    auto venue = MakeWs({"BTC/USD"}, 0ms);
+    http->Push(R"({"error":[],"result":{"token":"tok-catch","expires":900}})");
+
+    std::vector<trading::ExecutionUpdate> updates;
+    auto sub = venue->StreamExecutions(
+        [&](const trading::ExecutionUpdate& u) { updates.push_back(u); });
+    ASSERT_OK(sub);
+
+    wire->Fire(ExecWire::Event::kOpen);
+    wire->Fire(ExecWire::Event::kMessage,
+               R"({"method":"subscribe","success":true})");
+    ASSERT_EQ(updates.size(), 1u);
+    EXPECT_EQ(updates[0].live, true);
+    updates.clear();
+
+    // 1. Ignored foreign symbol ("XDG/USD") — snapshot, delta, and even invalid
+    // order_id on "XDG/USD" emit NO catch_up and NO warnings; control frames
+    // ("heartbeat", "status") also emit nothing.
+    wire->Fire(ExecWire::Event::kMessage, R"({
+        "channel":"executions",
+        "type":"snapshot",
+        "data":[
+            {
+                "order_id":"O-FOREIGN-1",
+                "symbol":"XDG/USD",
+                "exec_type":"new",
+                "order_status":"new",
+                "side":"buy",
+                "order_type":"limit",
+                "order_qty":100,
+                "limit_price":0.12
+            },
+            {
+                "order_id":"",
+                "symbol":"XDG/USD",
+                "exec_type":"trade",
+                "exec_id":"T-FOREIGN-BAD"
+            }
+        ]
+    })");
+    wire->Fire(ExecWire::Event::kMessage, R"({
+        "channel":"executions",
+        "type":"update",
+        "data":[{
+            "order_id":"O-FOREIGN-1",
+            "exec_type":"trade",
+            "exec_id":"T-FOREIGN-DELTA"
+        }]
+    })");
+    wire->Fire(ExecWire::Event::kMessage, R"({"channel":"heartbeat"})");
+    wire->Fire(ExecWire::Event::kMessage,
+               R"({"channel":"status","type":"update","data":[]})");
+    EXPECT_TRUE(updates.empty());
+    EXPECT_EQ(logs.CountAtOrAbove(spdlog::level::warn), 0u);
+
+    const auto expect_single_catch_up = [&] {
+        ASSERT_EQ(updates.size(), 1u);
+        EXPECT_TRUE(updates[0].catch_up);
+        EXPECT_FALSE(updates[0].live.has_value());
+        EXPECT_FALSE(updates[0].fill.has_value());
+        EXPECT_FALSE(updates[0].order.has_value());
+        updates.clear();
+    };
+
+    // 2. Uncached delta ("delta has no cached symbol") emits catch_up = true.
+    wire->Fire(ExecWire::Event::kMessage, R"({
+        "channel":"executions",
+        "type":"update",
+        "data":[{
+            "order_id":"O-UNCACHED-1",
+            "exec_type":"canceled",
+            "order_status":"canceled",
+            "cum_qty":0,
+            "timestamp":"2023-11-14T22:13:25.000000Z"
+        }]
+    })");
+    expect_single_catch_up();
+    EXPECT_TRUE(logs.Contains("delta has no cached symbol"));
+
+    // 3. Trade with missing `side` emits catch_up = true.
+    wire->Fire(ExecWire::Event::kMessage, R"({
+        "channel":"executions",
+        "type":"update",
+        "data":[{
+            "order_id":"O-NO-SIDE",
+            "symbol":"BTC/USD",
+            "exec_id":"T-NO-SIDE",
+            "exec_type":"trade",
+            "last_qty":0.01,
+            "last_price":50000.0,
+            "timestamp":"2023-11-14T22:13:26.000000Z"
+        }]
+    })");
+    expect_single_catch_up();
+    EXPECT_TRUE(logs.Contains("has no side"));
+
+    // 4. Trade missing `last_qty` / `last_price`, malformed JSON, and
+    // unparseable order fields on a configured symbol each emit catch_up=true.
+    wire->Fire(ExecWire::Event::kMessage, R"({
+        "channel":"executions",
+        "type":"update",
+        "data":[{
+            "order_id":"O-NO-LQ",
+            "symbol":"BTC/USD",
+            "side":"buy",
+            "exec_id":"T-NO-LQ",
+            "exec_type":"trade",
+            "last_price":50000.0
+        }]
+    })");
+    expect_single_catch_up();
+
+    wire->Fire(ExecWire::Event::kMessage, "{truncated-json");
+    expect_single_catch_up();
+
+    wire->Fire(ExecWire::Event::kMessage, R"({
+        "channel":"executions",
+        "type":"update",
+        "data":[{
+            "order_id":"O-BAD-TYPE",
+            "symbol":"BTC/USD",
+            "side":"buy",
+            "order_type":"mystery_order_type",
+            "order_qty":0.01
+        }]
+    })");
+    expect_single_catch_up();
+
+    (*sub)->Stop();
 }
 
 }  // namespace

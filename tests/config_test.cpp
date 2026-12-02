@@ -280,7 +280,26 @@ TEST(Config, KrakenPaperDefaultsAndOverrides) {
     EXPECT_EQ(paper.taker_fee_rate, D("0.00125"));
     EXPECT_EQ(paper.slippage, D("0.0003"));
     EXPECT_EQ(cfg->RestUrl(), "https://api.kraken.com");
+    EXPECT_EQ(cfg->WsUrl(), "wss://ws.kraken.com/v2");
+    EXPECT_EQ(cfg->WsAuthUrl(), "wss://ws-auth.kraken.com/v2");
     EXPECT_FALSE(cfg->Credentials().has_value());
+
+    auto custom = config::KrakenConfiguration::Parse(
+        std::string(kKrakenToml) +
+            "\n[kraken]\nrest_url = \"https://api.kraken.test\"\n"
+            "ws_url = \"wss://ws.kraken.test/v2\"\n"
+            "ws_auth_url = \"wss://ws-auth.kraken.test/v2\"\n",
+        NoEnv());
+    ASSERT_OK(custom);
+    EXPECT_EQ(custom->RestUrl(), "https://api.kraken.test");
+    EXPECT_EQ(custom->WsUrl(), "wss://ws.kraken.test/v2");
+    EXPECT_EQ(custom->WsAuthUrl(), "wss://ws-auth.kraken.test/v2");
+
+    EXPECT_FALSE(config::KrakenConfiguration::Parse(
+                     std::string(kKrakenToml) +
+                         "\n[kraken]\nws_auth_url = 123\n",
+                     NoEnv())
+                     .has_value());
 }
 
 TEST(Config, LiveModeAndSymbolsValidation) {
@@ -957,7 +976,8 @@ TEST(Factory, LiveModeBuildsTheProviderVenue) {
 
     auto kraken = config::KrakenConfiguration::Parse(
         "[general]\nprovider='kraken'\nmode='live'\nsymbols=['BTC/USD']\n"
-        "[kraken]\nrest_url='https://api.kraken.test'\n",
+        "[kraken]\nrest_url='https://api.kraken.test'\n"
+        "ws_auth_url='wss://ws-auth.kraken.test/v2'\n",
         NoEnv({{"KESTREL_KRAKEN_API_KEY", "k"},
                {"KESTREL_KRAKEN_API_SECRET", "c2VjcmV0"}}));
     ASSERT_OK(kraken);

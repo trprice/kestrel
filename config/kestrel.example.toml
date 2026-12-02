@@ -70,8 +70,9 @@ limit_fill_model = "cross"
 # slow_period = 30
 
 [kraken]
-# rest_url = "https://api.kraken.com"
-# ws_url   = "wss://ws.kraken.com/v2"
+# rest_url    = "https://api.kraken.com"
+# ws_url      = "wss://ws.kraken.com/v2"
+# ws_auth_url = "wss://ws-auth.kraken.com/v2"
 
 [database]                     # optional; needed for init-db and --store
 # host    = "localhost"        # omit to use the local socket

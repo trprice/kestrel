@@ -76,12 +76,15 @@ N h"), and one when it expires while running, so the
 production endpoints); `[binanceus]` also takes `ws_api_url` (default
 `wss://ws-api.binance.us:443/ws-api/v3`, for `StreamExecutions`'s
 `userDataStream.subscribe.signature` subscription, separate from `ws_url`'s
-combined market-data stream); `[kraken]` also takes `live_trading` (default
-`false`, off until the Kraken trading venue has been checked on a real account;
-live `run` polls Kraken for fills every 15 seconds, and the risk gate watches
-losses every 30 seconds, so idle polling stays inside Kraken's Starter-tier
-counter decay, while heavy order churn waits on the local counter limiter rather
-than risking an API ban).
+combined market-data stream); `[kraken]` also takes `ws_auth_url` (default
+`wss://ws-auth.kraken.com/v2`, for the private v2 `executions` stream) and
+`live_trading` (default `false`, off until the Kraken trading venue has been
+checked on a real account; live `run` streams fills and order changes over
+`ws_auth_url` with a 30-second REST backstop poll once live, polling every 15
+seconds whenever the stream is not live, and the risk gate watches losses every
+30 seconds so idle reads stay inside Kraken's Starter-tier counter decay, while
+heavy order churn waits on the local counter limiter rather than risking an API
+ban).
 `[schwab]` takes `redirect_uri` (default
 `https://127.0.0.1:8182`), which must match the app's callback URL in the
 Schwab developer portal exactly, `token_file`, and `extended_hours` (default

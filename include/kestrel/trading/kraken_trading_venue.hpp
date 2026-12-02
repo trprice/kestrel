@@ -1,6 +1,7 @@
 #pragma once
 
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <deque>
 #include <functional>
@@ -17,7 +18,9 @@
 
 #include "kestrel/config/credentials.hpp"
 #include "kestrel/data/data_source.hpp"
+#include "kestrel/data/kraken_quote_stream.hpp"
 #include "kestrel/net/http_client.hpp"
+#include "kestrel/net/timed_http_client.hpp"
 #include "kestrel/trading/order_recovery.hpp"
 #include "kestrel/trading/trading_venue.hpp"
 #include "kestrel/util/rate_limiter.hpp"
@@ -74,9 +77,19 @@ types::Result<std::string> SignKrakenRequest(std::string_view uri_path,
 //
 // Rate limits: private account calls draw from `counter_per_second` /
 // `counter_burst` (sized for Kraken's Starter tier: max 15, decay 0.33/s;
-// OpenOrders, QueryOrders, BalanceEx and TradeVolume cost 1, TradesHistory and
-// ClosedOrders cost 2). Order placements and cancels cost 0 on the account
-// counter and are paced by `orders_per_second` / `order_burst`.
+// OpenOrders, QueryOrders, BalanceEx, TradeVolume and GetWebSocketsToken cost
+// 1, TradesHistory and ClosedOrders cost 2). Order placements and cancels cost
+// 0 on the account counter and are paced by `orders_per_second` /
+// `order_burst`.
+//
+// Executions: StreamExecutions fetches a private WebSocket token from
+// /0/private/GetWebSocketsToken (and a fresh one on every reconnect), connects
+// to `ws_auth_url` ("wss://ws-auth.kraken.com/v2"), and subscribes to the v2
+// `executions` channel (`snap_orders: true`, `snap_trades: false`). Static
+// order fields are cached per `order_id` across each connection so incremental
+// `update` deltas yield complete OrderStatus updates, `fill_id` uses `exec_id`
+// to match TradesHistory, `live = true` / `false` tracks subscription liveness,
+// and `catch_up = true` is emitted whenever a non-ignored event is dropped.
 //
 // Positions: spot has none, so GetPositions returns an empty list; read
 // GetBalances (/0/private/BalanceEx) for what is held.
@@ -108,8 +121,16 @@ class KrakenTradingVenue : public TradingVenue {
         std::vector<PairFees> pairs;  // sorted by symbol
     };
 
+    using SocketFactory =
+        std::function<std::unique_ptr<data::KrakenQuoteSocket>()>;
+
     struct Options {
         std::string rest_base_url = "https://api.kraken.com";
+        std::string ws_auth_url = "wss://ws-auth.kraken.com/v2";
+        std::chrono::milliseconds ws_silence_timeout = std::chrono::seconds(60);
+        std::chrono::milliseconds ws_failure_backoff = std::chrono::seconds(1);
+        SocketFactory make_socket;
+        std::shared_ptr<net::LatencyStats> latency;
         util::RetryPolicy retry;
         // Account call counter: Starter tier is max 15, decaying 0.33/s.
         double counter_per_second = 0.3;
@@ -133,6 +154,7 @@ class KrakenTradingVenue : public TradingVenue {
                        std::shared_ptr<net::HttpClient> http = nullptr);
     KrakenTradingVenue(config::KrakenCredentials credentials,
                        std::shared_ptr<data::DataSource> data_source);
+    ~KrakenTradingVenue() override;
 
     std::string_view Name() const override { return "kraken"; }
 
@@ -169,11 +191,16 @@ class KrakenTradingVenue : public TradingVenue {
         types::Timestamp since) override;
     types::Result<std::vector<types::Position>> GetPositions() override;
     types::Result<std::vector<types::Balance>> GetBalances() override;
+    types::Result<std::unique_ptr<data::Subscription>> StreamExecutions(
+        ExecutionCallback callback) override;
     bool HasSharedAccountFills() const override { return true; }
     std::string ClientOrderIdPrefix() const override;
     bool OwnsClientOrderId(std::string_view client_order_id) const override;
 
    private:
+    class ExecutionStream;
+    class ExecutionSubscription;
+
     enum class Bucket { kCounter, kOrder };
     struct CallCost {
         Bucket bucket;
@@ -185,8 +212,10 @@ class KrakenTradingVenue : public TradingVenue {
     static constexpr CallCost kClosedOrdersCall{Bucket::kCounter, 2};
     static constexpr CallCost kTradesHistoryCall{Bucket::kCounter, 2};
     static constexpr CallCost kTradeVolumeCall{Bucket::kCounter, 1};
+    static constexpr CallCost kWsTokenCall{Bucket::kCounter, 1};
     static constexpr CallCost kOrderCall{Bucket::kOrder, 1};
 
+    types::Result<std::string> GetWebSocketsToken();
     types::Result<nlohmann::json> PostPrivate(const std::string& method,
                                               const Params& params,
                                               CallCost cost, bool idempotent);
@@ -253,6 +282,9 @@ class KrakenTradingVenue : public TradingVenue {
     std::map<std::string, std::string> mClientIds;
     std::deque<std::string> mRememberOrder;
     BadFillTracker mBadFills;
+
+    std::mutex mStreamsMutex;
+    std::vector<std::weak_ptr<ExecutionStream>> mStreams;
 };
 
 }  // namespace kestrel::trading

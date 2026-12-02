@@ -160,9 +160,9 @@ What every trading venue does (`include/kestrel/trading/trading_venue.hpp`):
   with stream liveness (`ExecutionUpdate{.live = true}` once subscribed and
   after each reconnect, `ExecutionUpdate{.live = false}` when disconnected) and
   catch-up requests (`ExecutionUpdate{.catch_up = true}` when an event could
-  not be parsed or matched). Optional: the paper, Binance.US and Schwab venues
-  have it (see [schwab.md](schwab.md#fills-and-order-changes-during-a-run)); a
-  venue without it returns `kNotImplemented` and callers poll.
+  not be parsed or matched). Optional: the paper, Binance.US, Schwab and Kraken
+  venues have it (see [schwab.md](schwab.md#fills-and-order-changes-during-a-run)
+  for Schwab's); a venue without it returns `kNotImplemented` and callers poll.
 
 Not every venue takes every order. Which time-in-force values and order
 options a venue refuses is in its section or document.
@@ -274,7 +274,22 @@ kept in `[paper] default_quote_asset` (default `USD`).
   sends `AddOrder` with `validate=true`.
 - **Post-only** is sent as `oflags=post`. Kraken normally accepts a crossing
   post-only order with a `txid` and cancels it at once with reason `"Post
-  only order"`; Kestrel reports it as rejected on the next poll.
+  only order"`; Kestrel maps that cancel (`cum_qty == 0`) to `kRejected` on
+  both the v2 `executions` stream and REST order polls.
+- **Pushed executions:** `StreamExecutions` fetches a private WebSocket token
+  from `/0/private/GetWebSocketsToken` (and a fresh one on every reconnect;
+  never logged) and subscribes to Kraken's v2 `executions` channel on
+  `[kraken] ws_auth_url` (`wss://ws-auth.kraken.com/v2`, with
+  `snap_orders: true, snap_trades: false` and a 60 s silence watchdog). Static
+  order fields from `snapshot`, `pending_new` and `new` frames are cached per
+  `order_id` for the connection so delta `update` frames produce full
+  `OrderStatus` updates, `fill_id` uses `exec_id` to deduplicate 1:1 against
+  `TradesHistory`, `fees[].qty` and fee assets are normalized with
+  `FromKrakenAsset`, `ExecutionUpdate{.live = true}` / `{.live = false}` tracks
+  subscription liveness (catching up over REST on every subscribe ack and
+  falling back to 15 s polling while down), and `ExecutionUpdate{.catch_up =
+  true}` asks for a REST catch-up (no sooner than 15 s after the last poll) if
+  a non-ignored frame is dropped.
 - **Fees:** every order carries `oflags=fciq`, so the fee is taken in the
   quote asset, as the fills report it. Kraken's default takes a sell's fee in
   the base asset.
@@ -286,11 +301,11 @@ kept in `[paper] default_quote_asset` (default `USD`).
   digits, `-` or `_`). When a placement ends without an answer, the venue
   looks it up in `OpenOrders` and `ClosedOrders`.
 - **Rate limits:** private reads draw from a counter sized below Kraken's
-  Starter tier (max 15, decaying 0.33/s). Live `run` polls fills every 15 s
-  and the risk gate's loss watch every 30 s, so idle polling stays inside the
-  refill rate; heavy order churn waits on the local limiter rather than
-  risking a lockout. Because fills and post-only refusals are polled,
-  `market_maker` is not practical live on Kraken until executions are pushed.
+  Starter tier (max 15, decaying 0.33/s). Once `StreamExecutions` confirms
+  `live = true`, live `run` drops to its 30 s REST backstop poll (polling every
+  15 s until then and whenever the stream is down) and runs the risk gate's
+  loss watch every 30 s, so idle reads stay inside the refill rate while heavy
+  order churn waits on the local limiter rather than risking a lockout.
 - **Fill reads** page through `TradesHistory` by cursor (`with_cursor=true`,
   `limit=100`; each page costs 2). If a later page fails or the cursor
   stalls, the whole read fails: callers move their fill cursor to the newest

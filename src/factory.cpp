@@ -79,6 +79,7 @@ Result<Components> BuildKraken(const config::KrakenConfiguration& cfg) {
     }
     trading::KrakenTradingVenue::Options venue_options;
     venue_options.rest_base_url = cfg.RestUrl();
+    venue_options.ws_auth_url = cfg.WsAuthUrl();
     return Components{ds, std::make_unique<trading::KrakenTradingVenue>(
                               *cfg.Credentials(), ds, cfg.GetSymbols(), http,
                               std::move(venue_options))};
