@@ -182,6 +182,9 @@ class RecordingStrategy : public strategy::Strategy {
     }
     void OnFill(strategy::Context&, const types::Fill& fill) override {
         fills.push_back(fill.fill_id);
+        if (on_fill) {
+            on_fill();
+        }
         if (throw_on_fill) {
             throw std::runtime_error("boom");
         }
@@ -190,6 +193,9 @@ class RecordingStrategy : public strategy::Strategy {
                        const types::OrderStatus& status) override {
         updates.emplace_back(status.order_id, status.state,
                              status.filled_quantity);
+        if (on_order_update) {
+            on_order_update();
+        }
     }
     void OnTimer(strategy::Context& context) override {
         timers.push_back(context.Now());
@@ -206,7 +212,9 @@ class RecordingStrategy : public strategy::Strategy {
     bool throw_on_fill = false;
     int orders_on_start = 0;
     std::optional<types::OrderStatus> track_on_start;
-    std::function<void()> on_quote;  // after a quote is recorded
+    std::function<void()> on_quote;         // after a quote is recorded
+    std::function<void()> on_fill;          // after a fill is recorded
+    std::function<void()> on_order_update;  // after an order update is recorded
     std::vector<std::tuple<std::string, types::OrderState, types::Decimal>>
         updates;
     std::vector<std::string> fills;
@@ -645,6 +653,164 @@ TEST_F(RunnerTest, DeliversPushedFillsWithoutPolling) {
     EXPECT_EQ(strategy->fills, (std::vector<std::string>{"f1", "f2"}));
     EXPECT_EQ(venue->get_fills_calls, 0);  // the 1 ms poll is not used
     EXPECT_EQ(venue->push_stops.load(), 1);
+}
+
+TEST_F(RunnerTest,
+       ReconnectCatchUpFetchesMissedFillsAndClosedOrdersImmediately) {
+    venue->pushes = true;
+    strategy->orders_on_start = 2;  // order-1 and order-2 tracked active
+    options.fill_backstop_interval = std::chrono::seconds(30);
+    options.holdings_check_interval = std::chrono::milliseconds(0);
+
+    std::promise<void> fills_done;
+    std::promise<void> updates_done;
+    strategy->on_fill = [&] {
+        if (strategy->fills.size() == 2u) {
+            fills_done.set_value();
+        }
+    };
+    strategy->on_order_update = [&] {
+        if (strategy->updates.size() == 2u) {
+            updates_done.set_value();
+        }
+    };
+
+    Start();
+    // Poller is parked on its 30 s wait, so mutating the fake venue before
+    // pushing reconnected=true happens-before the woken catch-up poll.
+    types::Fill missed = FillAtMinute("f-missed", 1);
+    missed.order_id = "order-1";
+    venue->fills = {missed};
+    venue->open_orders.clear();  // both orders closed during the disconnect
+    venue->order_states["order-1"] =
+        StatusOf("order-1", types::OrderState::kFilled, 1);
+    venue->order_states["order-2"] =
+        StatusOf("order-2", types::OrderState::kCancelled, 0);
+
+    // Compound update: carries a live fill alongside reconnected=true; neither
+    // the pushed fill nor the REST catch-up of f-missed and order-2 is dropped.
+    types::Fill live = FillAtMinute("f-live", 2);
+    venue->Push(trading::ExecutionUpdate{live, std::nullopt, true});
+
+    EXPECT_EQ(fills_done.get_future().wait_for(std::chrono::seconds(5)),
+              std::future_status::ready);
+    EXPECT_EQ(updates_done.get_future().wait_for(std::chrono::seconds(5)),
+              std::future_status::ready);
+    Finish();
+
+    EXPECT_EQ(venue->get_fills_calls, 1);
+    EXPECT_EQ(venue->get_order_calls, 2);
+    EXPECT_EQ(strategy->fills.size(), 2u);
+    EXPECT_NE(std::ranges::find(strategy->fills, "f-missed"),
+              strategy->fills.end());
+    EXPECT_NE(std::ranges::find(strategy->fills, "f-live"),
+              strategy->fills.end());
+    ASSERT_EQ(strategy->updates.size(), 2u);
+    EXPECT_EQ(std::get<0>(strategy->updates[0]), "order-1");
+    EXPECT_EQ(std::get<1>(strategy->updates[0]), types::OrderState::kFilled);
+    EXPECT_EQ(std::get<0>(strategy->updates[1]), "order-2");
+    EXPECT_EQ(std::get<1>(strategy->updates[1]), types::OrderState::kCancelled);
+}
+
+TEST_F(RunnerTest, ReconnectDuringInFlightPollRunsImmediateFollowUpCatchUp) {
+    venue->pushes = true;
+    strategy->orders_on_start = 1;  // order-1 tracked active
+    options.fill_backstop_interval = std::chrono::seconds(30);
+    options.holdings_check_interval = std::chrono::milliseconds(0);
+
+    std::promise<void> poll1_in_flight;
+    std::promise<void> release_poll1;
+    std::shared_future<void> released = release_poll1.get_future().share();
+    std::atomic<int> poll_pass{0};
+
+    venue->open_orders = {StatusOf("order-1", types::OrderState::kNew, 0)};
+    venue->before_get_fills = [&] {
+        const int pass = ++poll_pass;
+        if (pass == 1) {
+            poll1_in_flight.set_value();
+            released.wait();
+        } else if (pass == 2) {
+            // Mutated on the poller thread itself for the post-reconnect pass.
+            types::Fill post_reconnect = FillAtMinute("f-after-reconnect", 1);
+            venue->fills = {post_reconnect};
+            venue->open_orders.clear();
+            venue->order_states["order-1"] =
+                StatusOf("order-1", types::OrderState::kExpired, 0);
+        }
+    };
+
+    std::promise<void> caught_up;
+    bool fill_ok = false;
+    bool update_ok = false;
+    const auto check_done = [&] {
+        if (fill_ok && update_ok) {
+            caught_up.set_value();
+        }
+    };
+    strategy->on_fill = [&] {
+        fill_ok = true;
+        check_done();
+    };
+    strategy->on_order_update = [&] {
+        update_ok = true;
+        check_done();
+    };
+
+    Start();
+    // Kick off Poll #1 and pause it mid-flight inside GetFills().
+    venue->Push(trading::ExecutionUpdate{{}, {}, true});
+    ASSERT_EQ(poll1_in_flight.get_future().wait_for(std::chrono::seconds(5)),
+              std::future_status::ready);
+
+    // Two reconnect signals arrive while Poll #1 is mid-flight: they must not
+    // be lost on notify_one() and must coalesce into a single Poll #2 pass.
+    venue->Push(trading::ExecutionUpdate{{}, {}, true});
+    venue->Push(trading::ExecutionUpdate{{}, {}, true});
+    release_poll1.set_value();
+
+    EXPECT_EQ(caught_up.get_future().wait_for(std::chrono::seconds(5)),
+              std::future_status::ready);
+    Finish();
+
+    EXPECT_EQ(poll_pass.load(), 2);
+    EXPECT_EQ(strategy->fills,
+              std::vector<std::string>{"f-after-reconnect"});
+    ASSERT_EQ(strategy->updates.size(), 1u);
+    EXPECT_EQ(std::get<0>(strategy->updates[0]), "order-1");
+    EXPECT_EQ(std::get<1>(strategy->updates[0]), types::OrderState::kExpired);
+}
+
+TEST_F(RunnerTest, ReconnectCatchUpStillRunsWhenPeriodicBackstopIsZero) {
+    venue->pushes = true;
+    strategy->orders_on_start = 1;
+    options.fill_poll_interval = std::chrono::milliseconds(0);
+    options.fill_backstop_interval = std::chrono::milliseconds(0);
+    options.holdings_check_interval = std::chrono::milliseconds(0);
+
+    std::promise<void> fill_seen;
+    std::promise<void> update_seen;
+    strategy->on_fill = [&] { fill_seen.set_value(); };
+    strategy->on_order_update = [&] { update_seen.set_value(); };
+
+    Start();
+    EXPECT_EQ(venue->get_fills_calls, 0);
+
+    venue->fills = {FillAtMinute("f-zero-backstop", 1)};
+    venue->open_orders.clear();
+    venue->order_states["order-1"] =
+        StatusOf("order-1", types::OrderState::kRejected, 0);
+    venue->Push(trading::ExecutionUpdate{{}, {}, true});
+
+    EXPECT_EQ(fill_seen.get_future().wait_for(std::chrono::seconds(5)),
+              std::future_status::ready);
+    EXPECT_EQ(update_seen.get_future().wait_for(std::chrono::seconds(5)),
+              std::future_status::ready);
+    Finish();
+
+    EXPECT_EQ(venue->get_fills_calls, 1);
+    EXPECT_EQ(strategy->fills, std::vector<std::string>{"f-zero-backstop"});
+    ASSERT_EQ(strategy->updates.size(), 1u);
+    EXPECT_EQ(std::get<1>(strategy->updates[0]), types::OrderState::kRejected);
 }
 
 TEST_F(RunnerTest, AFillThatIsPushedAndPolledIsDeliveredOnce) {

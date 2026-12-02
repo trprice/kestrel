@@ -1477,6 +1477,10 @@ void Runner::End() {
         sub->Stop();
     }
     mSubscriptions.clear();
+    {
+        std::lock_guard lock(mPollerMutex);
+        mReconnectCatchUp = false;
+    }
     Guarded("OnStop", [this] { mStrategy->OnStop(*this); });
     if (mRecorder) {
         mRecorder->Finish(mClock());
@@ -1500,7 +1504,7 @@ types::Result<void> Runner::Run() {
     const auto interval =
         mPushed ? mOptions.fill_backstop_interval : mOptions.fill_poll_interval;
     const bool polling = interval > std::chrono::milliseconds::zero();
-    if (polling) {
+    if (mPushed || polling) {
         StartPoller(interval);
     }
     if (mQuoteFeed) {
@@ -1614,9 +1618,18 @@ bool Runner::Drain() {
 
 void Runner::SubscribeExecutions() {
     mPushed = false;
+    {
+        std::lock_guard lock(mPollerMutex);
+        mReconnectCatchUp = false;
+    }
     auto sub = mVenue->StreamExecutions(
         [this](const trading::ExecutionUpdate& update) {
-            Push(ExecutionEvent{update});
+            if (update.reconnected) {
+                RequestReconnectCatchUp();
+            }
+            if (update.fill || update.order) {
+                Push(ExecutionEvent{update});
+            }
         });
     if (!sub) {
         if (sub.error().category != ErrorCategory::kNotImplemented) {
@@ -1627,6 +1640,14 @@ void Runner::SubscribeExecutions() {
     }
     mPushed = true;
     mSubscriptions.push_back(std::move(*sub));
+}
+
+void Runner::RequestReconnectCatchUp() {
+    {
+        std::lock_guard lock(mPollerMutex);
+        mReconnectCatchUp = true;
+    }
+    mPollerWake.notify_one();
 }
 
 void Runner::HandleExecution(const trading::ExecutionUpdate& update) {
@@ -1963,6 +1984,14 @@ void Runner::DeliverBar(const types::Symbol& symbol, types::Timeframe timeframe,
 }
 
 std::size_t Runner::Poll() {
+    bool catch_up = false;
+    {
+        std::lock_guard lock(mPollerMutex);
+        catch_up = std::exchange(mReconnectCatchUp, false);
+    }
+    if (catch_up) {
+        mLog.Info("execution stream reconnected; catching up fills and orders");
+    }
     const std::size_t fills = PollFills();
     return fills + DeliverPolled(PolledEvent{{}, FetchOrders(), false});
 }
@@ -1980,12 +2009,30 @@ void Runner::StartPoller(std::chrono::milliseconds interval) {
     }
     mPoller = std::thread([this, interval] {
         std::unique_lock lock(mPollerMutex);
-        while (!mPollerWake.wait_for(lock, interval,
-                                     [this] { return mPollerStop; })) {
+        const auto wake_ready = [this] {
+            return mPollerStop || mReconnectCatchUp;
+        };
+        for (;;) {
+            if (interval > std::chrono::milliseconds::zero()) {
+                mPollerWake.wait_for(lock, interval, wake_ready);
+            } else {
+                mPollerWake.wait(lock, wake_ready);
+            }
+            if (mPollerStop) {
+                break;
+            }
+            // Cleared before unlocking so a reconnect arriving while this poll
+            // is in flight latches a follow-up pass instead of being lost.
+            const bool catch_up = std::exchange(mReconnectCatchUp, false);
             lock.unlock();
             // Venues return errors rather than throw, but an exception here
             // would end the process: log it and poll again next time.
             try {
+                if (catch_up) {
+                    mLog.Info(
+                        "execution stream reconnected; catching up fills and "
+                        "orders");
+                }
                 auto fetched = FetchFills();
                 PolledEvent polled{std::move(fetched.fills), FetchOrders(),
                                    fetched.ok, fetched.seq};

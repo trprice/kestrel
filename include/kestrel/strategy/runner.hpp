@@ -46,11 +46,10 @@ struct RunnerOptions {
     std::chrono::milliseconds fill_poll_interval{1000};
     // The poll period instead, when the venue pushes executions
     // (TradingVenue::StreamExecutions): the poll is then only a backstop for
-    // updates the push missed. Zero turns it off, which is safe only for a
-    // venue that cannot miss an update (the in-process paper venue): with a
-    // stream that drops messages while it reconnects, nothing would catch the
-    // fills and order changes it missed until End(), and that final poll only
-    // runs with a trade_log.
+    // updates the push missed (in addition to the immediate catch-up triggered
+    // by ExecutionUpdate::reconnected). Zero turns the periodic backstop off
+    // while keeping reconnect catch-ups active; leaving it off live is unsafe
+    // because a silent drop before reconnect detection would go uncaught.
     std::chrono::milliseconds fill_backstop_interval{30'000};
     // When set, every fill and a P&L snapshot per symbol every pnl_interval
     // (zero: only at the end) go to this log; see RunRecorder. Run() only:
@@ -518,11 +517,13 @@ class Runner : private Context {
     std::size_t mDroppedBars = 0;  // ever
     std::size_t mDropping = 0;     // dropped since the queue was last full
 
-    // The poller thread, and what stops it.
+    // The poller thread, and what wakes or stops it.
+    void RequestReconnectCatchUp();
     std::thread mPoller;
     std::mutex mPollerMutex;
     std::condition_variable mPollerWake;
-    bool mPollerStop = false;  // guarded by mPollerMutex
+    bool mPollerStop = false;        // guarded by mPollerMutex
+    bool mReconnectCatchUp = false;  // guarded by mPollerMutex
     // mFillCursor in milliseconds since the epoch, for FetchFills to read on
     // the poller thread.
     std::atomic<std::int64_t> mPublishedCursor{0};

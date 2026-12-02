@@ -5,6 +5,7 @@
 #include <mutex>
 
 #include "error_lines.hpp"
+#include "kestrel/trading/session_gated_venue.hpp"
 #include "strategy_fakes.hpp"
 #include "test_helpers.hpp"
 
@@ -1558,6 +1559,47 @@ TEST_F(RiskGateTest, OpenOcoQuantityCountsOnceInExposureAndHaltedExits) {
     venue->open_orders = {oco_sell_lim, oco_sell_stp};
     ASSERT_OK(gate->PlaceOrder(Market(Side::kSell, "1")));
     ExpectRejected(Market(Side::kSell, "1.1"));
+}
+
+TEST_F(RiskGateTest,
+       StreamExecutionsForwardsReconnectThroughRiskAndSessionGates) {
+    venue->pushes = true;
+    Build();
+    // Wrap RiskGatedVenue inside SessionGatedVenue on a closed market to verify
+    // both layers forward standalone and compound ExecutionUpdate::reconnected.
+    auto shut_hours = std::make_shared<types::MarketHours>(
+        std::make_shared<types::UsEquityCalendar>(), false);
+    trading::SessionGatedVenue session_gate(
+        std::shared_ptr<trading::TradingVenue>(std::move(gate)), shut_hours,
+        [] { return types::FromEpochSeconds(0); });
+
+    std::vector<trading::ExecutionUpdate> seen;
+    auto sub = session_gate.StreamExecutions(
+        [&](const trading::ExecutionUpdate& u) { seen.push_back(u); });
+    ASSERT_OK(sub);
+
+    venue->Push(trading::ExecutionUpdate{{}, {}, true});
+    types::Fill fill;
+    fill.fill_id = "f-1";
+    fill.order_id = "o-1";
+    fill.symbol = kSymbol;
+    fill.quantity = D("1");
+    fill.price = D("100");
+    types::OrderStatus status;
+    status.order_id = "o-1";
+    status.state = types::OrderState::kFilled;
+    venue->Push(trading::ExecutionUpdate{fill, status, true});
+
+    ASSERT_EQ(seen.size(), 2u);
+    EXPECT_TRUE(seen[0].reconnected);
+    EXPECT_FALSE(seen[0].fill.has_value());
+    EXPECT_FALSE(seen[0].order.has_value());
+    EXPECT_TRUE(seen[1].reconnected);
+    ASSERT_TRUE(seen[1].fill.has_value());
+    EXPECT_EQ(seen[1].fill->fill_id, "f-1");
+    ASSERT_TRUE(seen[1].order.has_value());
+    EXPECT_EQ(seen[1].order->order_id, "o-1");
+    sub->reset();
 }
 
 }  // namespace

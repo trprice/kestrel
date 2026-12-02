@@ -21,10 +21,16 @@ enum class CancelOutcome {
 };
 
 // Something that happened to an order, as the venue pushes it: a new fill, the
-// order's state, or both (the state after the fill).
+// order's state, both (the state after the fill), or a stream reconnect.
 struct ExecutionUpdate {
     std::optional<types::Fill> fill;
     std::optional<types::OrderStatus> order;
+    // Set by a live StreamExecutions implementation once it has reconnected and
+    // resubscribed after a drop (never on the initial connection), asking the
+    // consumer to catch up missed fills and closed-order transitions over REST
+    // at once rather than wait for its periodic backstop poll. May be sent
+    // alone or alongside `fill` / `order`.
+    bool reconnected = false;
 };
 
 // THREADING: called from whichever thread the venue learns of the change on
@@ -105,9 +111,10 @@ class TradingVenue {
     // subscription is stopped or destroyed, so a caller need not wait for its
     // next GetFills poll. Optional: a venue without a push channel returns
     // kNotImplemented, and callers poll. A pushed update may also show up in
-    // GetFills / GetOpenOrders, and an update can be missed (a stream that
-    // reconnects), so callers keep polling now and then and drop duplicates
-    // by fill ID.
+    // GetFills / GetOpenOrders, and an update can be missed while a stream
+    // reconnects: a live stream emits ExecutionUpdate{.reconnected = true} once
+    // resubscribed so the caller polls immediately, and callers also keep a
+    // periodic backstop poll and drop duplicates by fill ID.
     virtual types::Result<std::unique_ptr<data::Subscription>> StreamExecutions(
         ExecutionCallback callback) {
         (void)callback;

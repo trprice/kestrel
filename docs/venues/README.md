@@ -156,8 +156,10 @@ What every trading venue does (`include/kestrel/trading/trading_venue.hpp`):
   included. Each fill has an ID unique on its venue, so the same fill seen
   twice is counted once.
 - **`GetPositions`**, **`GetBalances`**: what the account holds.
-- **`StreamExecutions`**: fills and order changes pushed as they happen.
-  Optional: only the paper venue has it so far.
+- **`StreamExecutions`**: fills and order changes pushed as they happen, plus
+  `ExecutionUpdate{.reconnected = true}` once a live stream reconnects and
+  resubscribes after a drop (never on the initial connection). Optional: only
+  the paper venue has it so far.
 
 Not every venue takes every order. Which time-in-force values and order
 options a venue refuses is in its section or document.
@@ -168,8 +170,10 @@ The strategy hears of fills through `OnFill` and of order changes through
 `OnOrderUpdate`. The runner learns of them in one of two ways:
 
 - **Pushed**: a venue with `StreamExecutions` tells the runner the moment a
-  fill happens, and the runner still polls every 30 seconds
-  (`fill_backstop_interval`) in case a push was missed.
+  fill or order change happens. When the stream reconnects (`reconnected =
+  true`), the runner immediately polls `GetFills` and active order states over
+  REST to catch anything missed while disconnected, and it still runs a
+  backstop poll every 30 seconds (`fill_backstop_interval`).
 - **Polled**: otherwise a second thread asks the venue for new fills and the
   state of the strategy's orders every `fill_poll_interval`: 1 second by
   default, 5 seconds on Schwab and 15 seconds on Kraken, whose requests count
