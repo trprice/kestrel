@@ -9,8 +9,9 @@ Market data and order execution are separate interfaces (`data::DataSource`,
 live trading; a factory picks the right one from the config. Strategies run
 the same way live, on paper and in a backtest.
 
-Status, known limitations, work in progress and planned projects are tracked in
-[TODO.md](TODO.md).
+Work in progress and planned projects are tracked as
+[GitHub issues](https://github.com/trprice/kestrel/issues); priorities, known
+limitations and what has been done are in [TODO.md](TODO.md).
 
 ## Quick start
 

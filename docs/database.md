@@ -131,7 +131,7 @@ database after a restart, so arrival order survives quotes that share a
 millisecond; reads are ordered by it. `bookTicker` updates are frequent:
 expect many rows per symbol per minute. Quotes are the one table that grows
 fast (about 10 MB a session per stock symbol uncompressed, more on busy crypto
-pairs); see the retention item in [TODO.md](../TODO.md).
+pairs); see [#13](https://github.com/trprice/kestrel/issues/13), quote retention by venue.
 
 ### Bad bars
 
@@ -177,7 +177,7 @@ removing a flag from the file or changing its `start_time` needs an
 explicit `DELETE` in SQL. Neither migrations 12–13 nor `bar_flags.sql`
 locks `bars`, `quotes` or `runs`, so both can be applied on a host (such as
 `cpp-dev`) while `kestrel_app run` processes are live. Kestrel does not yet
-check new bars as they are imported (see [TODO.md](../TODO.md)).
+check new bars as they are imported (see [#25](https://github.com/trprice/kestrel/issues/25)).
 
 ### Trade history, for backtests without recorded quotes
 
@@ -266,7 +266,7 @@ ORDER BY window_start;
 
 This times the HTTP round trip only. Order-side figures (acknowledgement,
 cancel, time until a fill is visible) are not measured yet; see
-[TODO.md](../TODO.md).
+[#8](https://github.com/trprice/kestrel/issues/8).
 
 ## The account's trade history
 

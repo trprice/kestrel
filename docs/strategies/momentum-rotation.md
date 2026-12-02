@@ -65,7 +65,7 @@ rather than sold. With fewer than half the symbols ranked there is no
 rebalance. On stock daily bars, which skip weekends and holidays, a lookback
 that lands on a day without bars leaves every symbol unranked, so that
 rebalance does not happen: keep `lookback_bars` a multiple of 7 there, and
-expect holidays to skip one (see TODO.md).
+expect holidays to skip one (see [#46](https://github.com/trprice/kestrel/issues/46)).
 
 **Rebalancing.** A rebalance sells what dropped out of the top at market
 first. Once those sells have filled and their fills have been seen (or the

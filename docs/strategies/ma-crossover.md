@@ -54,7 +54,7 @@ futures, from 1984, none beat the benchmark.
 
 | | The research | Kestrel |
 |---|---|---|
-| Holding | variable length: in the market while the fast average is above the slow | it buys and sells only on the bar of a cross. A cross that comes while an order is working, or an order the venue refuses, is not tried again until the averages cross back and over again: a missed buy can sit flat through a whole up-trend, a missed sell stay long through a down-trend (see TODO.md) |
+| Holding | variable length: in the market while the fast average is above the slow | it buys and sells only on the bar of a cross. A cross that comes while an order is working, or an order the venue refuses, is not tried again until the averages cross back and over again: a missed buy can sit flat through a whole up-trend, a missed sell stay long through a down-trend (see [#42](https://github.com/trprice/kestrel/issues/42)) |
 | Sides | the returns after buy signals against those after sell signals | long or flat: a sell signal sells what it bought |
 | Band | none, or the fast average 1% beyond the slow | none: any cross trades |
 | Averages | simple, on daily closes | simple or exponential, on any `timeframe` (default `1h`, with 10 and 30 bars) |

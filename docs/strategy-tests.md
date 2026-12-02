@@ -551,7 +551,7 @@ rule as Kraken's.
   intact so close-only runs like `trend_ensemble` reproduce their figures
   here by default, while `--keep-flagged-bars` replays the raw stored bars.
 - **Still open:** Kestrel does not yet check or flag bars at import
-  (see [TODO.md](../TODO.md)).
+  (see [#25](https://github.com/trprice/kestrel/issues/25)).
 
 ### The 10-day breakout as one account (planned Nov 25 2026)
 

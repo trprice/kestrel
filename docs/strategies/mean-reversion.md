@@ -84,7 +84,7 @@ while holding begins flat, and does not sell what it holds.
 | What the RSI means | Wilder: 70 and 30 as warnings, with failure swings and divergences | the level alone trades; no failure swings or divergences |
 | Entry timing | Connors buys just before the close, on that day's signal | the signal is the bar's close and the order goes after it, at the next price: on daily stock bars the next open, so the overnight gap is the strategy's, not the source's |
 | Entry level | under 10, better under 5 | at or under `oversold`; the example uses 10 |
-| Exits | Connors: the 5-day average only, no stop | the 5-day average, and always an RSI at `overbought` too: it cannot be turned off (it must be under 100), and at the default of 70 an RSI(2) can sell before the average is reached, so the example sets 90. Optional ones of Kestrel's: an ATR stop checked at closes, `max_hold_bars` and the session's close (see TODO.md) |
+| Exits | Connors: the 5-day average only, no stop | the 5-day average, and always an RSI at `overbought` too: it cannot be turned off (it must be under 100), and at the default of 70 an RSI(2) can sell before the average is reached, so the example sets 90. Optional ones of Kestrel's: an ATR stop checked at closes, `max_hold_bars` and the session's close (see [#47](https://github.com/trprice/kestrel/issues/47)) |
 | Shorts | Connors shorts the mirror image below the 200-day average | long only |
 | Size | not set by the sources | a fixed `quantity` a trade |
 | Restarts | not covered by the sources | a run started while holding begins flat |

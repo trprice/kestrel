@@ -27,7 +27,7 @@ FetchContent otherwise: cpr (system libcurl preferred via
 spdlog, CLI11 (for `kestrel_app`) and GoogleTest (only with tests on). The
 first configure needs network access if any of these are missing. The cpr
 FetchContent fallback is written but has not been exercised here (the system
-cpr was found); see [TODO.md](../TODO.md).
+cpr was found); see [#52](https://github.com/trprice/kestrel/issues/52).
 
 ## Targets and options
 

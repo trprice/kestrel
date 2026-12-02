@@ -7,8 +7,10 @@ written, but `run` trades live on Kraken and Schwab only with `live_trading =
 true` in `[kraken]` or `[schwab]` (see In progress; `NoLiveVenue` in
 `factory.cpp`).
 
-Order of this file: Priorities, In progress, Projects (each by priority), then
-the reference sections, Known limitations and Done.
+Open work is tracked as [GitHub issues](https://github.com/trprice/kestrel/issues)
+(converted from this file on Dec 2 2026); each item below links to its issue,
+which holds the details. Order of this file: Priorities, In progress, Projects
+(each by priority), then the reference sections, Known limitations and Done.
 
 ## Priorities
 
@@ -17,16 +19,25 @@ against the code by Claude), renumbered on Nov 22 once the first three and half
 of the sixth were done, on Nov 30 once the alerts heartbeat was done, on Dec 1
 once the venue-answer checks, the small engineering items and the run order IDs
 were done, and on Dec 2 once pushed executions on Binance.US, Schwab and Kraken
-were done (see Done). Each step's details are in its item under Projects; the
-live checks are under In progress.
+were done (see Done). Each step's details are in its issues, labelled
+`priority: N`; the live checks are under In progress.
 
 1. The real-account checks for Kraken and Schwab, then `live_trading` on by
-   default (In progress), when live trading there is planned.
-2. The `Migrate()` failure tests (Engineering), then quote retention by venue
-   (Operations).
-3. Continuous crypto recording (Operations), once retention is in.
+   default (In progress; [#2], [#3]), when live trading there is planned.
+2. The `Migrate()` failure tests (Engineering; [#51]), then quote retention by
+   venue (Operations; [#13]).
+3. Continuous crypto recording (Operations; [#12]), once retention is in.
 4. Research: backtest-against-live checks, `backtest --sweep`, the pair
-   scanner (Backtesting and research).
+   scanner (Backtesting and research; [#26], [#27], [#29]).
+
+[#2]: https://github.com/trprice/kestrel/issues/2
+[#3]: https://github.com/trprice/kestrel/issues/3
+[#12]: https://github.com/trprice/kestrel/issues/12
+[#13]: https://github.com/trprice/kestrel/issues/13
+[#26]: https://github.com/trprice/kestrel/issues/26
+[#27]: https://github.com/trprice/kestrel/issues/27
+[#29]: https://github.com/trprice/kestrel/issues/29
+[#51]: https://github.com/trprice/kestrel/issues/51
 
 Not now: new strategies, the indicator backlog, MSVC, paper shorting fees.
 
@@ -39,38 +50,8 @@ and what the live API showed beyond Schwab's documents, is in
 [docs/venues/schwab.md](docs/venues/schwab.md).
 
 #### Next steps
-- [ ] When it happens, note Schwab's error body for an expired or revoked
-      refresh token, a login refused for a revoked token, and a
-      `STOP_STREAMING` (code 30): none has been seen live. The handling is
-      defensive (see Done); renewals work, and do not rotate the refresh
-      token, so the 7 days still run from `authorize`.
-- [ ] Finish checking the trading venue on a real account (what the Nov 13
-      check covered is under Done), then default `[schwab] live_trading` on.
-      Checked on the cash account on Nov 30 and Dec 1 2026:
-      - [x] a resting limit (1 F at 6.00) and a stop (1 F buy-stop at
-        25.00), each placed, read back as open and cancelled by ID;
-      - [x] `cancel --all` with only F configured cancelled the F limit
-        and left a T limit open;
-      - [x] an ETF bought and sold at market (1 SCHB at 28.476 and 28.475,
-        fee 0, fill IDs of the usual form);
-      - [x] an OCO placed by `breakout` with `resting_target` on 1 F: the
-        limit (12.27) and stop (12.16) legs rested together, and cancelling
-        one leg took down both.
-      - [x] an OCO leg filling and Schwab cancelling the other (Dec 2, on
-        the 2e78737 build): 1 F bought at 12.16, the stop leg filled at
-        12.08 at 15:09:05 UTC and Schwab cancelled the 12.21 limit leg a
-        second later; both legs read back with the same `oco_id`, and the
-        breakout logged the close and armed again. `account --order` on the
-        OCO's parent ID shows it as a filled sell limit; `account`'s open
-        orders and fills list only the legs.
-      Still to check:
-      - a run stopped while holding a position under an OCO leaving both
-        legs open (the Dec 1 fix, 2e78737). The Dec 2 run's position closed
-        through its stop leg before it was stopped, and no second entry
-        filled by 10:20 ET;
-      - `ACCT_ACTIVITY` pushed executions (`StreamExecutions`), including live
-        `SchwabOrderID` extraction on a real trade;
-      - a margin account's balance fields, if one is to be traded.
+- [#1](https://github.com/trprice/kestrel/issues/1) Schwab: note the error bodies for a revoked token and `STOP_STREAMING`
+- [#2](https://github.com/trprice/kestrel/issues/2) Schwab: finish the real-account checks, then default `live_trading` on
 
 ### Kraken trading venue
 
@@ -86,313 +67,67 @@ private v2 `executions` WebSocket, with unknown-outcome lookup by
       `with_cursor=true` and `TradeVolume` with `pair` in the `BTC/USD` form
       all answered. The account was empty (no balances, no orders, no fills in
       30 days), so no balance, order or fill rows were parsed.
-- [ ] The rest of the real-account check, then default `[kraken]
-      live_trading` on. Blocked on Nov 30 2026: Kraken answered every signed
-      call from the test machine with `EAPI:Invalid key`, so a new key (query
-      funds, orders and trades; create, modify and cancel orders; WebSocket
-      interface) goes in its `secrets.toml` first, with the account funded for
-      a small fill:
-      - `order --test` including `pair = "BTC/USD"` and `timeinforce =
-        "FOK"`;
-      - a small resting limit placed and cancelled;
-      - a stop and a sell through `order --test` (both carry
-        `oflags=fciq`);
-      - a crossing `post_only` limit;
-      - a fill and order update pushed over `StreamExecutions` (`executions` v2)
-        and read back through `TradesHistory` with matching `exec_id` fill ID;
-      - `BalanceEx` with balances (and Kraken Rewards `.F` ones if used);
-      - what a real cancel returns, for the `pending: true` item below.
-- [ ] `CancelOrder` answers `kCancelled` when Kraken replies `pending: true`
-      (kraken_trading_venue.cpp, `CancelOrder`), though the order may still
-      be open and fill; the runner, the risk gate and `market_maker` then
-      treat it as gone. Confirm with `GetOrder` (or answer that it is not
-      settled yet) before live trading.
-- [ ] The unknown-outcome lookup reads only the first page of
-      `ClosedOrders`, so it misses an order only past 50 closed in its
-      5-minute window: page with `ofs` if a strategy ever closes that many.
-- [ ] Batch cancels in `KrakenTradingVenue::CancelAll` via `CancelOrderBatch`
-      (up to 50 IDs per call) if strategies with many open orders run on Kraken.
+- [#3](https://github.com/trprice/kestrel/issues/3) Kraken: finish the real-account checks, then default `live_trading` on
+- [#4](https://github.com/trprice/kestrel/issues/4) Kraken: `CancelOrder` reports cancelled on `pending: true`
+- [#5](https://github.com/trprice/kestrel/issues/5) Kraken: the unknown-outcome lookup reads one page of `ClosedOrders`
+- [#6](https://github.com/trprice/kestrel/issues/6) Kraken: batch cancels in `CancelAll` via `CancelOrderBatch`
 
 ## Projects
 
 Sections in priority order: safety first, then what is in use.
 
 ### Risk
-- [ ] FIFO and specific-lot P&L options in `PnlTracker`, for venues and tax
-      reports that use them
+- [#7](https://github.com/trprice/kestrel/issues/7) FIFO and specific-lot P&L options in `PnlTracker`
 
 ### Venues
-- [ ] Order-side latency: order acknowledgement, cancel acknowledgement, time
-      until a fill shows in `GetFills`, and the venue's clock against ours,
-      stored beside `venue_latency`.
-- [ ] A stop-limit order type, if a venue needs one.
-- [ ] `RateLimiter::Penalize` with a hold, to honour `Retry-After`.
+- [#8](https://github.com/trprice/kestrel/issues/8) Order-side latency: acks, cancels, fill visibility, clock skew
+- [#9](https://github.com/trprice/kestrel/issues/9) A stop-limit order type, if a venue needs one
+- [#10](https://github.com/trprice/kestrel/issues/10) `RateLimiter::Penalize` with a hold, to honour `Retry-After`
 
 ### Operations
-- [ ] **A live Schwab run and the quote recorder cannot stream at once.**
-      Schwab allows one streamer connection per user, so any `stream` or
-      `run` on Schwab during the session takes it from the recorder, which
-      stops for the day (`takeover_reconnect_ms` = 0); on Dec 1 2026 a
-      `stream` price check cost it 19:17-20:33 UTC. Decide how they share:
-      quotes over REST for one-off checks, the recorder paused around live
-      runs, or a run that records its own quotes with `--store`. Also,
-      `record.sh` pipes the log through `sed`, which buffers it, so the
-      takeover error reached Discord but not the log file until exit: use
-      `sed -u`.
-- [ ] Record crypto quotes continuously: `stream --store` under systemd (a
-      loop that restarts it) on the server, for several pairs. Crypto
-      recordings so far were runs of a few days started by hand; Schwab's
-      equity quotes and bars are recorded every weekday session by cron
-      (`~/.local/share/kestrel-recorder`). Do the retention item below first.
-- [ ] **Quote retention by venue.** Compression is on (see Done and
-      docs/database.md#compression): on Nov 20 2026 the compressed `quotes`
-      chunks held 1,836 MB in 71 MB (about 26x), the whole table was 714 MB
-      (mostly the uncompressed recent days), and the disk had 59 GB free. So
-      dropping old quotes is not urgent until 24/7 crypto recording starts.
-      Before adding any:
-      - Do not use `drop_chunks` or `add_retention_policy` on `quotes` or
-        `market_trades`: they drop whole time ranges across every venue, and
-        would delete paid Databento imports (stored in `quotes`) while
-        `databento_imports` still lists them as imported. Delete by venue
-        (and age) instead, or drop only chunks holding no `databento` rows.
-      - Test `Migrate()`'s failure paths first (Engineering), since a
-        migration that deletes data should not prove itself on the real
-        database.
-      - Make the ages configurable or documented; decide whether 90 days of
-        recorded crypto quotes is enough.
-      - `bars`, `runs`, `fills`, `pnl_snapshots`: keep forever (small).
-        `venue_latency`: keep 1 year, then review (about 1 MB a day live).
-- [ ] A daily P&L report on Discord: `kestrel_app report [--post]`, run once
-      a day by a timer on the server, reading the database rather than the
-      processes (so a dead process cannot leave a gap, and ten runs give one
-      message, not ten). One line per run still going (`runs.ended_at` is
-      NULL, which a crashed run also leaves, so a run with no
-      `pnl_snapshots` row in the last hour is listed as stale instead):
-      strategy and pair, P&L for the day and since the start (realized and
-      unrealized, from `pnl_totals`), the day's fills, the position, and for
-      a paper run the same pair held over the same days. Posts to its own
-      webhook (`report_webhook_url` in the secrets file's `[alerts]`), so
-      reports do not bury the error alerts; without `--post` it prints.
-      P&L passes `RedactAlert` as alerts do, and equity stays masked: the
-      report shows P&L, not the account's size. Needs `[recording]` on the
-      runs. Not Healthchecks.io, which only tracks liveness.
-- [ ] Sync `account_fills` now and then during a live run (it is synced at the
-      start of a recorded live spot run), and compare a run's `fills` against
-      it afterwards to catch fills the runner missed.
-- [ ] Roll out migration 14 on `cpp-dev` once its build is updated: run
-      `kestrel_app -c config/kestrel.toml init-db` (or let the next binary
-      start apply it; creates `run_orders` and adds metadata-only
-      `account_fills.order_checked` with zero locks on `bars`, `quotes` or
-      `market_trades`), restart running `kestrel_app run` processes on the new
-      build, and run `kestrel_app -c config/kestrel.toml account
-      --backfill-orders` (with live `binanceus` credentials, e.g. `live.toml`)
-      once to look up and record the ~197 older Binance.US orders stored in
-      `account_fills` (weight 4 each, about 800 weight total; idempotent).
-- [ ] Persist orders' final state and strategy decisions to the database (fills
-      and P&L snapshots are recorded with `[recording]`, and each placed
-      order's IDs in `run_orders`; see `RunRecorder`). Store Kestrel's own
-      orders with their final state, not the venue's whole order history: a
-      market maker cancels most of what it places (about 125k orders a day at
-      the paper run's pace), which would outgrow `quotes`.
-- [ ] Health checks: stream reconnect counts and a clock-skew warning
-      (stale feeds are already logged; see Done)
-- [ ] Run several strategies in one process, sharing data subscriptions
-- [ ] Quote `seq` is numbered per process: two recorders of one symbol
-      interleave. Check the stored maximum at each flush, or number in SQL.
-- [ ] **GitHub release workflow** (`.github/workflows/release.yml` on `v*`
-      tags), so Kestrel can be run without compiling C++:
-      - run the test suite and build the stripped Ubuntu 26.04 Release
-        `kestrel_app` (as `ci.yml` already does for short-lived workflow
-        artifacts);
-      - publish a versioned tarball plus `SHA256SUMS` to GitHub Releases;
-      - bundle everything a person or AI agent needs to configure, verify
-        and run Kestrel without cloning the source tree: `kestrel_app`,
-        `README.md`, `docs/` (configuration, venues, strategies, database,
-        running, strategy-tests), `config/*.example.toml` (including
-        `secrets.example.toml`), `scripts/setup_database.sh` and the
-        run-container files;
-      - with a short operator/agent setup guide: directory layout,
-        environment variables, one-shot against long-running commands
-        (`init-db`, `authorize`, `bars --store`, `databento`, `backtest`,
-        `run`), and live-trading prerequisites (`[risk]`, `live_trading =
-        true`).
-- [ ] **Run-environment `Dockerfile`**, after the release workflow. The
-      current `Dockerfile` is a testbed: `kestrel-entrypoint` compiles
-      `/src` from scratch on each `docker run`, runs `ctest` against
-      `kestrel_test` and exits; mounting a persistent volume over
-      PostgreSQL's data directory hides the cluster created at build time;
-      and Ubuntu's `postgresql-18-timescaledb` lacks compression. A second
-      one (e.g. `docker/Dockerfile.run` and entrypoint, plus an optional
-      `docker-compose.yml`) would:
-      - start from Ubuntu 26.04, matching the release binary's
-        shared-library ABI in `docs/running.md`;
-      - install only the runtime packages (`ca-certificates`, `tzdata`,
-        `curl`, `libcpr1`, `libpq5`, `libspdlog1.15`, `libfmt10`,
-        `libtomlplusplus3t64`, `libssl3t64`, `zlib1g`) plus PostgreSQL 18 and
-        TimescaleDB (Timescale's community package with compression once
-        published for 26.04, Ubuntu's Apache build until then);
-      - fetch and SHA-256-verify the GitHub release archive into
-        `/opt/kestrel` (`ARG KESTREL_VERSION`);
-      - on first start with an empty data volume, initialize the PostgreSQL
-        cluster with `shared_preload_libraries = 'timescaledb'`, start it,
-        and run `setup_database.sh` and `kestrel_app init-db` for the
-        `kestrel` role and database (unless pointed at an external
-        `[database] host`);
-      - run `kestrel_app` as a non-root user against a mounted `/config`
-        (writable for Schwab's renewed `tokens.json`), and forward
-        `SIGINT`/`SIGTERM` so it cancels resting orders and flushes
-        `RunRecorder` before PostgreSQL stops.
+- [#11](https://github.com/trprice/kestrel/issues/11) A live Schwab run and the quote recorder cannot stream at once
+- [#12](https://github.com/trprice/kestrel/issues/12) Record crypto quotes continuously under systemd
+- [#13](https://github.com/trprice/kestrel/issues/13) Quote retention by venue
+- [#14](https://github.com/trprice/kestrel/issues/14) A daily P&L report on Discord
+- [#15](https://github.com/trprice/kestrel/issues/15) Sync `account_fills` during live runs and check runs against it
+- [#16](https://github.com/trprice/kestrel/issues/16) Roll out migration 14 on `cpp-dev` and backfill older orders
+- [#17](https://github.com/trprice/kestrel/issues/17) Persist orders' final state and strategy decisions
+- [#18](https://github.com/trprice/kestrel/issues/18) Health checks: stream reconnect counts and a clock-skew warning
+- [#19](https://github.com/trprice/kestrel/issues/19) Run several strategies in one process, sharing data subscriptions
+- [#20](https://github.com/trprice/kestrel/issues/20) Quote `seq` is numbered per process, so two recorders interleave
+- [#21](https://github.com/trprice/kestrel/issues/21) GitHub release workflow
+- [#22](https://github.com/trprice/kestrel/issues/22) Run-environment `Dockerfile`
 
 ### Backtesting and research
-- [ ] Review the paper runs (docs/strategy-tests.md, "Paper runs") once each
-      has a few weeks of trades: `trend_ensemble` runs 59 and 60 against
-      BTC and cash at the backtests' volatility (about 15% BTC) and each
-      other; the 10-day breakout runs 62–68 per
-      pair against holding it and as one account, and each fill against a
-      backtest over the same days (fills, prices and the trades taken);
-      the 20/10 Turtle, run 61, once it has entered. Pass
-      `--keep-flagged-bars` when checking wick- or bar-sensitive runs
-      (runs 61–68) against `backtest`, since `run` reads venue bars
-      directly without `bar_flags`.
-- [ ] Schwab `pricehistory` refuses a start before a symbol's listing
-      (HTTP 400, "StartDate must be miliseconds from epoch"), so `bars`
-      with a large count fails for a younger symbol instead of returning
-      its bars from the listing. Clip the start, or retry from a later
-      one.
-- [ ] Bad prints (docs/strategy-tests.md, "Bad prints in the stored
-      bars" and the Nov 27 Kraken import check). Stored `bars` stay as the
-      venue sent them and `bar_flags` (migrations 12–13),
-      `scripts/bar_flags.sql` and `scripts/scan_bad_bars.sh` mark 121
-      ranges from the Nov 30 2026 scan (47 `bad`, 66 `wick`, 8 `missing`):
-      by default `backtest` drops `bad` bars, cuts `wick` highs and lows to
-      `[min(open, close), max(open, close)]` (keeping valid closes for
-      close-only strategies) and logs `missing` gaps, while
-      `--keep-flagged-bars` replays raw bars (docs/database.md, "Bad
-      bars"). Still to do:
-      - Apply migrations 12–13 (`init-db`) and load `scripts/bar_flags.sql`
-        (`psql -X -v ON_ERROR_STOP=1 ... -f scripts/bar_flags.sql`) into
-        cpp-dev's database once its build is updated; neither locks `bars`,
-        `quotes` or `runs`, so running paper processes can stay up.
-      - Check bars at import (`bars --store`, the Kraken archive, Schwab
-        history) by `scripts/scan_bad_bars.sh`'s rules, flagging what
-        fails, so new bad prints do not wait for a scan.
-      - Rerun the Binance.US breakout with `bar_flags` active: a fake high
-        blocks entries for ten days, which dropping the trade after the
-        fact did not undo.
-      - Refetch the gaps the flags record as missing (XLE Jan 2–3 and May
-        1–12 2008, XLF Aug 22 2008, SPYM 2015) and the Schwab bars flagged
-        for their shape, and clear the flags that a refetch fixes.
-- [ ] Check the backtest against more live runs. Only run 12 (Oct 29,
-      30 min) has stored quotes for its window (see Known limitations under
-      Backtesting for the result); runs 7 to 11 have only public trades, which
-      `--quotes-from-trades` replays without sizes. Keep `stream --store`
-      running during live runs, and compare each against its replay.
-- [ ] Parameter sweeps and walk-forward testing: `backtest --sweep
-      half_spread_bps=2,3,4,6` replaying the loaded quotes once per value and
-      printing one table (summary and markouts), then tuning on one day and
-      testing on the next. The sweeps so far were shell loops.
-- [ ] A random-entry baseline: `backtest` runs N copies of the strategy
-      whose entries are random (same exits, filters, side and number of
-      trades) and reports where the real result falls among them (its
-      percentile, and the random runs' median and spread). It tests whether
-      the entry adds anything beyond the exits, the filter and the market's
-      drift, for any strategy, where the comparisons so far were built by
-      hand (exposure-matched holding in the Turtle screen). From a Nov 2026
-      video that ran 36 TradingView indicators against 60 coin-flip traders
-      each: with a 200 EMA filter on daily bars the coin flips alone made a
-      profit factor of about 1.3
-- [ ] A pair scanner: rank a venue's pairs by the market spread against the
-      one-minute volatility, trade rate, maker fee and tick size against the
-      price. Market making pays where the spread is wide for how fast the
-      price moves (ZEC/USDT: about 1.5 bps of half-spread against 11 bps a
-      minute), so the pair matters more than tuning.
-- [ ] Benchmark comparison against buy-and-hold: the backtest summary's "vs
-      hold" covers holding the starting balances; comparing against other
-      benchmarks (an index, a basket) is not done
-
-- [ ] The backtest summary keeps every mark of the run; only the markout
-      horizons' tail is needed.
+- [#23](https://github.com/trprice/kestrel/issues/23) Review the paper runs once each has a few weeks of trades
+- [#24](https://github.com/trprice/kestrel/issues/24) Schwab `pricehistory` refuses a start before a symbol's listing
+- [#25](https://github.com/trprice/kestrel/issues/25) Bad prints: finish the `bar_flags` rollout and check bars at import
+- [#26](https://github.com/trprice/kestrel/issues/26) Check the backtest against more live runs
+- [#27](https://github.com/trprice/kestrel/issues/27) Parameter sweeps and walk-forward testing
+- [#28](https://github.com/trprice/kestrel/issues/28) A random-entry baseline for backtests
+- [#29](https://github.com/trprice/kestrel/issues/29) A pair scanner
+- [#30](https://github.com/trprice/kestrel/issues/30) Benchmark comparison against buy-and-hold
+- [#31](https://github.com/trprice/kestrel/issues/31) The backtest summary keeps every mark of the run
 
 ### Strategies
-- [ ] Agent access (out of scope so far). What it should look
-      like isn't defined yet; decide that before building it.
-- [ ] Volatility squeeze breakout: Bollinger bands inside Keltner channels,
-      entered as they widen (needs `Keltner`)
-- [ ] Pairs trading: the z-score of two symbols' spread (long-only on spot)
-- [ ] `momentum_rotation` ranked and sized by volatility (`Atr` / close).
-      Screened in Nov 2026 (docs/strategy-tests.md): neither helped; low
-      priority
-- [ ] Grid trading and dollar-cost averaging
-- [ ] Session VWAP reversion (needs `SessionVwap`)
-- [ ] `mean_reversion`: keep the position across a restart, and a resting
-      stop order instead of the check at the close
-- [ ] Position sizing helpers: volatility-targeted, for the strategies that
-      do not size from equity yet
-- [ ] `breakout`: a chandelier trailing stop (`trail_atr`): on each close,
-      raise the stop to the highest close of the last `trail_bars` bars less
-      `trail_atr` ATRs (Chandelier Exit's defaults: 22 bars, 3 ATR), instead
-      of the lowest low. Low priority: test it on BTC daily against the
-      20/10 Turtle's `trail_bars = 10` (run 48's settings) before keeping
-      it. The same video found Chandelier Exit's edge was in its exit (its
-      entries moved one ATR the right way first 52% of the time)
-- [ ] Indicators: `Keltner`, `Adx`, `Supertrend` and `SessionVwap` in
-      `patterns.hpp`
-- [ ] `ma_crossover` trades only on the bar of a cross. A cross that comes
-      while an order is working (`Busy()`), or an order the venue refuses,
-      is not tried again until the averages cross back and over again: a
-      missed buy can sit flat through a whole up-trend, and a missed sell
-      stay long through a down-trend. The rule it follows (Brock,
-      Lakonishok and LeBaron 1992; docs/strategies/ma-crossover.md) holds
-      the position while the fast average is above the slow: buy whenever
-      flat with fast above slow, sell whenever long with fast below. Low
-      priority: it is the worked example, not a strategy to trade
-- [ ] `breakout`, intraday on a market that closes: a target due on the
-      bar that closes with the market (the 15:30 bar, at 16:00) is not
-      remembered, as orders are refused while closed (`LongBar` keeps
-      `mExitDue` only for daily bars). The next session's first bar checks
-      again, so if it closes under the target the exit never happens and
-      the trade rides on its stop. Keep the due exit intraday too and sell
-      at the open (`OnSessionOpen`), as daily bars do
-- [ ] `breakout` with `flatten_at_close`: the closing hook flattens only
-      a long. A market entry still out at the hook (`kEntering`, after a
-      `confirm = "closes"` signal) that fills after it, or an exit that
-      closes unfilled after it, leaves the position held overnight
-- [ ] `breakout`: if a market `Exit` fails without an answer
-      (`MayHaveTakenEffect`), actually filled on the venue, and its fill has
-      not yet arrived in `GetFills` by the next bar, `GetOpenOrders` is empty
-      and `Exit` sends a second market sell (refused for balance on spot, a
-      short on margin): check the holding before resending after an
-      unanswered exit. `Breakout::StillHeld` reads it for putting the stop
-      back, but answers false both when sold and when it cannot tell, so
-      the retry needs a three-way answer (held, sold, unknown) and should
-      send on unknown
-- [ ] `momentum_rotation` on stock daily bars: the lookback finds its bar
-      by time (`lookback_bars` periods of 24 hours back), and stock bars
-      skip weekends and holidays. A lookback not a multiple of 7 can land on
-      a weekend, and a holiday on the lookback day leaves every symbol
-      unranked, so that rebalance is skipped. Count the lookback in bars on
-      markets that close (24/7 crypto can keep time, which stops a gap
-      lengthening it)
-- [ ] `mean_reversion`: the RSI exit at `overbought` cannot be turned off
-      (it must be under 100), so Connors's RSI(2), which exits only at the
-      5-day average, can only be approximated (`overbought = 90` or 99).
-      Allow 0 (or 100) for no RSI exit
-- [ ] `market_maker`: an exit the venue answers `kNotFound` for, still not
-      settled after 30 minutes (`kSettleExitAfter`), is settled against
-      `mInventory` alone, taking the other fills outstanding as not filled.
-      A lost quote fill on the exit's side then reads as the exit's: if only
-      the quote filled, its balance move is booked under the exit's ID, and
-      if the quote's own fill arrives after all it counts a second time, so
-      the inventory ends below the venue's by that fill (and may read as a
-      short to exit). It needs a lost exit and a lost same-side quote fill
-      at once, both unknown to the venue for 30 minutes; the log reports
-      it. A fix would reconcile against the venue's fills (`GetFills`) for
-      the window rather than the balance, or hold the quote fill's ID as
-      settled too
-- [ ] `market_maker`: `ReconcileUnconfirmed` asks the venue about one
-      unconfirmed fill a quote, in key order, so on a book quoting less than
-      once a minute per outstanding fill the later ones wait (the active
-      exit has its own lookup)
+- [#32](https://github.com/trprice/kestrel/issues/32) Agent access: decide what it should look like
+- [#33](https://github.com/trprice/kestrel/issues/33) Volatility squeeze breakout strategy
+- [#34](https://github.com/trprice/kestrel/issues/34) Pairs trading strategy
+- [#35](https://github.com/trprice/kestrel/issues/35) `momentum_rotation` ranked and sized by volatility (`Atr` / close)
+- [#36](https://github.com/trprice/kestrel/issues/36) Grid trading and dollar-cost averaging
+- [#37](https://github.com/trprice/kestrel/issues/37) Session VWAP reversion (needs `SessionVwap`)
+- [#38](https://github.com/trprice/kestrel/issues/38) `mean_reversion`: keep the position across a restart, resting stop
+- [#39](https://github.com/trprice/kestrel/issues/39) Volatility-targeted position sizing helpers
+- [#40](https://github.com/trprice/kestrel/issues/40) `breakout`: a chandelier trailing stop (`trail_atr`)
+- [#41](https://github.com/trprice/kestrel/issues/41) Indicators: `Keltner`, `Adx`, `Supertrend`, `SessionVwap`
+- [#42](https://github.com/trprice/kestrel/issues/42) `ma_crossover` trades only on the bar of a cross
+- [#43](https://github.com/trprice/kestrel/issues/43) `breakout`: a target due at an intraday close is forgotten
+- [#44](https://github.com/trprice/kestrel/issues/44) `breakout` with `flatten_at_close` misses orders still out at the hook
+- [#45](https://github.com/trprice/kestrel/issues/45) `breakout`: an unanswered exit can be sent twice
+- [#46](https://github.com/trprice/kestrel/issues/46) `momentum_rotation`: the lookback can land on a weekend on stock bars
+- [#47](https://github.com/trprice/kestrel/issues/47) `mean_reversion`: allow turning the RSI exit off
+- [#48](https://github.com/trprice/kestrel/issues/48) `market_maker`: a lost exit and a lost quote fill can double-count
+- [#49](https://github.com/trprice/kestrel/issues/49) `market_maker`: `ReconcileUnconfirmed` checks one fill per quote
 
 #### Market maker
 Every item here is done (Nov 2026; see Done). The Nov 2026 replays found
@@ -401,25 +136,15 @@ four recorded days. Check a change's markouts, not only "vs hold".
 
 ### Engineering
 From the Nov 2026 project review:
-- [ ] Stream callbacks: every dispatch site calls `data::CallGuarded`, but
-      nothing makes a new stream do so. The Binance.US WebSocket host
-      (Venues) can call it for its streams, or `QuoteCallback` /
-      `BarCallback` / `ExecutionCallback` could become a type whose call
-      cannot throw.
-- [ ] Tests: `Migrate()`'s failure paths, before quote retention
-      (Operations) deletes anything.
+- [#50](https://github.com/trprice/kestrel/issues/50) Stream callbacks that cannot throw
+- [#51](https://github.com/trprice/kestrel/issues/51) Test `Migrate()`'s failure paths
 
 Other engineering:
-- [ ] Exercise the cpr FetchContent fallback in `cmake/KestrelDependencies.cmake`
-      (build on a machine with no system cpr or libcurl). It is written but has
-      only ever used the system cpr.
-- [ ] Sanitize the Docker image's build as well, and run TSan against a long
-      paper run (`kestrel_app run`), which the unit tests do not cover
-- [ ] Integration tests against venue sandboxes or recorded responses
-- [ ] Paper shorting: a borrow fee, and a margin call (or a forced cover)
-      when a short rises past its collateral; neither is modelled.
-- [ ] MSVC: `Decimal` uses `__int128`, which MSVC lacks; it needs a small
-      wide-integer fallback (the TODO in `src/types/decimal.cpp`).
+- [#52](https://github.com/trprice/kestrel/issues/52) Exercise the cpr FetchContent fallback
+- [#53](https://github.com/trprice/kestrel/issues/53) Sanitize the Docker image's build and run TSan on a long paper run
+- [#54](https://github.com/trprice/kestrel/issues/54) Integration tests against venue sandboxes or recorded responses
+- [#55](https://github.com/trprice/kestrel/issues/55) Paper shorting: a borrow fee and a margin call
+- [#56](https://github.com/trprice/kestrel/issues/56) MSVC: a fallback for `Decimal`'s `__int128`
 
 ## Known limitations
 

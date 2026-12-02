@@ -171,7 +171,7 @@ On a market that closes (Schwab), with intraday bars:
 - A target or time exit due on a bar that closes with the market (the 15:30
   bar, at 16:00) is not remembered: the next bar checks again, the stop
   resting meanwhile. A time exit is still due then; a target sells only if
-  that bar also closes at or above it (see TODO.md).
+  that bar also closes at or above it (see [#43](https://github.com/trprice/kestrel/issues/43)).
 
 Daily (and longer) bars all close after the market:
 

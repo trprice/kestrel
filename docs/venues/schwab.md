@@ -10,7 +10,7 @@ paper mode. The trading venue (`SchwabTradingVenue`) has traded on a real
 account (Nov 13 2026: previewOrder, market orders bought and sold, and a
 short live run), but `run` will not trade live until `[schwab]
 live_trading = true`, while resting orders, OCO and margin accounts are
-checked (see [TODO.md](../../TODO.md)). Setting up is in
+checked (see [#2](https://github.com/trprice/kestrel/issues/2)). Setting up is in
 [running.md](../running.md#authorizing-schwab) and
 [configuration.md](../configuration.md#provider-tables), with a commented
 example in `config/schwab.example.toml`.
