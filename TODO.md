@@ -22,8 +22,9 @@ were done, and on Dec 2 once pushed executions on Binance.US, Schwab and Kraken
 were done (see Done). Each step's details are in its issues, labelled
 `priority: N`; the live checks are under In progress.
 
-1. The real-account checks for Kraken and Schwab, then `live_trading` on by
-   default (In progress; [#2], [#3]), when live trading there is planned.
+1. The Schwab real-account checks, then `live_trading` on by default; Kraken's
+   bar stream, then the same there (In progress; [#2], [#57]), when live
+   trading there is planned.
 2. The `Migrate()` failure tests (Engineering; [#51]), then quote retention by
    venue (Operations; [#13]).
 3. Continuous crypto recording (Operations; [#12]), once retention is in.
@@ -31,13 +32,13 @@ were done (see Done). Each step's details are in its issues, labelled
    scanner (Backtesting and research; [#26], [#27], [#29]).
 
 [#2]: https://github.com/trprice/kestrel/issues/2
-[#3]: https://github.com/trprice/kestrel/issues/3
 [#12]: https://github.com/trprice/kestrel/issues/12
 [#13]: https://github.com/trprice/kestrel/issues/13
 [#26]: https://github.com/trprice/kestrel/issues/26
 [#27]: https://github.com/trprice/kestrel/issues/27
 [#29]: https://github.com/trprice/kestrel/issues/29
 [#51]: https://github.com/trprice/kestrel/issues/51
+[#57]: https://github.com/trprice/kestrel/issues/57
 
 Not now: new strategies, the indicator backlog, MSVC, paper shorting fees.
 
@@ -67,7 +68,11 @@ private v2 `executions` WebSocket, with unknown-outcome lookup by
       `with_cursor=true` and `TradeVolume` with `pair` in the `BTC/USD` form
       all answered. The account was empty (no balances, no orders, no fills in
       30 days), so no balance, order or fill rows were parsed.
-- [#3](https://github.com/trprice/kestrel/issues/3) Kraken: finish the real-account checks, then default `live_trading` on
+- [x] The rest of the real-account check (Dec 2 2026, [#3](https://github.com/trprice/kestrel/issues/3)):
+      `order --test`, a resting limit cancelled, a crossing `post_only`
+      rejected, and a market buy and sell whose fills arrived over
+      `StreamExecutions` and matched `TradesHistory`.
+- [#57](https://github.com/trprice/kestrel/issues/57) Kraken: stream bars so bar-based strategies can run, then default `live_trading` on
 - [#4](https://github.com/trprice/kestrel/issues/4) Kraken: `CancelOrder` reports cancelled on `pending: true`
 - [#5](https://github.com/trprice/kestrel/issues/5) Kraken: the unknown-outcome lookup reads one page of `ClosedOrders`
 - [#6](https://github.com/trprice/kestrel/issues/6) Kraken: batch cancels in `CancelAll` via `CancelOrderBatch`
