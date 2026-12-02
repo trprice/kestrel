@@ -46,6 +46,33 @@ inline constexpr std::string_view kSchwabLevelOneFields =
 // and 8 the day.
 inline constexpr std::string_view kSchwabChartFields = "0,1,2,3,4,5,6,7";
 
+// The ACCT_ACTIVITY fields asked for: subscription key, account number,
+// message type, message data.
+inline constexpr std::string_view kSchwabAccountActivityFields = "0,1,2,3";
+inline constexpr std::string_view kSchwabAccountActivityKey =
+    "Account Activity";
+
+// One ACCT_ACTIVITY item from Schwab's streamer, or a stream liveness notice
+// (`live = true` on every ACCT_ACTIVITY SUBS / SUBSCRIBED confirmation
+// including the first connection, `live = false` on disconnect, halt, or
+// ACCT_ACTIVITY failure/error).
+struct SchwabAccountActivity {
+    std::string account_number;
+    std::string message_type;
+    std::string message_data;
+    std::optional<types::Timestamp> event_time;
+    types::Timestamp received_time{};
+    std::optional<bool> live = std::nullopt;
+};
+
+using AccountActivityCallback =
+    std::function<void(const SchwabAccountActivity&)>;
+
+// Reads the items in the `content` array of one ACCT_ACTIVITY data frame.
+std::vector<SchwabAccountActivity> ParseSchwabAccountActivity(
+    const nlohmann::json& content, std::optional<types::Timestamp> event_time,
+    types::Timestamp received);
+
 // A quote for one Schwab key (the symbol as Schwab writes it, e.g. "BRK/B").
 struct SchwabKeyedQuote {
     std::string key;
@@ -148,8 +175,8 @@ std::unique_ptr<SchwabStreamerSocket> MakeSchwabStreamerSocket();
 // One connection to Schwab's streamer, shared by every subscription in the
 // process: Schwab allows one streamer connection per user, and a second
 // LOGIN disconnects the first (notify code 12). It streams quotes
-// (LEVELONE_EQUITIES) and bars (CHART_EQUITY) on that one connection.
-// Thread-safe. Hold it in a
+// (LEVELONE_EQUITIES), bars (CHART_EQUITY) and account order activity
+// (ACCT_ACTIVITY) on that one connection. Thread-safe. Hold it in a
 // shared_ptr: subscriptions keep it alive.
 //
 // The first subscription fetches the streamer info (GET userPreference) and
@@ -212,17 +239,32 @@ class SchwabStreamer : public std::enable_shared_from_this<SchwabStreamer> {
     types::Result<std::unique_ptr<Subscription>> SubscribeBars(
         const std::vector<std::string>& keys, types::Timeframe timeframe,
         BarCallback callback);
+    // Streams ACCT_ACTIVITY updates and liveness transitions (`live = true` on
+    // every SUBS / SUBSCRIBED confirmation, `live = false` on disconnect, halt,
+    // or ACCT_ACTIVITY error) to `callback` on the socket's thread. If the
+    // gateway refuses ACCT_ACTIVITY or reports an error, logs a warning once
+    // per failure episode (resetting once SUBSCRIBED recovers) without stopping
+    // quotes or bars.
+    types::Result<std::unique_ptr<Subscription>> SubscribeAccountActivity(
+        AccountActivityCallback callback);
 
    private:
     class ConsumerSubscription;
-    enum class Service : std::uint8_t { kLevelOne, kChart };
+    enum class Service : std::uint8_t {
+        kLevelOne,
+        kChart,
+        kAccountActivity,
+    };
     // The service as Schwab names it.
     static std::string_view ServiceName(Service service);
     struct Consumer {
         Service service = Service::kLevelOne;
         std::set<std::string> keys;
-        QuoteCallback on_quote;  // Service::kLevelOne
-        BarCallback on_bar;      // Service::kChart
+        QuoteCallback on_quote;               // Service::kLevelOne
+        BarCallback on_bar;                   // Service::kChart
+        AccountActivityCallback on_activity;  // Service::kAccountActivity
+        std::optional<bool> last_live;        // Service::kAccountActivity
+        std::atomic<bool> active{true};
         types::Timeframe timeframe{};
         std::chrono::minutes step{1};
         // Per key; guarded by mDispatch.
@@ -234,9 +276,21 @@ class SchwabStreamer : public std::enable_shared_from_this<SchwabStreamer> {
         std::shared_ptr<Consumer> consumer);
     void OnQuotes(std::uint64_t generation, const nlohmann::json& content);
     void OnBars(std::uint64_t generation, const nlohmann::json& content);
+    void OnAccountActivity(std::uint64_t generation, const nlohmann::json& item,
+                           const nlohmann::json& content);
     // The consumers of `service`. Requires mMutex.
     std::vector<std::shared_ptr<Consumer>> ConsumersOf(Service service) const;
-    void Remove(std::uint64_t id);
+    // Marks ACCT_ACTIVITY live or down and returns consumers whose reported
+    // liveness changed. Requires mMutex.
+    std::vector<std::shared_ptr<Consumer>> MarkAccountActivityLiveLocked(
+        bool live);
+    // Delivers a `live` transition to `consumers`. Requires mDispatch (never
+    // mMutex) with mDispatchThread set.
+    void DeliverAccountActivityLive(
+        const std::vector<std::shared_ptr<Consumer>>& consumers, bool live);
+    // Removes consumer `id`; returns true when called re-entrantly on
+    // mDispatchThread.
+    bool Remove(std::uint64_t id);
     void OnEvent(std::uint64_t generation, SchwabStreamerSocket::Event event,
                  const std::string& text);
     void OnOpen(std::uint64_t generation);
@@ -279,6 +333,7 @@ class SchwabStreamer : public std::enable_shared_from_this<SchwabStreamer> {
     // Held while quotes are merged and callbacks run, so a subscription that
     // has stopped is never called again. Never taken while holding mMutex.
     std::mutex mDispatch;
+    std::atomic<std::thread::id> mDispatchThread{};
     SchwabLevelOneMerger mMerger;  // guarded by mDispatch
 
     std::mutex mMutex;  // guards the members below
@@ -287,10 +342,13 @@ class SchwabStreamer : public std::enable_shared_from_this<SchwabStreamer> {
     std::map<Service, std::map<std::string, int>> mKeys;
     std::uint64_t mNextConsumer = 1;
     std::unique_ptr<SchwabStreamerSocket> mSocket;
+    std::vector<std::unique_ptr<SchwabStreamerSocket>> mRetiredSockets;
     std::uint64_t mGeneration = 0;  // of mSocket; older events are ignored
     std::optional<SchwabStreamerInfo> mInfo;  // of mSocket's connection
     std::string mLoginToken;  // the access token of the last LOGIN
     bool mLoggedIn = false;
+    bool mAccountActivitySubscribed = false;
+    bool mAccountActivityWarned = false;
     int mDenials = 0;                    // denied logins since the last success
     std::optional<std::string> mHalted;  // why the streamer stopped
     std::uint64_t mNextRequest = 1;

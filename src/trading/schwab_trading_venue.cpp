@@ -6,8 +6,12 @@
 #include <atomic>
 #include <cassert>
 #include <cctype>
+#include <charconv>
+#include <limits>
 #include <nlohmann/json.hpp>
 
+#include "kestrel/data/guarded_callback.hpp"
+#include "kestrel/data/schwab_data_source.hpp"
 #include "kestrel/data/symbols.hpp"
 #include "kestrel/trading/order_recovery.hpp"
 #include "kestrel/trading/order_rules.hpp"
@@ -1375,17 +1379,249 @@ bool HasStatus(const json& order, std::string_view id,
     return false;
 }
 
+struct ParsedActivityData {
+    std::string order_id;
+    std::optional<types::Timestamp> event_time;
+};
+
+std::string FindJsonNumericId(const json& node,
+                              std::initializer_list<const char*> keys,
+                              int depth = 0) {
+    if (depth > 8) {
+        return {};
+    }
+    if (node.is_object()) {
+        for (const char* key : keys) {
+            if (auto id = IdMember(node, key);
+                id && IsNumericId(*id) && *id != "0") {
+                return *id;
+            }
+        }
+        for (const auto& [k, v] : node.items()) {
+            (void)k;
+            if (v.is_object() || v.is_array()) {
+                if (std::string found = FindJsonNumericId(v, keys, depth + 1);
+                    !found.empty()) {
+                    return found;
+                }
+            }
+        }
+    } else if (node.is_array()) {
+        for (const auto& elem : node) {
+            if (elem.is_object() || elem.is_array()) {
+                if (std::string found =
+                        FindJsonNumericId(elem, keys, depth + 1);
+                    !found.empty()) {
+                    return found;
+                }
+            }
+        }
+    }
+    return {};
+}
+
+std::optional<types::Timestamp> ParseActivityTimeValue(const json& val) {
+    constexpr std::int64_t kMaxMillis =
+        std::numeric_limits<std::int64_t>::max();
+    if (val.is_string()) {
+        const auto& s = val.get_ref<const std::string&>();
+        if (auto ts = types::ParseIso8601(s)) {
+            return *ts;
+        }
+        if (IsNumericId(s) && s.size() >= 12) {
+            std::int64_t ms = 0;
+            const auto [end, ec] =
+                std::from_chars(s.data(), s.data() + s.size(), ms);
+            if (ec == std::errc() && end == s.data() + s.size() && ms > 0) {
+                return types::FromEpochMillis(ms);
+            }
+        }
+    } else if (val.is_number_unsigned()) {
+        const auto ms = val.get<std::uint64_t>();
+        if (ms >= 1'000'000'000'000ULL &&
+            ms <= static_cast<std::uint64_t>(kMaxMillis)) {
+            return types::FromEpochMillis(static_cast<std::int64_t>(ms));
+        }
+    } else if (val.is_number_integer()) {
+        const auto ms = val.get<std::int64_t>();
+        if (ms >= 1'000'000'000'000LL) {
+            return types::FromEpochMillis(ms);
+        }
+    } else if (val.is_object()) {
+        const auto sec = val.find("seconds");
+        if (sec != val.end() && sec->is_number_integer()) {
+            std::int64_t sec_val = 0;
+            if (sec->is_number_unsigned()) {
+                const auto u = sec->get<std::uint64_t>();
+                if (u <= static_cast<std::uint64_t>(kMaxMillis / 1000 - 1)) {
+                    sec_val = static_cast<std::int64_t>(u);
+                }
+            } else {
+                const auto s = sec->get<std::int64_t>();
+                if (s > 0 && s <= kMaxMillis / 1000 - 1) {
+                    sec_val = s;
+                }
+            }
+            if (sec_val > 0) {
+                std::int64_t ms = sec_val * 1000;
+                if (const auto nanos = val.find("nanos");
+                    nanos != val.end() && nanos->is_number_integer()) {
+                    const auto ns =
+                        nanos->is_number_unsigned()
+                            ? (nanos->get<std::uint64_t>() < 1'000'000'000ULL
+                                   ? static_cast<std::int64_t>(
+                                         nanos->get<std::uint64_t>())
+                                   : 0LL)
+                            : nanos->get<std::int64_t>();
+                    if (ns > 0 && ns < 1'000'000'000LL) {
+                        ms += ns / 1'000'000;
+                    }
+                }
+                return types::FromEpochMillis(ms);
+            }
+        }
+    }
+    return std::nullopt;
+}
+
+std::optional<types::Timestamp> FindJsonTimestamp(const json& node,
+                                                  int depth = 0) {
+    if (depth > 8) {
+        return std::nullopt;
+    }
+    if (node.is_object()) {
+        for (const char* key :
+             {"Timestamp", "timestamp", "EventTime", "eventTime",
+              "EventTimestamp", "eventTimestamp"}) {
+            if (const auto it = node.find(key); it != node.end()) {
+                if (auto ts = ParseActivityTimeValue(*it)) {
+                    return ts;
+                }
+            }
+        }
+        for (const auto& [k, v] : node.items()) {
+            (void)k;
+            if (v.is_object() || v.is_array()) {
+                if (auto ts = FindJsonTimestamp(v, depth + 1)) {
+                    return ts;
+                }
+            }
+        }
+    } else if (node.is_array()) {
+        for (const auto& elem : node) {
+            if (elem.is_object() || elem.is_array()) {
+                if (auto ts = FindJsonTimestamp(elem, depth + 1)) {
+                    return ts;
+                }
+            }
+        }
+    }
+    return std::nullopt;
+}
+
+std::string FindXmlNumericTag(std::string_view xml, std::string_view tag) {
+    std::size_t pos = 0;
+    while (pos < xml.size()) {
+        const auto lt = xml.find('<', pos);
+        if (lt == std::string_view::npos || lt + 1 >= xml.size()) {
+            break;
+        }
+        if (xml[lt + 1] == '/' || xml[lt + 1] == '?' || xml[lt + 1] == '!') {
+            pos = lt + 2;
+            continue;
+        }
+        const auto gt = xml.find('>', lt + 1);
+        if (gt == std::string_view::npos) {
+            break;
+        }
+        std::string_view header = xml.substr(lt + 1, gt - lt - 1);
+        std::size_t name_end = 0;
+        while (name_end < header.size() &&
+               !std::isspace(static_cast<unsigned char>(header[name_end])) &&
+               header[name_end] != '/') {
+            ++name_end;
+        }
+        std::string_view name = header.substr(0, name_end);
+        if (const auto colon = name.rfind(':');
+            colon != std::string_view::npos) {
+            name.remove_prefix(colon + 1);
+        }
+        if (name == tag && (header.empty() || header.back() != '/')) {
+            const auto close = xml.find('<', gt + 1);
+            if (close != std::string_view::npos) {
+                const std::string_view val =
+                    Trim(xml.substr(gt + 1, close - gt - 1));
+                if (IsNumericId(val) && val != "0") {
+                    return std::string(val);
+                }
+            }
+        }
+        pos = gt + 1;
+    }
+    return {};
+}
+
+// Extracts SchwabOrderID (and any event timestamp) from ACCT_ACTIVITY field 3
+// (nested protobuf-JSON string, or XML fallback from the older Streamer spec).
+ParsedActivityData ExtractActivityMessage(std::string_view raw) {
+    ParsedActivityData out;
+    const std::string_view s = Trim(raw);
+    if (s.empty()) {
+        return out;
+    }
+    json parsed = json::parse(s, nullptr, false);
+    if (!parsed.is_discarded() && parsed.is_string()) {
+        parsed =
+            json::parse(parsed.get_ref<const std::string&>(), nullptr, false);
+    }
+    if (!parsed.is_discarded() && (parsed.is_object() || parsed.is_array())) {
+        out.order_id = FindJsonNumericId(
+            parsed, {"SchwabOrderID", "schwabOrderId", "schwabOrderID"});
+        if (out.order_id.empty()) {
+            out.order_id = FindJsonNumericId(
+                parsed,
+                {"orderId", "OrderId", "OrderID", "OrderKey", "orderKey"});
+        }
+        out.event_time = FindJsonTimestamp(parsed);
+        return out;
+    }
+    if (s.front() == '<') {
+        for (std::string_view tag :
+             {"SchwabOrderID", "OrderKey", "OrderID", "OrderId", "orderId"}) {
+            out.order_id = FindXmlNumericTag(s, tag);
+            if (!out.order_id.empty()) {
+                break;
+            }
+        }
+    }
+    return out;
+}
+
 }  // namespace
+
+struct SchwabTradingVenue::StreamRegistry {
+    std::mutex mutex;
+    std::vector<std::shared_ptr<ExecStreamState>> active;
+};
 
 SchwabTradingVenue::SchwabTradingVenue(
     std::shared_ptr<data::SchwabApi> api,
     std::shared_ptr<data::DataSource> data_source, Options options)
     : mApi(std::move(api)),
       mDataSource(std::move(data_source)),
+      mStreamer(options.streamer),
       mOptions(std::move(options)),
-      mOrderLimiter(mOptions.orders_per_second, mOptions.order_burst) {
+      mOrderLimiter(mOptions.orders_per_second, mOptions.order_burst),
+      mStreamRegistry(std::make_shared<StreamRegistry>()) {
     assert(mApi != nullptr);
     assert(mDataSource != nullptr);
+    if (!mStreamer) {
+        if (const auto* schwab_ds =
+                dynamic_cast<const data::SchwabDataSource*>(
+                    mDataSource.get())) {
+            mStreamer = schwab_ds->Streamer();
+        }
+    }
     for (const auto& symbol : mOptions.symbols) {
         auto normalized = types::NormalizeSymbol(symbol);
         mSymbols.insert(normalized ? *normalized : symbol);
@@ -1494,6 +1730,11 @@ std::string SchwabTradingVenue::OcoIdFor(const std::string& order_id) const {
     return it != mOcoIds.end() ? it->second : std::string{};
 }
 
+std::optional<std::string> SchwabTradingVenue::KnownAccountNumber() const {
+    std::lock_guard lock(mMutex);
+    return mAccountNumber;
+}
+
 SchwabTradingVenue::ClientIdLookup SchwabTradingVenue::ClientIds() const {
     return [this](const std::string& id) { return ClientOrderIdFor(id); };
 }
@@ -1533,7 +1774,7 @@ std::string SchwabTradingVenue::AccountUrl(const std::string& hash,
            std::string(path);
 }
 
-Result<net::HttpResponse> SchwabTradingVenue::SendGet(
+Result<net::HttpResponse> SchwabTradingVenue::SendGetOnce(
     const std::string& url, std::map<std::string, std::string> query) const {
     net::HttpRequest request;
     request.method = net::HttpMethod::kGet;
@@ -1541,8 +1782,13 @@ Result<net::HttpResponse> SchwabTradingVenue::SendGet(
     request.label = EndpointLabel(url);
     request.query = std::move(query);
     request.headers["Accept"] = "application/json";
+    return mApi->Send(std::move(request));
+}
+
+Result<net::HttpResponse> SchwabTradingVenue::SendGet(
+    const std::string& url, std::map<std::string, std::string> query) const {
     return util::Retry(
-        mOptions.retry, [&] { return mApi->Send(request); },
+        mOptions.retry, [&] { return SendGetOnce(url, query); },
         [this](std::chrono::milliseconds d) { Sleep(d); });
 }
 
@@ -1693,14 +1939,17 @@ void SchwabTradingVenue::RecordScan(types::Timestamp time,
     }
 }
 
-Result<std::string> SchwabTradingVenue::AccountHash() {
+Result<SchwabTradingVenue::ResolvedAccount>
+SchwabTradingVenue::ResolveAccount(bool retry) {
     {
         std::lock_guard lock(mMutex);
         if (mAccountHash) {
-            return *mAccountHash;
+            return ResolvedAccount{*mAccountHash,
+                                   mAccountNumber.value_or(std::string{})};
         }
     }
-    auto response = SendGet(mOptions.base_url + "/accounts/accountNumbers");
+    const std::string url = mOptions.base_url + "/accounts/accountNumbers";
+    auto response = retry ? SendGet(url) : SendGetOnce(url);
     if (!response) {
         return std::unexpected(
             FormatSchwabError(response.error(), "accountNumbers"));
@@ -1718,6 +1967,7 @@ Result<std::string> SchwabTradingVenue::AccountHash() {
     }
 
     std::string chosen_hash;
+    std::string chosen_number;
     std::string first_number;
     for (const auto& entry : *parsed) {
         auto acc_num = TextMember(entry, "accountNumber");
@@ -1736,10 +1986,12 @@ Result<std::string> SchwabTradingVenue::AccountHash() {
             if (*acc_num == mOptions.account_number ||
                 *hash_val == mOptions.account_number) {
                 chosen_hash = *hash_val;
+                chosen_number = *acc_num;
                 break;
             }
         } else if (chosen_hash.empty()) {
             chosen_hash = *hash_val;
+            chosen_number = *acc_num;
         }
     }
 
@@ -1759,8 +2011,18 @@ Result<std::string> SchwabTradingVenue::AccountHash() {
                 parsed->size(), MaskAccountNumber(first_number));
         }
         mAccountHash = chosen_hash;
+        mAccountNumber = chosen_number;
     }
-    return *mAccountHash;
+    return ResolvedAccount{*mAccountHash,
+                           mAccountNumber.value_or(std::string{})};
+}
+
+Result<std::string> SchwabTradingVenue::AccountHash() {
+    auto resolved = ResolveAccount();
+    if (!resolved) {
+        return std::unexpected(resolved.error());
+    }
+    return std::move(resolved->hash);
 }
 
 Result<SchwabTradingVenue::PreparedOrder> SchwabTradingVenue::PrepareOrder(
@@ -2625,9 +2887,11 @@ Result<OrderStatus> SchwabTradingVenue::GetOrder(const std::string& order_id) {
 }
 
 Result<json> SchwabTradingVenue::FetchOrder(const std::string& hash,
-                                            const std::string& order_id) const {
-    auto response =
-        SendGet(AccountUrl(hash, "/orders/" + util::UrlEncode(order_id)));
+                                            const std::string& order_id,
+                                            bool retry) const {
+    const std::string url =
+        AccountUrl(hash, "/orders/" + util::UrlEncode(order_id));
+    auto response = retry ? SendGet(url) : SendGetOnce(url);
     if (!response) {
         return std::unexpected(
             FormatSchwabError(response.error(), "get order " + order_id));
@@ -2857,6 +3121,689 @@ Result<std::vector<types::Balance>> SchwabTradingVenue::GetBalances() {
         }
     }
     return balances;
+}
+
+namespace {
+
+// The ExecStreamState whose worker is running on this thread, if any.
+const void*& ActiveExecStream() {
+    thread_local const void* active = nullptr;
+    return active;
+}
+
+class ScopedActiveExecStream {
+   public:
+    explicit ScopedActiveExecStream(const void* s) noexcept
+        : mPrev(ActiveExecStream()) {
+        ActiveExecStream() = s;
+    }
+    ~ScopedActiveExecStream() { ActiveExecStream() = mPrev; }
+    ScopedActiveExecStream(const ScopedActiveExecStream&) = delete;
+    ScopedActiveExecStream& operator=(const ScopedActiveExecStream&) = delete;
+
+   private:
+    const void* mPrev;
+};
+
+bool IsRateLimitOrAuthError(const types::Error& err) {
+    return err.category == ErrorCategory::kRateLimit ||
+           err.category == ErrorCategory::kAuth || err.http_status == 429 ||
+           err.http_status == 401 || err.http_status == 403;
+}
+
+std::optional<std::chrono::microseconds> ActivityElapsed(
+    const std::optional<types::Timestamp>& event_time,
+    types::Timestamp received_time) {
+    if (!event_time || received_time == types::Timestamp{} ||
+        *event_time > received_time ||
+        received_time - *event_time > std::chrono::hours(1)) {
+        return std::nullopt;
+    }
+    return std::chrono::duration_cast<std::chrono::microseconds>(
+        received_time - *event_time);
+}
+
+}  // namespace
+
+struct SchwabTradingVenue::ExecStreamState {
+    struct QueuedItem {
+        std::optional<bool> live;
+        std::string account_number;
+        std::string message_type;
+        std::string raw_order_id;
+        std::string target_id;
+        std::vector<std::chrono::microseconds> latencies;
+        std::chrono::steady_clock::time_point enqueued_at{};
+    };
+
+    ExecutionCallback callback;
+    types::Timestamp started_at{};
+
+    std::mutex mutex;
+    std::condition_variable wake;
+    std::deque<QueuedItem> queue;
+    bool has_immediate = false;
+    bool overflow_catch_up = false;
+    std::unique_ptr<data::Subscription> inner;
+    std::atomic<bool> stopping{false};
+
+    std::mutex join_mutex;
+    std::thread worker;
+};
+
+class SchwabTradingVenue::ExecutionSubscription final
+    : public data::Subscription {
+   public:
+    ExecutionSubscription(std::shared_ptr<StreamRegistry> registry,
+                          std::shared_ptr<ExecStreamState> state)
+        : mRegistry(std::move(registry)), mState(std::move(state)) {}
+
+    ~ExecutionSubscription() override { Stop(); }
+
+    void Stop() override {
+        StopExecStream(*mState);
+        if (ActiveExecStream() != mState.get()) {
+            std::lock_guard lock(mRegistry->mutex);
+            std::erase(mRegistry->active, mState);
+        }
+    }
+
+   private:
+    std::shared_ptr<StreamRegistry> mRegistry;
+    std::shared_ptr<ExecStreamState> mState;
+};
+
+SchwabTradingVenue::~SchwabTradingVenue() {
+    std::vector<std::shared_ptr<ExecStreamState>> active;
+    {
+        std::lock_guard lock(mStreamRegistry->mutex);
+        active = std::move(mStreamRegistry->active);
+    }
+    for (const auto& state : active) {
+        StopExecStream(*state);
+    }
+}
+
+void SchwabTradingVenue::StopExecStream(ExecStreamState& state) {
+    std::unique_ptr<data::Subscription> inner;
+    {
+        std::lock_guard lock(state.mutex);
+        state.stopping.store(true, std::memory_order_release);
+        inner = std::move(state.inner);
+    }
+    state.wake.notify_all();
+    if (inner) {
+        inner->Stop();
+    }
+    if (ActiveExecStream() == &state) {
+        return;
+    }
+    std::lock_guard join_lock(state.join_mutex);
+    if (state.worker.joinable()) {
+        state.worker.join();
+    }
+}
+
+Result<std::unique_ptr<data::Subscription>>
+SchwabTradingVenue::StreamExecutions(ExecutionCallback callback) {
+    if (!callback) {
+        return MakeError(ErrorCategory::kInvalidArgument,
+                         "StreamExecutions: no callback");
+    }
+    if (!mStreamer) {
+        return MakeError(ErrorCategory::kNotImplemented,
+                         "schwab does not have a streamer configured for "
+                         "pushed executions");
+    }
+
+    // Reap any streams previously stopped re-entrantly via sub.reset().
+    std::vector<std::shared_ptr<ExecStreamState>> to_reap;
+    {
+        std::lock_guard lock(mStreamRegistry->mutex);
+        for (auto it = mStreamRegistry->active.begin();
+             it != mStreamRegistry->active.end();) {
+            if ((*it)->stopping.load(std::memory_order_acquire) &&
+                ActiveExecStream() != it->get()) {
+                to_reap.push_back(std::move(*it));
+                it = mStreamRegistry->active.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
+    for (const auto& old : to_reap) {
+        StopExecStream(*old);
+    }
+
+    auto state = std::make_shared<ExecStreamState>();
+    state->callback = std::move(callback);
+    state->started_at = mOptions.clock();
+
+    auto inner = mStreamer->SubscribeAccountActivity(
+        [this, state](const data::SchwabAccountActivity& activity) {
+            const auto steady_now = std::chrono::steady_clock::now();
+            if (activity.live) {
+                {
+                    std::lock_guard lock(state->mutex);
+                    if (state->stopping.load(std::memory_order_acquire)) {
+                        return;
+                    }
+                    ExecStreamState::QueuedItem item;
+                    item.live = activity.live;
+                    item.enqueued_at = steady_now;
+                    state->queue.push_back(std::move(item));
+                    state->has_immediate = true;
+                }
+                state->wake.notify_one();
+                return;
+            }
+            if (activity.message_type == "SUBSCRIBED" ||
+                activity.message_type == "ERROR") {
+                return;
+            }
+            if (const auto known_acct = KnownAccountNumber();
+                known_acct && !known_acct->empty() &&
+                !activity.account_number.empty() &&
+                activity.account_number != *known_acct) {
+                return;
+            }
+
+            const auto extracted =
+                ExtractActivityMessage(activity.message_data);
+            std::string target_id;
+            if (!extracted.order_id.empty()) {
+                const std::string oco_id = OcoIdFor(extracted.order_id);
+                target_id = oco_id.empty() ? extracted.order_id : oco_id;
+            }
+            const auto elapsed = ActivityElapsed(
+                extracted.event_time ? extracted.event_time
+                                     : activity.event_time,
+                activity.received_time);
+
+            {
+                constexpr std::size_t kMaxQueuedActivities = 4096;
+                constexpr std::size_t kMaxCoalescedLatencies = 64;
+                std::lock_guard lock(state->mutex);
+                if (state->stopping.load(std::memory_order_acquire)) {
+                    return;
+                }
+                if (!target_id.empty()) {
+                    for (auto it = state->queue.rbegin();
+                         it != state->queue.rend(); ++it) {
+                        if (it->live) {
+                            break;
+                        }
+                        if (it->target_id == target_id &&
+                            it->account_number == activity.account_number) {
+                            if (elapsed &&
+                                it->latencies.size() < kMaxCoalescedLatencies) {
+                                it->latencies.push_back(*elapsed);
+                            }
+                            return;
+                        }
+                    }
+                }
+                if (state->queue.size() >= kMaxQueuedActivities) {
+                    state->overflow_catch_up = true;
+                    state->has_immediate = true;
+                    state->wake.notify_one();
+                    return;
+                }
+                ExecStreamState::QueuedItem item;
+                item.account_number = activity.account_number;
+                item.message_type = activity.message_type;
+                item.raw_order_id = extracted.order_id;
+                item.target_id = std::move(target_id);
+                if (elapsed) {
+                    item.latencies.push_back(*elapsed);
+                }
+                item.enqueued_at = steady_now;
+                state->queue.push_back(std::move(item));
+            }
+            state->wake.notify_one();
+        });
+    if (!inner) {
+        return std::unexpected(inner.error());
+    }
+
+    {
+        std::lock_guard lock(state->mutex);
+        state->inner = std::move(*inner);
+    }
+    {
+        std::lock_guard join_lock(state->join_mutex);
+        state->worker = std::thread([this, state] { RunExecStream(state); });
+    }
+    {
+        std::lock_guard lock(mStreamRegistry->mutex);
+        mStreamRegistry->active.push_back(state);
+    }
+    return std::unique_ptr<data::Subscription>(
+        std::make_unique<ExecutionSubscription>(mStreamRegistry,
+                                                std::move(state)));
+}
+
+void SchwabTradingVenue::RunExecStream(
+    const std::shared_ptr<ExecStreamState>& state) {
+    using SteadyClock = std::chrono::steady_clock;
+    ScopedActiveExecStream on_worker(state.get());
+    struct EmittedOrderState {
+        OrderState state = OrderState::kNew;
+        Decimal filled_quantity;
+        std::string oco_id;
+    };
+    constexpr std::size_t kMaxTrackedOrders = 100'000;
+    OwnedOrders::BoundedSet emitted_fills(kMaxTrackedOrders);
+    std::unordered_map<std::string, EmittedOrderState> emitted_orders;
+    std::deque<std::string> emitted_order_fifo;
+    std::optional<SteadyClock::time_point> last_catch_up;
+    bool pending_catch_up = false;
+
+    const auto order_changed = [&](const OrderStatus& order) {
+        const auto it = emitted_orders.find(order.order_id);
+        if (it == emitted_orders.end()) {
+            return true;
+        }
+        return it->second.state != order.state ||
+               it->second.filled_quantity != order.filled_quantity ||
+               (it->second.oco_id.empty() && !order.oco_id.empty());
+    };
+    const auto record_emitted_order = [&](const OrderStatus& order) {
+        const auto [it, inserted] = emitted_orders.try_emplace(
+            order.order_id,
+            EmittedOrderState{order.state, order.filled_quantity,
+                              order.oco_id});
+        if (inserted) {
+            emitted_order_fifo.push_back(order.order_id);
+            while (emitted_orders.size() > kMaxTrackedOrders &&
+                   !emitted_order_fifo.empty()) {
+                emitted_orders.erase(emitted_order_fifo.front());
+                emitted_order_fifo.pop_front();
+            }
+        } else {
+            it->second = EmittedOrderState{order.state, order.filled_quantity,
+                                           order.oco_id};
+        }
+    };
+    const auto deliver = [&](const ExecutionUpdate& update) {
+        if (state->stopping.load(std::memory_order_acquire)) {
+            return false;
+        }
+        data::CallGuarded("schwab: execution callback", state->callback,
+                          update);
+        return !state->stopping.load(std::memory_order_acquire);
+    };
+    const auto catch_up_allowed = [&](SteadyClock::time_point now) {
+        return mOptions.catch_up_cooldown <=
+                   std::chrono::milliseconds::zero() ||
+               !last_catch_up || now < *last_catch_up ||
+               now - *last_catch_up >= mOptions.catch_up_cooldown;
+    };
+    const auto emit_or_defer_catch_up = [&]() -> bool {
+        const auto now = SteadyClock::now();
+        if (!catch_up_allowed(now)) {
+            pending_catch_up = true;
+            return true;
+        }
+        last_catch_up = now;
+        pending_catch_up = false;
+        return deliver(ExecutionUpdate{.catch_up = true});
+    };
+    // Schwab refused a read (429, 401 or 403): a catch-up now would add to
+    // the refusals, so one goes out once the cooldown has passed instead. A
+    // pending catch-up that is not yet due keeps its deadline, so steady
+    // refusals cannot put it off for good; one already due waits a full
+    // cooldown from this refusal.
+    const auto defer_catch_up_after_refusal = [&] {
+        const auto now = SteadyClock::now();
+        if (!pending_catch_up || catch_up_allowed(now)) {
+            last_catch_up = now;
+            pending_catch_up = true;
+        }
+    };
+    const auto record_latencies =
+        [&](const std::vector<std::chrono::microseconds>& samples) {
+            if (!mOptions.latency) {
+                return;
+            }
+            for (const auto& elapsed : samples) {
+                mOptions.latency->Record("WS schwab ACCT_ACTIVITY", elapsed,
+                                         true, 0);
+            }
+        };
+
+    const types::Timestamp fill_since =
+        state->started_at > types::Timestamp{} + kRecoveryClockSkew
+            ? state->started_at - kRecoveryClockSkew
+            : types::Timestamp{};
+
+    for (;;) {
+        std::deque<ExecStreamState::QueuedItem> batch;
+        bool overflow_catch_up = false;
+        {
+            std::unique_lock lock(state->mutex);
+            for (;;) {
+                if (state->stopping.load(std::memory_order_acquire)) {
+                    return;
+                }
+                const auto now = SteadyClock::now();
+                const bool catch_up_due =
+                    pending_catch_up && catch_up_allowed(now);
+                const bool has_queued =
+                    !state->queue.empty() || state->overflow_catch_up;
+                const bool queue_ready =
+                    has_queued &&
+                    (state->has_immediate || state->overflow_catch_up ||
+                     mOptions.exec_coalesce_delay <=
+                         std::chrono::milliseconds::zero() ||
+                     now >= state->queue.front().enqueued_at +
+                                mOptions.exec_coalesce_delay);
+                if (queue_ready || catch_up_due) {
+                    if (queue_ready) {
+                        batch.swap(state->queue);
+                        state->has_immediate = false;
+                        overflow_catch_up =
+                            std::exchange(state->overflow_catch_up, false);
+                    }
+                    break;
+                }
+                if (has_queued) {
+                    auto wake_at = state->queue.front().enqueued_at +
+                                   mOptions.exec_coalesce_delay;
+                    if (pending_catch_up && last_catch_up) {
+                        wake_at = std::min(
+                            wake_at,
+                            *last_catch_up + mOptions.catch_up_cooldown);
+                    }
+                    state->wake.wait_until(lock, wake_at);
+                    continue;
+                }
+                if (pending_catch_up && last_catch_up) {
+                    state->wake.wait_until(
+                        lock, *last_catch_up + mOptions.catch_up_cooldown);
+                    continue;
+                }
+                state->wake.wait(lock);
+            }
+        }
+
+        std::optional<Result<ResolvedAccount>> resolved_account;
+        std::string account_hash;
+        std::string account_number;
+        std::vector<std::string> fetch_ids;
+        std::unordered_set<std::string> seen_fetch_ids;
+        bool segment_need_catch_up = overflow_catch_up;
+        bool rate_limited_or_auth = false;
+
+        const auto drain_queued_for_target = [&](const std::string& fetch_id) {
+            std::unordered_set<std::string> oco_children;
+            {
+                std::lock_guard venue_lock(mMutex);
+                for (const auto& [child_id, parent_id] : mOcoIds) {
+                    if (parent_id == fetch_id) {
+                        oco_children.insert(child_id);
+                    }
+                }
+            }
+            std::vector<std::chrono::microseconds> drained_latencies;
+            {
+                std::lock_guard lock(state->mutex);
+                for (auto it = state->queue.begin();
+                     it != state->queue.end();) {
+                    if (it->live) {
+                        break;
+                    }
+                    if (it->target_id == fetch_id ||
+                        (!it->raw_order_id.empty() &&
+                         oco_children.contains(it->raw_order_id))) {
+                        if (it->account_number.empty() ||
+                            account_number.empty() ||
+                            it->account_number == account_number) {
+                            drained_latencies.insert(drained_latencies.end(),
+                                                     it->latencies.begin(),
+                                                     it->latencies.end());
+                        }
+                        it = state->queue.erase(it);
+                    } else {
+                        ++it;
+                    }
+                }
+            }
+            record_latencies(drained_latencies);
+        };
+
+        const auto flush_segment = [&]() -> bool {
+            if (rate_limited_or_auth) {
+                // Schwab is refusing reads: the deferred catch-up covers these
+                // orders instead of more GETs now.
+                fetch_ids.clear();
+                seen_fetch_ids.clear();
+                segment_need_catch_up = false;
+                return true;
+            }
+            for (const auto& fetch_id : fetch_ids) {
+                if (state->stopping.load(std::memory_order_acquire)) {
+                    return false;
+                }
+                drain_queued_for_target(fetch_id);
+                auto parsed = FetchOrder(account_hash, fetch_id, false);
+                if (!parsed) {
+                    if (IsRateLimitOrAuthError(parsed.error())) {
+                        spdlog::warn(
+                            "schwab stream executions: could not read order {} "
+                            "({}); catching up after the cooldown",
+                            fetch_id, parsed.error().ToString());
+                        segment_need_catch_up = false;
+                        rate_limited_or_auth = true;
+                        defer_catch_up_after_refusal();
+                        break;
+                    }
+                    spdlog::warn(
+                        "schwab stream executions: could not read order {} "
+                        "({}); catching up via poll",
+                        fetch_id, parsed.error().ToString());
+                    segment_need_catch_up = true;
+                    continue;
+                }
+                std::vector<OrderStatus> collected_orders;
+                std::unordered_map<std::string, std::size_t> seen_orders;
+                if (auto ok = CollectOrdersFromJson(
+                        *parsed, ClientIds(), true, collected_orders,
+                        seen_orders);
+                    !ok) {
+                    spdlog::warn(
+                        "schwab stream executions: corrupt order {} ({}); "
+                        "catching up via poll",
+                        fetch_id, ok.error().ToString());
+                    segment_need_catch_up = true;
+                    continue;
+                }
+                std::vector<types::Fill> collected_fills;
+                std::unordered_set<std::string> seen_in_call;
+                const auto client_ids = ClientIds();
+                const auto is_ours = [this](const types::Symbol& s) {
+                    return IsOurs(s);
+                };
+                if (auto ok = CollectFillsFromJson(
+                        *parsed, fill_since, client_ids, is_ours, mBadFills,
+                        collected_fills, seen_in_call);
+                    !ok) {
+                    spdlog::warn(
+                        "schwab stream executions: corrupt fills on order {} "
+                        "({}); catching up via poll",
+                        fetch_id, ok.error().ToString());
+                    segment_need_catch_up = true;
+                    continue;
+                }
+
+                collected_fills = OurFillsInOrder(std::move(collected_fills));
+                std::unordered_map<std::string, std::vector<types::Fill>>
+                    new_fills_by_order;
+                std::vector<std::string> fill_order_sequence;
+                for (auto& fill : collected_fills) {
+                    if (!emitted_fills.Insert(fill.fill_id)) {
+                        continue;
+                    }
+                    auto& vec = new_fills_by_order[fill.order_id];
+                    if (vec.empty()) {
+                        fill_order_sequence.push_back(fill.order_id);
+                    }
+                    vec.push_back(std::move(fill));
+                }
+
+                std::vector<ExecutionUpdate> filled_updates;
+                std::vector<ExecutionUpdate> order_only_updates;
+
+                for (auto& order : collected_orders) {
+                    if (order.oco_id.empty()) {
+                        order.oco_id = OcoIdFor(order.order_id);
+                    }
+                    RememberOrder(order.order_id, "", order.oco_id);
+                    if (!IsOurs(order.symbol)) {
+                        continue;
+                    }
+                    auto fills_it = new_fills_by_order.find(order.order_id);
+                    if (fills_it != new_fills_by_order.end() &&
+                        !fills_it->second.empty()) {
+                        record_emitted_order(order);
+                        auto& vec = fills_it->second;
+                        for (std::size_t i = 0; i + 1 < vec.size(); ++i) {
+                            filled_updates.push_back(
+                                ExecutionUpdate{.fill = std::move(vec[i])});
+                        }
+                        filled_updates.push_back(ExecutionUpdate{
+                            .fill = std::move(vec.back()),
+                            .order = std::move(order)});
+                        new_fills_by_order.erase(fills_it);
+                    } else if (order_changed(order)) {
+                        record_emitted_order(order);
+                        order_only_updates.push_back(
+                            ExecutionUpdate{.order = std::move(order)});
+                    }
+                }
+
+                for (const auto& oid : fill_order_sequence) {
+                    const auto it = new_fills_by_order.find(oid);
+                    if (it == new_fills_by_order.end()) {
+                        continue;
+                    }
+                    for (auto& fill : it->second) {
+                        filled_updates.push_back(
+                            ExecutionUpdate{.fill = std::move(fill)});
+                    }
+                }
+
+                for (const auto& u : filled_updates) {
+                    if (!deliver(u)) {
+                        return false;
+                    }
+                }
+                for (const auto& u : order_only_updates) {
+                    if (!deliver(u)) {
+                        return false;
+                    }
+                }
+            }
+            fetch_ids.clear();
+            seen_fetch_ids.clear();
+            if (!rate_limited_or_auth && segment_need_catch_up) {
+                segment_need_catch_up = false;
+                if (!emit_or_defer_catch_up()) {
+                    return false;
+                }
+            } else {
+                segment_need_catch_up = false;
+            }
+            return true;
+        };
+
+        for (const auto& item : batch) {
+            if (state->stopping.load(std::memory_order_acquire)) {
+                return;
+            }
+            if (item.live) {
+                if (!flush_segment()) {
+                    return;
+                }
+                if (*item.live) {
+                    // The runner catches up over REST on live = true, which
+                    // covers what was pending; the items after this one get
+                    // their account lookup and GETs again (a refusal defers
+                    // a new catch-up).
+                    pending_catch_up = false;
+                    rate_limited_or_auth = false;
+                    resolved_account.reset();
+                }
+                if (!deliver(ExecutionUpdate{.live = item.live})) {
+                    return;
+                }
+                continue;
+            }
+            if (!resolved_account) {
+                resolved_account = ResolveAccount(false);
+                if (!*resolved_account) {
+                    if (IsRateLimitOrAuthError(resolved_account->error())) {
+                        spdlog::warn(
+                            "schwab stream executions: could not resolve "
+                            "account ({}); catching up after the cooldown",
+                            resolved_account->error().ToString());
+                    } else {
+                        spdlog::warn(
+                            "schwab stream executions: could not resolve "
+                            "account ({}); catching up via poll",
+                            resolved_account->error().ToString());
+                    }
+                }
+            }
+            if (!*resolved_account) {
+                if (IsRateLimitOrAuthError(resolved_account->error())) {
+                    segment_need_catch_up = false;
+                    rate_limited_or_auth = true;
+                    defer_catch_up_after_refusal();
+                } else {
+                    segment_need_catch_up = true;
+                }
+                continue;
+            }
+            account_hash = (*resolved_account)->hash;
+            account_number = (*resolved_account)->number;
+            if (!item.account_number.empty() && !account_number.empty() &&
+                item.account_number != account_number) {
+                continue;
+            }
+
+            record_latencies(item.latencies);
+
+            if (item.target_id.empty()) {
+                spdlog::debug(
+                    "schwab stream executions: ACCT_ACTIVITY '{}' had no "
+                    "SchwabOrderID; catching up via poll",
+                    item.message_type);
+                segment_need_catch_up = true;
+                continue;
+            }
+            std::string target_id = item.target_id;
+            if (!item.raw_order_id.empty() && target_id == item.raw_order_id) {
+                const std::string oco_id = OcoIdFor(item.raw_order_id);
+                if (!oco_id.empty()) {
+                    target_id = oco_id;
+                }
+            }
+            if (seen_fetch_ids.insert(target_id).second) {
+                fetch_ids.push_back(std::move(target_id));
+            }
+        }
+
+        if (!flush_segment()) {
+            return;
+        }
+        if (!rate_limited_or_auth && pending_catch_up &&
+            catch_up_allowed(SteadyClock::now())) {
+            if (!emit_or_defer_catch_up()) {
+                return;
+            }
+        }
+    }
 }
 
 }  // namespace kestrel::trading

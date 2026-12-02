@@ -64,12 +64,13 @@ In words:
    count/format without extra per-order `GET` calls.
 4. The runner hands fills and order changes back to the strategy as `OnFill`
    and `OnOrderUpdate`. A venue that **pushes executions**
-   (`TradingVenue::StreamExecutions`; today the paper and Binance.US venues)
-   has them queued as events the moment they happen, and the runner **polls**
-   only as a backstop every `fill_backstop_interval` (30 s). Other venues are
-   polled every `fill_poll_interval` (1 s). Polling runs on a thread of its
-   own and queues what it finds as an event, so the strategy never waits for a
-   poll's HTTP calls.
+   (`TradingVenue::StreamExecutions`; today the paper, Binance.US and Schwab
+   venues) has them queued as events the moment they happen, and while the
+   stream is live the runner **polls** only as a backstop every
+   `fill_backstop_interval` (30 s). Otherwise it polls every
+   `fill_poll_interval` (1 s, or 5 s on Schwab). Polling runs on a thread of
+   its own and queues what it finds as an event, so the strategy never waits
+   for a poll's HTTP calls.
 5. If recording is on, the runner also gives each fill and the latest prices to
    the **recorder**, which keeps P&L and writes it to the database.
 

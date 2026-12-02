@@ -1,6 +1,8 @@
 #pragma once
 
+#include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <deque>
 #include <functional>
 #include <map>
@@ -10,12 +12,15 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
 #include "kestrel/data/data_source.hpp"
 #include "kestrel/data/schwab_auth.hpp"
+#include "kestrel/data/schwab_streamer.hpp"
+#include "kestrel/net/timed_http_client.hpp"
 #include "kestrel/trading/order_recovery.hpp"
 #include "kestrel/trading/trading_venue.hpp"
 #include "kestrel/util/rate_limiter.hpp"
@@ -25,6 +30,7 @@ namespace kestrel::trading {
 
 inline constexpr std::string_view kSchwabTraderBaseUrl =
     "https://api.schwabapi.com/trader/v1";
+inline constexpr std::chrono::milliseconds kSchwabFillPollInterval{5000};
 
 // Live trading on Schwab's Trader API, sharing the data source's tokens
 // (SchwabAuth, from `kestrel_app authorize`) through its own SchwabApi. That
@@ -50,6 +56,11 @@ inline constexpr std::string_view kSchwabTraderBaseUrl =
 // - Orders are for the regular session. Schwab has no post-only flag (such
 //   an order is refused), and no client order ID: client_order_id is known
 //   only for orders this instance placed.
+// - StreamExecutions subscribes to ACCT_ACTIVITY on the shared SchwabStreamer
+//   connection alongside quotes and bars, reconciling each order event on a
+//   background worker thread via GET /orders/{id} (using the parent OCO ID
+//   when known so both legs, oco_id, sibling cancels and canonical
+//   <orderId>:<activityId>:<leg> fill IDs come back together).
 // Known limitations are under Venues and data in TODO.md.
 class SchwabTradingVenue : public TradingVenue {
    public:
@@ -60,9 +71,20 @@ class SchwabTradingVenue : public TradingVenue {
         std::string account_number;
         // The symbols whose orders and fills are Kestrel's; empty: all.
         std::vector<types::Symbol> symbols;
+        // Shared streamer connection (from SchwabDataSource::Streamer()); if
+        // null and `data_source` is a SchwabDataSource, its Streamer() is used.
+        std::shared_ptr<data::SchwabStreamer> streamer;
+        // Where ACCT_ACTIVITY event-to-receipt latency is recorded; null: none.
+        net::LatencyStats* latency = &net::HttpLatency();
         // Placing and cancelling, on top of SchwabApi's own limit.
         double orders_per_second = 1.0;
         double order_burst = 5.0;
+        // Brief window to coalesce back-to-back ACCT_ACTIVITY events for the
+        // same order or OCO parent into one GET /orders/{id}; zero disables.
+        std::chrono::milliseconds exec_coalesce_delay{25};
+        // Minimum interval between fallback ExecutionUpdate{.catch_up = true}
+        // notices so fallback polls never exceed normal 5 s REST polling.
+        std::chrono::milliseconds catch_up_cooldown = kSchwabFillPollInterval;
         util::RetryPolicy retry{};
         util::Sleeper sleeper = util::DefaultSleep;
         std::function<types::Timestamp()> clock = types::Now;
@@ -73,6 +95,7 @@ class SchwabTradingVenue : public TradingVenue {
                        Options options);
     SchwabTradingVenue(std::shared_ptr<data::SchwabApi> api,
                        std::shared_ptr<data::DataSource> data_source);
+    ~SchwabTradingVenue() override;
 
     using TradingVenue::GetOrder;
     std::string_view Name() const override { return "schwab"; }
@@ -90,6 +113,8 @@ class SchwabTradingVenue : public TradingVenue {
         types::Timestamp since) override;
     types::Result<std::vector<types::Position>> GetPositions() override;
     types::Result<std::vector<types::Balance>> GetBalances() override;
+    types::Result<std::unique_ptr<data::Subscription>> StreamExecutions(
+        ExecutionCallback callback) override;
     bool HasSharedAccountFills() const override { return true; }
 
     // Checks `request` against the symbol's tick and lot, then has Schwab
@@ -109,12 +134,25 @@ class SchwabTradingVenue : public TradingVenue {
         types::Timestamp time;
         types::Timestamp oldest_working;
     };
+    struct ResolvedAccount {
+        std::string hash;
+        std::string number;
+    };
+    struct ExecStreamState;
+    struct StreamRegistry;
+    class ExecutionSubscription;
     using ClientIdLookup = std::function<std::string(const std::string&)>;
 
+    types::Result<ResolvedAccount> ResolveAccount(bool retry = true);
     types::Result<std::string> AccountHash();
+    static void StopExecStream(ExecStreamState& state);
+    void RunExecStream(const std::shared_ptr<ExecStreamState>& state);
     // base_url/accounts/{hash}, followed by `path`.
     std::string AccountUrl(const std::string& hash,
                            std::string_view path = {}) const;
+    types::Result<net::HttpResponse> SendGetOnce(
+        const std::string& url,
+        std::map<std::string, std::string> query = {}) const;
     types::Result<net::HttpResponse> SendGet(
         const std::string& url,
         std::map<std::string, std::string> query = {}) const;
@@ -133,7 +171,8 @@ class SchwabTradingVenue : public TradingVenue {
                                                types::Timestamp placed_at,
                                                int attempt) const;
     types::Result<nlohmann::json> FetchOrder(const std::string& hash,
-                                             const std::string& order_id) const;
+                                             const std::string& order_id,
+                                             bool retry = true) const;
     // The IDs of our symbols' orders that traded from `since` to `now`, from
     // the TRADE transactions; nullopt if some may be missing (Schwab's cap,
     // or a trade without an order ID).
@@ -183,6 +222,7 @@ class SchwabTradingVenue : public TradingVenue {
                               const std::string& stop_id);
     std::string ClientOrderIdFor(const std::string& order_id) const;
     std::string OcoIdFor(const std::string& order_id) const;
+    std::optional<std::string> KnownAccountNumber() const;
     ClientIdLookup ClientIds() const;
     std::unordered_set<std::string> KnownOrdersSnapshot() const;
     std::unordered_set<std::string> ClaimedOrdersSnapshot() const;
@@ -210,18 +250,21 @@ class SchwabTradingVenue : public TradingVenue {
 
     std::shared_ptr<data::SchwabApi> mApi;
     std::shared_ptr<data::DataSource> mDataSource;
+    std::shared_ptr<data::SchwabStreamer> mStreamer;
     Options mOptions;
     std::unordered_set<types::Symbol> mSymbols;  // empty: all
     mutable util::RateLimiter mOrderLimiter;
 
     mutable std::mutex mMutex;
     std::optional<std::string> mAccountHash;
+    std::optional<std::string> mAccountNumber;
     std::unordered_set<std::string> mKnownOrders;
     std::unordered_set<std::string> mClaimedOrders;
     std::unordered_map<std::string, std::string> mClientOrderIds;
     std::unordered_map<std::string, std::string> mOcoIds;
     std::deque<OrderScan> mScans;  // oldest first
     mutable BadFillTracker mBadFills;
+    std::shared_ptr<StreamRegistry> mStreamRegistry;
 };
 
 }  // namespace kestrel::trading

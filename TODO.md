@@ -21,12 +21,11 @@ Projects; the live checks are under In progress.
 
 1. The real-account checks for Kraken and Schwab, then `live_trading` on by
    default (In progress), when live trading there is planned.
-2. Schwab pushed executions: `ACCT_ACTIVITY` (Venues).
-3. Kraken pushed executions: the v2 `executions` channel (In progress).
-4. The `Migrate()` failure tests (Engineering), then quote retention by venue
+2. Kraken pushed executions: the v2 `executions` channel (In progress).
+3. The `Migrate()` failure tests (Engineering), then quote retention by venue
    (Operations).
-5. Continuous crypto recording (Operations), once retention is in.
-6. Research: backtest-against-live checks, `backtest --sweep`, the pair
+4. Continuous crypto recording (Operations), once retention is in.
+5. Research: backtest-against-live checks, `backtest --sweep`, the pair
    scanner (Backtesting and research).
 
 Not now: new strategies, the indicator backlog, MSVC, paper shorting fees.
@@ -59,6 +58,8 @@ and what the live API showed beyond Schwab's documents, is in
         one leg took down both.
       Still to check:
       - an OCO leg filling and Schwab cancelling the other;
+      - `ACCT_ACTIVITY` pushed executions (`StreamExecutions`), including live
+        `SchwabOrderID` extraction on a real trade;
       - a margin account's balance fields, if one is to be traded.
 
 ### Kraken trading venue
@@ -111,9 +112,6 @@ Sections in priority order: safety first, then what is in use.
       reports that use them
 
 ### Venues
-- [ ] Schwab pushed executions: `ACCT_ACTIVITY` behind
-      `SchwabTradingVenue::StreamExecutions`, on `SchwabStreamer`'s one
-      connection. Until then fills and order changes are polled, every 5 s.
 - [ ] Order-side latency: order acknowledgement, cancel acknowledgement, time
       until a fill shows in `GetFills`, and the venue's clock against ours,
       stored beside `venue_latency`.
@@ -424,9 +422,9 @@ the header of the code concerned.
   past it is dropped, logged, and recovered by the gap backfill, but the
   newest one dropped in a quiet market is not seen until the next bar.
 - Fills and order changes are pushed only by venues that implement
-  `StreamExecutions` (today only the paper venue). Others are polled, so
+  `StreamExecutions` (today the paper and Schwab venues). Others are polled, so
   `OnFill` can lag the fill by up to `fill_poll_interval` (default 1 s; 5 s
-  on Schwab live).
+  fallback on Schwab live when `StreamExecutions` is not live).
 - With pushes, the backstop poll looks back `Runner::kSeenFillHorizon`
   (10 minutes) behind the newest fill, and a pushed fill older than that is
   dropped as stale. The paper venue pushes at once unless `[paper]
@@ -1148,6 +1146,8 @@ the header of the code concerned.
       silence watchdog and `CallGuarded` dispatch across Binance.US streams.
 - [x] Binance.US pushed executions (`StreamExecutions`): signed WebSocket API
       `userDataStream` (`[binanceus] ws_api_url`), with liveness and catch-up.
+- [x] Schwab `StreamExecutions` over `ACCT_ACTIVITY` on `SchwabStreamer`'s
+      shared connection, reconciling bursts via `GET /orders/{id}`.
 - [x] HTTP response-time recording: `TimedHttpClient` on every factory HTTP
       client, a summary when `run` stops, and one-minute rollups in
       `venue_latency` with `[recording]`. `[http] slow_request_ms` sets the

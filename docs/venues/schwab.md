@@ -36,9 +36,10 @@ example in `config/schwab.example.toml`.
 - **Streamer**: Schwab's WebSocket server for live data. A **service** is one
   kind of data on it: **LEVELONE_EQUITIES** (quotes for stocks and ETFs),
   **CHART_EQUITY** (1-minute bars), and **ACCT_ACTIVITY** (the account's
-  order events, not used yet). Requests on it are commands: **LOGIN**,
-  **SUBS** (subscribe), **ADD** (add symbols), **UNSUBS** (remove symbols).
-  Schwab tells the client about the connection itself with **notify codes**.
+  order events, used by `StreamExecutions`). Requests on it are commands:
+  **LOGIN**, **SUBS** (subscribe), **ADD** (add symbols), **UNSUBS** (remove
+  symbols). Schwab tells the client about the connection itself with **notify
+  codes**.
 - **Sessions**: the **regular session** is 09:30 to 16:00 New York time (13:00
   on an early-close day). **Extended hours** are the **pre-market** (07:00 to
   09:30) and **after hours** (the close to 20:00). The **overnight session**
@@ -162,12 +163,12 @@ Live quotes and bars come over Schwab's streamer (`SchwabStreamer`,
 - **One connection per user**: Schwab allows a user one streamer connection.
   A second LOGIN, from another `kestrel_app` or from thinkorswim, disconnects
   the first with notify code 12. So one process holds one connection, and
-  its quote and bar streams share it. What happens to the process that was
-  disconnected is set by `[schwab] takeover_reconnect_ms`: with 0 (the
-  default) it stops streaming for good, logs an error, and its subscriptions
-  go quiet; with more than 0 it waits that long and connects again, which
-  disconnects the other one in turn. Two processes that both set it take the
-  connection from each other at every wait.
+  its quote, bar and execution (`ACCT_ACTIVITY`) streams share it. What
+  happens to the process that was disconnected is set by `[schwab]
+  takeover_reconnect_ms`: with 0 (the default) it stops streaming for good,
+  logs an error, and its subscriptions go quiet; with more than 0 it waits that
+  long and connects again, which disconnects the other one in turn. Two
+  processes that both set it take the connection from each other at every wait.
 - **A refused login** renews the access token and connects again; a second
   refusal in a row stops the streamer. When the refresh token has expired or
   been refused, the streamer waits and connects again once `authorize` has
@@ -414,10 +415,41 @@ Both come from `GET /accounts/{hash}` with `fields=positions`.
 
 ### Fills and order changes during a run
 
-Schwab does not push them to Kestrel yet (the streamer's ACCT_ACTIVITY
-service would; see [TODO.md](../../TODO.md)). `run` polls every 5 seconds
-on Schwab, rather than every second, as each poll is two requests against the
-app's rate limit, which it shares with market data.
+`SchwabTradingVenue::StreamExecutions` subscribes to `ACCT_ACTIVITY` (`keys =
+"Account Activity"`, `fields = "0,1,2,3"`) on the data source's shared
+`SchwabStreamer` connection, alongside `LEVELONE_EQUITIES` and `CHART_EQUITY`,
+and unsubscribes when the last execution listener stops.
+
+- **REST-backed reconciliation off the socket thread**: `ACCT_ACTIVITY` frames
+  use Schwab's internal protobuf-JSON (or XML in the older Streamer document),
+  which lacks REST `orderActivityCollection`'s `activityId` (needed for
+  `<orderId>:<activityId>:<leg>` fill IDs) and parent OCO
+  `childOrderStrategies`. Each activity for the traded account extracts
+  `SchwabOrderID`, resolves known OCO legs to their parent `oco_id` on enqueue,
+  coalesces back-to-back burst frames (`OrderEntryRequest`, `OrderAccepted`,
+  `OrderFill`, sibling cancels) on a worker thread inside the subscription so
+  HTTP `GET`s never hold up live quote or bar frames, reconciles via one
+  `GET /accounts/{hash}/orders/{id}`, and emits new fills and order transitions
+  (delivering filled OCO legs before sibling cancels).
+- **Liveness, catch-up and unsupported gateways**: `StreamExecutions` emits
+  `ExecutionUpdate{.live = true}` on every `ACCT_ACTIVITY` `SUBS` /
+  `SUBSCRIBED` confirmation (including the first connection, so `Runner`
+  catches up anything from the startup window and switches to its 30-second
+  backstop poll) and `ExecutionUpdate{.live = false}` on disconnect, streamer
+  halt, or `ACCT_ACTIVITY` error (keeping `Runner` on 5-second REST polling
+  whenever `ACCT_ACTIVITY` is not live). If a gateway refuses `ACCT_ACTIVITY`
+  (`"Feature not supported"`), the streamer logs one warning per failure
+  episode (resetting once `SUBSCRIBED` recovers) without tearing down quotes or
+  bars or raising error alerts, while `Runner` continues 5-second REST polling.
+  When an activity has no extractable order ID or `GET /orders/{id}` fails,
+  `StreamExecutions` emits `ExecutionUpdate{.catch_up = true}` at most once per
+  5-second cooldown (`catch_up_cooldown`), so fallback polls never exceed
+  normal REST polling. A refusal (HTTP `429`, `401` or `403`) sends no GETs for
+  the rest of that batch and defers one catch-up until the cooldown has passed,
+  rather than adding to the refusals.
+- **Latency**: when an `ACCT_ACTIVITY` event carries a timestamp, its
+  event-to-receipt delay is recorded under `WS schwab ACCT_ACTIVITY` in the
+  latency statistics.
 
 ## Where Schwab differs from its documents
 
@@ -467,5 +499,7 @@ token, and STOP_STREAMING (code 30).
 - **The tick in paper mode** is set from the price when the symbol is first
   asked about, and kept until the next run; a stock crossing $1 keeps its old
   tick until then.
-- **Pushed executions** (ACCT_ACTIVITY) are not implemented: fills are
-  polled every 5 seconds.
+- **Pushed executions cost one order lookup per burst**: each `ACCT_ACTIVITY`
+  change reconciles through `GET /orders/{id}` (with queued events for the same
+  order or OCO parent coalesced), counting against the app's 120 requests a
+  minute.

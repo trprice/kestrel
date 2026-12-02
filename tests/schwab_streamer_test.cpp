@@ -8,6 +8,7 @@
 #include <mutex>
 #include <thread>
 
+#include "error_lines.hpp"
 #include "kestrel/data/schwab_data_source.hpp"
 #include "kestrel/util/json.hpp"
 #include "test_helpers.hpp"
@@ -96,6 +97,15 @@ struct Wire {
              R"({"data":[{"service":"CHART_EQUITY","timestamp":1,)"
              R"("command":"SUBS","content":)" +
                  content + "}]}");
+    }
+    void Activity(const json& content, std::int64_t timestamp_ms = 1) {
+        Fire(Event::kMessage,
+             json{{"data",
+                   {{{"service", "ACCT_ACTIVITY"},
+                     {"timestamp", timestamp_ms},
+                     {"command", "SUBS"},
+                     {"content", content}}}}}
+                 .dump());
     }
     // Opens and logs in.
     void Connect() {
@@ -926,6 +936,313 @@ TEST(SchwabLevelOneMerger, ASymbolUnknownBeforeAReconnectIsTriedAgain) {
     EXPECT_TRUE(Merge(merger, R"([{"key":"SPY","1":767.78}])").empty());
     merger.Reset();  // a new connection
     EXPECT_EQ(Merge(merger, R"([{"key":"SPY","1":767.78}])").size(), 1u);
+}
+
+class WarnLines {
+   public:
+    WarnLines() : mSink(std::make_shared<Sink>()) {
+        mSink->set_level(spdlog::level::warn);
+        spdlog::default_logger()->sinks().push_back(mSink);
+    }
+    ~WarnLines() { std::erase(spdlog::default_logger()->sinks(), mSink); }
+    WarnLines(const WarnLines&) = delete;
+    WarnLines& operator=(const WarnLines&) = delete;
+
+    std::size_t Count(std::string_view text) const {
+        std::lock_guard lock(mSink->mutex());
+        return static_cast<std::size_t>(
+            std::ranges::count_if(mSink->lines, [&](const std::string& line) {
+                return line.find(text) != std::string::npos;
+            }));
+    }
+
+   private:
+    struct Sink final : spdlog::sinks::base_sink<std::mutex> {
+        std::vector<std::string> lines;
+        std::mutex& mutex() { return mutex_; }
+        void sink_it_(const spdlog::details::log_msg& msg) override {
+            if (msg.level == spdlog::level::warn) {
+                lines.emplace_back(msg.payload.data(), msg.payload.size());
+            }
+        }
+        void flush_() override {}
+    };
+    std::shared_ptr<Sink> mSink;
+};
+
+TEST_F(SchwabStreamerTest,
+       AccountActivitySharesConnectionWithQuotesAndUnsubscribesLast) {
+    EXPECT_FALSE(mStreamer->SubscribeAccountActivity(nullptr));
+
+    std::vector<types::Quote> quotes;
+    auto quote_sub = Subscribe({"SPY"}, quotes);
+    ASSERT_NE(quote_sub, nullptr);
+
+    mWire->Connect();
+    EXPECT_EQ(mWire->started, 1);
+    ASSERT_EQ(mWire->sent.size(), 2u);
+    EXPECT_EQ(mWire->sent[1]["service"], "LEVELONE_EQUITIES");
+
+    // Subscribing to ACCT_ACTIVITY on an already-logged-in connection sends
+    // SUBS (not ADD) on the same WebSocket.
+    std::vector<SchwabAccountActivity> act1;
+    auto sub1 = mStreamer->SubscribeAccountActivity(
+        [&](const SchwabAccountActivity& a) { act1.push_back(a); });
+    ASSERT_OK(sub1);
+    EXPECT_EQ(mWire->started, 1);
+    ASSERT_EQ(mWire->sent.size(), 3u);
+    EXPECT_EQ(mWire->Last()["service"], "ACCT_ACTIVITY");
+    EXPECT_EQ(mWire->Last()["command"], "SUBS");
+    EXPECT_EQ(mWire->Last()["parameters"]["keys"], "Account Activity");
+    EXPECT_EQ(mWire->Last()["parameters"]["fields"],
+              kSchwabAccountActivityFields);
+
+    mWire->Respond("ACCT_ACTIVITY", "SUBS", 0, "SUBSCRIBED command succeeded");
+    ASSERT_EQ(act1.size(), 1u);
+    EXPECT_EQ(act1[0].live, true);
+
+    // A second listener multiplexes without sending another SUBS, and
+    // immediately receives live = true for the already-subscribed channel.
+    std::vector<SchwabAccountActivity> act2;
+    auto sub2 = mStreamer->SubscribeAccountActivity(
+        [&](const SchwabAccountActivity& a) { act2.push_back(a); });
+    ASSERT_OK(sub2);
+    EXPECT_EQ(mWire->sent.size(), 3u);
+    ASSERT_EQ(act2.size(), 1u);
+    EXPECT_EQ(act2[0].live, true);
+
+    const auto event_ms = types::ToEpochMillis(At("2026-11-04T19:59:59.750Z"));
+    mWire->Activity(
+        json::array({{{"key", "Account Activity"},
+                      {"1", "12345678"},
+                      {"2", "OrderFill"},
+                      {"3", R"({"SchwabOrderID":"9001"})"}}}),
+        event_ms);
+    ASSERT_EQ(act1.size(), 2u);
+    ASSERT_EQ(act2.size(), 2u);
+    EXPECT_EQ(act1[1].account_number, "12345678");
+    EXPECT_EQ(act1[1].message_type, "OrderFill");
+    EXPECT_EQ(act1[1].message_data, R"({"SchwabOrderID":"9001"})");
+    EXPECT_EQ(act1[1].event_time, types::FromEpochMillis(event_ms));
+    EXPECT_EQ(act1[1].received_time, Now());
+    EXPECT_FALSE(act1[1].live.has_value());
+
+    // Stopping the first listener keeps ACCT_ACTIVITY subscribed for the
+    // second; stopping the second sends UNSUBS while quotes stay up.
+    (*sub1)->Stop();
+    EXPECT_EQ(mWire->sent.size(), 3u);
+    (*sub2)->Stop();
+    ASSERT_EQ(mWire->sent.size(), 4u);
+    EXPECT_EQ(mWire->Last()["service"], "ACCT_ACTIVITY");
+    EXPECT_EQ(mWire->Last()["command"], "UNSUBS");
+    EXPECT_EQ(mWire->Last()["parameters"]["keys"], "Account Activity");
+    EXPECT_FALSE(mWire->Last()["parameters"].contains("fields"));
+    EXPECT_EQ(mWire->stopped, 0);
+
+    mWire->Data(R"([{"key":"SPY","1":500.1,"2":500.2}])");
+    ASSERT_EQ(quotes.size(), 1u);
+    EXPECT_EQ(*quotes[0].bid, testing::D("500.1"));
+}
+
+TEST_F(SchwabStreamerTest,
+       AccountActivityEmitsLiveOnEverySubscribeAndFalseOnDisconnectOrHalt) {
+    std::vector<SchwabAccountActivity> events;
+    auto sub = mStreamer->SubscribeAccountActivity(
+        [&](const SchwabAccountActivity& a) { events.push_back(a); });
+    ASSERT_OK(sub);
+
+    mWire->Connect();
+    ASSERT_EQ(mWire->sent.size(), 2u);
+    EXPECT_EQ(mWire->Last()["service"], "ACCT_ACTIVITY");
+    EXPECT_EQ(mWire->Last()["command"], "SUBS");
+    EXPECT_TRUE(events.empty());
+
+    // 1st connection SUBS ack (and redundant SUBSCRIBED data frame) emits one
+    // live = true.
+    mWire->Respond("ACCT_ACTIVITY", "SUBS", 0, "ok");
+    mWire->Activity(
+        json::array({{{"1", "12345678"}, {"2", "SUBSCRIBED"}, {"3", ""}}}));
+    ASSERT_EQ(events.size(), 1u);
+    EXPECT_EQ(events[0].live, true);
+    EXPECT_EQ(events[0].received_time, Now());
+
+    // Socket close emits live = false; reconnect + SUBS ack emits live = true.
+    mWire->Fire(Event::kClose, "1006 dropped");
+    ASSERT_EQ(events.size(), 2u);
+    EXPECT_EQ(events[1].live, false);
+
+    mWire->Connect();
+    EXPECT_EQ(events.size(), 2u);
+    mWire->Respond("ACCT_ACTIVITY", "SUBS", 26, "ok");
+    ASSERT_EQ(events.size(), 3u);
+    EXPECT_EQ(events[2].live, true);
+
+    // Direct kOpen without an intervening kClose still resets live = false, and
+    // subsequent LOGIN + SUBS 0 emits live = true again!
+    mWire->Fire(Event::kOpen);
+    ASSERT_EQ(events.size(), 4u);
+    EXPECT_EQ(events[3].live, false);
+    mWire->Respond("ADMIN", "LOGIN", 0, "server=s;status=NP");
+    EXPECT_EQ(events.size(), 4u);
+    mWire->Respond("ACCT_ACTIVITY", "SUBS", 0, "ok");
+    ASSERT_EQ(events.size(), 5u);
+    EXPECT_EQ(events[4].live, true);
+
+    // Denied logins disconnect and then halt the streamer, emitting a single
+    // live = false transition.
+    mWire->Fire(Event::kClose, "1006 dropped again");
+    ASSERT_EQ(events.size(), 6u);
+    EXPECT_EQ(events[5].live, false);
+
+    mWire->Fire(Event::kOpen);
+    mWire->Respond("ADMIN", "LOGIN", 3, "Login denied");
+    mWire->Fire(Event::kOpen);
+    mWire->Respond("ADMIN", "LOGIN", 3, "Login denied again");
+    EXPECT_EQ(events.size(), 6u);
+    EXPECT_EQ(events.back().live, false);
+}
+
+TEST_F(SchwabStreamerTest,
+       UnsupportedAccountActivityWarnsOnceAndResetsWarningOnSubscribed) {
+    mStreamer.reset();
+    const config::SchwabTokenStore store(mDir / "tokens.json");
+    const auto now = types::Now();
+    ASSERT_OK(store.Save({"access", "refresh", now + 1h, now + 144h}));
+    ASSERT_OK(mAuth->Load());
+
+    testing::ErrorLines errors;
+    WarnLines warns;
+    mStreamer = MakeStreamer({});
+
+    std::vector<types::Quote> quotes;
+    auto quote_sub = Subscribe({"SPY"}, quotes);
+    std::vector<SchwabAccountActivity> activity;
+    auto act_sub = mStreamer->SubscribeAccountActivity(
+        [&](const SchwabAccountActivity& a) { activity.push_back(a); });
+    ASSERT_OK(act_sub);
+
+    mWire->Connect();
+    mWire->Respond("ACCT_ACTIVITY", "SUBS", 21, "Feature not supported");
+    mWire->Activity(json::array({{{"key", "Account Activity"},
+                                  {"1", "12345678"},
+                                  {"2", "ERROR"},
+                                  {"3", "Feature not supported"}}}));
+
+    // Quotes continue arriving on the same connection, zero spdlog::error
+    // lines were emitted, only one warning was logged, and live = false was
+    // reported once.
+    mWire->Data(R"([{"key":"SPY","1":501.25,"2":501.30}])");
+    ASSERT_EQ(quotes.size(), 1u);
+    EXPECT_EQ(*quotes[0].bid, testing::D("501.25"));
+    EXPECT_EQ(errors.Count(""), 0u);
+    EXPECT_EQ(warns.Count("ACCT_ACTIVITY"), 1u);
+    ASSERT_EQ(activity.size(), 1u);
+    EXPECT_EQ(activity[0].live, false);
+    EXPECT_EQ(mWire->closes, 0);
+    EXPECT_EQ(mWire->stopped, 0);
+
+    // Across a reconnect without recovery, a second refusal still neither
+    // errors nor warns a second time.
+    mWire->Fire(Event::kClose, "1006 dropped");
+    mWire->Connect();
+    mWire->Respond("ACCT_ACTIVITY", "SUBS", 21, "Feature not supported");
+    mWire->Data(R"([{"key":"SPY","1":502.00,"2":502.05}])");
+    ASSERT_EQ(quotes.size(), 2u);
+    EXPECT_EQ(errors.Count(""), 0u);
+    EXPECT_EQ(warns.Count("ACCT_ACTIVITY"), 1u);
+    EXPECT_EQ(activity.size(), 1u);
+
+    // Recovery via reconnect + SUBSCRIBED resets the warning flag and reports
+    // live = true, so a later ERROR warns a 2nd time and reports live = false!
+    mWire->Fire(Event::kClose, "1006 dropped");
+    mWire->Connect();
+    mWire->Activity(json::array({{{"key", "Account Activity"},
+                                  {"1", "12345678"},
+                                  {"2", "SUBSCRIBED"},
+                                  {"3", ""}}}));
+    ASSERT_EQ(activity.size(), 2u);
+    EXPECT_EQ(activity[1].live, true);
+    EXPECT_EQ(warns.Count("ACCT_ACTIVITY"), 1u);
+
+    mWire->Activity(json::array({{{"key", "Account Activity"},
+                                  {"1", "12345678"},
+                                  {"2", "ERROR"},
+                                  {"3", "Service degraded"}}}));
+    ASSERT_EQ(activity.size(), 3u);
+    EXPECT_EQ(activity[2].live, false);
+    EXPECT_EQ(warns.Count("ACCT_ACTIVITY"), 2u);
+    EXPECT_EQ(errors.Count(""), 0u);
+
+    quote_sub->Stop();
+    (*act_sub)->Stop();
+    mStreamer.reset();
+}
+
+TEST_F(SchwabStreamerTest, AccountActivityReentrantStopDoesNotDeadlock) {
+    // 1a. Re-entrant Stop() inside live = true callback when subscription
+    // holds the SOLE shared_ptr to SchwabStreamer.
+    {
+        auto live_wire = std::make_shared<Wire>();
+        auto live_streamer = std::make_shared<SchwabStreamer>(
+            mApi, "https://api.test/trader/v1",
+            [live_wire] { return std::make_unique<FakeSocket>(live_wire); },
+            0ms, [this] { return Now(); });
+        std::unique_ptr<Subscription> live_sub;
+        int live_calls = 0;
+        auto created = live_streamer->SubscribeAccountActivity(
+            [&](const SchwabAccountActivity&) {
+                ++live_calls;
+                live_sub->Stop();
+            });
+        ASSERT_OK(created);
+        live_sub = std::move(*created);
+        live_streamer.reset();
+
+        live_wire->Connect();
+        live_wire->Respond("ACCT_ACTIVITY", "SUBS", 0, "ok");
+        EXPECT_EQ(live_calls, 1);
+    }
+
+    // 1b. Re-entrant Stop() mid-batch inside OnAccountActivity when
+    // subscription holds the SOLE shared_ptr to SchwabStreamer.
+    {
+        auto sole_wire = std::make_shared<Wire>();
+        auto sole_streamer = std::make_shared<SchwabStreamer>(
+            mApi, "https://api.test/trader/v1",
+            [sole_wire] { return std::make_unique<FakeSocket>(sole_wire); },
+            0ms, [this] { return Now(); });
+        std::unique_ptr<Subscription> sole_sub;
+        int sole_calls = 0;
+        auto created = sole_streamer->SubscribeAccountActivity(
+            [&](const SchwabAccountActivity& a) {
+                if (a.live) {
+                    return;
+                }
+                ++sole_calls;
+                sole_sub->Stop();
+            });
+        ASSERT_OK(created);
+        sole_sub = std::move(*created);
+        sole_streamer.reset();
+
+        sole_wire->Connect();
+        sole_wire->Respond("ACCT_ACTIVITY", "SUBS", 0, "ok");
+        sole_wire->Activity(
+            json::array({{{"1", 10'000'000'000'000'000'000ULL},
+                          {"2", "OrderAccepted"},
+                          {"3", "{}"}},
+                         {{"1", "123"}, {"2", "OrderFill"}, {"3", "{}"}}}));
+        EXPECT_EQ(sole_calls, 1);
+    }
+
+    // 2. Verify ParseSchwabAccountActivity directly on unsigned > INT64_MAX.
+    const auto parsed = ParseSchwabAccountActivity(
+        json::array({{{"1", 10'000'000'000'000'000'000ULL},
+                      {"2", "OrderFill"},
+                      {"3", "{}"}}}),
+        std::nullopt, Now());
+    ASSERT_EQ(parsed.size(), 1u);
+    EXPECT_EQ(parsed[0].account_number, "10000000000000000000");
 }
 
 }  // namespace

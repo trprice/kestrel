@@ -166,6 +166,7 @@ Result<Components> BuildSchwab(const config::SchwabConfiguration& cfg) {
     trading::SchwabTradingVenue::Options venue_options;
     venue_options.account_number = cfg.AccountNumber();
     venue_options.symbols = cfg.GetSymbols();
+    venue_options.streamer = ds->Streamer();
     auto trader_api = std::make_shared<data::SchwabApi>(
         *auth, http, data::SchwabApi::Options{});
     return Components{ds,
@@ -862,15 +863,18 @@ std::optional<std::string> NoLiveVenue(const config::Configuration& cfg) {
            " is not implemented yet";
 }
 
-// Schwab's fills and order changes are polled (no pushed executions yet), and
-// each poll is two requests against the app's 120 a minute, which the data
-// source shares. Kraken's Starter tier decays at 0.33 counter points a second
-// and TradesHistory costs 2, so it is polled every 15 s and the risk gate
-// watches every 30 s (~0.27/s combined with OpenOrders when an order rests).
-// That leaves little room: an order's risk checks (open orders, a fills read,
-// balances) and lookups of closed orders draw on the same counter, and when
-// it runs dry the venue's limiter makes the caller wait.
-constexpr std::chrono::milliseconds kSchwabFillPollInterval{5000};
+// Fallback poll interval on Schwab when StreamExecutions (ACCT_ACTIVITY) is
+// not live: each poll is two requests against the app's 120 a minute, which
+// the data source shares (while ACCT_ACTIVITY reports live = true, Runner uses
+// its fill_backstop_interval instead). Kraken's Starter tier decays at 0.33
+// counter points a second and TradesHistory costs 2, so it is polled every
+// 15 s and the risk gate watches every 30 s (~0.27/s combined with OpenOrders
+// when an order rests). That leaves little room: an order's risk checks (open
+// orders, a fills read, balances) and lookups of closed orders draw on the
+// same counter, and when it runs dry the venue's limiter makes the caller
+// wait.
+constexpr std::chrono::milliseconds kSchwabFillPollInterval =
+    trading::kSchwabFillPollInterval;
 constexpr std::chrono::milliseconds kKrakenFillPollInterval{15'000};
 
 // The risk gate reads the fills each time it measures the losses at a new

@@ -183,6 +183,11 @@ class SchwabDataSource : public DataSource {
         return mHours;
     }
 
+    // The process's single Schwab streamer connection, shared with
+    // SchwabTradingVenue::StreamExecutions so quotes, bars and ACCT_ACTIVITY
+    // multiplex on one WebSocket.
+    std::shared_ptr<SchwabStreamer> Streamer() const { return mStreamer; }
+
    private:
     // The symbols as Schwab keys.
     types::Result<std::vector<std::string>> Keys(

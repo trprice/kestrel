@@ -160,8 +160,9 @@ What every trading venue does (`include/kestrel/trading/trading_venue.hpp`):
   with stream liveness (`ExecutionUpdate{.live = true}` once subscribed and
   after each reconnect, `ExecutionUpdate{.live = false}` when disconnected) and
   catch-up requests (`ExecutionUpdate{.catch_up = true}` when an event could
-  not be parsed or matched). Optional: the paper and Binance.US venues have
-  it.
+  not be parsed or matched). Optional: the paper, Binance.US and Schwab venues
+  have it (see [schwab.md](schwab.md#fills-and-order-changes-during-a-run)); a
+  venue without it returns `kNotImplemented` and callers poll.
 
 Not every venue takes every order. Which time-in-force values and order
 options a venue refuses is in its section or document.

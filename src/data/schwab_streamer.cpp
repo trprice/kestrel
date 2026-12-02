@@ -357,11 +357,76 @@ void SchwabLevelOneMerger::Forget(const std::string& key) {
     mDelayed.erase(key);
 }
 
+std::vector<SchwabAccountActivity> ParseSchwabAccountActivity(
+    const json& content, std::optional<types::Timestamp> event_time,
+    types::Timestamp received) {
+    std::vector<SchwabAccountActivity> out;
+    if (!content.is_array()) {
+        return out;
+    }
+    for (const auto& entry : content) {
+        if (!entry.is_object()) {
+            continue;
+        }
+        const auto type_it = entry.find("2");
+        const auto data_it = entry.find("3");
+        if (type_it == entry.end() && data_it == entry.end()) {
+            continue;
+        }
+        SchwabAccountActivity act;
+        if (const auto acc = entry.find("1"); acc != entry.end()) {
+            if (acc->is_string()) {
+                act.account_number = acc->get<std::string>();
+            } else if (acc->is_number_unsigned()) {
+                act.account_number = std::to_string(acc->get<std::uint64_t>());
+            } else if (acc->is_number_integer()) {
+                act.account_number = std::to_string(acc->get<std::int64_t>());
+            }
+        }
+        if (type_it != entry.end() && type_it->is_string()) {
+            act.message_type = type_it->get<std::string>();
+        }
+        if (data_it != entry.end() && !data_it->is_null()) {
+            if (data_it->is_string()) {
+                act.message_data = data_it->get<std::string>();
+            } else {
+                act.message_data = data_it->dump();
+            }
+        }
+        act.event_time = event_time;
+        act.received_time = received;
+        out.push_back(std::move(act));
+    }
+    return out;
+}
+
+namespace {
+
+class ScopedDispatchThread {
+   public:
+    explicit ScopedDispatchThread(std::atomic<std::thread::id>& slot) noexcept
+        : mSlot(slot) {
+        mSlot.store(std::this_thread::get_id(), std::memory_order_release);
+    }
+    ~ScopedDispatchThread() {
+        mSlot.store(std::thread::id{}, std::memory_order_release);
+    }
+    ScopedDispatchThread(const ScopedDispatchThread&) = delete;
+    ScopedDispatchThread& operator=(const ScopedDispatchThread&) = delete;
+
+   private:
+    std::atomic<std::thread::id>& mSlot;
+};
+
+}  // namespace
+
 std::unique_ptr<SchwabStreamerSocket> MakeSchwabStreamerSocket() {
     return std::make_unique<IxStreamerSocket>();
 }
 
-// A consumer's handle: stopping it removes the consumer.
+// A consumer's handle: stopping it removes the consumer. When Stop() runs
+// re-entrantly inside a streamer callback, dropping mStreamer is deferred so
+// ~SchwabStreamer() never runs on mDispatchThread while mDispatch is locked.
 class SchwabStreamer::ConsumerSubscription final : public Subscription {
    public:
     ConsumerSubscription(std::shared_ptr<SchwabStreamer> streamer,
@@ -370,19 +435,36 @@ class SchwabStreamer::ConsumerSubscription final : public Subscription {
     ~ConsumerSubscription() override { Stop(); }
 
     void Stop() override {
-        if (mStreamer) {
-            mStreamer->Remove(mId);
+        std::shared_ptr<SchwabStreamer> streamer;
+        {
+            std::lock_guard lock(mMutex);
+            streamer = mStreamer;
+        }
+        if (!streamer) {
+            return;
+        }
+        if (!streamer->Remove(mId)) {
+            std::lock_guard lock(mMutex);
             mStreamer.reset();
         }
     }
 
    private:
+    std::mutex mMutex;
     std::shared_ptr<SchwabStreamer> mStreamer;
     std::uint64_t mId;
 };
 
 std::string_view SchwabStreamer::ServiceName(Service service) {
-    return service == Service::kLevelOne ? "LEVELONE_EQUITIES" : "CHART_EQUITY";
+    switch (service) {
+        case Service::kLevelOne:
+            return "LEVELONE_EQUITIES";
+        case Service::kChart:
+            return "CHART_EQUITY";
+        case Service::kAccountActivity:
+            return "ACCT_ACTIVITY";
+    }
+    return "LEVELONE_EQUITIES";
 }
 
 SchwabStreamer::SchwabStreamer(std::shared_ptr<SchwabApi> api,
@@ -402,10 +484,12 @@ SchwabStreamer::SchwabStreamer(std::shared_ptr<SchwabApi> api,
 
 SchwabStreamer::~SchwabStreamer() {
     std::unique_ptr<SchwabStreamerSocket> socket;
+    std::vector<std::unique_ptr<SchwabStreamerSocket>> retired;
     {
         std::lock_guard lock(mMutex);
         mClosing = true;
         socket = std::move(mSocket);
+        retired = std::move(mRetiredSockets);
     }
     mResumeWake.notify_all();
     if (mResumer.joinable()) {
@@ -413,6 +497,11 @@ SchwabStreamer::~SchwabStreamer() {
     }
     if (socket) {
         socket->Stop();
+    }
+    for (auto& old : retired) {
+        if (old) {
+            old->Stop();
+        }
     }
 }
 
@@ -422,6 +511,7 @@ void SchwabStreamer::StartSocket() {
     }
     mSocket = mMakeSocket();
     mLoggedIn = false;
+    mAccountActivitySubscribed = false;
     mDenials = 0;
     const std::uint64_t generation = ++mGeneration;
     mSocket->Start(mInfo->socket_url,
@@ -435,6 +525,7 @@ void SchwabStreamer::ReconnectAfter(std::chrono::milliseconds delay,
                                     std::string reason) {
     mResumeReason = std::move(reason);
     mLoggedIn = false;
+    mAccountActivitySubscribed = false;
     mSocket->StopReconnecting();
     mResumeAt = std::chrono::steady_clock::now() + delay;
     if (!mResumer.joinable()) {
@@ -448,6 +539,18 @@ void SchwabStreamer::ResumeLoop() {
     std::string last_token_warn;
     std::unique_lock lock(mMutex);
     while (!mClosing) {
+        if (!mRetiredSockets.empty()) {
+            auto retired = std::move(mRetiredSockets);
+            mRetiredSockets.clear();
+            lock.unlock();
+            for (auto& old : retired) {
+                if (old) {
+                    old->Stop();
+                }
+            }
+            lock.lock();
+            continue;
+        }
         // Due next: a reconnect, or else the silence check of a logged-in
         // connection.
         std::optional<SteadyClock::time_point> deadline = mResumeAt;
@@ -466,16 +569,39 @@ void SchwabStreamer::ResumeLoop() {
             continue;
         }
         if (!mResumeAt) {
-            // Not even a heartbeat: the connection is gone though open.
-            spdlog::warn(
-                "schwab streamer: nothing from Schwab for {} s, not even a "
-                "heartbeat; reconnecting",
-                std::chrono::duration_cast<std::chrono::seconds>(
-                    mSilenceTimeout)
-                    .count());
-            mLoggedIn = false;
-            mLastMessage = now.time_since_epoch().count();
-            mSocket->Close();  // it reconnects by itself
+            lock.unlock();
+            {
+                std::lock_guard dispatch(mDispatch);
+                ScopedDispatchThread on_dispatch(mDispatchThread);
+                std::vector<std::shared_ptr<Consumer>> down;
+                {
+                    std::lock_guard guard(mMutex);
+                    const auto check_now = SteadyClock::now();
+                    if (!mClosing && !mResumeAt && mSocket && mLoggedIn &&
+                        !mHalted) {
+                        const auto silence_due =
+                            SteadyClock::time_point(
+                                SteadyClock::duration(mLastMessage.load())) +
+                            mSilenceTimeout;
+                        if (check_now >= silence_due) {
+                            // Not even a heartbeat: the connection is gone
+                            // though open.
+                            spdlog::warn(
+                                "schwab streamer: nothing from Schwab for {} "
+                                "s, not even a heartbeat; reconnecting",
+                                std::chrono::duration_cast<
+                                    std::chrono::seconds>(mSilenceTimeout)
+                                    .count());
+                            mLoggedIn = false;
+                            down = MarkAccountActivityLiveLocked(false);
+                            mLastMessage = check_now.time_since_epoch().count();
+                            mSocket->Close();  // it reconnects by itself
+                        }
+                    }
+                }
+                DeliverAccountActivityLive(down, false);
+            }
+            lock.lock();
             continue;
         }
         mResumeAt.reset();
@@ -573,79 +699,158 @@ types::Result<std::unique_ptr<Subscription>> SchwabStreamer::SubscribeBars(
     return Add(std::move(consumer));
 }
 
+types::Result<std::unique_ptr<Subscription>>
+SchwabStreamer::SubscribeAccountActivity(AccountActivityCallback callback) {
+    if (!callback) {
+        return MakeError(ErrorCategory::kInvalidArgument,
+                         "SubscribeAccountActivity: no callback");
+    }
+    auto consumer = std::make_shared<Consumer>();
+    consumer->service = Service::kAccountActivity;
+    consumer->keys = {std::string(kSchwabAccountActivityKey)};
+    consumer->on_activity = std::move(callback);
+    return Add(std::move(consumer));
+}
+
 types::Result<std::unique_ptr<Subscription>> SchwabStreamer::Add(
     std::shared_ptr<Consumer> consumer) {
     // A new connection needs the streamer info, fetched over HTTP (and
-    // perhaps a token renewal) without mMutex, so a Stop() of another
-    // subscription is not held up behind it. Another Add may connect in the
-    // meantime; the info fetched is then not needed.
+    // perhaps a token renewal) without mMutex or mDispatch, so a Stop() of
+    // another subscription is not held up behind it. Another Add may connect in
+    // the meantime; the info fetched is then not needed.
+    const Service service = consumer->service;
+    const bool on_dispatch =
+        mDispatchThread.load(std::memory_order_acquire) ==
+        std::this_thread::get_id();
     std::optional<SchwabStreamerInfo> fetched;
-    std::unique_lock lock(mMutex);
-    while (true) {
-        if (mHalted) {
-            return MakeError(ErrorCategory::kRejected,
-                             "the Schwab streamer has stopped: " + *mHalted);
+    for (;;) {
+        std::unique_lock<std::mutex> dispatch_lock;
+        if (service == Service::kAccountActivity && !on_dispatch) {
+            dispatch_lock = std::unique_lock<std::mutex>(mDispatch);
         }
-        if (mSocket || fetched) {
-            break;
+        std::optional<ScopedDispatchThread> dispatch_scope;
+        if (dispatch_lock.owns_lock()) {
+            dispatch_scope.emplace(mDispatchThread);
         }
-        lock.unlock();
+        bool need_fetch = false;
+        bool notify_already_live = false;
+        std::shared_ptr<Consumer> added_consumer;
+        std::unique_ptr<Subscription> sub;
+        {
+            std::lock_guard lock(mMutex);
+            if (mHalted) {
+                return MakeError(ErrorCategory::kRejected,
+                                 "the Schwab streamer has stopped: " +
+                                     *mHalted);
+            }
+            if (!mSocket && !fetched) {
+                need_fetch = true;
+            } else {
+                if (!mSocket) {
+                    mInfo = std::move(*fetched);
+                }
+                if (service == Service::kAccountActivity && mLoggedIn &&
+                    mAccountActivitySubscribed) {
+                    consumer->last_live = true;
+                    notify_already_live = true;
+                    added_consumer = consumer;
+                }
+                std::set<std::string> added;
+                for (const auto& key : consumer->keys) {
+                    if (mKeys[service][key]++ == 0) {
+                        added.insert(key);
+                    }
+                }
+                const std::uint64_t id = mNextConsumer++;
+                // Copied, not moved: this branch always returns, but the loop
+                // reads `consumer` at its top.
+                mConsumers.emplace(id, consumer);
+
+                if (!mSocket) {
+                    StartSocket();
+                } else if (mLoggedIn && !added.empty()) {
+                    SendKeys(service,
+                             service == Service::kAccountActivity ? "SUBS"
+                                                                  : "ADD",
+                             added);
+                }
+                // Before login, OnResponse subscribes to every key wanted.
+                sub = std::make_unique<ConsumerSubscription>(
+                    shared_from_this(), id);
+            }
+        }
+        if (!need_fetch) {
+            if (notify_already_live) {
+                DeliverAccountActivityLive({added_consumer}, true);
+            }
+            return sub;
+        }
+        dispatch_scope.reset();
+        if (dispatch_lock.owns_lock()) {
+            dispatch_lock.unlock();
+        }
         auto info = FetchInfo();
         if (!info) {
             return std::unexpected(info.error());
         }
         fetched = std::move(*info);
-        lock.lock();
     }
-    if (!mSocket) {
-        mInfo = std::move(*fetched);
-    }
-    const Service service = consumer->service;
-    std::set<std::string> added;
-    for (const auto& key : consumer->keys) {
-        if (mKeys[service][key]++ == 0) {
-            added.insert(key);
-        }
-    }
-    const std::uint64_t id = mNextConsumer++;
-    mConsumers.emplace(id, std::move(consumer));
-
-    if (!mSocket) {
-        StartSocket();
-    } else if (mLoggedIn && !added.empty()) {
-        SendKeys(service, "ADD", added);
-    }
-    // Before login, OnResponse subscribes to every key wanted.
-    return std::make_unique<ConsumerSubscription>(shared_from_this(), id);
 }
 
-void SchwabStreamer::Remove(std::uint64_t id) {
+bool SchwabStreamer::Remove(std::uint64_t id) {
+    const bool on_dispatch =
+        mDispatchThread.load(std::memory_order_acquire) ==
+        std::this_thread::get_id();
     std::set<std::string> removed;
     Service service = Service::kLevelOne;
     std::unique_ptr<SchwabStreamerSocket> socket;
     {
         std::lock_guard lock(mMutex);
         const auto it = mConsumers.find(id);
-        if (it == mConsumers.end()) {
-            return;
-        }
-        service = it->second->service;
-        auto& counts = mKeys[service];
-        for (const auto& key : it->second->keys) {
-            if (--counts[key] == 0) {
-                counts.erase(key);
-                removed.insert(key);
+        if (it != mConsumers.end()) {
+            it->second->active.store(false, std::memory_order_release);
+            service = it->second->service;
+            auto& counts = mKeys[service];
+            for (const auto& key : it->second->keys) {
+                if (--counts[key] == 0) {
+                    counts.erase(key);
+                    removed.insert(key);
+                }
+            }
+            if (service == Service::kAccountActivity && !removed.empty()) {
+                mAccountActivitySubscribed = false;
+            }
+            mConsumers.erase(it);
+            if (mConsumers.empty()) {
+                socket = std::move(mSocket);
+                mLoggedIn = false;
+                mAccountActivitySubscribed = false;
+                mResumeAt.reset();
+                mAwaitingAuth = false;
+            } else if (mLoggedIn && !removed.empty()) {
+                SendKeys(service, "UNSUBS", removed);
             }
         }
-        mConsumers.erase(it);
-        if (mConsumers.empty()) {
-            socket = std::move(mSocket);
-            mLoggedIn = false;
-            mResumeAt.reset();
-            mAwaitingAuth = false;
-        } else if (mLoggedIn && !removed.empty()) {
-            SendKeys(service, "UNSUBS", removed);
+    }
+    if (on_dispatch) {
+        if (service == Service::kLevelOne) {
+            for (const auto& key : removed) {
+                mMerger.Forget(key);
+            }
         }
+        if (socket) {
+            socket->StopReconnecting();
+            socket->Close();
+            {
+                std::lock_guard lock(mMutex);
+                mRetiredSockets.push_back(std::move(socket));
+                if (!mClosing && !mResumer.joinable()) {
+                    mResumer = std::thread([this] { ResumeLoop(); });
+                }
+            }
+            mResumeWake.notify_all();
+        }
+        return true;
     }
     // Wait out a dispatch that may still be calling this consumer.
     {
@@ -659,6 +864,7 @@ void SchwabStreamer::Remove(std::uint64_t id) {
     if (socket) {
         socket->Stop();
     }
+    return false;
 }
 
 bool SchwabStreamer::Current(std::uint64_t generation) const {
@@ -687,13 +893,47 @@ SchwabStreamer::ConsumersOf(Service service) const {
     return out;
 }
 
+std::vector<std::shared_ptr<SchwabStreamer::Consumer>>
+SchwabStreamer::MarkAccountActivityLiveLocked(bool live) {
+    mAccountActivitySubscribed = live;
+    if (live) {
+        mAccountActivityWarned = false;
+    }
+    std::vector<std::shared_ptr<Consumer>> changed;
+    for (const auto& consumer : ConsumersOf(Service::kAccountActivity)) {
+        if (consumer->last_live != live) {
+            consumer->last_live = live;
+            changed.push_back(consumer);
+        }
+    }
+    return changed;
+}
+
+void SchwabStreamer::DeliverAccountActivityLive(
+    const std::vector<std::shared_ptr<Consumer>>& consumers, bool live) {
+    if (consumers.empty()) {
+        return;
+    }
+    SchwabAccountActivity notice;
+    notice.received_time = mClock();
+    notice.live = live;
+    for (const auto& consumer : consumers) {
+        if (!consumer->active.load(std::memory_order_acquire)) {
+            continue;
+        }
+        CallGuarded("schwab streamer: account activity callback",
+                    consumer->on_activity, notice);
+    }
+}
+
 void SchwabStreamer::SendKeys(Service service, std::string_view command,
                               const std::set<std::string>& keys) {
     json parameters = {{"keys", Join(keys)}};
     if (command != "UNSUBS") {
-        parameters["fields"] = service == Service::kLevelOne
-                                   ? kSchwabLevelOneFields
-                                   : kSchwabChartFields;
+        parameters["fields"] =
+            service == Service::kLevelOne ? kSchwabLevelOneFields
+            : service == Service::kChart  ? kSchwabChartFields
+                                          : kSchwabAccountActivityFields;
     }
     Send(ServiceName(service), command, std::move(parameters));
 }
@@ -701,6 +941,7 @@ void SchwabStreamer::SendKeys(Service service, std::string_view command,
 void SchwabStreamer::Halt(const std::string& reason) {
     mHalted = reason;
     mLoggedIn = false;
+    mAccountActivitySubscribed = false;
     mResumeAt.reset();
     mAwaitingAuth = false;
     spdlog::error(
@@ -718,13 +959,20 @@ void SchwabStreamer::OnEvent(std::uint64_t generation,
             OnOpen(generation);
             return;
         case SchwabStreamerSocket::Event::kClose: {
-            std::lock_guard lock(mMutex);
-            if (Current(generation)) {
-                mLoggedIn = false;
-                if (!mHalted) {
-                    spdlog::warn("schwab streamer: closed ({})", text);
+            std::lock_guard dispatch(mDispatch);
+            ScopedDispatchThread on_dispatch(mDispatchThread);
+            std::vector<std::shared_ptr<Consumer>> down;
+            {
+                std::lock_guard lock(mMutex);
+                if (Current(generation)) {
+                    mLoggedIn = false;
+                    down = MarkAccountActivityLiveLocked(false);
+                    if (!mHalted) {
+                        spdlog::warn("schwab streamer: closed ({})", text);
+                    }
                 }
             }
+            DeliverAccountActivityLive(down, false);
             return;
         }
         case SchwabStreamerSocket::Event::kMessage:
@@ -757,99 +1005,177 @@ void SchwabStreamer::OnOpen(std::uint64_t generation) {
     {
         // Minutes may have been missed since the last connection.
         std::lock_guard dispatch(mDispatch);
-        std::lock_guard lock(mMutex);
-        if (!Current(generation) || mHalted) {
-            return;
-        }
-        mMerger.Reset();
-        for (const auto& consumer : ConsumersOf(Service::kChart)) {
-            for (auto& [key, aggregator] : consumer->aggregators) {
-                aggregator.Reset();
+        ScopedDispatchThread on_dispatch(mDispatchThread);
+        std::vector<std::shared_ptr<Consumer>> was_live;
+        bool early_return = false;
+        {
+            std::lock_guard lock(mMutex);
+            if (!Current(generation) || mHalted) {
+                return;
+            }
+            mMerger.Reset();
+            for (const auto& consumer : ConsumersOf(Service::kChart)) {
+                for (auto& [key, aggregator] : consumer->aggregators) {
+                    aggregator.Reset();
+                }
+            }
+            mLoggedIn = false;
+            mAccountActivitySubscribed = false;
+            for (const auto& consumer :
+                 ConsumersOf(Service::kAccountActivity)) {
+                if (consumer->last_live == true) {
+                    consumer->last_live = false;
+                    was_live.push_back(consumer);
+                }
+            }
+            if (mResumeAt || mAwaitingAuth) {
+                // A reconnect begun before the wait was set: logging in now
+                // would act before the wait is over.
+                mSocket->Close();
+                early_return = true;
             }
         }
-        mLoggedIn = false;
-        if (mResumeAt || mAwaitingAuth) {
-            // A reconnect begun before the wait was set: logging in now would
-            // act before the wait is over.
-            mSocket->Close();
+        DeliverAccountActivityLive(was_live, false);
+        if (early_return) {
             return;
         }
     }
     // Not under mMutex: a renewal is a request to the token endpoint.
     auto token = mApi->Auth().AccessToken();
-    std::lock_guard lock(mMutex);
-    if (!Current(generation) || mHalted || mResumeAt || mAwaitingAuth) {
-        return;
-    }
-    if (!token) {
-        if (token.error().category == ErrorCategory::kAuth) {
-            spdlog::error("schwab streamer: {}; waiting for re-authorization",
-                          token.error().message);
-            mAwaitingAuth = true;
-            ReconnectAfter(mAuthRetry, "re-authorization");
-        } else {
-            spdlog::warn("schwab streamer: no access token to log in with: {}",
-                         token.error().message);
+    std::lock_guard dispatch(mDispatch);
+    ScopedDispatchThread on_dispatch(mDispatchThread);
+    std::vector<std::shared_ptr<Consumer>> down;
+    {
+        std::lock_guard lock(mMutex);
+        if (!Current(generation) || mHalted || mResumeAt || mAwaitingAuth) {
+            return;
         }
-        mSocket->Close();
-        return;
+        if (!token) {
+            if (token.error().category == ErrorCategory::kAuth) {
+                spdlog::error(
+                    "schwab streamer: {}; waiting for re-authorization",
+                    token.error().message);
+                mAwaitingAuth = true;
+                down = MarkAccountActivityLiveLocked(false);
+                ReconnectAfter(mAuthRetry, "re-authorization");
+            } else {
+                spdlog::warn(
+                    "schwab streamer: no access token to log in with: {}",
+                    token.error().message);
+                down = MarkAccountActivityLiveLocked(false);
+            }
+            mSocket->Close();
+        } else {
+            mLoginToken = *token;
+            Send("ADMIN", "LOGIN",
+                 {{"Authorization", *token},
+                  {"SchwabClientChannel", mInfo->channel},
+                  {"SchwabClientFunctionId", mInfo->function_id}});
+            return;
+        }
     }
-    mLoginToken = *token;
-    Send("ADMIN", "LOGIN",
-         {{"Authorization", *token},
-          {"SchwabClientChannel", mInfo->channel},
-          {"SchwabClientFunctionId", mInfo->function_id}});
+    DeliverAccountActivityLive(down, false);
 }
 
 void SchwabStreamer::OnResponse(std::uint64_t generation, const json& item) {
     const std::string service = JsonString(item, "service");
     const std::string command = JsonString(item, "command");
     const auto [code, message] = Outcome(item);
+    if (service == ServiceName(Service::kAccountActivity)) {
+        std::lock_guard dispatch(mDispatch);
+        ScopedDispatchThread on_dispatch(mDispatchThread);
+        std::vector<std::shared_ptr<Consumer>> live_changed;
+        bool live_state = false;
+        bool warn_failed = false;
+        {
+            std::lock_guard lock(mMutex);
+            if (!Current(generation) || mHalted) {
+                return;
+            }
+            if (!Succeeded(code)) {
+                if (!mAccountActivityWarned) {
+                    mAccountActivityWarned = true;
+                    warn_failed = true;
+                }
+                if (!mKeys[Service::kAccountActivity].empty()) {
+                    live_state = false;
+                    live_changed = MarkAccountActivityLiveLocked(false);
+                } else {
+                    mAccountActivitySubscribed = false;
+                }
+            } else if (command == "SUBS") {
+                mAccountActivityWarned = false;
+                if (!mKeys[Service::kAccountActivity].empty()) {
+                    live_state = true;
+                    live_changed = MarkAccountActivityLiveLocked(true);
+                }
+            }
+        }
+        if (warn_failed) {
+            spdlog::warn(
+                "schwab streamer: ACCT_ACTIVITY {} failed (code {}: {}); "
+                "relying on REST polling",
+                command, code, message);
+        }
+        DeliverAccountActivityLive(live_changed, live_state);
+        return;
+    }
     std::string denied_token;
     {
-        std::lock_guard lock(mMutex);
-        if (!Current(generation) || mHalted) {
-            return;
-        }
-        if (service != "ADMIN" || command != "LOGIN") {
-            if (!Succeeded(code)) {
-                spdlog::error("schwab streamer: {} {} failed: code {}: {}",
-                              service, command, code, message);
+        std::lock_guard dispatch(mDispatch);
+        ScopedDispatchThread on_dispatch(mDispatchThread);
+        std::vector<std::shared_ptr<Consumer>> down;
+        {
+            std::lock_guard lock(mMutex);
+            if (!Current(generation) || mHalted) {
+                return;
             }
-            return;
-        }
-        if (code == kSuccess) {
-            spdlog::info("schwab streamer: logged in ({})", message);
-            mLoggedIn = true;
-            mLastMessage =
-                std::chrono::steady_clock::now().time_since_epoch().count();
-            mResumeWake.notify_all();  // the silence check starts
-            mDenials = 0;
-            for (const Service service :
-                 {Service::kLevelOne, Service::kChart}) {
-                std::set<std::string> keys;
-                for (const auto& [key, count] : mKeys[service]) {
-                    keys.insert(key);
+            if (service != "ADMIN" || command != "LOGIN") {
+                if (!Succeeded(code)) {
+                    spdlog::error("schwab streamer: {} {} failed: code {}: {}",
+                                  service, command, code, message);
                 }
-                if (!keys.empty()) {
-                    SendKeys(service, "SUBS", keys);
-                }
+                return;
             }
-            return;
+            if (code == kSuccess) {
+                spdlog::info("schwab streamer: logged in ({})", message);
+                mLoggedIn = true;
+                mLastMessage =
+                    std::chrono::steady_clock::now().time_since_epoch().count();
+                mResumeWake.notify_all();  // the silence check starts
+                mDenials = 0;
+                for (const Service svc : {Service::kLevelOne, Service::kChart,
+                                          Service::kAccountActivity}) {
+                    std::set<std::string> keys;
+                    for (const auto& [key, count] : mKeys[svc]) {
+                        keys.insert(key);
+                    }
+                    if (!keys.empty()) {
+                        SendKeys(svc, "SUBS", keys);
+                    }
+                }
+                return;
+            }
+            if (code != kLoginDenied || ++mDenials > 1) {
+                down = MarkAccountActivityLiveLocked(false);
+                Halt("login refused: code " + std::to_string(code) + ": " +
+                     message);
+            } else {
+                spdlog::warn(
+                    "schwab streamer: login denied ({}); renewing the access "
+                    "token",
+                    message);
+                denied_token = mLoginToken;
+                down = MarkAccountActivityLiveLocked(false);
+                mSocket->Close();
+            }
         }
-        if (code != kLoginDenied || ++mDenials > 1) {
-            Halt("login refused: code " + std::to_string(code) + ": " +
-                 message);
-            return;
-        }
-        spdlog::warn(
-            "schwab streamer: login denied ({}); renewing the access token",
-            message);
-        denied_token = mLoginToken;
-        mSocket->Close();
+        DeliverAccountActivityLive(down, false);
     }
-    // Not under mMutex, like any call into SchwabAuth.
-    mApi->Auth().Invalidate(denied_token);
+    if (!denied_token.empty()) {
+        // Not under mMutex, like any call into SchwabAuth.
+        mApi->Auth().Invalidate(denied_token);
+    }
 }
 
 void SchwabStreamer::OnNotify(std::uint64_t generation, const json& item) {
@@ -857,36 +1183,48 @@ void SchwabStreamer::OnNotify(std::uint64_t generation, const json& item) {
         return;
     }
     const auto [code, message] = Outcome(item);
-    std::lock_guard lock(mMutex);
-    if (!Current(generation) || mHalted) {
-        return;
+    std::lock_guard dispatch(mDispatch);
+    ScopedDispatchThread on_dispatch(mDispatchThread);
+    std::vector<std::shared_ptr<Consumer>> down;
+    {
+        std::lock_guard lock(mMutex);
+        if (!Current(generation) || mHalted) {
+            return;
+        }
+        if (code == kCloseConnection && mTakeoverReconnect.count() == 0) {
+            down = MarkAccountActivityLiveLocked(false);
+            Halt(
+                "another streamer connection for this Schwab user took over (" +
+                message +
+                "); only one is allowed at a time. To stream here, stop the "
+                "other one (another kestrel_app, or thinkorswim) and start "
+                "again, or set [schwab] takeover_reconnect_ms to take it back "
+                "after a wait");
+        } else if (code == kCloseConnection) {
+            spdlog::warn(
+                "schwab streamer: another streamer connection for this Schwab "
+                "user took over ({}); reconnecting in {} s, which takes it "
+                "back",
+                message,
+                std::chrono::duration<double>(mTakeoverReconnect).count());
+            down = MarkAccountActivityLiveLocked(false);
+            ReconnectAfter(mTakeoverReconnect, "the takeover");
+        } else if (code == kStopStreaming) {
+            // Not seen live. The connection would stay up and deliver nothing,
+            // so close it and connect afresh after a wait (and again if Schwab
+            // stops it again).
+            spdlog::warn(
+                "schwab streamer: Schwab stopped streaming ({}); reconnecting "
+                "in {} s",
+                message, kStopStreamingReconnect.count());
+            down = MarkAccountActivityLiveLocked(false);
+            ReconnectAfter(kStopStreamingReconnect, "Schwab stopped streaming");
+            mSocket->Close();
+        } else {
+            spdlog::warn("schwab streamer: notice code {}: {}", code, message);
+        }
     }
-    if (code == kCloseConnection && mTakeoverReconnect.count() == 0) {
-        Halt(
-            "another streamer connection for this Schwab user took over (" +
-            message +
-            "); only one is allowed at a time. To stream here, stop the other "
-            "one (another kestrel_app, or thinkorswim) and start again, or set "
-            "[schwab] takeover_reconnect_ms to take it back after a wait");
-    } else if (code == kCloseConnection) {
-        spdlog::warn(
-            "schwab streamer: another streamer connection for this Schwab user "
-            "took over ({}); reconnecting in {} s, which takes it back",
-            message, mTakeoverReconnect.count() / 1000.0);
-        ReconnectAfter(mTakeoverReconnect, "the takeover");
-    } else if (code == kStopStreaming) {
-        // Not seen live. The connection would stay up and deliver nothing,
-        // so close it and connect afresh after a wait (and again if Schwab
-        // stops it again).
-        spdlog::warn(
-            "schwab streamer: Schwab stopped streaming ({}); reconnecting in "
-            "{} s",
-            message, kStopStreamingReconnect.count());
-        ReconnectAfter(kStopStreamingReconnect, "Schwab stopped streaming");
-        mSocket->Close();
-    } else {
-        spdlog::warn("schwab streamer: notice code {}: {}", code, message);
-    }
+    DeliverAccountActivityLive(down, false);
 }
 
 void SchwabStreamer::OnData(std::uint64_t generation, const json& item) {
@@ -899,11 +1237,14 @@ void SchwabStreamer::OnData(std::uint64_t generation, const json& item) {
         OnQuotes(generation, *content);
     } else if (service == ServiceName(Service::kChart)) {
         OnBars(generation, *content);
+    } else if (service == ServiceName(Service::kAccountActivity)) {
+        OnAccountActivity(generation, item, *content);
     }
 }
 
 void SchwabStreamer::OnQuotes(std::uint64_t generation, const json& content) {
     std::lock_guard dispatch(mDispatch);
+    ScopedDispatchThread on_dispatch(mDispatchThread);
     const auto quotes = mMerger.Apply(content, mClock());
     if (quotes.empty()) {
         return;
@@ -918,7 +1259,8 @@ void SchwabStreamer::OnQuotes(std::uint64_t generation, const json& content) {
     }
     for (const auto& keyed : quotes) {
         for (const auto& consumer : consumers) {
-            if (!consumer->keys.contains(keyed.key)) {
+            if (!consumer->active.load(std::memory_order_acquire) ||
+                !consumer->keys.contains(keyed.key)) {
                 continue;
             }
             CallGuarded("schwab streamer: quote callback", consumer->on_quote,
@@ -933,6 +1275,7 @@ void SchwabStreamer::OnBars(std::uint64_t generation, const json& content) {
         return;
     }
     std::lock_guard dispatch(mDispatch);
+    ScopedDispatchThread on_dispatch(mDispatchThread);
     std::vector<std::shared_ptr<Consumer>> consumers;
     {
         std::lock_guard lock(mMutex);
@@ -948,14 +1291,87 @@ void SchwabStreamer::OnBars(std::uint64_t generation, const json& content) {
             continue;
         }
         for (const auto& consumer : consumers) {
+            if (!consumer->active.load(std::memory_order_acquire)) {
+                continue;
+            }
             const auto aggregator = consumer->aggregators.find(keyed.key);
             if (aggregator == consumer->aggregators.end()) {
                 continue;
             }
             for (const auto& bar : aggregator->second.Add(keyed.bar)) {
+                if (!consumer->active.load(std::memory_order_acquire)) {
+                    break;
+                }
                 CallGuarded("schwab streamer: bar callback", consumer->on_bar,
                             *symbol, consumer->timeframe, bar);
             }
+        }
+    }
+}
+
+void SchwabStreamer::OnAccountActivity(std::uint64_t generation,
+                                       const json& item, const json& content) {
+    const auto received = mClock();
+    const auto event_time = ReadTime(item, "timestamp");
+    const auto activities =
+        ParseSchwabAccountActivity(content, event_time, received);
+    if (activities.empty()) {
+        return;
+    }
+    std::lock_guard dispatch(mDispatch);
+    ScopedDispatchThread on_dispatch(mDispatchThread);
+    for (const auto& activity : activities) {
+        std::vector<std::shared_ptr<Consumer>> consumers;
+        std::optional<bool> live_notice;
+        std::optional<std::string> error_to_warn;
+        {
+            std::lock_guard lock(mMutex);
+            if (!Current(generation) || mHalted) {
+                return;
+            }
+            if (activity.message_type == "SUBSCRIBED") {
+                mAccountActivityWarned = false;
+                if (!mKeys[Service::kAccountActivity].empty()) {
+                    live_notice = true;
+                    consumers = MarkAccountActivityLiveLocked(true);
+                }
+            } else if (activity.message_type == "ERROR") {
+                if (!mAccountActivityWarned) {
+                    mAccountActivityWarned = true;
+                    error_to_warn = activity.message_data.empty()
+                                        ? std::string("ERROR")
+                                        : activity.message_data;
+                }
+                if (!mKeys[Service::kAccountActivity].empty()) {
+                    live_notice = false;
+                    consumers = MarkAccountActivityLiveLocked(false);
+                } else {
+                    mAccountActivitySubscribed = false;
+                }
+            } else {
+                consumers = ConsumersOf(Service::kAccountActivity);
+            }
+        }
+        if (error_to_warn) {
+            spdlog::warn(
+                "schwab streamer: ACCT_ACTIVITY error ({}); relying on REST "
+                "polling",
+                *error_to_warn);
+        }
+        if (live_notice) {
+            DeliverAccountActivityLive(consumers, *live_notice);
+            continue;
+        }
+        if (activity.message_type == "SUBSCRIBED" ||
+            activity.message_type == "ERROR") {
+            continue;
+        }
+        for (const auto& consumer : consumers) {
+            if (!consumer->active.load(std::memory_order_acquire)) {
+                continue;
+            }
+            CallGuarded("schwab streamer: account activity callback",
+                        consumer->on_activity, activity);
         }
     }
 }
