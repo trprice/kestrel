@@ -150,8 +150,9 @@ struct PaperOptions {
 // while strategies call the TradingVenue API from other threads; one mutex
 // guards all state, and no network I/O happens while it is held.
 //
-// StreamExecutions pushes every fill (with the order's state after it) and
-// every cancel or expiry as it happens: from the quote thread for a resting
+// StreamExecutions emits ExecutionUpdate{.live = true} synchronously when a
+// listener subscribes, then pushes every fill (with the order's state after it)
+// and every cancel or expiry as it happens: from the quote thread for a resting
 // order, or from inside PlaceOrder / CancelOrder for one that fills or closes
 // there. Updates are delivered after the state mutex is released, in the
 // order they happened. With latency (PaperOptions::order_latency and

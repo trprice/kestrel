@@ -259,14 +259,65 @@ class PaperTradingVenue::ExecutionSubscription final
 
 Result<std::unique_ptr<data::Subscription>> PaperTradingVenue::StreamExecutions(
     ExecutionCallback callback) {
-    std::lock_guard lock(mListeners->mutex);
-    const std::uint64_t id = mListeners->next++;
-    auto entry = std::make_shared<Listener>();
-    entry->callback = std::move(callback);
-    mListeners->entries.emplace(id, entry);
-    ++mListeners->count;
-    return std::unique_ptr<data::Subscription>(
+    if (!callback) {
+        return MakeError(ErrorCategory::kInvalidArgument,
+                         "StreamExecutions: no callback");
+    }
+    DeliverOnExit deliver{*this};
+    const bool outer = !IsDeliveringOnThisThread(this);
+    std::unique_lock<std::mutex> delivery;
+    std::optional<ScopedThreadDelivery> on_thread;
+    if (outer) {
+        delivery = std::unique_lock<std::mutex>(mDeliveryMutex);
+        on_thread.emplace(this);
+    }
+
+    const auto self = std::this_thread::get_id();
+    std::uint64_t id = 0;
+    std::shared_ptr<Listener> entry;
+    {
+        std::lock_guard lock(mListeners->mutex);
+        id = mListeners->next++;
+        entry = std::make_shared<Listener>();
+        entry->callback = std::move(callback);
+        ++entry->active_calls;
+        entry->active_threads.push_back(self);
+        mListeners->entries.emplace(id, entry);
+        ++mListeners->count;
+    }
+    auto sub = std::unique_ptr<data::Subscription>(
         std::make_unique<ExecutionSubscription>(mListeners, entry, id));
+    {
+        struct CallFinish {
+            Listeners& listeners;
+            std::uint64_t id;
+            std::shared_ptr<Listener> entry;
+            std::thread::id self;
+            ~CallFinish() {
+                ExecutionCallback stale;
+                {
+                    std::lock_guard lock(listeners.mutex);
+                    const auto it = std::find(entry->active_threads.begin(),
+                                              entry->active_threads.end(),
+                                              self);
+                    if (it != entry->active_threads.end()) {
+                        entry->active_threads.erase(it);
+                    }
+                    --entry->active_calls;
+                    if (entry->active_calls == 0) {
+                        if (!entry->active) {
+                            stale = std::move(entry->callback);
+                            listeners.entries.erase(id);
+                        }
+                        listeners.done_cv.notify_all();
+                    }
+                }
+            }
+        } call_finish{*mListeners, id, entry, self};
+        data::CallGuarded("paper: execution callback", entry->callback,
+                          ExecutionUpdate{.live = true});
+    }
+    return sub;
 }
 
 void PaperTradingVenue::Notice(const Order& order,

@@ -1562,11 +1562,12 @@ TEST_F(RiskGateTest, OpenOcoQuantityCountsOnceInExposureAndHaltedExits) {
 }
 
 TEST_F(RiskGateTest,
-       StreamExecutionsForwardsReconnectThroughRiskAndSessionGates) {
+       StreamExecutionsForwardsLivenessAndCatchUpThroughRiskAndSessionGates) {
     venue->pushes = true;
+    venue->pushes_live_on_subscribe = false;
     Build();
     // Wrap RiskGatedVenue inside SessionGatedVenue on a closed market to verify
-    // both layers forward standalone and compound ExecutionUpdate::reconnected.
+    // both layers forward `.live` and `.catch_up` updates intact.
     auto shut_hours = std::make_shared<types::MarketHours>(
         std::make_shared<types::UsEquityCalendar>(), false);
     trading::SessionGatedVenue session_gate(
@@ -1578,7 +1579,9 @@ TEST_F(RiskGateTest,
         [&](const trading::ExecutionUpdate& u) { seen.push_back(u); });
     ASSERT_OK(sub);
 
-    venue->Push(trading::ExecutionUpdate{{}, {}, true});
+    venue->Push(trading::ExecutionUpdate{.live = true});
+    venue->Push(trading::ExecutionUpdate{.live = false});
+    venue->Push(trading::ExecutionUpdate{.catch_up = true});
     types::Fill fill;
     fill.fill_id = "f-1";
     fill.order_id = "o-1";
@@ -1588,17 +1591,26 @@ TEST_F(RiskGateTest,
     types::OrderStatus status;
     status.order_id = "o-1";
     status.state = types::OrderState::kFilled;
-    venue->Push(trading::ExecutionUpdate{fill, status, true});
+    venue->Push(trading::ExecutionUpdate{fill, status, true, true});
 
-    ASSERT_EQ(seen.size(), 2u);
-    EXPECT_TRUE(seen[0].reconnected);
+    ASSERT_EQ(seen.size(), 4u);
+    EXPECT_EQ(seen[0].live, std::optional<bool>(true));
+    EXPECT_FALSE(seen[0].catch_up);
     EXPECT_FALSE(seen[0].fill.has_value());
     EXPECT_FALSE(seen[0].order.has_value());
-    EXPECT_TRUE(seen[1].reconnected);
-    ASSERT_TRUE(seen[1].fill.has_value());
-    EXPECT_EQ(seen[1].fill->fill_id, "f-1");
-    ASSERT_TRUE(seen[1].order.has_value());
-    EXPECT_EQ(seen[1].order->order_id, "o-1");
+
+    EXPECT_EQ(seen[1].live, std::optional<bool>(false));
+    EXPECT_FALSE(seen[1].catch_up);
+
+    EXPECT_FALSE(seen[2].live.has_value());
+    EXPECT_TRUE(seen[2].catch_up);
+
+    EXPECT_EQ(seen[3].live, std::optional<bool>(true));
+    EXPECT_TRUE(seen[3].catch_up);
+    ASSERT_TRUE(seen[3].fill.has_value());
+    EXPECT_EQ(seen[3].fill->fill_id, "f-1");
+    ASSERT_TRUE(seen[3].order.has_value());
+    EXPECT_EQ(seen[3].order->order_id, "o-1");
     sub->reset();
 }
 

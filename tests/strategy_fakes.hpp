@@ -175,6 +175,9 @@ class RecordingVenue : public trading::TradingVenue {
             return TradingVenue::StreamExecutions(std::move(callback));
         }
         pushed = std::move(callback);
+        if (pushes_live_on_subscribe) {
+            pushed(trading::ExecutionUpdate{.live = true});
+        }
         return std::unique_ptr<data::Subscription>(
             std::make_unique<PushSubscription>(*this));
     }
@@ -188,6 +191,8 @@ class RecordingVenue : public trading::TradingVenue {
 
     // Set before the venue is shared with other threads.
     bool pushes = false;
+    bool pushes_live_on_subscribe = true;
+    bool pushes_live_false_on_stop = false;
     bool shared_account_fills = false;
     std::string client_id_prefix;
     std::optional<types::Error> place_error;
@@ -247,6 +252,9 @@ class RecordingVenue : public trading::TradingVenue {
         explicit PushSubscription(RecordingVenue& venue) : mVenue(venue) {}
         void Stop() override {
             if (!mStopped.exchange(true)) {
+                if (mVenue.pushes_live_false_on_stop && mVenue.pushed) {
+                    mVenue.pushed(trading::ExecutionUpdate{.live = false});
+                }
                 ++mVenue.push_stops;
             }
         }

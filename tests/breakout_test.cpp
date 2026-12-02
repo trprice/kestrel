@@ -2962,7 +2962,9 @@ TEST(Breakout, GappedEntryBuyStopPartiallyFillsAndProtectsFilledLots) {
         std::vector<trading::ExecutionUpdate> updates;
         auto sub = venue->StreamExecutions(
             [&](const trading::ExecutionUpdate& u) {
-                updates.push_back(u);
+                if (u.fill || u.order) {
+                    updates.push_back(u);
+                }
                 if (u.fill) {
                     strategy.OnFill(pctx, *u.fill);
                 }

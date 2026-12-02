@@ -21,16 +21,20 @@ enum class CancelOutcome {
 };
 
 // Something that happened to an order, as the venue pushes it: a new fill, the
-// order's state, both (the state after the fill), or a stream reconnect.
+// order's state, both (the state after the fill), or a stream liveness or
+// catch-up notice.
 struct ExecutionUpdate {
-    std::optional<types::Fill> fill;
-    std::optional<types::OrderStatus> order;
-    // Set by a live StreamExecutions implementation once it has reconnected and
-    // resubscribed after a drop (never on the initial connection), asking the
-    // consumer to catch up missed fills and closed-order transitions over REST
-    // at once rather than wait for its periodic backstop poll. May be sent
-    // alone or alongside `fill` / `order`.
-    bool reconnected = false;
+    std::optional<types::Fill> fill = std::nullopt;
+    std::optional<types::OrderStatus> order = std::nullopt;
+    // Stream liveness: `true` once the subscription is confirmed live (both on
+    // initial connect and after every reconnect), `false` when the stream
+    // disconnects, unsubscribes, or stops being live. Unset on ordinary order
+    // and fill updates.
+    std::optional<bool> live = std::nullopt;
+    // Set when the venue dropped an unparseable or uncached event and needs one
+    // immediate REST catch-up poll (`GetFills` and active orders) without
+    // changing `live`.
+    bool catch_up = false;
 };
 
 // THREADING: called from whichever thread the venue learns of the change on
@@ -110,11 +114,12 @@ class TradingVenue {
     // Pushes fills and order changes to `callback` as they happen, until the
     // subscription is stopped or destroyed, so a caller need not wait for its
     // next GetFills poll. Optional: a venue without a push channel returns
-    // kNotImplemented, and callers poll. A pushed update may also show up in
-    // GetFills / GetOpenOrders, and an update can be missed while a stream
-    // reconnects: a live stream emits ExecutionUpdate{.reconnected = true} once
-    // resubscribed so the caller polls immediately, and callers also keep a
-    // periodic backstop poll and drop duplicates by fill ID.
+    // kNotImplemented, and callers poll. A stream reports `live = true` once
+    // its subscription is active (and after every reconnect), `live = false`
+    // when it drops, and `catch_up = true` if it had to drop an event, so
+    // callers can poll fast while the stream is down, catch up over REST when
+    // it comes up or drops an event, and slow to a periodic backstop poll while
+    // it is live (deduplicating fills by ID).
     virtual types::Result<std::unique_ptr<data::Subscription>> StreamExecutions(
         ExecutionCallback callback) {
         (void)callback;

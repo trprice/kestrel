@@ -978,11 +978,36 @@ TEST(PaperCross, KeepsFillingOnATouchEqualToTheLimit) {
 // What a StreamExecutions callback received.
 struct Pushed {
     std::vector<trading::ExecutionUpdate> updates;
+    std::vector<bool> live_signals;
     trading::ExecutionCallback Callback() {
-        return
-            [this](const trading::ExecutionUpdate& u) { updates.push_back(u); };
+        return [this](const trading::ExecutionUpdate& u) {
+            if (u.live) {
+                live_signals.push_back(*u.live);
+            }
+            if (u.fill || u.order) {
+                updates.push_back(u);
+            }
+        };
     }
 };
+
+TEST(PaperPush, StreamExecutionsEmitsLiveTrueSynchronouslyOnSubscribe) {
+    Fixture f;
+    auto venue = f.Make();
+    auto empty = venue->StreamExecutions({});
+    ASSERT_FALSE(empty.has_value());
+    EXPECT_EQ(empty.error().category, types::ErrorCategory::kInvalidArgument);
+
+    std::vector<trading::ExecutionUpdate> raw;
+    auto sub = venue->StreamExecutions(
+        [&](const trading::ExecutionUpdate& u) { raw.push_back(u); });
+    ASSERT_OK(sub);
+    ASSERT_EQ(raw.size(), 1u);
+    EXPECT_EQ(raw[0].live, std::optional<bool>(true));
+    EXPECT_FALSE(raw[0].catch_up);
+    EXPECT_FALSE(raw[0].fill.has_value());
+    EXPECT_FALSE(raw[0].order.has_value());
+}
 
 TEST(PaperPush, ARestingFillIsPushedWithTheOrdersState) {
     Fixture f;
@@ -2052,8 +2077,11 @@ TEST(PaperVenue, ThrowingExecutionCallbackDoesNotStopOtherListeners) {
     auto sub1 = venue->StreamExecutions([](const trading::ExecutionUpdate&) {
         throw std::runtime_error("boom");
     });
-    auto sub2 = venue->StreamExecutions(
-        [&](const trading::ExecutionUpdate&) { ++seen; });
+    auto sub2 = venue->StreamExecutions([&](const trading::ExecutionUpdate& u) {
+        if (u.order) {
+            ++seen;
+        }
+    });
     ASSERT_TRUE(sub1.has_value());
     ASSERT_TRUE(sub2.has_value());
     venue->OnQuote(Q("50000.0", "50010.0"));
@@ -2073,7 +2101,10 @@ TEST(PaperPush, ReentrantListenerCallsBackIntoVenueWithoutDeadlock) {
     std::unique_ptr<data::Subscription> sub2;
 
     auto s1 = venue->StreamExecutions([&](const trading::ExecutionUpdate& u) {
-        ASSERT_TRUE(u.order.has_value());
+        if (!u.order) {
+            EXPECT_EQ(u.live, std::optional<bool>(true));
+            return;
+        }
         sub1_states.push_back(u.order->state);
         if (sub1_states.size() == 1u) {
             // Re-enter venue queries, order placement, cancel, and
@@ -2135,7 +2166,10 @@ TEST(PaperPush, StopBlocksUntilInFlightCallbackOnAnotherThreadFinishes) {
     std::atomic<bool> stop_returned{false};
     std::atomic<int> calls{0};
 
-    auto sub = venue->StreamExecutions([&](const trading::ExecutionUpdate&) {
+    auto sub = venue->StreamExecutions([&](const trading::ExecutionUpdate& u) {
+        if (!u.order) {
+            return;
+        }
         ++calls;
         {
             std::unique_lock lock(sync);
@@ -2198,7 +2232,9 @@ TEST(PaperPush, ConcurrentThreadsEachDeliverBeforeReturning) {
     std::vector<std::string> delivered_order;
 
     auto sub = venue->StreamExecutions([&](const trading::ExecutionUpdate& u) {
-        ASSERT_TRUE(u.order.has_value());
+        if (!u.order) {
+            return;
+        }
         {
             std::lock_guard lock(mutex);
             if (!first_entered) {
@@ -2259,8 +2295,12 @@ TEST(PaperStop, BuyStopGapPartiallyFillsWhatFreeCashCoversAndClosesRemainder) {
     auto venue = f.Make();
 
     std::vector<trading::ExecutionUpdate> updates;
-    auto sub = venue->StreamExecutions(
-        [&](const trading::ExecutionUpdate& u) { updates.push_back(u); });
+    auto sub =
+        venue->StreamExecutions([&](const trading::ExecutionUpdate& u) {
+            if (u.fill || u.order) {
+                updates.push_back(u);
+            }
+        });
     ASSERT_OK(sub);
 
     venue->OnQuote(Q("48990.0", "49000.0"));
@@ -2317,7 +2357,11 @@ TEST(PaperStop, BuyStopGapCancelsWhenAffordableLotsFallBelowMinimums) {
 
         std::vector<trading::ExecutionUpdate> updates;
         auto sub = venue->StreamExecutions(
-            [&](const trading::ExecutionUpdate& u) { updates.push_back(u); });
+            [&](const trading::ExecutionUpdate& u) {
+                if (u.fill || u.order) {
+                    updates.push_back(u);
+                }
+            });
         ASSERT_OK(sub);
 
         venue->OnQuote(Q("48990.0", "49000.0"));
@@ -2350,7 +2394,11 @@ TEST(PaperStop, BuyStopGapCancelsWhenAffordableLotsFallBelowMinimums) {
 
         std::vector<trading::ExecutionUpdate> updates;
         auto sub = venue->StreamExecutions(
-            [&](const trading::ExecutionUpdate& u) { updates.push_back(u); });
+            [&](const trading::ExecutionUpdate& u) {
+                if (u.fill || u.order) {
+                    updates.push_back(u);
+                }
+            });
         ASSERT_OK(sub);
 
         venue->OnQuote(Q("48990.0", "49000.0"));

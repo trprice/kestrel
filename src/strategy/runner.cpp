@@ -1463,6 +1463,10 @@ void Runner::End() {
     // below (only with a recorder or the entry cancel), its order changes
     // are dropped, since the strategy is stopping.
     StopPoller();
+    {
+        std::lock_guard lock(mPollerMutex);
+        mStoppingExecutions = true;
+    }
     // Entries are cancelled before the last poll, so an entry that filled
     // first still reaches OnFill, where a strategy places its protective
     // stop.
@@ -1479,7 +1483,10 @@ void Runner::End() {
     mSubscriptions.clear();
     {
         std::lock_guard lock(mPollerMutex);
-        mReconnectCatchUp = false;
+        mSubscribingExecutions = false;
+        mStreamLive = false;
+        mLiveTransitionCatchUp = false;
+        mVenueCatchUp = false;
     }
     Guarded("OnStop", [this] { mStrategy->OnStop(*this); });
     if (mRecorder) {
@@ -1501,11 +1508,9 @@ types::Result<void> Runner::Run() {
         return begun;
     }
 
-    const auto interval =
-        mPushed ? mOptions.fill_backstop_interval : mOptions.fill_poll_interval;
-    const bool polling = interval > std::chrono::milliseconds::zero();
-    if (mPushed || polling) {
-        StartPoller(interval);
+    if (mPushed ||
+        mOptions.fill_poll_interval > std::chrono::milliseconds::zero()) {
+        StartPoller();
     }
     if (mQuoteFeed) {
         mQuoteFeed->Start(mClock());
@@ -1523,7 +1528,8 @@ types::Result<void> Runner::Run() {
         // wakes the loop for the next session hook.
         const auto steady = std::chrono::steady_clock::now();
         std::optional<SteadyTime> deadline;
-        if (polling) {
+        if (const auto interval = CurrentPollInterval();
+            interval > std::chrono::milliseconds::zero()) {
             deadline = steady + interval;
         }
         if (mOnLoopTurn && mMaxIdleSleep > std::chrono::milliseconds::zero()) {
@@ -1620,17 +1626,31 @@ void Runner::SubscribeExecutions() {
     mPushed = false;
     {
         std::lock_guard lock(mPollerMutex);
-        mReconnectCatchUp = false;
+        mStoppingExecutions = false;
+        mSubscribingExecutions = true;
+        mStreamLive = false;
+        mLiveTransitionCatchUp = false;
+        mVenueCatchUp = false;
     }
     auto sub = mVenue->StreamExecutions(
         [this](const trading::ExecutionUpdate& update) {
-            if (update.reconnected) {
-                RequestReconnectCatchUp();
+            if (update.live || update.catch_up) {
+                NoteStreamExecution(update);
             }
             if (update.fill || update.order) {
                 Push(ExecutionEvent{update});
             }
         });
+    {
+        std::lock_guard lock(mPollerMutex);
+        mSubscribingExecutions = false;
+        if (!sub) {
+            mStoppingExecutions = true;
+            mStreamLive = false;
+            mLiveTransitionCatchUp = false;
+            mVenueCatchUp = false;
+        }
+    }
     if (!sub) {
         if (sub.error().category != ErrorCategory::kNotImplemented) {
             mLog.Warn("no pushed executions, polling: {}",
@@ -1642,12 +1662,51 @@ void Runner::SubscribeExecutions() {
     mSubscriptions.push_back(std::move(*sub));
 }
 
-void Runner::RequestReconnectCatchUp() {
+void Runner::NoteStreamExecution(const trading::ExecutionUpdate& update) {
+    bool log_down = false;
+    bool wake = false;
     {
         std::lock_guard lock(mPollerMutex);
-        mReconnectCatchUp = true;
+        if (mStoppingExecutions) {
+            return;
+        }
+        if (update.live) {
+            if (*update.live) {
+                mStreamLive = true;
+                // A synchronous `live = true` inside StreamExecutions
+                // (PaperTradingVenue) precedes OnStart, so no order is out yet;
+                // every later `live = true` (even without an intervening
+                // `live = false`) catches up over REST.
+                if (!mSubscribingExecutions) {
+                    mLiveTransitionCatchUp = true;
+                    wake = true;
+                }
+            } else if (mStreamLive) {
+                mStreamLive = false;
+                log_down = true;
+                wake = true;
+            }
+        }
+        if (update.catch_up) {
+            mVenueCatchUp = true;
+            wake = true;
+        }
     }
-    mPollerWake.notify_one();
+    if (log_down) {
+        mLog.Warn("execution stream is down; falling back to REST polling");
+    }
+    if (wake) {
+        mPollerWake.notify_one();
+    }
+}
+
+std::chrono::milliseconds Runner::CurrentPollInterval() {
+    if (!mPushed) {
+        return mOptions.fill_poll_interval;
+    }
+    std::lock_guard lock(mPollerMutex);
+    return mStreamLive ? mOptions.fill_backstop_interval
+                       : mOptions.fill_poll_interval;
 }
 
 void Runner::HandleExecution(const trading::ExecutionUpdate& update) {
@@ -1984,13 +2043,20 @@ void Runner::DeliverBar(const types::Symbol& symbol, types::Timeframe timeframe,
 }
 
 std::size_t Runner::Poll() {
-    bool catch_up = false;
+    bool live_catch_up = false;
+    bool venue_catch_up = false;
+    bool stream_live = false;
     {
         std::lock_guard lock(mPollerMutex);
-        catch_up = std::exchange(mReconnectCatchUp, false);
+        live_catch_up = std::exchange(mLiveTransitionCatchUp, false);
+        venue_catch_up = std::exchange(mVenueCatchUp, false);
+        stream_live = mStreamLive;
     }
-    if (catch_up) {
-        mLog.Info("execution stream reconnected; catching up fills and orders");
+    if (live_catch_up && stream_live) {
+        mLog.Info("execution stream is live; catching up fills and orders");
+    } else if (venue_catch_up) {
+        mLog.Info("execution stream requested catch-up; polling fills and "
+                  "orders");
     }
     const std::size_t fills = PollFills();
     return fills + DeliverPolled(PolledEvent{{}, FetchOrders(), false});
@@ -2002,36 +2068,52 @@ std::size_t Runner::PollFills() {
         PolledEvent{std::move(fetched.fills), {}, fetched.ok, fetched.seq});
 }
 
-void Runner::StartPoller(std::chrono::milliseconds interval) {
+void Runner::StartPoller() {
     {
         std::lock_guard lock(mPollerMutex);
         mPollerStop = false;
     }
-    mPoller = std::thread([this, interval] {
+    mPoller = std::thread([this] {
+        SteadyTime last_poll = std::chrono::steady_clock::now();
         std::unique_lock lock(mPollerMutex);
-        const auto wake_ready = [this] {
-            return mPollerStop || mReconnectCatchUp;
-        };
         for (;;) {
-            if (interval > std::chrono::milliseconds::zero()) {
-                mPollerWake.wait_for(lock, interval, wake_ready);
-            } else {
-                mPollerWake.wait(lock, wake_ready);
+            while (!mPollerStop && !mLiveTransitionCatchUp && !mVenueCatchUp) {
+                const auto active_interval =
+                    mPushed && mStreamLive ? mOptions.fill_backstop_interval
+                                           : mOptions.fill_poll_interval;
+                if (active_interval <= std::chrono::milliseconds::zero()) {
+                    mPollerWake.wait(lock);
+                    continue;
+                }
+                const SteadyTime due = last_poll + active_interval;
+                const SteadyTime now = std::chrono::steady_clock::now();
+                if (now >= due) {
+                    break;
+                }
+                mPollerWake.wait_until(lock, due);
             }
             if (mPollerStop) {
                 break;
             }
-            // Cleared before unlocking so a reconnect arriving while this poll
-            // is in flight latches a follow-up pass instead of being lost.
-            const bool catch_up = std::exchange(mReconnectCatchUp, false);
+            // Cleared before unlocking so a transition or catch-up arriving
+            // while this poll is in flight latches a follow-up pass instead of
+            // being lost.
+            const bool live_catch_up =
+                std::exchange(mLiveTransitionCatchUp, false);
+            const bool venue_catch_up = std::exchange(mVenueCatchUp, false);
+            const bool stream_live = mStreamLive;
             lock.unlock();
             // Venues return errors rather than throw, but an exception here
             // would end the process: log it and poll again next time.
             try {
-                if (catch_up) {
+                if (live_catch_up && stream_live) {
                     mLog.Info(
-                        "execution stream reconnected; catching up fills and "
+                        "execution stream is live; catching up fills and "
                         "orders");
+                } else if (venue_catch_up) {
+                    mLog.Info(
+                        "execution stream requested catch-up; polling fills "
+                        "and orders");
                 }
                 auto fetched = FetchFills();
                 PolledEvent polled{std::move(fetched.fills), FetchOrders(),
@@ -2045,6 +2127,7 @@ void Runner::StartPoller(std::chrono::milliseconds interval) {
             } catch (...) {
                 mLog.Error("poll threw a non-standard exception");
             }
+            last_poll = std::chrono::steady_clock::now();
             lock.lock();
         }
     });

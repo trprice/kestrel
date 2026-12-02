@@ -44,12 +44,14 @@ struct RunnerOptions {
     // How often Run() asks the venue for new fills and for changes to the
     // strategy's orders; zero turns polling off.
     std::chrono::milliseconds fill_poll_interval{1000};
-    // The poll period instead, when the venue pushes executions
-    // (TradingVenue::StreamExecutions): the poll is then only a backstop for
-    // updates the push missed (in addition to the immediate catch-up triggered
-    // by ExecutionUpdate::reconnected). Zero turns the periodic backstop off
-    // while keeping reconnect catch-ups active; leaving it off live is unsafe
-    // because a silent drop before reconnect detection would go uncaught.
+    // The poll period instead while a venue's execution stream
+    // (TradingVenue::StreamExecutions) reports `live = true`: the poll is then
+    // only a backstop for updates the push missed (on top of immediate
+    // catch-ups on `live = true` transitions and `catch_up = true` notices;
+    // while `live` is false or not yet confirmed, fill_poll_interval applies).
+    // Zero turns the periodic backstop off while keeping transition and
+    // `catch_up` polls active; leaving it off live is unsafe because a silent
+    // drop before disconnect detection would go uncaught.
     std::chrono::milliseconds fill_backstop_interval{30'000};
     // When set, every fill and a P&L snapshot per symbol every pnl_interval
     // (zero: only at the end) go to this log; see RunRecorder. Run() only:
@@ -202,12 +204,15 @@ EntryCancels EntriesToCancel(
 // Fills are delivered to OnFill once each. When the venue pushes executions
 // (TradingVenue::StreamExecutions), its fills and order changes are queued as
 // events like quotes and bars, so the strategy hears of a fill as soon as the
-// venue reports it, and polling drops to fill_backstop_interval to catch what
-// the push missed. Otherwise fills are found by polling TradingVenue::GetFills
-// every fill_poll_interval. The poll starts from the time Begin() ran, and it
-// assumes the venue's fill times and the runner's clock roughly agree; a fill
-// is recognised as a duplicate by its ID for kSeenFillHorizon behind the
-// newest fill seen.
+// venue reports it; once the stream reports `live = true`, the runner catches
+// up over REST (if orders could already be out) and drops polling to
+// fill_backstop_interval, falling back to fill_poll_interval whenever the
+// stream is not yet live or reports `live = false`, and polling immediately on
+// `catch_up = true`. Otherwise fills are found by polling
+// TradingVenue::GetFills every fill_poll_interval. The poll starts from the
+// time Begin() ran, and it assumes the venue's fill times and the runner's
+// clock roughly agree; a fill is recognised as a duplicate by its ID for
+// kSeenFillHorizon behind the newest fill seen.
 //
 // With options.trade_log the runner also records the fills it sees (as it
 // polls them) and periodic P&L snapshots, valued at the last bar close or
@@ -399,10 +404,11 @@ class Runner : private Context {
     // PollFills, then the order changes, on the calling thread; returns how
     // much they delivered.
     std::size_t Poll();
-    // The poller thread: every `interval`, fetches and queues a PolledEvent
-    // if it found anything. StopPoller() ends and joins it; it is safe to call
-    // when no poller runs.
-    void StartPoller(std::chrono::milliseconds interval);
+    // The poller thread: polls at fill_backstop_interval while the execution
+    // stream is live or fill_poll_interval otherwise, waking immediately on
+    // stream liveness transitions and catch-up requests. StopPoller() ends and
+    // joins it; it is safe to call when no poller runs.
+    void StartPoller();
     void StopPoller();
     // End(), with options.cancel_entries_on_stop.
     void CancelEntries();
@@ -518,12 +524,17 @@ class Runner : private Context {
     std::size_t mDropping = 0;     // dropped since the queue was last full
 
     // The poller thread, and what wakes or stops it.
-    void RequestReconnectCatchUp();
+    void NoteStreamExecution(const trading::ExecutionUpdate& update);
+    std::chrono::milliseconds CurrentPollInterval();
     std::thread mPoller;
     std::mutex mPollerMutex;
     std::condition_variable mPollerWake;
-    bool mPollerStop = false;        // guarded by mPollerMutex
-    bool mReconnectCatchUp = false;  // guarded by mPollerMutex
+    bool mPollerStop = false;             // guarded by mPollerMutex
+    bool mStoppingExecutions = false;     // guarded by mPollerMutex
+    bool mSubscribingExecutions = false;  // guarded by mPollerMutex
+    bool mStreamLive = false;             // guarded by mPollerMutex
+    bool mLiveTransitionCatchUp = false;  // guarded by mPollerMutex
+    bool mVenueCatchUp = false;           // guarded by mPollerMutex
     // mFillCursor in milliseconds since the epoch, for FetchFills to read on
     // the poller thread.
     std::atomic<std::int64_t> mPublishedCursor{0};
