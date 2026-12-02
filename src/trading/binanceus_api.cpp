@@ -2,6 +2,8 @@
 
 #include <spdlog/spdlog.h>
 
+#include <algorithm>
+
 #include "kestrel/data/binanceus_errors.hpp"
 #include "kestrel/util/hmac.hpp"
 #include "kestrel/util/json.hpp"
@@ -53,6 +55,36 @@ std::string BinanceUSApi::SignedQuery(const Params& params,
     const auto signature =
         util::HexEncode(util::HmacSha256(mCredentials.api_secret, query));
     return query + "&signature=" + signature;
+}
+
+std::string BinanceUSApi::WsSignaturePayload(const Params& extra,
+                                             std::int64_t timestamp_ms) const {
+    Params all = extra;
+    all.emplace_back("apiKey", mCredentials.api_key);
+    all.emplace_back("recvWindow",
+                     std::to_string(mOptions.recv_window.count()));
+    all.emplace_back("timestamp", std::to_string(timestamp_ms));
+    std::ranges::sort(all, [](const auto& a, const auto& b) {
+        return a.first < b.first;
+    });
+    return Plain(all);
+}
+
+json BinanceUSApi::WsSubscribeSignatureRequest(std::string_view id) const {
+    const std::int64_t timestamp_ms =
+        types::ToEpochMillis(mOptions.clock()) + mOffsetMs.load();
+    const std::string payload = WsSignaturePayload({}, timestamp_ms);
+    const std::string signature =
+        util::HexEncode(util::HmacSha256(mCredentials.api_secret, payload));
+    return json{
+        {"id", std::string(id)},
+        {"method", "userDataStream.subscribe.signature"},
+        {"params",
+         {{"apiKey", mCredentials.api_key},
+          {"recvWindow",
+           static_cast<std::int64_t>(mOptions.recv_window.count())},
+          {"timestamp", timestamp_ms},
+          {"signature", signature}}}};
 }
 
 void BinanceUSApi::Acquire(int weight) {
@@ -135,6 +167,25 @@ Result<std::int64_t> BinanceUSApi::SyncClock() {
     return mOffsetMs.load();
 }
 
+void BinanceUSApi::EnsureClockSynced() {
+    if (mSynced) {
+        return;
+    }
+    std::lock_guard lock(mSyncMutex);
+    if (!mSynced) {
+        if (auto synced = SyncClock(); !synced) {
+            // Carry on with no offset: -1021 will say if it matters.
+            spdlog::warn("binanceus: cannot read the server clock: {}",
+                         synced.error().ToString());
+        }
+    }
+}
+
+Result<std::int64_t> BinanceUSApi::ResyncClock() {
+    std::lock_guard lock(mSyncMutex);
+    return SyncClock();
+}
+
 Result<json> BinanceUSApi::SendOnce(net::HttpMethod method,
                                     const std::string& path,
                                     const Params& params, int weight,
@@ -185,15 +236,8 @@ Result<json> BinanceUSApi::SendOnce(net::HttpMethod method,
 Result<json> BinanceUSApi::Send(net::HttpMethod method, const std::string& path,
                                 const Params& params, int weight,
                                 bool idempotent, bool sign) {
-    if (sign && !mSynced) {
-        std::lock_guard lock(mSyncMutex);
-        if (!mSynced) {
-            if (auto synced = SyncClock(); !synced) {
-                // Carry on with no offset: -1021 will say if it matters.
-                spdlog::warn("binanceus: cannot read the server clock: {}",
-                             synced.error().ToString());
-            }
-        }
+    if (sign) {
+        EnsureClockSynced();
     }
 
     auto attempt = [&]() -> Result<json> {
@@ -202,12 +246,7 @@ Result<json> BinanceUSApi::Send(net::HttpMethod method, const std::string& path,
             spdlog::warn(
                 "binanceus: the server refused the timestamp; resyncing the "
                 "clock and sending the request again");
-            Result<std::int64_t> synced = 0;
-            {
-                std::lock_guard lock(mSyncMutex);
-                synced = SyncClock();
-            }
-            if (synced) {
+            if (ResyncClock()) {
                 result = SendOnce(method, path, params, weight, sign);
             }
         }

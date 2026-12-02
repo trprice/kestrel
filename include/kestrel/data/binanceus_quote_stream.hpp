@@ -1,17 +1,18 @@
 #pragma once
 
+#include <chrono>
+#include <cstdint>
 #include <memory>
 #include <mutex>
 #include <nlohmann/json.hpp>
+#include <optional>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
 
+#include "kestrel/data/binanceus_ws_host.hpp"
 #include "kestrel/data/data_source.hpp"
-
-namespace ix {
-class WebSocket;
-}
 
 namespace kestrel::data {
 
@@ -24,6 +25,10 @@ class BinanceUSStreamMerger {
     // no quotes.
     std::vector<types::Quote> Apply(const nlohmann::json& message,
                                     types::Timestamp received);
+    // Applies an already-unwrapped combined-stream payload.
+    std::optional<types::Quote> ApplyStream(std::string_view stream,
+                                            const nlohmann::json& data,
+                                            types::Timestamp received);
     // Forget accumulated state (called on reconnect).
     void Reset();
 
@@ -33,32 +38,33 @@ class BinanceUSStreamMerger {
 };
 
 // WebSocket subscription to the combined bookTicker + trade streams for a set
-// of symbols. Reconnects with exponential backoff, which also covers
-// Binance's forced disconnect after 24 hours; the streams are encoded in the
-// URL, so nothing needs resubscribing. The callback runs on IXWebSocket's
-// thread.
+// of symbols, backed by BinanceUSWsHost (separate socket per stream, 20 s ping,
+// 500 ms..30 s reconnect backoff, silence watchdog and cross-thread Stop()
+// drain).
 class BinanceUSQuoteStream final : public Subscription {
    public:
     // `native_symbols` are upper-case Binance symbols such as "BTCUSD".
-    BinanceUSQuoteStream(const std::string& ws_base_url,
-                         const std::vector<std::string>& native_symbols,
-                         QuoteCallback callback);
+    BinanceUSQuoteStream(
+        const std::string& ws_base_url,
+        const std::vector<std::string>& native_symbols, QuoteCallback callback,
+        std::chrono::milliseconds silence_timeout = std::chrono::seconds(60),
+        std::unique_ptr<BinanceUSSocket> socket = nullptr,
+        std::function<types::Timestamp()> clock = types::Now);
     ~BinanceUSQuoteStream() override;
 
     void Start();
     void Stop() override;
+
+    std::uint64_t ReconnectCount() const noexcept {
+        return mHost.ReconnectCount();
+    }
 
     // wss://host:port/stream?streams=btcusd@bookTicker/btcusd@trade/...
     static std::string BuildUrl(const std::string& ws_base_url,
                                 const std::vector<std::string>& native_symbols);
 
    private:
-    void OnMessage(const std::string& text);
-
-    std::string mUrl;
-    QuoteCallback mCallback;
-    BinanceUSStreamMerger mMerger;
-    std::unique_ptr<ix::WebSocket> mSocket;
+    BinanceUSWsHost mHost;
 };
 
 }  // namespace kestrel::data

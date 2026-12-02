@@ -2,6 +2,7 @@
 
 #include <deque>
 
+#include "binanceus_ws_test_support.hpp"
 #include "kestrel/data/binanceus_quote_stream.hpp"
 #include "kestrel/util/json.hpp"
 #include "test_helpers.hpp"
@@ -363,6 +364,62 @@ TEST(BinanceUSStreamMerger, IgnoresUnknownMessages) {
     EXPECT_TRUE(
         merger.Apply(parse(R"({"stream":"x@depth","data":{"s":"BTCUSD"}})"), {})
             .empty());
+}
+
+TEST(BinanceUSQuoteStreamTest,
+     StreamsQuotesResetsMergerOnReconnectAndSupportsDataSourceInjection) {
+    using kestrel::testing::BinanceUSWire;
+    using kestrel::testing::FakeBinanceUSSocket;
+
+    auto wire = std::make_shared<BinanceUSWire>();
+    const types::Timestamp t1 = types::FromEpochMillis(1'700'000'000'100);
+    std::vector<types::Quote> quotes;
+
+    data::BinanceUSDataSource::Options opts;
+    opts.ws_url = "wss://stream.binance.test:9443";
+    opts.ws_silence_timeout = 250ms;
+    opts.clock = [t1] { return t1; };
+    opts.make_socket = [wire] {
+        return std::make_unique<FakeBinanceUSSocket>(wire);
+    };
+    data::BinanceUSDataSource src(std::make_shared<FakeHttp>(), opts);
+
+    auto sub = src.StreamQuotes(
+        {"BTC/USD"}, [&](const types::Quote& q) { quotes.push_back(q); });
+    ASSERT_OK(sub);
+    EXPECT_EQ(wire->url,
+              "wss://stream.binance.test:9443/stream?streams="
+              "btcusd@bookTicker/btcusd@trade");
+
+    wire->Fire(BinanceUSWire::Event::kOpen);
+    wire->Fire(BinanceUSWire::Event::kMessage,
+               R"({"stream":"btcusd@bookTicker","data":{"s":"BTCUSD",)"
+               R"("b":"100.10","B":"1.5","a":"100.20","A":"2.5"}})");
+    wire->Fire(BinanceUSWire::Event::kMessage,
+               R"({"stream":"btcusd@trade","data":{"s":"BTCUSD",)"
+               R"("p":"100.15","q":"0.25","T":1700000000050,"m":false}})");
+    ASSERT_EQ(quotes.size(), 2u);
+    EXPECT_EQ(quotes[1].received_time, t1);
+    EXPECT_EQ(*quotes[1].bid, D("100.10"));
+    EXPECT_EQ(*quotes[1].last, D("100.15"));
+    EXPECT_EQ(quotes[1].last_taker_side, types::Side::kBuy);
+
+    // Reconnect clears accumulated book state so stale ask cannot leak.
+    wire->Fire(BinanceUSWire::Event::kClose, "1006 gone");
+    wire->Fire(BinanceUSWire::Event::kOpen);
+    wire->Fire(BinanceUSWire::Event::kMessage,
+               R"({"stream":"btcusd@trade","data":{"s":"BTCUSD",)"
+               R"("p":"101.00","q":"0.10","T":1700000000200,"m":true}})");
+    ASSERT_EQ(quotes.size(), 3u);
+    EXPECT_FALSE(quotes[2].bid.has_value());
+    EXPECT_EQ(*quotes[2].last, D("101.00"));
+
+    auto* raw_stream = dynamic_cast<data::BinanceUSQuoteStream*>(sub->get());
+    ASSERT_NE(raw_stream, nullptr);
+    EXPECT_EQ(raw_stream->ReconnectCount(), 1u);
+
+    (*sub)->Stop();
+    EXPECT_EQ(wire->stopped, 1);
 }
 
 }  // namespace

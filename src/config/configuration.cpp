@@ -1169,8 +1169,8 @@ Result<BinanceUSConfiguration> BinanceUSConfiguration::Parse(
     if (auto ok = ConfigParser::RejectSecrets(section, "binanceus"); !ok) {
         return std::unexpected(ok.error());
     }
-    if (auto ok = ConfigParser::RejectUnknownKeys(section, "binanceus",
-                                                  {"rest_url", "ws_url"});
+    if (auto ok = ConfigParser::RejectUnknownKeys(
+            section, "binanceus", {"rest_url", "ws_url", "ws_api_url"});
         !ok) {
         return std::unexpected(ok.error());
     }
@@ -1187,14 +1187,32 @@ Result<BinanceUSConfiguration> BinanceUSConfiguration::Parse(
     if (!rest_url) {
         return std::unexpected(rest_url.error());
     }
+    if (rest_url->empty()) {
+        return MakeError(ErrorCategory::kInvalidArgument,
+                         "[binanceus] rest_url must not be empty");
+    }
     auto ws_url = ConfigParser::Str(section, "binanceus", "ws_url",
                                     "wss://stream.binance.us:9443");
     if (!ws_url) {
         return std::unexpected(ws_url.error());
     }
+    if (ws_url->empty()) {
+        return MakeError(ErrorCategory::kInvalidArgument,
+                         "[binanceus] ws_url must not be empty");
+    }
+    auto ws_api_url =
+        ConfigParser::Str(section, "binanceus", "ws_api_url",
+                          "wss://ws-api.binance.us:443/ws-api/v3");
+    if (!ws_api_url) {
+        return std::unexpected(ws_api_url.error());
+    }
+    if (ws_api_url->empty()) {
+        return MakeError(ErrorCategory::kInvalidArgument,
+                         "[binanceus] ws_api_url must not be empty");
+    }
     return BinanceUSConfiguration(std::move(common->settings),
                                   std::move(*rest_url), std::move(*ws_url),
-                                  std::move(*creds));
+                                  std::move(*ws_api_url), std::move(*creds));
 }
 
 Result<BinanceUSConfiguration> BinanceUSConfiguration::Load(

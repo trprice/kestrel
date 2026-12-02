@@ -3,9 +3,13 @@
 #include <spdlog/spdlog.h>
 
 #include <algorithm>
+#include <cctype>
+#include <condition_variable>
+#include <limits>
 #include <random>
 #include <set>
 
+#include "kestrel/data/guarded_callback.hpp"
 #include "kestrel/data/symbols.hpp"
 #include "kestrel/net/timed_http_client.hpp"
 #include "kestrel/trading/client_order_id.hpp"
@@ -111,6 +115,15 @@ Result<std::int64_t> IntegerMember(const json& object, const char* key) {
     auto value = Member(object, key);
     if (!value) {
         return std::unexpected(value.error());
+    }
+    if (value->is_number_unsigned()) {
+        const auto u = value->get<std::uint64_t>();
+        if (u > static_cast<std::uint64_t>(
+                    std::numeric_limits<std::int64_t>::max())) {
+            return std::unexpected(
+                Malformed(std::string("\"") + key + "\" is out of range"));
+        }
+        return static_cast<std::int64_t>(u);
     }
     if (!value->is_number_integer()) {
         return std::unexpected(
@@ -379,6 +392,118 @@ Result<ParsedTrade> ParseTrade(const json& trade, const std::string& native,
 
 }  // namespace
 
+namespace {
+
+std::set<types::Symbol> NormalizeConfigured(
+    const std::vector<types::Symbol>& symbols) {
+    std::set<types::Symbol> out;
+    for (const auto& s : symbols) {
+        out.insert(types::NormalizeSymbol(s).value_or(s));
+    }
+    return out;
+}
+
+void ReplaceAll(std::string& text, std::string_view needle,
+                std::string_view replacement) {
+    if (needle.empty()) {
+        return;
+    }
+    std::size_t pos = 0;
+    while ((pos = text.find(needle, pos)) != std::string::npos) {
+        text.replace(pos, needle.size(), replacement);
+        pos += replacement.size();
+    }
+}
+
+std::string RedactSecrets(std::string text,
+                          const config::BinanceUSCredentials& creds) {
+    ReplaceAll(text, creds.api_key, "<redacted>");
+    ReplaceAll(text, creds.api_secret, "<redacted>");
+    return text;
+}
+
+}  // namespace
+
+struct BinanceUSTradingVenue::ExecutionStreamCore {
+    BinanceUSTradingVenue* venue = nullptr;
+    ExecutionCallback callback;
+    std::chrono::milliseconds retry_initial_delay{500};
+    std::mutex mutex;
+    std::uint64_t connection_gen = 0;
+    std::uint64_t next_request_id = 0;
+    std::uint64_t consecutive_sub_failures = 0;
+    bool connected = false;
+    bool subscribed = false;
+    bool retried_clock = false;
+    bool stopped = false;
+    std::string pending_sub_id;
+    std::optional<std::int64_t> subscription_id;
+    std::unique_ptr<data::BinanceUSWsHost> host;
+
+    void Stop() {
+        data::BinanceUSWsHost* host_ptr = nullptr;
+        {
+            std::lock_guard lock(mutex);
+            stopped = true;
+            connected = false;
+            pending_sub_id.clear();
+            host_ptr = host.get();
+        }
+        if (host_ptr) {
+            host_ptr->Stop();
+        }
+        std::lock_guard lock(mutex);
+        subscribed = false;
+        subscription_id.reset();
+    }
+
+    void EmitLive(bool is_live) {
+        {
+            std::lock_guard lock(mutex);
+            if (stopped) {
+                return;
+            }
+        }
+        ExecutionUpdate update;
+        update.live = is_live;
+        data::CallGuarded("binanceus ws: execution callback", callback, update);
+    }
+
+    void EmitCatchUp() {
+        {
+            std::lock_guard lock(mutex);
+            if (stopped) {
+                return;
+            }
+        }
+        ExecutionUpdate update;
+        update.catch_up = true;
+        data::CallGuarded("binanceus ws: execution callback", callback, update);
+    }
+
+    void ScheduleReconnect(std::uint64_t gen, std::uint64_t streak) {
+        data::BinanceUSWsHost* host_ptr = nullptr;
+        std::chrono::milliseconds delay{0};
+        {
+            std::lock_guard lock(mutex);
+            if (stopped || !connected || connection_gen != gen) {
+                return;
+            }
+            if (retry_initial_delay.count() > 0) {
+                const auto shift =
+                    std::min<std::uint64_t>(streak > 0 ? streak - 1 : 0, 6);
+                const auto scaled =
+                    retry_initial_delay * (std::int64_t{1} << shift);
+                delay = std::min(scaled, std::chrono::milliseconds(30'000));
+            }
+            host_ptr = host.get();
+        }
+        if (host_ptr) {
+            host_ptr->ReconnectAfter(delay);
+        }
+    }
+};
+
 BinanceUSTradingVenue::BinanceUSTradingVenue(
     config::BinanceUSCredentials credentials,
     std::shared_ptr<data::DataSource> data_source,
@@ -387,12 +512,34 @@ BinanceUSTradingVenue::BinanceUSTradingVenue(
     : mCredentials(credentials),
       mDataSource(std::move(data_source)),
       mSymbols(std::move(symbols)),
+      mConfiguredSymbols(NormalizeConfigured(mSymbols)),
       mApi(std::move(credentials),
            http ? std::move(http) : net::MakeTimedHttpClient(), options),
+      mWsApiUrl(options.ws_api_url),
+      mWsSilenceTimeout(options.ws_silence_timeout),
+      mWsRetryInitialDelay(options.ws_retry_initial_delay),
+      mMakeSocket(options.make_socket),
+      mLatency(options.latency ? options.latency : &net::HttpLatency()),
       mClock(options.clock),
       mSleep(options.sleeper),
       mOrderLimiter(options.orders_per_second, options.order_burst),
       mClientTag(RandomTag()) {}
+
+BinanceUSTradingVenue::~BinanceUSTradingVenue() {
+    std::vector<std::shared_ptr<ExecutionStreamCore>> active;
+    {
+        std::lock_guard lock(mStreamsMutex);
+        for (const auto& weak : mStreams) {
+            if (auto core = weak.lock()) {
+                active.push_back(std::move(core));
+            }
+        }
+        mStreams.clear();
+    }
+    for (const auto& core : active) {
+        core->Stop();
+    }
+}
 
 void BinanceUSTradingVenue::Remember(const std::string& order_id,
                                      const types::Symbol& symbol) {
@@ -1286,6 +1433,653 @@ Result<std::vector<types::Balance>> BinanceUSTradingVenue::GetBalances() {
         }
     }
     return out;
+}
+
+class BinanceUSTradingVenue::ExecutionSubscription final
+    : public data::Subscription {
+   public:
+    explicit ExecutionSubscription(std::shared_ptr<ExecutionStreamCore> core)
+        : mCore(std::move(core)) {}
+
+    ~ExecutionSubscription() override { Stop(); }
+
+    void Stop() override {
+        if (mCore) {
+            mCore->Stop();
+        }
+    }
+
+   private:
+    std::shared_ptr<ExecutionStreamCore> mCore;
+};
+
+namespace {
+
+Result<types::OrderStatus> ParseExecutionReportOrder(
+    const json& ev, const types::Symbol& symbol) {
+    auto id = IntegerMember(ev, "i");
+    auto side_str = TextMember(ev, "S");
+    auto type_str = TextMember(ev, "o");
+    auto qty = DecimalMember(ev, "q");
+    auto filled = DecimalMember(ev, "z");
+    auto status_str = TextMember(ev, "X");
+    if (!id) return std::unexpected(id.error());
+    if (*id <= 0) {
+        return std::unexpected(Malformed("non-positive \"i\" (orderId)"));
+    }
+    if (!side_str) return std::unexpected(side_str.error());
+    if (!type_str) return std::unexpected(type_str.error());
+    if (!qty) return std::unexpected(qty.error());
+    if (qty->Sign() <= 0) {
+        return std::unexpected(Malformed("non-positive \"q\" (origQty)"));
+    }
+    if (!filled) return std::unexpected(filled.error());
+    if (filled->Sign() < 0) {
+        return std::unexpected(Malformed("negative \"z\" (executedQty)"));
+    }
+    if (!status_str) return std::unexpected(status_str.error());
+    if (*status_str != "NEW" && *status_str != "PENDING_NEW" &&
+        *status_str != "PARTIALLY_FILLED" && *status_str != "FILLED" &&
+        *status_str != "CANCELED" && *status_str != "PENDING_CANCEL" &&
+        *status_str != "REJECTED" && *status_str != "EXPIRED" &&
+        *status_str != "EXPIRED_IN_MATCH") {
+        return std::unexpected(
+            Malformed("unknown order status \"" + *status_str + "\""));
+    }
+
+    auto side = SideFrom(*side_str);
+    if (!side) return std::unexpected(side.error());
+    auto type = OrderTypeFrom(*type_str);
+    if (!type) return std::unexpected(type.error());
+    auto tif = TimeInForceFrom(OptionalText(ev, "f"));
+    if (!tif) return std::unexpected(tif.error());
+
+    types::OrderStatus order;
+    order.order_id = std::to_string(*id);
+    // On CANCELED, `c` is the cancel request's ID while `C` carries the
+    // original placed order's clientOrderId.
+    const std::string orig_cid = OptionalText(ev, "C");
+    const std::string cid = OptionalText(ev, "c");
+    if (!orig_cid.empty() && orig_cid != "null") {
+        order.client_order_id = orig_cid;
+    } else if (cid != "null") {
+        order.client_order_id = cid;
+    }
+
+    if (ev.contains("g") && !ev["g"].is_null()) {
+        auto list_id = IntegerMember(ev, "g");
+        if (!list_id) {
+            return std::unexpected(list_id.error());
+        }
+        if (*list_id < -1) {
+            return std::unexpected(Malformed("invalid \"g\" (orderListId)"));
+        }
+        if (*list_id >= 0) {
+            order.oco_id = std::to_string(*list_id);
+        }
+    }
+
+    order.symbol = symbol;
+    order.side = *side;
+    order.type = *type;
+    order.time_in_force = *tif;
+    order.quantity = *qty;
+    order.filled_quantity = *filled;
+    order.state = OrderStateFrom(*status_str, *filled);
+
+    if (ev.contains("p") && !ev["p"].is_null()) {
+        auto price = DecimalMember(ev, "p");
+        if (!price) return std::unexpected(price.error());
+        if (price->Sign() < 0) {
+            return std::unexpected(Malformed("negative \"p\" (price)"));
+        }
+        if (price->Sign() > 0) {
+            order.limit_price = *price;
+        }
+    }
+    if (ev.contains("P") && !ev["P"].is_null()) {
+        auto stop = DecimalMember(ev, "P");
+        if (!stop) return std::unexpected(stop.error());
+        if (stop->Sign() < 0) {
+            return std::unexpected(Malformed("negative \"P\" (stopPrice)"));
+        }
+        if (stop->Sign() > 0) {
+            order.stop_price = *stop;
+        }
+    }
+    if (ev.contains("Z") && !ev["Z"].is_null()) {
+        auto quote = DecimalMember(ev, "Z");
+        if (!quote) return std::unexpected(quote.error());
+        if (filled->Sign() > 0 && quote->Sign() > 0) {
+            order.average_fill_price = types::Decimal::Divide(
+                *quote, *filled, 8, types::Rounding::kNearest);
+        }
+    }
+
+    if (auto created = IntegerMember(ev, "O"); created && *created > 0) {
+        order.created_time = types::FromEpochMillis(*created);
+    }
+    if (auto txn = IntegerMember(ev, "T"); txn && *txn > 0) {
+        order.updated_time = types::FromEpochMillis(*txn);
+    } else if (auto ev_time = IntegerMember(ev, "E"); ev_time && *ev_time > 0) {
+        order.updated_time = types::FromEpochMillis(*ev_time);
+    } else {
+        order.updated_time = order.created_time;
+    }
+
+    const std::string reason = OptionalText(ev, "r");
+    if (!reason.empty() && reason != "NONE") {
+        order.reason = reason;
+    }
+    return order;
+}
+
+}  // namespace
+
+void BinanceUSTradingVenue::HandleExecutionReport(
+    const json& ev, types::Timestamp received,
+    const ExecutionCallback& callback) {
+    const auto emit_catch_up = [&] {
+        ExecutionUpdate update;
+        update.catch_up = true;
+        data::CallGuarded("binanceus ws: execution callback", callback, update);
+    };
+    auto native = TextMember(ev, "s");
+    if (!native || native->empty()) {
+        spdlog::warn("binanceus ws: executionReport missing symbol");
+        emit_catch_up();
+        return;
+    }
+    for (char& ch : *native) {
+        ch = static_cast<char>(std::toupper(static_cast<unsigned char>(ch)));
+    }
+    auto symbol = data::FromBinanceUSSymbol(*native);
+    if (!symbol) {
+        spdlog::warn("binanceus ws: {}", symbol.error().message);
+        emit_catch_up();
+        return;
+    }
+    if (!mConfiguredSymbols.contains(*symbol)) {
+        return;
+    }
+
+    auto exec_type = TextMember(ev, "x");
+    if (!exec_type || exec_type->empty()) {
+        spdlog::warn("binanceus ws: executionReport missing 'x'");
+        emit_catch_up();
+        return;
+    }
+    auto order = ParseExecutionReportOrder(ev, *symbol);
+    if (!order) {
+        spdlog::warn("binanceus ws: malformed executionReport: {}",
+                     order.error().message);
+        emit_catch_up();
+        return;
+    }
+
+    std::optional<std::int64_t> event_ms;
+    if (auto e = IntegerMember(ev, "E"); e && *e > 0) {
+        event_ms = *e;
+    } else if (auto t = IntegerMember(ev, "T"); t && *t > 0) {
+        event_ms = *t;
+    }
+    if (event_ms && mLatency && received.time_since_epoch().count() > 0) {
+        constexpr std::int64_t kMaxLagMs = 86'400'000;
+        const double receipt_ms =
+            static_cast<double>(types::ToEpochMillis(received)) +
+            static_cast<double>(mApi.ClockOffsetMs());
+        const double raw_lag = receipt_ms - static_cast<double>(*event_ms);
+        const auto lag_ms = static_cast<std::int64_t>(
+            std::clamp(raw_lag, 0.0, static_cast<double>(kMaxLagMs)));
+        mLatency->Record("WS binanceus executionReport",
+                         std::chrono::milliseconds(lag_ms), true, 200);
+    }
+
+    RememberIfAbsent(order->order_id, *symbol);
+
+    // Only x == "TRADE" represents an execution fill (ignore TRADE_PREVENTION,
+    // NEW, CANCELED, EXPIRED, etc.).
+    if (*exec_type != "TRADE") {
+        ExecutionUpdate update;
+        update.order = std::move(*order);
+        data::CallGuarded("binanceus ws: execution callback", callback, update);
+        return;
+    }
+
+    auto trade_id = IntegerMember(ev, "t");
+    auto last_qty = DecimalMember(ev, "l");
+    auto last_price = DecimalMember(ev, "L");
+    auto fee = DecimalMember(ev, "n");
+    auto maker = Member(ev, "m");
+    auto txn_ms = IntegerMember(ev, "T");
+    if (!txn_ms) {
+        txn_ms = IntegerMember(ev, "E");
+    }
+    const std::int64_t fill_ms = txn_ms ? *txn_ms : 0;
+    const std::string fill_key =
+        (trade_id && *trade_id >= 0)
+            ? (*native + ":" + std::to_string(*trade_id))
+        : trade_id ? (*native + ":bad:" + std::to_string(*trade_id) + ":" +
+                      order->order_id + ":" + std::to_string(fill_ms))
+                   : (*native + ":bad:missing_t:" + order->order_id + ":" +
+                      std::to_string(fill_ms));
+
+    std::string bad;
+    if (!trade_id) {
+        bad = trade_id.error().message;
+    } else if (*trade_id < 0) {
+        bad = "invalid trade id " + std::to_string(*trade_id);
+    } else if (!last_price) {
+        bad = last_price.error().message;
+    } else if (last_price->Sign() <= 0) {
+        bad = "non-positive price " + last_price->ToString();
+    } else if (!last_qty) {
+        bad = last_qty.error().message;
+    } else if (last_qty->Sign() <= 0) {
+        bad = "non-positive qty " + last_qty->ToString();
+    } else if (!fee) {
+        bad = fee.error().message;
+    } else if (fee->Sign() < 0) {
+        bad = "negative commission " + fee->ToString();
+    } else if (!maker || !maker->is_boolean()) {
+        bad = "\"m\" is not a boolean";
+    } else if (!txn_ms || *txn_ms < 0) {
+        bad = "missing trade time";
+    }
+
+    if (!bad.empty()) {
+        mBadFills.ReportOnce("binanceus", fill_key, *symbol, bad);
+        ExecutionUpdate update;
+        update.order = std::move(*order);
+        update.catch_up = true;
+        data::CallGuarded("binanceus ws: execution callback", callback, update);
+        return;
+    }
+
+    types::Fill fill;
+    fill.fill_id = fill_key;
+    fill.order_id = order->order_id;
+    fill.client_order_id = order->client_order_id;
+    fill.symbol = *symbol;
+    fill.side = order->side;
+    fill.quantity = *last_qty;
+    fill.price = *last_price;
+    fill.fee = *fee;
+    const std::string fee_asset = OptionalText(ev, "N");
+    if (fee_asset != "null") {
+        fill.fee_asset = fee_asset;
+    }
+    fill.liquidity = maker->get<bool>() ? types::Liquidity::kMaker
+                                        : types::Liquidity::kTaker;
+    fill.time = types::FromEpochMillis(*txn_ms);
+
+    ExecutionUpdate update;
+    update.fill = std::move(fill);
+    update.order = std::move(*order);
+    data::CallGuarded("binanceus ws: execution callback", callback, update);
+}
+
+Result<std::unique_ptr<data::Subscription>>
+BinanceUSTradingVenue::StreamExecutions(ExecutionCallback callback) {
+    if (!callback) {
+        return MakeError(ErrorCategory::kInvalidArgument,
+                         "StreamExecutions: no callback");
+    }
+    if (mCredentials.api_key.empty() || mCredentials.api_secret.empty()) {
+        return MakeError(ErrorCategory::kAuth,
+                         "binanceus StreamExecutions: missing API credentials");
+    }
+
+    auto core = std::make_shared<ExecutionStreamCore>();
+    core->venue = this;
+    core->callback = std::move(callback);
+    core->retry_initial_delay = mWsRetryInitialDelay;
+    const std::weak_ptr<ExecutionStreamCore> weak_core = core;
+
+    data::BinanceUSWsHost::Callbacks ws_cb;
+    ws_cb.on_open = [weak_core](bool) {
+        auto c = weak_core.lock();
+        if (!c) {
+            return;
+        }
+        bool was_live = false;
+        std::uint64_t gen = 0;
+        {
+            std::lock_guard lock(c->mutex);
+            if (c->stopped) {
+                return;
+            }
+            gen = ++c->connection_gen;
+            c->connected = true;
+            if (c->subscribed) {
+                c->subscribed = false;
+                was_live = true;
+            }
+            c->retried_clock = false;
+            c->pending_sub_id.clear();
+            c->subscription_id.reset();
+        }
+        if (was_live) {
+            c->EmitLive(false);
+        }
+        c->venue->mApi.EnsureClockSynced();
+
+        std::string payload;
+        data::BinanceUSWsHost* host_ptr = nullptr;
+        {
+            std::lock_guard lock(c->mutex);
+            if (c->stopped || !c->connected || c->connection_gen != gen) {
+                return;
+            }
+            const std::string id = std::to_string(++c->next_request_id);
+            c->pending_sub_id = id;
+            payload = c->venue->mApi.WsSubscribeSignatureRequest(id).dump();
+            host_ptr = c->host.get();
+        }
+        if (host_ptr) {
+            host_ptr->Send(payload);
+        }
+    };
+
+    ws_cb.on_close = [weak_core](std::string_view) {
+        auto c = weak_core.lock();
+        if (!c) {
+            return;
+        }
+        bool was_live = false;
+        {
+            std::lock_guard lock(c->mutex);
+            c->connected = false;
+            c->pending_sub_id.clear();
+            c->subscription_id.reset();
+            if (c->subscribed) {
+                c->subscribed = false;
+                was_live = !c->stopped;
+            }
+        }
+        if (was_live) {
+            c->EmitLive(false);
+        }
+    };
+
+    ws_cb.on_parse_error = [weak_core](std::string_view) {
+        if (auto c = weak_core.lock()) {
+            c->EmitCatchUp();
+        }
+    };
+
+    ws_cb.on_stop = [weak_core]() -> std::string {
+        auto c = weak_core.lock();
+        if (!c) {
+            return {};
+        }
+        std::lock_guard lock(c->mutex);
+        if (!c->subscribed) {
+            return {};
+        }
+        c->subscribed = false;
+        const std::string id = std::to_string(++c->next_request_id);
+        json params = json::object();
+        if (c->subscription_id) {
+            params["subscriptionId"] = *c->subscription_id;
+        }
+        c->subscription_id.reset();
+        return json{{"id", id},
+                    {"method", "userDataStream.unsubscribe"},
+                    {"params", std::move(params)}}
+            .dump();
+    };
+
+    ws_cb.on_message = [weak_core](const json& msg, types::Timestamp received) {
+        auto c = weak_core.lock();
+        if (!c) {
+            return;
+        }
+        if (!msg.is_object()) {
+            spdlog::warn("binanceus ws: non-object user-data message");
+            c->EmitCatchUp();
+            return;
+        }
+
+        const json* ev = nullptr;
+        if (msg.contains("event")) {
+            if (!msg["event"].is_object()) {
+                spdlog::warn(
+                    "binanceus ws: malformed user-data event envelope");
+                c->EmitCatchUp();
+                return;
+            }
+            ev = &msg["event"];
+        } else if (msg.contains("e")) {
+            if (!msg["e"].is_string()) {
+                spdlog::warn("binanceus ws: user-data event missing 'e'");
+                c->EmitCatchUp();
+                return;
+            }
+            ev = &msg;
+        }
+        if (ev) {
+            const std::string event_type = OptionalText(*ev, "e");
+            if (event_type.empty()) {
+                spdlog::warn("binanceus ws: user-data event missing 'e'");
+                c->EmitCatchUp();
+                return;
+            }
+            if (event_type == "eventStreamTerminated" ||
+                event_type == "serverShutdown") {
+                if (event_type == "serverShutdown") {
+                    spdlog::warn(
+                        "binanceus ws: server shutdown notice; reconnecting");
+                } else {
+                    spdlog::warn(
+                        "binanceus ws: user-data stream terminated; "
+                        "reconnecting");
+                }
+                bool was_live = false;
+                {
+                    std::lock_guard lock(c->mutex);
+                    if (c->subscribed) {
+                        c->subscribed = false;
+                        was_live = !c->stopped;
+                    }
+                    c->subscription_id.reset();
+                    c->pending_sub_id.clear();
+                }
+                if (was_live) {
+                    c->EmitLive(false);
+                }
+                data::BinanceUSWsHost* host_ptr = nullptr;
+                {
+                    std::lock_guard lock(c->mutex);
+                    if (!c->stopped) {
+                        host_ptr = c->host.get();
+                    }
+                }
+                if (host_ptr) {
+                    host_ptr->Reconnect();
+                }
+                return;
+            }
+            if (event_type == "executionReport") {
+                {
+                    std::lock_guard lock(c->mutex);
+                    if (c->stopped) {
+                        return;
+                    }
+                }
+                c->venue->HandleExecutionReport(*ev, received, c->callback);
+                return;
+            }
+            if (event_type == "outboundAccountPosition" ||
+                event_type == "balanceUpdate" || event_type == "listStatus" ||
+                event_type == "externalLockUpdate") {
+                return;
+            }
+            spdlog::warn("binanceus ws: unhandled user-data event '{}'",
+                         event_type);
+            c->EmitCatchUp();
+            return;
+        }
+
+        if (!msg.contains("status") || !msg["status"].is_number_integer()) {
+            spdlog::warn("binanceus ws: unrecognized user-data message");
+            c->EmitCatchUp();
+            return;
+        }
+        std::string id_str;
+        if (msg.contains("id") && msg["id"].is_string()) {
+            id_str = msg["id"].get<std::string>();
+        } else if (msg.contains("id") && msg["id"].is_number_integer()) {
+            id_str = std::to_string(msg["id"].get<std::int64_t>());
+        }
+        const int status = msg["status"].get<int>();
+
+        std::uint64_t gen = 0;
+        std::uint64_t failure_streak = 0;
+        bool recovered_after_failure = false;
+        bool was_live = false;
+        bool retry_clock = false;
+        int err_code = 0;
+        std::string err_msg = "unknown error";
+        {
+            std::lock_guard lock(c->mutex);
+            if (c->stopped || id_str.empty() || id_str != c->pending_sub_id) {
+                return;
+            }
+            c->pending_sub_id.clear();
+            gen = c->connection_gen;
+            if (status == 200) {
+                c->subscribed = true;
+                recovered_after_failure = (c->consecutive_sub_failures > 0);
+                c->consecutive_sub_failures = 0;
+                c->subscription_id.reset();
+                if (msg.contains("result") && msg["result"].is_object()) {
+                    const auto& res = msg["result"];
+                    if (res.contains("subscriptionId") &&
+                        res["subscriptionId"].is_number_integer()) {
+                        c->subscription_id =
+                            res["subscriptionId"].get<std::int64_t>();
+                    }
+                }
+            } else {
+                if (c->subscribed) {
+                    c->subscribed = false;
+                    was_live = true;
+                }
+                if (msg.contains("error") && msg["error"].is_object()) {
+                    const auto& err = msg["error"];
+                    if (err.contains("code") &&
+                        err["code"].is_number_integer()) {
+                        err_code = err["code"].get<int>();
+                    }
+                    if (err.contains("msg") && err["msg"].is_string()) {
+                        err_msg = err["msg"].get<std::string>();
+                    }
+                }
+                if (err_code == -1021 && !c->retried_clock) {
+                    c->retried_clock = true;
+                    retry_clock = true;
+                } else {
+                    failure_streak = ++c->consecutive_sub_failures;
+                }
+            }
+        }
+
+        if (status == 200) {
+            if (recovered_after_failure) {
+                spdlog::info("binanceus ws: user-data subscription recovered");
+            }
+            c->EmitLive(true);
+            return;
+        }
+        if (was_live) {
+            c->EmitLive(false);
+        }
+
+        if (retry_clock) {
+            spdlog::warn(
+                "binanceus ws: user-data subscribe timestamp refused (-1021); "
+                "resyncing clock and retrying");
+            auto synced = c->venue->mApi.ResyncClock();
+            if (!synced) {
+                std::uint64_t streak = 0;
+                {
+                    std::lock_guard lock(c->mutex);
+                    streak = ++c->consecutive_sub_failures;
+                }
+                const std::string redacted = RedactSecrets(
+                    synced.error().ToString(), c->venue->mCredentials);
+                if (streak <= 1) {
+                    spdlog::error(
+                        "binanceus ws: user-data clock resync failed after "
+                        "-1021: {}; reconnecting",
+                        redacted);
+                } else {
+                    spdlog::warn(
+                        "binanceus ws: user-data clock resync still failing "
+                        "(streak {}): {}; reconnecting",
+                        streak, redacted);
+                }
+                c->ScheduleReconnect(gen, streak);
+                return;
+            }
+
+            std::string retry_payload;
+            data::BinanceUSWsHost* host_ptr = nullptr;
+            {
+                std::lock_guard lock(c->mutex);
+                if (c->stopped || !c->connected || c->connection_gen != gen) {
+                    return;
+                }
+                const std::string retry_id =
+                    std::to_string(++c->next_request_id);
+                c->pending_sub_id = retry_id;
+                retry_payload =
+                    c->venue->mApi.WsSubscribeSignatureRequest(retry_id).dump();
+                host_ptr = c->host.get();
+            }
+            if (host_ptr) {
+                host_ptr->Send(retry_payload);
+            }
+            return;
+        }
+
+        const std::string redacted =
+            RedactSecrets(err_msg, c->venue->mCredentials);
+        if (failure_streak <= 1) {
+            spdlog::error(
+                "binanceus ws: user-data subscription failed "
+                "(status {}, code {}): {}",
+                status, err_code, redacted);
+        } else {
+            spdlog::warn(
+                "binanceus ws: user-data subscription still failing "
+                "(streak {}, status {}, code {}): {}",
+                failure_streak, status, err_code, redacted);
+        }
+        const bool auth_error = status == 401 || status == 403 ||
+                                err_code == -1022 || err_code == -2014 ||
+                                err_code == -2015;
+        if (!auth_error) {
+            c->ScheduleReconnect(gen, failure_streak);
+        }
+    };
+
+    auto socket = mMakeSocket ? mMakeSocket() : nullptr;
+    core->host = std::make_unique<data::BinanceUSWsHost>(
+        mWsApiUrl, std::move(ws_cb),
+        data::BinanceUSWsHost::Options{mWsSilenceTimeout, mClock},
+        std::move(socket));
+
+    {
+        std::lock_guard lock(mStreamsMutex);
+        std::erase_if(mStreams,
+                      [](const auto& weak) { return weak.expired(); });
+        mStreams.push_back(core);
+    }
+
+    core->host->Start();
+    return std::make_unique<ExecutionSubscription>(std::move(core));
 }
 
 }  // namespace kestrel::trading

@@ -5,6 +5,7 @@
 #include <chrono>
 
 #include "binanceus_trading_test_support.hpp"
+#include "kestrel/util/hmac.hpp"
 #include "test_helpers.hpp"
 
 namespace kestrel::trading {
@@ -279,6 +280,36 @@ TEST(BinanceUSApi, ParsesNumbersWithoutLosingDigits) {
     auto body = api.Public("/api/v3/x", {}, 1);
     ASSERT_OK(body);
     EXPECT_EQ((*body)["v"].get<std::string>(), "0.12345678901234");
+}
+
+TEST(BinanceUSApi, SignsWebSocketApiSubscribeInAsciiOrderWithClockOffset) {
+    Fixture f;
+    f.ServerTime(kLocalMs + 2500);
+    auto api = f.Api(kDocSecret);
+    api.EnsureClockSynced();
+    EXPECT_EQ(api.ClockOffsetMs(), 2500);
+
+    // Extra keys sort strictly in ASCII order around apiKey / recvWindow /
+    // timestamp ('Z_key' < 'apiKey' < 'middle' < 'recvWindow' < 'timestamp').
+    EXPECT_EQ(
+        api.WsSignaturePayload({{"middle", "a b"}, {"Z_key", "1"}}, 99),
+        "Z_key=1&apiKey=the-key&middle=a%20b&recvWindow=5000&timestamp=99");
+
+    const auto req = api.WsSubscribeSignatureRequest("sub-1");
+    EXPECT_EQ(req.at("id"), "sub-1");
+    EXPECT_EQ(req.at("method"), "userDataStream.subscribe.signature");
+
+    const auto& params = req.at("params");
+    EXPECT_EQ(params.at("apiKey"), "the-key");
+    EXPECT_EQ(params.at("recvWindow"), 5000);
+    EXPECT_EQ(params.at("timestamp"), kLocalMs + 2500);
+
+    const std::string expected_payload =
+        "apiKey=the-key&recvWindow=5000&timestamp=" +
+        std::to_string(kLocalMs + 2500);
+    const std::string expected_sig =
+        util::HexEncode(util::HmacSha256(kDocSecret, expected_payload));
+    EXPECT_EQ(params.at("signature"), expected_sig);
 }
 
 }  // namespace

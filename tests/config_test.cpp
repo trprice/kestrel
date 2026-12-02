@@ -2549,4 +2549,49 @@ TEST(Factory, CreateRunnerWiresTradeLogRunIdIntoBinanceUSAndKrakenClientTags) {
     EXPECT_EQ(plain_ack->order_id, "PAPER-O000001");
 }
 
+TEST(Config, BinanceUSConfigParsesWsApiUrlAndRejectsNonStrings) {
+    auto defaults = config::BinanceUSConfiguration::Parse(
+        "[general]\nprovider='binanceus'\nsymbols=['ZEC/USDT']\n", NoEnv());
+    ASSERT_OK(defaults);
+    EXPECT_EQ(defaults->RestUrl(), "https://api.binance.us");
+    EXPECT_EQ(defaults->WsUrl(), "wss://stream.binance.us:9443");
+    EXPECT_EQ(defaults->WsApiUrl(), "wss://ws-api.binance.us:443/ws-api/v3");
+
+    auto custom = config::BinanceUSConfiguration::Parse(
+        "[general]\nprovider='binanceus'\nmode='live'\nsymbols=['ZEC/USDT']\n"
+        "[binanceus]\nrest_url='https://rest.binance.test'\n"
+        "ws_url='wss://stream.binance.test:9443'\n"
+        "ws_api_url='wss://ws-api.binance.test:9443/ws-api/v3'\n",
+        NoEnv({{"KESTREL_BINANCEUS_API_KEY", "k"},
+               {"KESTREL_BINANCEUS_API_SECRET", "s"}}));
+    ASSERT_OK(custom);
+    EXPECT_EQ(custom->RestUrl(), "https://rest.binance.test");
+    EXPECT_EQ(custom->WsUrl(), "wss://stream.binance.test:9443");
+    EXPECT_EQ(custom->WsApiUrl(), "wss://ws-api.binance.test:9443/ws-api/v3");
+
+    auto components = CreateComponents(*custom);
+    ASSERT_OK(components);
+    EXPECT_EQ(components->data_source->Name(), "binanceus");
+    EXPECT_EQ(components->venue->Name(), "binanceus");
+
+    auto ds = CreateDataSource(*custom);
+    ASSERT_OK(ds);
+    EXPECT_EQ((*ds)->Name(), "binanceus");
+
+    auto bad = config::BinanceUSConfiguration::Parse(
+        "[general]\nprovider='binanceus'\nsymbols=['ZEC/USDT']\n"
+        "[binanceus]\nws_api_url = 123\n",
+        NoEnv());
+    ASSERT_FALSE(bad.has_value());
+    EXPECT_EQ(bad.error().category, types::ErrorCategory::kInvalidArgument);
+
+    auto empty_url = config::BinanceUSConfiguration::Parse(
+        "[general]\nprovider='binanceus'\nsymbols=['ZEC/USDT']\n"
+        "[binanceus]\nws_api_url = ''\n",
+        NoEnv());
+    ASSERT_FALSE(empty_url.has_value());
+    EXPECT_EQ(empty_url.error().category,
+              types::ErrorCategory::kInvalidArgument);
+}
+
 }  // namespace

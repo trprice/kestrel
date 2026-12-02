@@ -160,8 +160,8 @@ What every trading venue does (`include/kestrel/trading/trading_venue.hpp`):
   with stream liveness (`ExecutionUpdate{.live = true}` once subscribed and
   after each reconnect, `ExecutionUpdate{.live = false}` when disconnected) and
   catch-up requests (`ExecutionUpdate{.catch_up = true}` when an event could
-  not be parsed or matched). Optional: only the paper venue has it
-  so far.
+  not be parsed or matched). Optional: the paper and Binance.US venues have
+  it.
 
 Not every venue takes every order. Which time-in-force values and order
 options a venue refuses is in its section or document.
@@ -236,10 +236,17 @@ kept in `[paper] default_quote_asset` (default `USD`).
   how a placement that timed out is found again. `order --test` sends an
   order to Binance's test endpoint, which checks it without placing it, but
   not the balance.
-- **Not pushed yet:** fills are polled. Every poll asks about each symbol in
-  turn, and the requests count against Binance's per-minute request weight,
-  so a run on several symbols needs a longer `fill_poll_interval`. The
-  user-data stream that would push them is in [TODO.md](../../TODO.md).
+- **Pushed executions:** `StreamExecutions` subscribes on `[binanceus]
+  ws_api_url` (`wss://ws-api.binance.us:443/ws-api/v3`) with
+  `userDataStream.subscribe.signature` signed by the API key and secret (no
+  `listenKey` or periodic REST keepalive), turns `executionReport` events on
+  `[general] symbols` into order updates and `<symbol>:<tradeId>` fills
+  matching `GetFills`, records event-to-receipt latency (`WS binanceus
+  executionReport`), and reports stream liveness (`live = true` / `false`) and
+  catch-up notices (`catch_up = true`) so the runner polls at 1 second until
+  subscribed, catches up over REST on reconnect or dropped events, and slows to
+  its 30-second backstop poll while live. Quotes, bars and user data share
+  `BinanceUSWsHost` on separate sockets.
 - **No positions:** spot accounts have only balances, so `GetPositions` is
   empty, and the risk gate counts what it has seen fill since the run started
   (see [running.md](../running.md#one-trader-per-account)).

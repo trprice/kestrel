@@ -21,15 +21,12 @@ Projects; the live checks are under In progress.
 
 1. The real-account checks for Kraken and Schwab, then `live_trading` on by
    default (In progress), when live trading there is planned.
-2. Binance.US pushed executions: its user-data stream (Venues), on a
-   WebSocket host shared by its bar, quote and user-data streams, built
-   first.
-3. Schwab pushed executions: `ACCT_ACTIVITY` (Venues).
-4. Kraken pushed executions: the v2 `executions` channel (In progress).
-5. The `Migrate()` failure tests (Engineering), then quote retention by venue
+2. Schwab pushed executions: `ACCT_ACTIVITY` (Venues).
+3. Kraken pushed executions: the v2 `executions` channel (In progress).
+4. The `Migrate()` failure tests (Engineering), then quote retention by venue
    (Operations).
-6. Continuous crypto recording (Operations), once retention is in.
-7. Research: backtest-against-live checks, `backtest --sweep`, the pair
+5. Continuous crypto recording (Operations), once retention is in.
+6. Research: backtest-against-live checks, `backtest --sweep`, the pair
    scanner (Backtesting and research).
 
 Not now: new strategies, the indicator backlog, MSVC, paper shorting fees.
@@ -120,29 +117,6 @@ Sections in priority order: safety first, then what is in use.
 - [ ] Order-side latency: order acknowledgement, cancel acknowledgement, time
       until a fill shows in `GetFills`, and the venue's clock against ours,
       stored beside `venue_latency`.
-- [ ] Binance.US: a WebSocket host for its streams, built first for the
-      user-data stream below. The bar and quote streams
-      (`binanceus_bar_stream.cpp`, `binanceus_quote_stream.cpp`) each own an
-      `ix::WebSocket` with the same combined-stream URL, ping, reconnect
-      backoff, message switch and `{"stream", "data"}` unwrapping; the
-      user-data stream would be a third copy. One class would own the socket,
-      route messages by stream name, call callbacks through
-      `data::CallGuarded`, and count reconnects for health checks. Share the
-      code, not necessarily the connection: one socket for everything means
-      one drop takes down bars and quotes together, and the user-data URL
-      changes with each new listen key. Within Binance.US only: Kraken's v2
-      channels and Schwab's one streamer connection share little with it.
-- [ ] Binance.US user-data stream behind `StreamExecutions`: listen key from
-      the API key (no new credentials), keepalive about every 30 minutes,
-      `executionReport` to fills and order states, a REST catch-up after a
-      reconnect, and the event time against ours for the fill-visibility
-      latency. Check the current Binance.US docs first: Binance.com has been
-      moving from listen keys to a WebSocket API subscription.
-      - Why: until it lands the venue is polled, and polling `GetFills`
-        (weight 20 with a symbol, since Jul 30 2026) and `GetOpenOrders`
-        (weight 3) every second uses about 1,380 of the 2400 weight per
-        minute the client keeps to, per symbol, so a live run on two or
-        more symbols needs a longer `fill_poll_interval`.
 - [ ] A stop-limit order type, if a venue needs one.
 - [ ] `RateLimiter::Penalize` with a hold, to honour `Retry-After`.
 
@@ -1170,6 +1144,10 @@ the header of the code concerned.
       strategies) to every runner, recorder and strategy log line
 
 ### Venues
+- [x] Binance.US WebSocket host (`BinanceUSWsHost`): shared socket, JSON, 60 s
+      silence watchdog and `CallGuarded` dispatch across Binance.US streams.
+- [x] Binance.US pushed executions (`StreamExecutions`): signed WebSocket API
+      `userDataStream` (`[binanceus] ws_api_url`), with liveness and catch-up.
 - [x] HTTP response-time recording: `TimedHttpClient` on every factory HTTP
       client, a summary when `run` stops, and one-minute rollups in
       `venue_latency` with `[recording]`. `[http] slow_request_ms` sets the

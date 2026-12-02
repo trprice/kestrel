@@ -2,16 +2,25 @@
 
 #include <gtest/gtest.h>
 
+#include <spdlog/sinks/ringbuffer_sink.h>
+#include <spdlog/spdlog.h>
+
+#include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <limits>
 #include <map>
+#include <mutex>
 #include <set>
+#include <thread>
 
 #include "binanceus_trading_test_support.hpp"
+#include "binanceus_ws_test_support.hpp"
 #include "error_lines.hpp"
-#include "kestrel/trading/order_recovery.hpp"
 #include "kestrel/db/account_fill_store.hpp"
 #include "kestrel/trading/client_order_id.hpp"
+#include "kestrel/trading/order_recovery.hpp"
+#include "kestrel/util/hmac.hpp"
 #include "test_helpers.hpp"
 
 namespace kestrel::trading {
@@ -2170,6 +2179,875 @@ TEST(BinanceUSOrders, OwnsBothClientIdFormsOfThisProcessOnly) {
     EXPECT_FALSE(venue->OwnsClientOrderId("kst-" + other_tag8 + "-1"));
     EXPECT_FALSE(venue->OwnsClientOrderId("manual-1"));
     EXPECT_FALSE(venue->OwnsClientOrderId(""));
+}
+
+namespace {
+
+struct StreamFixture {
+    using Wire = kestrel::testing::BinanceUSWire;
+    using FakeSocket = kestrel::testing::FakeBinanceUSSocket;
+
+    std::shared_ptr<RoutedHttp> http = std::make_shared<RoutedHttp>();
+    std::shared_ptr<Wire> wire = std::make_shared<Wire>();
+    net::LatencyStats latency;
+    types::Timestamp now = types::FromEpochMillis(kNowMs);
+
+    std::unique_ptr<BinanceUSTradingVenue> Venue(
+        std::vector<types::Symbol> symbols = {"ZEC/USDT"},
+        config::BinanceUSCredentials creds = {"ws-key-alpha",
+                                              "ws-secret-bravo"},
+        std::chrono::milliseconds retry_delay = 0ms) {
+        BinanceUSApi::Options options;
+        options.ws_api_url = "wss://ws-api.binance.test:443/ws-api/v3";
+        options.ws_silence_timeout = 0ms;
+        options.ws_retry_initial_delay = retry_delay;
+        options.clock = [this] { return now; };
+        options.sleeper = [](std::chrono::milliseconds) {};
+        options.weight_per_second = 100000;
+        options.weight_burst = 100000;
+        options.orders_per_second = 100000;
+        options.order_burst = 100000;
+        options.latency = &latency;
+        options.make_socket = [w = wire] {
+            return std::make_unique<FakeSocket>(w);
+        };
+        return std::make_unique<BinanceUSTradingVenue>(
+            std::move(creds), std::make_shared<RulesSource>(),
+            std::move(symbols), http, options);
+    }
+};
+
+}  // namespace
+
+TEST(BinanceUSStreamExecutions, RejectsMissingCallbackOrMissingCredentials) {
+    StreamFixture f;
+    auto venue = f.Venue();
+    auto no_cb = venue->StreamExecutions({});
+    ASSERT_FALSE(no_cb.has_value());
+    EXPECT_EQ(no_cb.error().category, types::ErrorCategory::kInvalidArgument);
+
+    auto no_creds = f.Venue({"ZEC/USDT"}, {"", ""});
+    auto denied =
+        no_creds->StreamExecutions([](const ExecutionUpdate&) {});
+    ASSERT_FALSE(denied.has_value());
+    EXPECT_EQ(denied.error().category, types::ErrorCategory::kAuth);
+}
+
+TEST(BinanceUSStreamExecutions,
+     SubscribesWithSortedSignatureSyncsClockAndUnsubscribesOnStop) {
+    StreamFixture f;
+    f.http->Push("/api/v3/time",
+                 "{\"serverTime\":" + std::to_string(kNowMs + 1250) + "}");
+    auto venue = f.Venue();
+
+    std::vector<ExecutionUpdate> updates;
+    auto sub = venue->StreamExecutions(
+        [&](const ExecutionUpdate& u) { updates.push_back(u); });
+    ASSERT_OK(sub);
+    EXPECT_EQ(f.wire->url, "wss://ws-api.binance.test:443/ws-api/v3");
+
+    f.wire->Fire(StreamFixture::Wire::Event::kOpen);
+    EXPECT_EQ(f.http->To("/api/v3/time").size(), 1u);
+    ASSERT_EQ(f.wire->sent.size(), 1u);
+
+    const auto& sub_req = f.wire->sent[0];
+    EXPECT_EQ(sub_req.at("id"), "1");
+    EXPECT_EQ(sub_req.at("method"), "userDataStream.subscribe.signature");
+    const auto& params = sub_req.at("params");
+    EXPECT_EQ(params.at("apiKey"), "ws-key-alpha");
+    EXPECT_EQ(params.at("recvWindow"), 5000);
+    EXPECT_EQ(params.at("timestamp"), kNowMs + 1250);
+    const std::string expected_sig = util::HexEncode(util::HmacSha256(
+        "ws-secret-bravo",
+        "apiKey=ws-key-alpha&recvWindow=5000&timestamp=" +
+            std::to_string(kNowMs + 1250)));
+    EXPECT_EQ(params.at("signature"), expected_sig);
+
+    // Initial subscribe ack (status 200) emits live = true so Runner closes
+    // the OnStart() window and switches to its 30 s backstop poll.
+    f.wire->Fire(StreamFixture::Wire::Event::kMessage,
+                 R"({"id":"1","status":200,"result":{"subscriptionId":7}})");
+    ASSERT_EQ(updates.size(), 1u);
+    EXPECT_EQ(updates[0].live, std::optional<bool>(true));
+    EXPECT_FALSE(updates[0].catch_up);
+    EXPECT_FALSE(updates[0].fill.has_value());
+    EXPECT_FALSE(updates[0].order.has_value());
+
+    (*sub)->Stop();
+    EXPECT_EQ(updates.size(), 1u);
+    ASSERT_EQ(f.wire->sent.size(), 2u);
+    EXPECT_EQ(f.wire->sent[1].at("method"), "userDataStream.unsubscribe");
+    EXPECT_EQ(f.wire->sent[1].at("params").at("subscriptionId"), 7);
+    EXPECT_EQ(f.wire->stopped, 1);
+}
+
+TEST(BinanceUSStreamExecutions,
+     ResyncsClockAndRetriesOnMinus1021WithoutLoggingSecrets) {
+    auto ring = std::make_shared<spdlog::sinks::ringbuffer_sink_mt>(64);
+    auto& sinks = spdlog::default_logger()->sinks();
+    sinks.push_back(ring);
+    struct RemoveSink {
+        std::shared_ptr<spdlog::sinks::sink> sink;
+        ~RemoveSink() { std::erase(spdlog::default_logger()->sinks(), sink); }
+    } cleanup{ring};
+
+    StreamFixture f;
+    f.http->Push("/api/v3/time",
+                 "{\"serverTime\":" + std::to_string(kNowMs) + "}");
+    f.http->Push("/api/v3/time",
+                 "{\"serverTime\":" + std::to_string(kNowMs + 4500) + "}");
+    auto venue = f.Venue({"ZEC/USDT"},
+                         {"top-secret-api-key", "top-secret-hmac-key"});
+
+    std::vector<ExecutionUpdate> updates;
+    auto sub = venue->StreamExecutions(
+        [&](const ExecutionUpdate& u) { updates.push_back(u); });
+    ASSERT_OK(sub);
+
+    f.wire->Fire(StreamFixture::Wire::Event::kOpen);
+    ASSERT_EQ(f.wire->sent.size(), 1u);
+    const std::string sig1 =
+        f.wire->sent[0].at("params").at("signature").get<std::string>();
+    EXPECT_EQ(f.wire->sent[0].at("params").at("timestamp"), kNowMs);
+
+    // -1021 triggers clock resync and immediate retry subscribe.
+    f.wire->Fire(
+        StreamFixture::Wire::Event::kMessage,
+        R"({"id":"1","status":400,"error":{"code":-1021,)"
+        R"("msg":"Timestamp outside recvWindow for top-secret-api-key"}})");
+    EXPECT_EQ(f.http->To("/api/v3/time").size(), 2u);
+    ASSERT_EQ(f.wire->sent.size(), 2u);
+    EXPECT_EQ(f.wire->sent[1].at("id"), "2");
+    EXPECT_EQ(f.wire->sent[1].at("params").at("timestamp"), kNowMs + 4500);
+    const std::string sig2 =
+        f.wire->sent[1].at("params").at("signature").get<std::string>();
+
+    // Succeeds on retry: 1st successful subscription emits live = true.
+    f.wire->Fire(StreamFixture::Wire::Event::kMessage,
+                 R"({"id":"2","status":200,"result":{"subscriptionId":0}})");
+    ASSERT_EQ(updates.size(), 1u);
+    EXPECT_EQ(updates[0].live, std::optional<bool>(true));
+
+    // Simulate a reconnect whose subscribe fails with -2015 echoing secrets.
+    f.wire->Fire(StreamFixture::Wire::Event::kClose, "1006 gone");
+    ASSERT_EQ(updates.size(), 2u);
+    EXPECT_EQ(updates[1].live, std::optional<bool>(false));
+    f.wire->Fire(StreamFixture::Wire::Event::kOpen);
+    ASSERT_EQ(f.wire->sent.size(), 3u);
+    f.wire->Fire(
+        StreamFixture::Wire::Event::kMessage,
+        R"({"id":"3","status":401,"error":{"code":-2015,)"
+        R"("msg":"Invalid key top-secret-api-key / top-secret-hmac-key"}})");
+    EXPECT_EQ(updates.size(), 2u);
+
+    for (const auto& line : ring->last_formatted()) {
+        EXPECT_EQ(line.find("top-secret-api-key"), std::string::npos) << line;
+        EXPECT_EQ(line.find("top-secret-hmac-key"), std::string::npos) << line;
+        EXPECT_EQ(line.find(sig1), std::string::npos) << line;
+        EXPECT_EQ(line.find(sig2), std::string::npos) << line;
+    }
+
+    (*sub)->Stop();
+}
+
+TEST(BinanceUSStreamExecutions,
+     TracksStreamLivenessAcrossDisconnectStreamTerminatedAndServerShutdown) {
+    StreamFixture f;
+    f.http->Push("/api/v3/time",
+                 "{\"serverTime\":" + std::to_string(kNowMs) + "}");
+    auto venue = f.Venue();
+
+    std::vector<ExecutionUpdate> updates;
+    auto sub = venue->StreamExecutions(
+        [&](const ExecutionUpdate& u) { updates.push_back(u); });
+    ASSERT_OK(sub);
+
+    // 1. Handshake drop and pre-subscribe serverShutdown leave `live` unset
+    // (false in Runner) without emitting spurious live = false transitions.
+    f.wire->Fire(StreamFixture::Wire::Event::kOpen);
+    f.wire->Fire(StreamFixture::Wire::Event::kClose, "1006 handshake drop");
+    EXPECT_TRUE(updates.empty());
+
+    f.wire->Fire(StreamFixture::Wire::Event::kOpen);
+    f.wire->Fire(StreamFixture::Wire::Event::kMessage,
+                 R"({"event":{"e":"serverShutdown","E":1700000000500}})");
+    EXPECT_EQ(f.wire->closes, 1);
+    f.wire->Fire(StreamFixture::Wire::Event::kClose, "1001 going away");
+    EXPECT_TRUE(updates.empty());
+
+    // 2. First confirmed subscribe (status 200) emits live = true.
+    f.wire->Fire(StreamFixture::Wire::Event::kOpen);
+    ASSERT_EQ(f.wire->sent.size(), 3u);
+    f.wire->Fire(StreamFixture::Wire::Event::kMessage,
+                 R"({"id":"3","status":200,"result":{"subscriptionId":0}})");
+    ASSERT_EQ(updates.size(), 1u);
+    EXPECT_EQ(updates[0].live, std::optional<bool>(true));
+    EXPECT_FALSE(updates[0].catch_up);
+    EXPECT_FALSE(updates[0].fill.has_value());
+    EXPECT_FALSE(updates[0].order.has_value());
+
+    // 3. Socket close on a live session emits live = false; reconnect + 2nd
+    // status 200 ack emits live = true again.
+    f.wire->Fire(StreamFixture::Wire::Event::kClose, "1006 dropped");
+    ASSERT_EQ(updates.size(), 2u);
+    EXPECT_EQ(updates[1].live, std::optional<bool>(false));
+
+    f.wire->Fire(StreamFixture::Wire::Event::kOpen);
+    EXPECT_EQ(updates.size(), 2u);
+    ASSERT_EQ(f.wire->sent.size(), 4u);
+    f.wire->Fire(StreamFixture::Wire::Event::kMessage,
+                 R"({"id":"4","status":200,"result":{"subscriptionId":1}})");
+    ASSERT_EQ(updates.size(), 3u);
+    EXPECT_EQ(updates[2].live, std::optional<bool>(true));
+
+    // 4. eventStreamTerminated emits live = false once, closes immediately,
+    // and resubscribes to live = true.
+    f.wire->Fire(
+        StreamFixture::Wire::Event::kMessage,
+        R"({"subscriptionId":1,"event":{"e":"eventStreamTerminated",)"
+        R"("E":1700000001000}})");
+    EXPECT_EQ(f.wire->closes, 2);
+    ASSERT_EQ(updates.size(), 4u);
+    EXPECT_EQ(updates[3].live, std::optional<bool>(false));
+    f.wire->Fire(StreamFixture::Wire::Event::kClose, "1000 closed");
+    EXPECT_EQ(updates.size(), 4u);
+
+    f.wire->Fire(StreamFixture::Wire::Event::kOpen);
+    ASSERT_EQ(f.wire->sent.size(), 5u);
+    f.wire->Fire(StreamFixture::Wire::Event::kMessage,
+                 R"({"id":"5","status":200,"result":{"subscriptionId":2}})");
+    ASSERT_EQ(updates.size(), 5u);
+    EXPECT_EQ(updates[4].live, std::optional<bool>(true));
+
+    // 5. serverShutdown on a live session emits live = false and triggers an
+    // immediate Reconnect() without waiting for the server's TCP close.
+    f.wire->Fire(StreamFixture::Wire::Event::kMessage,
+                 R"({"subscriptionId":2,"event":{"e":"serverShutdown",)"
+                 R"("E":1700000002000}})");
+    EXPECT_EQ(f.wire->closes, 3);
+    ASSERT_EQ(updates.size(), 6u);
+    EXPECT_EQ(updates[5].live, std::optional<bool>(false));
+    f.wire->Fire(StreamFixture::Wire::Event::kClose, "1001 rollover");
+    EXPECT_EQ(updates.size(), 6u);
+
+    (*sub)->Stop();
+}
+
+TEST(BinanceUSStreamExecutions,
+     EmitsCatchUpOnMalformedFramesWhileIgnoringForeignSymbolsAndAccountEvents) {
+    StreamFixture f;
+    f.http->Push("/api/v3/time",
+                 "{\"serverTime\":" + std::to_string(kNowMs) + "}");
+    auto venue = f.Venue({"ZEC/USDT"});
+
+    std::vector<ExecutionUpdate> updates;
+    auto sub = venue->StreamExecutions(
+        [&](const ExecutionUpdate& u) { updates.push_back(u); });
+    ASSERT_OK(sub);
+    f.wire->Fire(StreamFixture::Wire::Event::kOpen);
+    f.wire->Fire(StreamFixture::Wire::Event::kMessage,
+                 R"({"id":"1","status":200,"result":{"subscriptionId":0}})");
+    ASSERT_EQ(updates.size(), 1u);
+    EXPECT_EQ(updates[0].live, std::optional<bool>(true));
+    updates.clear();
+
+    // Benign account/OCO events and foreign symbols do NOT trigger catch_up.
+    f.wire->Fire(
+        StreamFixture::Wire::Event::kMessage,
+        R"({"subscriptionId":0,"event":{"e":"outboundAccountPosition",)"
+        R"("E":1700000000010}})");
+    f.wire->Fire(StreamFixture::Wire::Event::kMessage,
+                 R"({"subscriptionId":0,"event":{"e":"balanceUpdate",)"
+                 R"("E":1700000000011}})");
+    f.wire->Fire(StreamFixture::Wire::Event::kMessage,
+                 R"({"subscriptionId":0,"event":{"e":"listStatus",)"
+                 R"("E":1700000000012}})");
+    f.wire->Fire(
+        StreamFixture::Wire::Event::kMessage,
+        R"({"subscriptionId":0,"event":{"e":"executionReport",)"
+        R"("E":1700000000013,"s":"ETHUSDT","S":"SIDEWAYS"}})");
+    EXPECT_TRUE(updates.empty());
+
+    // Malformed raw JSON, bad envelopes, and unparseable executionReport frames
+    // each emit ExecutionUpdate{.catch_up = true} without changing `live`.
+    const std::vector<std::string> bad_frames = {
+        "{broken json",
+        "[1,2,3]",
+        R"({"subscriptionId":0,"event":"not-an-object"})",
+        R"({"subscriptionId":0,"event":{"E":1700000000020}})",
+        R"({"subscriptionId":0})",
+        R"({"subscriptionId":0,"event":{"e":"executionReport","E":1}})",
+        R"({"subscriptionId":0,"event":{"e":"executionReport","s":"UNKNOWN"}})",
+        R"({"subscriptionId":0,"event":{"e":"executionReport","s":"ZECUSDT"}})",
+        std::string(R"({"subscriptionId":0,"event":{"e":"executionReport",)") +
+            R"("s":"ZECUSDT","x":"NEW","i":1,"S":"SIDEWAYS","o":"LIMIT",)" +
+            R"("q":"1","z":"0","X":"NEW"}})",
+        std::string(R"({"subscriptionId":0,"event":{"e":"executionReport",)") +
+            R"("s":"ZECUSDT","x":"NEW","i":1,"S":"BUY","o":"LIMIT",)" +
+            R"("q":"1","z":"0","X":"BOGUS"}})",
+    };
+    for (const auto& frame : bad_frames) {
+        const std::size_t before = updates.size();
+        f.wire->Fire(StreamFixture::Wire::Event::kMessage, frame);
+        ASSERT_EQ(updates.size(), before + 1) << frame;
+        EXPECT_TRUE(updates.back().catch_up) << frame;
+        EXPECT_FALSE(updates.back().live.has_value()) << frame;
+        EXPECT_FALSE(updates.back().fill.has_value()) << frame;
+        EXPECT_FALSE(updates.back().order.has_value()) << frame;
+    }
+
+    (*sub)->Stop();
+}
+
+TEST(BinanceUSStreamExecutions,
+     MapsExecutionReportOrdersCancelsOcoIdsTradesTradePreventionAndScope) {
+    StreamFixture f;
+    f.http->Push("/api/v3/time",
+                 "{\"serverTime\":" + std::to_string(kNowMs) + "}");
+    auto venue = f.Venue({"ZEC/USDT"});
+
+    std::vector<ExecutionUpdate> updates;
+    auto sub = venue->StreamExecutions(
+        [&](const ExecutionUpdate& u) { updates.push_back(u); });
+    ASSERT_OK(sub);
+    f.wire->Fire(StreamFixture::Wire::Event::kOpen);
+    f.wire->Fire(StreamFixture::Wire::Event::kMessage,
+                 R"({"id":"1","status":200,"result":{"subscriptionId":0}})");
+    ASSERT_EQ(updates.size(), 1u);
+    EXPECT_EQ(updates[0].live, std::optional<bool>(true));
+    updates.clear();
+
+    // 1. Unconfigured symbol (ETHUSDT) and outboundAccountPosition are ignored.
+    f.wire->Fire(
+        StreamFixture::Wire::Event::kMessage,
+        R"({"subscriptionId":0,"event":{"e":"outboundAccountPosition",)"
+        R"("E":1700000000010}})");
+    f.wire->Fire(
+        StreamFixture::Wire::Event::kMessage,
+        R"({"subscriptionId":0,"event":{"e":"executionReport",)"
+        R"("E":1700000000010,"s":"ETHUSDT","c":"kst-eth-1","C":"",)"
+        R"("S":"BUY","o":"LIMIT","f":"GTC","q":"0.50","p":"2000.00",)"
+        R"("P":"0.00","g":-1,"x":"NEW","X":"NEW","r":"NONE","i":999,)"
+        R"("l":"0.00","z":"0.00","L":"0.00","n":"0","N":null,)"
+        R"("T":1700000000005,"t":-1,"O":1700000000005,"Z":"0.00","m":false}})");
+    EXPECT_TRUE(updates.empty());
+
+    // 2. NEW limit order on ZECUSDT (g = -1 -> empty oco_id); remembers symbol
+    // for later CancelOrder(501).
+    f.now = types::FromEpochMillis(kNowMs + 45);
+    f.wire->Fire(
+        StreamFixture::Wire::Event::kMessage,
+        R"({"subscriptionId":0,"event":{"e":"executionReport",)"
+        R"("E":1700000000020,"s":"ZECUSDT","c":"kst-zec-1","C":"null",)"
+        R"("S":"BUY","o":"LIMIT_MAKER","f":"GTC","q":"0.020","p":"1250.50",)"
+        R"("P":"0.00","g":-1,"x":"NEW","X":"NEW","r":"NONE","i":501,)"
+        R"("l":"0.00","z":"0.00","L":"0.00","n":"0","N":null,)"
+        R"("T":1700000000015,"t":-1,"O":1700000000010,)"
+        R"("Z":"-1.00","m":false}})");
+    ASSERT_EQ(updates.size(), 1u);
+    EXPECT_FALSE(updates[0].fill.has_value());
+    ASSERT_TRUE(updates[0].order.has_value());
+    EXPECT_EQ(updates[0].order->order_id, "501");
+    EXPECT_EQ(updates[0].order->client_order_id, "kst-zec-1");
+    EXPECT_TRUE(updates[0].order->oco_id.empty());
+    EXPECT_EQ(updates[0].order->symbol, "ZEC/USDT");
+    EXPECT_EQ(updates[0].order->side, types::Side::kBuy);
+    EXPECT_EQ(updates[0].order->type, types::OrderType::kLimit);
+    EXPECT_EQ(updates[0].order->state, types::OrderState::kNew);
+    EXPECT_EQ(updates[0].order->limit_price, D("1250.50"));
+    EXPECT_FALSE(updates[0].order->stop_price.has_value());
+    EXPECT_FALSE(updates[0].order->average_fill_price.has_value());
+    EXPECT_FALSE(updates[0].order->reason.has_value());
+
+    // 3. CANCELED OCO stop leg: `c` is cancel request ID, `C` is original
+    // placed clientOrderId, `g >= 0` maps to oco_id, missing `T` falls back to
+    // `E`.
+    f.wire->Fire(
+        StreamFixture::Wire::Event::kMessage,
+        R"({"subscriptionId":0,"event":{"e":"executionReport",)"
+        R"("E":1700000000040,"s":"ZECUSDT","c":"cancel-req-77",)"
+        R"("C":"kst-oco-stop-2","S":"SELL","o":"STOP_LOSS","f":"",)"
+        R"("q":"0.020","p":"0.00","P":"1200.00","g":88,"x":"CANCELED",)"
+        R"("X":"CANCELED","r":"NONE","i":502,"l":"0.00","z":"0.00",)"
+        R"("L":"0.00","n":"0","N":null,"t":-1,"O":1700000000012,)"
+        R"("Z":"0.00","m":false}})");
+    ASSERT_EQ(updates.size(), 2u);
+    EXPECT_FALSE(updates[1].fill.has_value());
+    ASSERT_TRUE(updates[1].order.has_value());
+    EXPECT_EQ(updates[1].order->order_id, "502");
+    EXPECT_EQ(updates[1].order->client_order_id, "kst-oco-stop-2");
+    EXPECT_EQ(updates[1].order->oco_id, "88");
+    EXPECT_EQ(updates[1].order->type, types::OrderType::kStop);
+    EXPECT_EQ(updates[1].order->time_in_force, types::TimeInForce::kGtc);
+    EXPECT_EQ(updates[1].order->stop_price, D("1200.00"));
+    EXPECT_EQ(updates[1].order->state, types::OrderState::kCancelled);
+    EXPECT_EQ(updates[1].order->updated_time,
+              types::FromEpochMillis(1'700'000'000'040));
+
+    // 4. TRADE_PREVENTION (l = 0, L = 0, EXPIRED_IN_MATCH) produces NO fill and
+    // NO BadFillTracker error.
+    kestrel::testing::ErrorLines errors;
+    f.wire->Fire(
+        StreamFixture::Wire::Event::kMessage,
+        R"({"subscriptionId":0,"event":{"e":"executionReport",)"
+        R"("E":1700000000042,"s":"ZECUSDT","c":"kst-stp-3","C":"",)"
+        R"("S":"BUY","o":"LIMIT","f":"GTC","q":"0.020","p":"1250.00",)"
+        R"("P":"0.00","g":-1,"x":"TRADE_PREVENTION","X":"EXPIRED_IN_MATCH",)"
+        R"("r":"SELF_TRADE_PREVENTION","i":503,"l":"0.00000000",)"
+        R"("z":"0.00000000","L":"0.00000000","n":"0","N":null,)"
+        R"("T":1700000000041,"t":-1,"O":1700000000030,"Z":"0.00","m":false}})");
+    ASSERT_EQ(updates.size(), 3u);
+    EXPECT_FALSE(updates[2].fill.has_value());
+    ASSERT_TRUE(updates[2].order.has_value());
+    EXPECT_EQ(updates[2].order->state, types::OrderState::kExpired);
+    EXPECT_EQ(updates[2].order->reason, "SELF_TRADE_PREVENTION");
+    EXPECT_EQ(errors.Count(""), 0u);
+
+    // 5. TRADE fill: exact <native>:<t> fill_id parity with GetFills(), maker
+    // mapping, average_fill_price = Z / z, and latency recorded.
+    f.wire->Fire(
+        StreamFixture::Wire::Event::kMessage,
+        R"({"subscriptionId":0,"event":{"e":"executionReport",)"
+        R"("E":1700000000020,"s":"ZECUSDT","c":"kst-zec-1","C":"",)"
+        R"("S":"BUY","o":"LIMIT","f":"GTC","q":"0.020","p":"1250.50",)"
+        R"("P":"0.00","g":-1,"x":"TRADE","X":"FILLED","r":"NONE","i":501,)"
+        R"("l":"0.020","z":"0.020","L":"1250.00","n":"0.025","N":"USDT",)"
+        R"("T":1700000000018,"t":777,"O":1700000000010,)"
+        R"("Z":"25.00","m":true}})");
+    ASSERT_EQ(updates.size(), 4u);
+    ASSERT_TRUE(updates[3].fill.has_value());
+    ASSERT_TRUE(updates[3].order.has_value());
+    EXPECT_EQ(updates[3].fill->fill_id, "ZECUSDT:777");
+    EXPECT_EQ(updates[3].fill->order_id, "501");
+    EXPECT_EQ(updates[3].fill->client_order_id, "kst-zec-1");
+    EXPECT_EQ(updates[3].fill->symbol, "ZEC/USDT");
+    EXPECT_EQ(updates[3].fill->side, types::Side::kBuy);
+    EXPECT_EQ(updates[3].fill->quantity, D("0.020"));
+    EXPECT_EQ(updates[3].fill->price, D("1250.00"));
+    EXPECT_EQ(updates[3].fill->fee, D("0.025"));
+    EXPECT_EQ(updates[3].fill->fee_asset, "USDT");
+    EXPECT_EQ(updates[3].fill->liquidity, types::Liquidity::kMaker);
+    EXPECT_EQ(updates[3].fill->time,
+              types::FromEpochMillis(1'700'000'000'018));
+    EXPECT_EQ(updates[3].order->state, types::OrderState::kFilled);
+    EXPECT_EQ(updates[3].order->average_fill_price, D("1250"));
+
+    // Verify exact fill_id parity with GetFills().
+    f.http->Push("/api/v3/myTrades",
+                 "[" +
+                     Trade("777", "501", 1'700'000'000'018, true, true,
+                           "1250.00", "0.020", "0.025", "USDT") +
+                     "]");
+    auto rest_fills = venue->GetFills(types::FromEpochMillis(kNowMs));
+    ASSERT_OK(rest_fills);
+    ASSERT_EQ(rest_fills->size(), 1u);
+    EXPECT_EQ((*rest_fills)[0].fill_id, updates[3].fill->fill_id);
+
+    // Verify Remember(501, ZEC/USDT) avoided a symbol scan on CancelOrder.
+    f.http->Push("/api/v3/order", "{}");
+    ASSERT_OK(venue->CancelOrder("501"));
+    EXPECT_TRUE(f.http->To("/api/v3/order").size() == 1u);
+
+    // Verify event-to-receipt latency was recorded (received kNowMs+45 vs E).
+    const auto lat = f.latency.Summarize(false);
+    ASSERT_EQ(lat.size(), 1u);
+    EXPECT_EQ(lat[0].endpoint, "WS binanceus executionReport");
+    EXPECT_EQ(lat[0].count, 4u);
+    EXPECT_DOUBLE_EQ(lat[0].max_ms, 25.0);
+
+    (*sub)->Stop();
+}
+
+TEST(BinanceUSStreamExecutions,
+     ReportsImpossibleTradeFillOnceViaBadFillTrackerAndKeepsOrderUpdate) {
+    kestrel::testing::ErrorLines errors;
+    StreamFixture f;
+    f.http->Push("/api/v3/time",
+                 "{\"serverTime\":" + std::to_string(kNowMs) + "}");
+    auto venue = f.Venue();
+
+    std::vector<ExecutionUpdate> updates;
+    auto sub = venue->StreamExecutions(
+        [&](const ExecutionUpdate& u) { updates.push_back(u); });
+    ASSERT_OK(sub);
+    f.wire->Fire(StreamFixture::Wire::Event::kOpen);
+    f.wire->Fire(StreamFixture::Wire::Event::kMessage,
+                 R"({"id":"1","status":200,"result":{"subscriptionId":0}})");
+    ASSERT_EQ(updates.size(), 1u);
+    EXPECT_EQ(updates[0].live, std::optional<bool>(true));
+    updates.clear();
+
+    const char* bad_trade =
+        R"({"subscriptionId":0,"event":{"e":"executionReport",)"
+        R"("E":1700000000020,"s":"ZECUSDT","c":"kst-bad-1","C":"",)"
+        R"("S":"BUY","o":"MARKET","f":"GTC","q":"0.010","p":"0.00",)"
+        R"("P":"0.00","g":-1,"x":"TRADE","X":"FILLED","r":"NONE","i":601,)"
+        R"("l":"0.000","z":"0.010","L":"1200.00","n":"0","N":"USDT",)"
+        R"("T":1700000000018,"t":888,"O":1700000000010,)"
+        R"("Z":"12.00","m":false}})";
+    f.wire->Fire(StreamFixture::Wire::Event::kMessage, bad_trade);
+    f.wire->Fire(StreamFixture::Wire::Event::kMessage, bad_trade);
+
+    // Order state still delivered, corrupt fill dropped with catch_up = true,
+    // and error logged once.
+    ASSERT_EQ(updates.size(), 2u);
+    EXPECT_FALSE(updates[0].fill.has_value());
+    ASSERT_TRUE(updates[0].order.has_value());
+    EXPECT_EQ(updates[0].order->state, types::OrderState::kFilled);
+    EXPECT_TRUE(updates[0].catch_up);
+    EXPECT_TRUE(updates[1].catch_up);
+    EXPECT_EQ(errors.Count("ZECUSDT:888"), 1u);
+
+    (*sub)->Stop();
+}
+
+TEST(BinanceUSStreamExecutions,
+     DrainsInFlightCallbackOnStopAndSurvivesVenueDestructionBeforeSubStop) {
+    StreamFixture f;
+    f.http->Push("/api/v3/time",
+                 "{\"serverTime\":" + std::to_string(kNowMs) + "}");
+    auto venue = f.Venue();
+
+    std::mutex sync;
+    std::condition_variable cv;
+    bool entered = false;
+    bool release = false;
+    std::atomic<bool> block_cb{false};
+    std::atomic<bool> finished{false};
+    std::atomic<bool> stop_done{false};
+
+    auto sub = venue->StreamExecutions([&](const ExecutionUpdate&) {
+        if (!block_cb.load(std::memory_order_acquire)) {
+            return;
+        }
+        {
+            std::unique_lock lock(sync);
+            entered = true;
+            cv.notify_all();
+            cv.wait_for(lock, 5s, [&] { return release; });
+        }
+        std::this_thread::sleep_for(15ms);
+        finished.store(true, std::memory_order_release);
+    });
+    ASSERT_OK(sub);
+    f.wire->Fire(StreamFixture::Wire::Event::kOpen);
+    f.wire->Fire(StreamFixture::Wire::Event::kMessage,
+                 R"({"id":"1","status":200,"result":{"subscriptionId":0}})");
+    f.wire->Fire(StreamFixture::Wire::Event::kClose, "1006 drop");
+    f.wire->Fire(StreamFixture::Wire::Event::kOpen);
+    block_cb.store(true, std::memory_order_release);
+
+    std::thread push_thread([&] {
+        f.wire->Fire(
+            StreamFixture::Wire::Event::kMessage,
+            R"({"id":"2","status":200,"result":{"subscriptionId":1}})");
+    });
+
+    {
+        std::unique_lock lock(sync);
+        ASSERT_TRUE(cv.wait_for(lock, 5s, [&] { return entered; }));
+    }
+
+    std::thread stop_thread([&] {
+        // Destroying the venue while a callback is in flight stops & drains
+        // the stream before venue members go out of scope.
+        venue.reset();
+        EXPECT_TRUE(finished.load(std::memory_order_acquire));
+        stop_done.store(true, std::memory_order_release);
+    });
+
+    std::this_thread::sleep_for(30ms);
+    EXPECT_FALSE(stop_done.load(std::memory_order_acquire));
+
+    {
+        std::lock_guard lock(sync);
+        release = true;
+    }
+    cv.notify_all();
+
+    push_thread.join();
+    stop_thread.join();
+    EXPECT_TRUE(stop_done.load(std::memory_order_acquire));
+
+    // Stopping the subscription after the venue is gone is a safe no-op.
+    (*sub)->Stop();
+}
+
+TEST(BinanceUSStreamExecutions,
+     DeduplicatesConsecutiveSubscribeErrorLogsAndHandlesRejectedOrder) {
+    kestrel::testing::ErrorLines errors;
+    StreamFixture f;
+    f.http->Push("/api/v3/time",
+                 "{\"serverTime\":" + std::to_string(kNowMs) + "}");
+    auto venue = f.Venue();
+
+    std::vector<ExecutionUpdate> updates;
+    auto sub = venue->StreamExecutions(
+        [&](const ExecutionUpdate& u) { updates.push_back(u); });
+    ASSERT_OK(sub);
+
+    // Three consecutive 500 subscribe failures log spdlog::error only once,
+    // downgrading repeats until a 200 subscribe ack resets the streak.
+    for (int i = 1; i <= 3; ++i) {
+        f.wire->Fire(StreamFixture::Wire::Event::kOpen);
+        f.wire->Fire(StreamFixture::Wire::Event::kMessage,
+                     "{\"id\":\"" + std::to_string(i) +
+                         "\",\"status\":500,\"error\":{\"code\":-1000,"
+                         "\"msg\":\"Internal error\"}}");
+    }
+    EXPECT_TRUE(updates.empty());
+    EXPECT_EQ(errors.Count("user-data subscription failed"), 1u);
+    EXPECT_EQ(f.wire->closes, 3);
+
+    // Recovery resets the failure streak and emits live = true.
+    f.wire->Fire(StreamFixture::Wire::Event::kOpen);
+    f.wire->Fire(StreamFixture::Wire::Event::kMessage,
+                 R"({"id":"4","status":200,"result":{"subscriptionId":0}})");
+    ASSERT_EQ(updates.size(), 1u);
+    EXPECT_EQ(updates[0].live, std::optional<bool>(true));
+    updates.clear();
+
+    // REJECTED order with O = -1 leaves created_time unset and populates
+    // reason.
+    f.wire->Fire(
+        StreamFixture::Wire::Event::kMessage,
+        R"({"subscriptionId":0,"event":{"e":"executionReport",)"
+        R"("E":1700000000050,"s":"ZECUSDT","c":"kst-rej-1","C":"",)"
+        R"("S":"BUY","o":"LIMIT","f":"GTC","q":"0.010","p":"1250.00",)"
+        R"("P":"0.00","g":-1,"x":"REJECTED","X":"REJECTED",)"
+        R"("r":"INSUFFICIENT_BALANCE","i":701,"l":"0.00","z":"0.00",)"
+        R"("L":"0.00","n":"0","N":null,"T":1700000000050,"t":-1,"O":-1,)"
+        R"("Z":"0.00","m":false}})");
+    ASSERT_EQ(updates.size(), 1u);
+    EXPECT_FALSE(updates[0].fill.has_value());
+    ASSERT_TRUE(updates[0].order.has_value());
+    EXPECT_EQ(updates[0].order->state, types::OrderState::kRejected);
+    EXPECT_EQ(updates[0].order->reason, "INSUFFICIENT_BALANCE");
+    EXPECT_EQ(updates[0].order->created_time, types::Timestamp{});
+
+    (*sub)->Stop();
+}
+
+TEST(
+    BinanceUSStreamExecutions,
+    SubscribeAndClockResyncFailuresBackOffOffSocketThreadAndCancelOnStop) {
+    kestrel::testing::ErrorLines errors;
+    StreamFixture f;
+    // Initial /api/v3/time succeeds; subsequent ResyncClock() calls fail.
+    f.http->Push("/api/v3/time",
+                 "{\"serverTime\":" + std::to_string(kNowMs) + "}");
+    auto venue = f.Venue({"ZEC/USDT"},
+                         {"ws-key-alpha", "ws-secret-bravo"}, 80ms);
+
+    std::vector<ExecutionUpdate> updates;
+    auto sub = venue->StreamExecutions(
+        [&](const ExecutionUpdate& u) { updates.push_back(u); });
+    ASSERT_OK(sub);
+
+    // Streak 1: -1021 + failed ResyncClock() logs error once, returns from
+    // on_message immediately without blocking the socket thread, and closes
+    // after ~80 ms on the watchdog thread.
+    f.wire->Fire(StreamFixture::Wire::Event::kOpen);
+    const auto t0 = std::chrono::steady_clock::now();
+    f.wire->Fire(
+        StreamFixture::Wire::Event::kMessage,
+        R"({"id":"1","status":400,"error":{"code":-1021,"msg":"skewed"}})");
+    EXPECT_LT(std::chrono::steady_clock::now() - t0, 40ms);
+    {
+        std::lock_guard lock(f.wire->mutex);
+        EXPECT_EQ(f.wire->closes, 0);
+    }
+    EXPECT_TRUE(f.wire->WaitForCloses(1));
+    EXPECT_GE(std::chrono::steady_clock::now() - t0, 60ms);
+    EXPECT_EQ(errors.Count("clock resync failed after -1021"), 1u);
+
+    // Streak 2: 500 subscribe failure also returns immediately from on_message
+    // while doubling the scheduled reconnect delay to ~160 ms.
+    f.wire->Fire(StreamFixture::Wire::Event::kOpen);
+    const auto t1 = std::chrono::steady_clock::now();
+    f.wire->Fire(
+        StreamFixture::Wire::Event::kMessage,
+        R"({"id":"2","status":500,"error":{"code":-1000,"msg":"busy"}})");
+    EXPECT_LT(std::chrono::steady_clock::now() - t1, 40ms);
+    {
+        std::lock_guard lock(f.wire->mutex);
+        EXPECT_EQ(f.wire->closes, 1);
+    }
+    EXPECT_TRUE(f.wire->WaitForCloses(2));
+    EXPECT_GE(std::chrono::steady_clock::now() - t1, 120ms);
+    EXPECT_EQ(errors.Count("user-data subscription failed"), 0u);
+
+    // Recovery resets failure streak and emits live = true; a subsequent -1022
+    // INVALID_SIGNATURE (status 400) after a disconnect keeps live = false and
+    // does NOT schedule Reconnect().
+    f.wire->Fire(StreamFixture::Wire::Event::kOpen);
+    f.wire->Fire(StreamFixture::Wire::Event::kMessage,
+                 R"({"id":"3","status":200,"result":{"subscriptionId":0}})");
+    ASSERT_EQ(updates.size(), 1u);
+    EXPECT_EQ(updates[0].live, std::optional<bool>(true));
+    f.wire->Fire(StreamFixture::Wire::Event::kClose, "1006 gone");
+    ASSERT_EQ(updates.size(), 2u);
+    EXPECT_EQ(updates[1].live, std::optional<bool>(false));
+    f.wire->Fire(StreamFixture::Wire::Event::kOpen);
+    f.wire->Fire(
+        StreamFixture::Wire::Event::kMessage,
+        R"({"id":"4","status":400,"error":{"code":-1022,)"
+        R"("msg":"Signature for this request is not valid."}})");
+    EXPECT_EQ(errors.Count("code -1022"), 1u);
+    EXPECT_EQ(updates.size(), 2u);
+    EXPECT_EQ(f.wire->closes, 2);
+
+    (*sub)->Stop();
+
+    // Long post-subscribe-failure backoff (10 s) cancels immediately on Stop()
+    // without blocking either on_message or Stop().
+    StreamFixture f2;
+    f2.http->Push("/api/v3/time",
+                  "{\"serverTime\":" + std::to_string(kNowMs) + "}");
+    auto venue2 = f2.Venue({"ZEC/USDT"},
+                           {"ws-key-alpha", "ws-secret-bravo"}, 10s);
+    auto sub2 = venue2->StreamExecutions([](const ExecutionUpdate&) {});
+    ASSERT_OK(sub2);
+    f2.wire->Fire(StreamFixture::Wire::Event::kOpen);
+    const auto msg_start = std::chrono::steady_clock::now();
+    f2.wire->Fire(
+        StreamFixture::Wire::Event::kMessage,
+        R"({"id":"1","status":503,"error":{"code":-1001,"msg":"overloaded"}})");
+    EXPECT_LT(std::chrono::steady_clock::now() - msg_start, 50ms);
+    EXPECT_EQ(f2.wire->closes, 0);
+
+    const auto stop_start = std::chrono::steady_clock::now();
+    (*sub2)->Stop();
+    EXPECT_LT(std::chrono::steady_clock::now() - stop_start, 500ms);
+    EXPECT_EQ(f2.wire->closes, 0);
+}
+
+TEST(BinanceUSStreamExecutions,
+     ExecutionReportUsesRememberIfAbsentSoCollidingOrderIdsDoNotClobberPlaced) {
+    StreamFixture f;
+    f.http->Push("/api/v3/time",
+                 "{\"serverTime\":" + std::to_string(kNowMs) + "}");
+    auto venue = f.Venue({"BTC/USDT", "ZEC/USDT"});
+
+    // Place order 501 on BTC/USDT so mOrderSymbols["501"] = "BTC/USDT".
+    f.http->PushBodyFn("/api/v3/order", [](const net::HttpRequest& req) {
+        const std::string cid = QueryValue(req.raw_query, "newClientOrderId");
+        return Order("BTCUSDT", 501, "NEW", "LIMIT", "BUY", "30000.00", "0.010",
+                     "0", "0", "0.00", cid);
+    });
+    types::OrderRequest btc_buy;
+    btc_buy.symbol = "BTC/USDT";
+    btc_buy.side = types::Side::kBuy;
+    btc_buy.type = types::OrderType::kLimit;
+    btc_buy.quantity = D("0.010");
+    btc_buy.limit_price = D("30000.00");
+    ASSERT_OK(venue->PlaceOrder(btc_buy));
+
+    auto sub = venue->StreamExecutions([](const ExecutionUpdate&) {});
+    ASSERT_OK(sub);
+    f.wire->Fire(StreamFixture::Wire::Event::kOpen);
+    f.wire->Fire(StreamFixture::Wire::Event::kMessage,
+                 R"({"id":"1","status":200,"result":{"subscriptionId":0}})");
+
+    // ZEC/USDT executionReport with colliding per-symbol orderId 501 must NOT
+    // overwrite BTC/USDT in mOrderSymbols.
+    f.wire->Fire(
+        StreamFixture::Wire::Event::kMessage,
+        R"({"subscriptionId":0,"event":{"e":"executionReport",)"
+        R"("E":1700000000020,"s":"ZECUSDT","c":"other-zec","C":"",)"
+        R"("S":"BUY","o":"LIMIT","f":"GTC","q":"0.010","p":"1200.00",)"
+        R"("P":"0.00","g":-1,"x":"NEW","X":"NEW","r":"NONE","i":501,)"
+        R"("l":"0.00","z":"0.00","L":"0.00","n":"0","N":null,)"
+        R"("T":1700000000020,"t":-1,"O":1700000000020,"Z":"0.00","m":false}})");
+
+    f.http->Push("/api/v3/order", "{}");
+    ASSERT_OK(venue->CancelOrder("501"));
+    const auto cancels = f.http->To("/api/v3/order");
+    ASSERT_EQ(cancels.size(), 2u);
+    EXPECT_EQ(QueryValue(cancels[1].raw_query, "symbol"), "BTCUSDT");
+
+    (*sub)->Stop();
+}
+
+TEST(BinanceUSStreamExecutions,
+     ReentrantStopAndSelfDestructionInsideCallbackOnSocketThreadAreSafe) {
+    // 1. Re-entrant sub->Stop() on simulated socket thread.
+    {
+        StreamFixture f;
+        f.wire->simulate_socket_thread = true;
+        f.http->Push("/api/v3/time",
+                     "{\"serverTime\":" + std::to_string(kNowMs) + "}");
+        auto venue = f.Venue();
+
+        int seen = 0;
+        std::unique_ptr<data::Subscription> sub;
+        auto started = venue->StreamExecutions([&](const ExecutionUpdate&) {
+            ++seen;
+            sub->Stop();
+        });
+        ASSERT_OK(started);
+        sub = std::move(*started);
+
+        f.wire->Fire(StreamFixture::Wire::Event::kOpen);
+        f.wire->Fire(
+            StreamFixture::Wire::Event::kMessage,
+            R"({"id":"1","status":200,"result":{"subscriptionId":0}})");
+        f.wire->Fire(
+            StreamFixture::Wire::Event::kMessage,
+            R"({"subscriptionId":0,"event":{"e":"executionReport",)"
+            R"("E":1700000000020,"s":"ZECUSDT","c":"kst-1","C":"",)"
+            R"("S":"BUY","o":"LIMIT","f":"GTC","q":"0.010","p":"1200.00",)"
+            R"("P":"0.00","g":-1,"x":"NEW","X":"NEW","r":"NONE","i":801,)"
+            R"("l":"0.00","z":"0.00","L":"0.00","n":"0","N":null,)"
+            R"("T":1700000000020,"t":-1,"O":1700000000020,"Z":"0.00",)"
+            R"("m":false}})");
+        EXPECT_EQ(seen, 1);
+        EXPECT_EQ(f.wire->stop_reconnecting, 1);
+        EXPECT_EQ(f.wire->closes, 1);
+
+        sub.reset();
+        EXPECT_EQ(f.wire->stopped, 1);
+    }
+
+    // 2. Re-entrant sub.reset() (self-destruction) on simulated socket thread.
+    {
+        StreamFixture f;
+        f.wire->simulate_socket_thread = true;
+        f.http->Push("/api/v3/time",
+                     "{\"serverTime\":" + std::to_string(kNowMs) + "}");
+        auto venue = f.Venue();
+
+        auto guard_val = std::make_shared<int>(99);
+        int read_after_reset = 0;
+        std::unique_ptr<data::Subscription> sub;
+        auto started = venue->StreamExecutions(
+            [&, guard_val](const ExecutionUpdate& u) {
+                if (!u.order) {
+                    return;
+                }
+                sub.reset();
+                read_after_reset = *guard_val;
+            });
+        ASSERT_OK(started);
+        sub = std::move(*started);
+
+        f.wire->Fire(StreamFixture::Wire::Event::kOpen);
+        f.wire->Fire(
+            StreamFixture::Wire::Event::kMessage,
+            R"({"id":"1","status":200,"result":{"subscriptionId":0}})");
+        f.wire->Fire(
+            StreamFixture::Wire::Event::kMessage,
+            R"({"subscriptionId":0,"event":{"e":"executionReport",)"
+            R"("E":1700000000020,"s":"ZECUSDT","c":"kst-2","C":"",)"
+            R"("S":"BUY","o":"LIMIT","f":"GTC","q":"0.010","p":"1200.00",)"
+            R"("P":"0.00","g":-1,"x":"NEW","X":"NEW","r":"NONE","i":802,)"
+            R"("l":"0.00","z":"0.00","L":"0.00","n":"0","N":null,)"
+            R"("T":1700000000020,"t":-1,"O":1700000000020,"Z":"0.00",)"
+            R"("m":false}})");
+
+        EXPECT_EQ(read_after_reset, 99);
+        EXPECT_TRUE(f.wire->WaitForStopped(1));
+    }
 }
 
 }  // namespace kestrel::trading

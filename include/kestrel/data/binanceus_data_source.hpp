@@ -1,5 +1,6 @@
 #pragma once
 
+#include <chrono>
 #include <functional>
 #include <map>
 #include <memory>
@@ -7,6 +8,7 @@
 #include <nlohmann/json.hpp>
 #include <string>
 
+#include "kestrel/data/binanceus_ws_host.hpp"
 #include "kestrel/data/data_source.hpp"
 #include "kestrel/net/http_client.hpp"
 #include "kestrel/util/rate_limiter.hpp"
@@ -26,6 +28,8 @@ class BinanceUSDataSource : public DataSource {
     struct Options {
         std::string rest_base_url = "https://api.binance.us";
         std::string ws_url = "wss://stream.binance.us:9443";
+        std::chrono::milliseconds ws_silence_timeout{60'000};
+        std::function<std::unique_ptr<BinanceUSSocket>()> make_socket;
         util::RetryPolicy retry;
         double requests_per_second = 10.0;
         double request_burst = 20.0;

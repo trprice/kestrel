@@ -1,11 +1,14 @@
 #pragma once
 
 #include <atomic>
+#include <chrono>
 #include <deque>
+#include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -56,12 +59,12 @@ namespace kestrel::trading {
 // given, which is [general] symbols. An order or fill on any other symbol is
 // invisible to it.
 //
-// Request weight matters: the runner polls GetFills (weight 20 per symbol)
-// and GetOpenOrders (3 per symbol) every fill_poll_interval, 23 per second per
-// symbol at the default 1 s: 1380 of the 2400 per minute BinanceUSApi keeps
-// to, shared with every order, cancel and order lookup. With two or more
-// symbols raise fill_poll_interval (2 s for two), or add the user-data stream
-// (see TODO.md).
+// StreamExecutions subscribes to Binance.US's WebSocket API user-data stream
+// (`userDataStream.subscribe.signature` on Options::ws_api_url) with the API
+// key and HMAC-SHA256 signature, pushing fills and order state transitions for
+// `symbols`, reporting stream liveness (`live = true` / `false`), and
+// requesting immediate REST catch-up (`catch_up = true`) if a frame is
+// malformed or a trade fill fails validation.
 //
 // Positions: spot has none, and the venue cannot tell what the account held
 // before it started, so GetPositions returns an empty list, as the paper venue
@@ -74,6 +77,7 @@ class BinanceUSTradingVenue : public TradingVenue {
                           std::vector<types::Symbol> symbols,
                           std::shared_ptr<net::HttpClient> http = nullptr,
                           const BinanceUSApi::Options& options = {});
+    ~BinanceUSTradingVenue() override;
 
     std::string_view Name() const override { return "binanceus"; }
 
@@ -109,6 +113,8 @@ class BinanceUSTradingVenue : public TradingVenue {
         types::Timestamp since) override;
     types::Result<std::vector<types::Position>> GetPositions() override;
     types::Result<std::vector<types::Balance>> GetBalances() override;
+    types::Result<std::unique_ptr<data::Subscription>> StreamExecutions(
+        ExecutionCallback callback) override;
     bool HasSharedAccountFills() const override { return true; }
     std::string ClientOrderIdPrefix() const override;
     bool OwnsClientOrderId(std::string_view client_order_id) const override;
@@ -147,11 +153,23 @@ class BinanceUSTradingVenue : public TradingVenue {
     types::Result<CancelOutcome> CancelOutcomeOf(
         const types::Symbol& symbol, const std::string& order_id);
 
+    struct ExecutionStreamCore;
+    class ExecutionSubscription;
+    void HandleExecutionReport(const nlohmann::json& ev,
+                               types::Timestamp received,
+                               const ExecutionCallback& callback);
+
     config::BinanceUSCredentials mCredentials;
     std::shared_ptr<data::DataSource>
         mDataSource;  // for tick/lot rules via ApplySymbolRules
     std::vector<types::Symbol> mSymbols;
+    std::set<types::Symbol> mConfiguredSymbols;
     BinanceUSApi mApi;
+    std::string mWsApiUrl;
+    std::chrono::milliseconds mWsSilenceTimeout;
+    std::chrono::milliseconds mWsRetryInitialDelay;
+    std::function<std::unique_ptr<data::BinanceUSSocket>()> mMakeSocket;
+    net::LatencyStats* mLatency = nullptr;
     std::function<types::Timestamp()> mClock;
     util::Sleeper mSleep;
     util::RateLimiter mOrderLimiter;
@@ -165,6 +183,9 @@ class BinanceUSTradingVenue : public TradingVenue {
     std::map<std::string, types::Symbol> mOrderSymbols;
     std::deque<std::string> mRememberOrder;  // oldest first, to bound the map
     BadFillTracker mBadFills;
+
+    std::mutex mStreamsMutex;
+    std::vector<std::weak_ptr<ExecutionStreamCore>> mStreams;
 };
 
 }  // namespace kestrel::trading

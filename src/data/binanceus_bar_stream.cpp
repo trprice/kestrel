@@ -1,6 +1,5 @@
 #include "kestrel/data/binanceus_bar_stream.hpp"
 
-#include <ixwebsocket/IXWebSocket.h>
 #include <spdlog/spdlog.h>
 
 #include <algorithm>
@@ -14,18 +13,16 @@ namespace kestrel::data {
 
 using nlohmann::json;
 
-std::optional<std::pair<types::Symbol, types::Bar>> ParseBinanceUSClosedKline(
-    const json& message) {
-    if (!message.is_object()) {
+namespace {
+
+std::optional<std::pair<types::Symbol, types::Bar>> ParseClosedKlineData(
+    const json& data) {
+    if (!data.is_object()) {
         return std::nullopt;
     }
-    const auto data = message.find("data");
-    if (data == message.end() || !data->is_object()) {
-        return std::nullopt;
-    }
-    const auto k = data->find("k");
-    const auto s = data->find("s");
-    if (k == data->end() || !k->is_object() || s == data->end() ||
+    const auto k = data.find("k");
+    const auto s = data.find("s");
+    if (k == data.end() || !k->is_object() || s == data.end() ||
         !s->is_string()) {
         return std::nullopt;
     }
@@ -68,83 +65,78 @@ std::optional<std::pair<types::Symbol, types::Bar>> ParseBinanceUSClosedKline(
     return std::make_pair(std::move(*symbol), bar);
 }
 
-std::string BinanceUSBarStream::BuildUrl(
-    const std::string& ws_base_url,
+std::vector<std::string> StreamsFor(
     const std::vector<std::string>& native_symbols,
     const std::string& interval) {
-    std::string url = ws_base_url + "/stream?streams=";
-    bool first = true;
+    std::vector<std::string> out;
+    out.reserve(native_symbols.size());
     for (auto symbol : native_symbols) {
         std::ranges::transform(symbol, symbol.begin(), [](unsigned char c) {
             return static_cast<char>(std::tolower(c));
         });
-        url += first ? "" : "/";
-        url.append(symbol).append("@kline_").append(interval);
-        first = false;
+        symbol += "@kline_";
+        symbol += interval;
+        out.push_back(std::move(symbol));
     }
-    return url;
+    return out;
+}
+
+BinanceUSWsHost::Callbacks MakeBarCallbacks(
+    const std::vector<std::string>& stream_names, types::Timeframe timeframe,
+    BarCallback callback) {
+    auto shared_cb = std::make_shared<BarCallback>(std::move(callback));
+    BinanceUSWsHost::Callbacks callbacks;
+    const BinanceUSWsHost::StreamHandler route =
+        [shared_cb, timeframe](std::string_view, const json& data,
+                               types::Timestamp) {
+            const auto bar = ParseClosedKlineData(data);
+            if (!bar) {
+                return;
+            }
+            CallGuarded("binanceus ws: bar callback", *shared_cb, bar->first,
+                        timeframe, bar->second);
+        };
+    for (const auto& name : stream_names) {
+        callbacks.streams.emplace(name, route);
+    }
+    return callbacks;
+}
+
+}  // namespace
+
+std::optional<std::pair<types::Symbol, types::Bar>> ParseBinanceUSClosedKline(
+    const json& message) {
+    const auto unwrapped = UnwrapBinanceUSCombinedMessage(message);
+    if (!unwrapped) {
+        return std::nullopt;
+    }
+    return ParseClosedKlineData(*unwrapped->second);
+}
+
+std::string BinanceUSBarStream::BuildUrl(
+    const std::string& ws_base_url,
+    const std::vector<std::string>& native_symbols,
+    const std::string& interval) {
+    return BuildBinanceUSCombinedUrl(ws_base_url,
+                                     StreamsFor(native_symbols, interval));
 }
 
 BinanceUSBarStream::BinanceUSBarStream(
     const std::string& ws_base_url,
     const std::vector<std::string>& native_symbols, types::Timeframe timeframe,
-    const std::string& interval, BarCallback callback)
-    : mUrl(BuildUrl(ws_base_url, native_symbols, interval)),
-      mTimeframe(timeframe),
-      mCallback(std::move(callback)),
-      mSocket(std::make_unique<ix::WebSocket>()) {}
+    const std::string& interval, BarCallback callback,
+    std::chrono::milliseconds silence_timeout,
+    std::unique_ptr<BinanceUSSocket> socket)
+    : mHost(BuildUrl(ws_base_url, native_symbols, interval),
+            MakeBarCallbacks(StreamsFor(native_symbols, interval), timeframe,
+                             std::move(callback)),
+            BinanceUSWsHost::Options{silence_timeout, types::Now},
+            std::move(socket)) {}
 
 BinanceUSBarStream::~BinanceUSBarStream() { Stop(); }
 
-void BinanceUSBarStream::Start() {
-    mSocket->setUrl(mUrl);
-    mSocket->setPingInterval(20);
-    mSocket->enableAutomaticReconnection();
-    mSocket->setMinWaitBetweenReconnectionRetries(500);
-    mSocket->setMaxWaitBetweenReconnectionRetries(30'000);
-    mSocket->setOnMessageCallback([this](const ix::WebSocketMessagePtr& msg) {
-        switch (msg->type) {
-            case ix::WebSocketMessageType::Open:
-                spdlog::info("binanceus ws: connected to {}", mUrl);
-                break;
-            case ix::WebSocketMessageType::Message:
-                OnMessage(msg->str);
-                break;
-            case ix::WebSocketMessageType::Close:
-                spdlog::warn("binanceus ws: closed ({} {})",
-                             msg->closeInfo.code, msg->closeInfo.reason);
-                break;
-            case ix::WebSocketMessageType::Error:
-                spdlog::warn("binanceus ws: error: {} (retries {}, wait {} ms)",
-                             msg->errorInfo.reason, msg->errorInfo.retries,
-                             msg->errorInfo.wait_time);
-                break;
-            default:
-                break;
-        }
-    });
-    mSocket->start();
-}
+void BinanceUSBarStream::Start() { mHost.Start(); }
 
-void BinanceUSBarStream::Stop() {
-    if (mSocket) {
-        mSocket->stop();
-    }
-}
-
-void BinanceUSBarStream::OnMessage(const std::string& text) {
-    auto parsed = util::ParseJson(text);
-    if (!parsed) {
-        spdlog::warn("binanceus ws: unparseable message: {}",
-                     parsed.error().message);
-        return;
-    }
-    const auto bar = ParseBinanceUSClosedKline(*parsed);
-    if (!bar) {
-        return;
-    }
-    CallGuarded("binanceus ws: bar callback", mCallback, bar->first, mTimeframe,
-                bar->second);
-}
+void BinanceUSBarStream::Stop() { mHost.Stop(); }
 
 }  // namespace kestrel::data

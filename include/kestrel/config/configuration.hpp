@@ -262,6 +262,7 @@ class BinanceUSConfiguration : public Configuration {
     Provider GetProvider() const override { return Provider::kBinanceUS; }
     const std::string& RestUrl() const { return mRestUrl; }
     const std::string& WsUrl() const { return mWsUrl; }
+    const std::string& WsApiUrl() const { return mWsApiUrl; }
     // Env: KESTREL_BINANCEUS_API_KEY / KESTREL_BINANCEUS_API_SECRET, or
     // [binanceus] in the secrets file.
     const std::optional<BinanceUSCredentials>& Credentials() const {
@@ -270,14 +271,17 @@ class BinanceUSConfiguration : public Configuration {
 
    private:
     BinanceUSConfiguration(CommonSettings c, std::string rest, std::string ws,
+                           std::string ws_api,
                            std::optional<BinanceUSCredentials> cr)
         : Configuration(std::move(c)),
           mRestUrl(std::move(rest)),
           mWsUrl(std::move(ws)),
+          mWsApiUrl(std::move(ws_api)),
           mCredentials(std::move(cr)) {}
     friend class ConfigParser;
     std::string mRestUrl;
     std::string mWsUrl;
+    std::string mWsApiUrl;
     std::optional<BinanceUSCredentials> mCredentials;
 };
 

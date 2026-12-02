@@ -86,7 +86,11 @@ Result<Components> BuildKraken(const config::KrakenConfiguration& cfg) {
 
 Result<Components> BuildBinanceUS(const config::BinanceUSConfiguration& cfg) {
     auto http = net::MakeTimedHttpClient(cfg.GetHttp().slow_request);
-    auto ds = std::make_shared<data::BinanceUSDataSource>(http);
+    data::BinanceUSDataSource::Options ds_options;
+    ds_options.rest_base_url = cfg.RestUrl();
+    ds_options.ws_url = cfg.WsUrl();
+    auto ds = std::make_shared<data::BinanceUSDataSource>(
+        http, std::move(ds_options));
     if (cfg.GetMode() == config::Mode::kPaper) {
         return Components{ds, MakePaper(cfg, ds)};
     }
@@ -95,8 +99,12 @@ Result<Components> BuildBinanceUS(const config::BinanceUSConfiguration& cfg) {
             "binanceus",
             "KESTREL_BINANCEUS_API_KEY and KESTREL_BINANCEUS_API_SECRET"));
     }
+    trading::BinanceUSApi::Options venue_options;
+    venue_options.rest_base_url = cfg.RestUrl();
+    venue_options.ws_api_url = cfg.WsApiUrl();
     return Components{ds, std::make_unique<trading::BinanceUSTradingVenue>(
-                              *cfg.Credentials(), ds, cfg.GetSymbols(), http)};
+                              *cfg.Credentials(), ds, cfg.GetSymbols(), http,
+                              venue_options)};
 }
 
 // Schwab's market data needs OAuth tokens even in paper mode, so the data
@@ -887,9 +895,17 @@ Result<std::shared_ptr<data::DataSource>> CreateDataSource(
             return std::make_shared<data::KrakenDataSource>(
                 net::MakeTimedHttpClient(cfg.GetHttp().slow_request), options);
         }
-        case config::Provider::kBinanceUS:
+        case config::Provider::kBinanceUS: {
+            const auto& cfg =
+                dynamic_cast<const config::BinanceUSConfiguration&>(
+                    configuration);
+            data::BinanceUSDataSource::Options options;
+            options.rest_base_url = cfg.RestUrl();
+            options.ws_url = cfg.WsUrl();
             return std::make_shared<data::BinanceUSDataSource>(
-                net::MakeTimedHttpClient(configuration.GetHttp().slow_request));
+                net::MakeTimedHttpClient(cfg.GetHttp().slow_request),
+                std::move(options));
+        }
         case config::Provider::kSchwab: {
             auto ds = MakeSchwabDataSource(
                 dynamic_cast<const config::SchwabConfiguration&>(

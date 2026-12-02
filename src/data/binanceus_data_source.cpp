@@ -287,8 +287,11 @@ Result<std::unique_ptr<Subscription>> BinanceUSDataSource::StreamQuotes(
         }
         native_symbols.push_back(*native);
     }
+    auto socket =
+        mOptions.make_socket ? mOptions.make_socket() : nullptr;
     auto stream = std::make_unique<BinanceUSQuoteStream>(
-        mOptions.ws_url, std::move(native_symbols), std::move(callback));
+        mOptions.ws_url, std::move(native_symbols), std::move(callback),
+        mOptions.ws_silence_timeout, std::move(socket), mOptions.clock);
     stream->Start();
     return std::unique_ptr<Subscription>(std::move(stream));
 }
@@ -316,9 +319,12 @@ Result<std::unique_ptr<Subscription>> BinanceUSDataSource::StreamBars(
         }
         native_symbols.push_back(*native);
     }
+    auto socket =
+        mOptions.make_socket ? mOptions.make_socket() : nullptr;
     auto stream = std::make_unique<BinanceUSBarStream>(
         mOptions.ws_url, std::move(native_symbols), timeframe,
-        std::string(*interval), std::move(callback));
+        std::string(*interval), std::move(callback),
+        mOptions.ws_silence_timeout, std::move(socket));
     stream->Start();
     return std::unique_ptr<Subscription>(std::move(stream));
 }

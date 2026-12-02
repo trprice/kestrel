@@ -1,5 +1,6 @@
 #include "kestrel/data/binanceus_bar_stream.hpp"
 
+#include "binanceus_ws_test_support.hpp"
 #include "kestrel/util/json.hpp"
 #include "test_helpers.hpp"
 
@@ -50,6 +51,47 @@ TEST(BinanceUSBarStreamTest, BuildsCombinedUrl) {
     EXPECT_EQ(data::BinanceUSBarStream::BuildUrl("wss://h:9443",
                                                  {"BTCUSD", "ETHUSD"}, "5m"),
               "wss://h:9443/stream?streams=btcusd@kline_5m/ethusd@kline_5m");
+}
+
+TEST(BinanceUSBarStreamTest,
+     DeliversClosedBarsAcrossReconnectsAndStopsCleanly) {
+    using kestrel::testing::BinanceUSWire;
+    using kestrel::testing::FakeBinanceUSSocket;
+
+    auto wire = std::make_shared<BinanceUSWire>();
+    std::vector<std::pair<types::Symbol, types::Bar>> received;
+
+    data::BinanceUSBarStream stream(
+        "wss://stream.binance.test:9443", {"BTCUSD"}, types::Timeframe::kM1,
+        "1m",
+        [&](const types::Symbol& sym, types::Timeframe tf,
+            const types::Bar& bar) {
+            EXPECT_EQ(tf, types::Timeframe::kM1);
+            received.emplace_back(sym, bar);
+        },
+        std::chrono::seconds(0),
+        std::make_unique<FakeBinanceUSSocket>(wire));
+    stream.Start();
+    EXPECT_EQ(wire->url,
+              "wss://stream.binance.test:9443/stream?streams=btcusd@kline_1m");
+
+    wire->Fire(BinanceUSWire::Event::kOpen);
+    wire->Fire(BinanceUSWire::Event::kMessage, KlineMessage(false));
+    EXPECT_TRUE(received.empty());
+
+    wire->Fire(BinanceUSWire::Event::kMessage, KlineMessage(true));
+    ASSERT_EQ(received.size(), 1u);
+    EXPECT_EQ(received[0].first, "BTC/USD");
+    EXPECT_EQ(received[0].second.close, D("105.50"));
+
+    wire->Fire(BinanceUSWire::Event::kClose, "1006 gone");
+    wire->Fire(BinanceUSWire::Event::kOpen);
+    EXPECT_EQ(stream.ReconnectCount(), 1u);
+
+    stream.Stop();
+    EXPECT_EQ(wire->stopped, 1);
+    wire->Fire(BinanceUSWire::Event::kMessage, KlineMessage(true));
+    EXPECT_EQ(received.size(), 1u);
 }
 
 }  // namespace

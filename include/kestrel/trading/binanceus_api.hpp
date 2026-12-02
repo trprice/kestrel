@@ -11,7 +11,9 @@
 #include <vector>
 
 #include "kestrel/config/credentials.hpp"
+#include "kestrel/data/binanceus_ws_host.hpp"
 #include "kestrel/net/http_client.hpp"
+#include "kestrel/net/timed_http_client.hpp"
 #include "kestrel/types/time.hpp"
 #include "kestrel/util/rate_limiter.hpp"
 #include "kestrel/util/retry.hpp"
@@ -44,6 +46,12 @@ class BinanceUSApi {
    public:
     struct Options {
         std::string rest_base_url = "https://api.binance.us";
+        std::string ws_api_url = "wss://ws-api.binance.us:443/ws-api/v3";
+        std::chrono::milliseconds ws_silence_timeout{60'000};
+        std::chrono::milliseconds ws_retry_initial_delay{500};
+        std::function<std::unique_ptr<data::BinanceUSSocket>()> make_socket;
+        // Defaults to &net::HttpLatency() when null.
+        net::LatencyStats* latency = nullptr;
         std::chrono::milliseconds recv_window{5000};
         util::RetryPolicy retry;
         double weight_per_second = 40.0;  // 2400 per minute of the 6000
@@ -79,6 +87,11 @@ class BinanceUSApi {
     // Measures the server clock offset now; Signed() does this itself when it
     // needs to. Returns the offset in milliseconds (server minus local).
     types::Result<std::int64_t> SyncClock();
+    // Syncs the server clock once if not yet synced (logging a warning and
+    // keeping offset 0 on failure).
+    void EnsureClockSynced();
+    // Forces a serialized clock resync (e.g. after a -1021 timestamp error).
+    types::Result<std::int64_t> ResyncClock();
 
     // The offset in use, zero before the first sync.
     std::int64_t ClockOffsetMs() const { return mOffsetMs; }
@@ -87,6 +100,15 @@ class BinanceUSApi {
     // this timestamp, including the signature. Exposed for tests.
     std::string SignedQuery(const Params& params,
                             std::int64_t timestamp_ms) const;
+
+    // ASCII-sorted parameter string signed by WebSocket API `.signature`
+    // methods (`apiKey=...&recvWindow=...&timestamp=...`). Exposed for tests.
+    std::string WsSignaturePayload(const Params& extra,
+                                   std::int64_t timestamp_ms) const;
+
+    // Builds a signed `userDataStream.subscribe.signature` WebSocket API
+    // request stamped with `clock() + ClockOffsetMs()`.
+    nlohmann::json WsSubscribeSignatureRequest(std::string_view id) const;
 
    private:
     types::Result<nlohmann::json> Send(net::HttpMethod method,

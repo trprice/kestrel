@@ -54,8 +54,8 @@ its app key and secret, and tokens, in paper mode too. Live mode without
 credentials fails at startup.
 
 A Binance.US key needs read permission for `account` and trading permission
-for `order` and `run`; never enable withdrawals. The same key serves the
-user-data stream when it is added.
+for `order` and `run`; never enable withdrawals. The same key and secret sign
+the WebSocket API user-data subscription (`StreamExecutions`).
 
 **Schwab tokens** come from `kestrel_app authorize` (see
 [running.md](running.md#authorizing-schwab)) and are kept in `[schwab]
@@ -73,12 +73,15 @@ N h"), and one when it expires while running, so the
 ## Provider tables
 
 `[kraken]` and `[binanceus]` take `rest_url` and `ws_url` (defaults: the
-production endpoints); `[kraken]` also takes `live_trading` (default `false`,
-off until the Kraken trading venue has been checked on a real account; live
-`run` polls Kraken for fills every 15 seconds, and the risk gate watches losses
-every 30 seconds, so idle polling stays inside Kraken's Starter-tier counter
-decay, while heavy order churn waits on the local counter limiter rather than
-risking an API ban).
+production endpoints); `[binanceus]` also takes `ws_api_url` (default
+`wss://ws-api.binance.us:443/ws-api/v3`, for `StreamExecutions`'s
+`userDataStream.subscribe.signature` subscription, separate from `ws_url`'s
+combined market-data stream); `[kraken]` also takes `live_trading` (default
+`false`, off until the Kraken trading venue has been checked on a real account;
+live `run` polls Kraken for fills every 15 seconds, and the risk gate watches
+losses every 30 seconds, so idle polling stays inside Kraken's Starter-tier
+counter decay, while heavy order churn waits on the local counter limiter rather
+than risking an API ban).
 `[schwab]` takes `redirect_uri` (default
 `https://127.0.0.1:8182`), which must match the app's callback URL in the
 Schwab developer portal exactly, `token_file`, and `extended_hours` (default
@@ -127,7 +130,7 @@ Used in paper mode, by `run` and by `backtest`.
 | `default_quote_asset` | quote asset for symbols that have none (equities) |
 | `cap_limit_fills_at_quote_size` | limit fills capped at the size shown at the touch |
 | `order_latency_ms` | how long an order or a cancel takes to reach the book (default 0); until then a new order cannot fill and an order being cancelled still can. Post-only and fill-or-kill are checked when it arrives. For a backtest, use the whole REST round trip (about 130 ms to Binance.US from the US West Coast), since the replayed quotes already carry the market data's delay |
-| `report_latency_ms` | how long a fill or an order's new state takes to reach the strategy (default 0). Live Binance.US is polled every second, so about 600 ms on average |
+| `report_latency_ms` | how long a fill or an order's new state takes to reach the strategy (default 0). Live Binance.US pushes executions over its WebSocket API |
 | `allow_short` | sell short (default `false`): a sell of more than the free base asset sells what is free and shorts the rest. The base balance and the position go below zero, and the sale's proceeds and more stay locked in the quote asset as collateral. A buy covering the short is paid from that collateral and reserves no cash of its own (a second order covering the same short is an ordinary buy). No live venue here shorts: on Binance.US such a sale is refused for want of the asset |
 | `short_margin` | the collateral, as a multiple of what the short sold for (default 1.5, Reg T's 150%: the proceeds and half as much again; at least 1). Placing a short sale reserves the part its proceeds will not cover; if that is no longer free at its fill, the order is cancelled. There is no borrow fee and no margin call: a short that rises past its collateral leaves the quote balance short of what is locked, or below zero once covered |
 | `limit_fill_model` | `cross` (optimistic: the touch reaches the limit) or `conservative` (the touch goes through it, a trade prints through it, or trades at it clear the queue ahead, counting only takers from the other side when the quote says which side took); use `conservative` for anything that rests limit orders |

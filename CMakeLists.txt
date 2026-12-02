@@ -81,6 +81,7 @@ add_library(kestrel
   src/data/feed_watch.cpp
   src/data/binanceus_data_source.cpp
   src/data/binanceus_errors.cpp
+  src/data/binanceus_ws_host.cpp
   src/data/binanceus_quote_stream.cpp
   src/data/binanceus_bar_stream.cpp
   src/data/databento_client.cpp
@@ -255,6 +256,7 @@ if(KESTREL_BUILD_TESTS)
     tests/util_test.cpp
     tests/alerts_test.cpp
     tests/kraken_data_source_test.cpp
+    tests/binanceus_ws_host_test.cpp
     tests/binanceus_data_source_test.cpp
     tests/binanceus_bar_stream_test.cpp
     tests/databento_test.cpp
