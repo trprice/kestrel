@@ -31,9 +31,10 @@ struct ExecutionUpdate {
     // disconnects, unsubscribes, or stops being live. Unset on ordinary order
     // and fill updates.
     std::optional<bool> live = std::nullopt;
-    // Set when the venue dropped an unparseable or uncached event and needs one
-    // immediate REST catch-up poll (`GetFills` and active orders) without
-    // changing `live`.
+    // Set when the venue dropped an unparseable or uncached event and needs a
+    // REST catch-up poll (`GetFills` and active orders) without changing
+    // `live`. The runner polls as soon as fill_poll_interval has passed since
+    // its last poll.
     bool catch_up = false;
 };
 

@@ -983,9 +983,56 @@ TEST_F(RunnerTest,
     EXPECT_EQ(std::get<1>(strategy->updates[2]), types::OrderState::kCancelled);
 }
 
-TEST_F(RunnerTest, VenueCatchUpDuringInFlightPollRunsImmediateFollowUpPass) {
+TEST_F(RunnerTest, VenueCatchUpIsPacedByFillPollInterval) {
+    venue->pushes = true;  // live from the subscription: the backstop applies
+    options.fill_poll_interval = std::chrono::milliseconds(300);
+    options.fill_backstop_interval = std::chrono::seconds(30);
+    options.holdings_check_interval = std::chrono::milliseconds(0);
+    // When each poll started, stamped on the poller thread itself. Shared, so
+    // a poll after an early ASSERT return finds it still alive.
+    struct Polls {
+        std::mutex mutex;
+        std::vector<std::chrono::steady_clock::time_point> times;
+    };
+    auto polls = std::make_shared<Polls>();
+    venue->before_get_fills = [polls] {
+        std::lock_guard lock(polls->mutex);
+        polls->times.push_back(std::chrono::steady_clock::now());
+    };
+    const auto poll_times = [polls] {
+        std::lock_guard lock(polls->mutex);
+        return polls->times;
+    };
+    const auto wait_for_polls = [&](std::size_t count) {
+        for (int i = 0; i < 500 && poll_times().size() < count; ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        return poll_times().size() >= count;
+    };
+
+    Start();
+    venue->Push(trading::ExecutionUpdate{.catch_up = true});
+    ASSERT_TRUE(wait_for_polls(1));
+
+    // A burst of catch-ups right after a poll makes one more poll, and not
+    // until fill_poll_interval after the last one: a stream that keeps
+    // dropping events polls no faster than the venue would be polled without
+    // a stream.
+    for (int i = 0; i < 5; ++i) {
+        venue->Push(trading::ExecutionUpdate{.catch_up = true});
+    }
+    ASSERT_TRUE(wait_for_polls(2));
+    std::this_thread::sleep_for(std::chrono::milliseconds(700));
+    const auto times = poll_times();
+    ASSERT_EQ(times.size(), 2u);
+    EXPECT_GE(times[1] - times[0], std::chrono::milliseconds(300));
+    Finish();
+}
+
+TEST_F(RunnerTest, VenueCatchUpDuringInFlightPollRunsOneFollowUpPass) {
     venue->pushes = true;
     strategy->orders_on_start = 1;  // order-1 tracked active
+    options.fill_poll_interval = std::chrono::milliseconds(10);  // paces it
     options.fill_backstop_interval = std::chrono::seconds(30);
     options.holdings_check_interval = std::chrono::milliseconds(0);
 
@@ -1034,7 +1081,7 @@ TEST_F(RunnerTest, VenueCatchUpDuringInFlightPollRunsImmediateFollowUpPass) {
               std::future_status::ready);
 
     // Two catch_up=true signals arrive while Poll #1 is mid-flight: they must
-    // not be lost and must coalesce into a single immediate Poll #2 pass.
+    // not be lost and must coalesce into a single Poll #2 pass.
     venue->Push(trading::ExecutionUpdate{.catch_up = true});
     venue->Push(trading::ExecutionUpdate{.catch_up = true});
     release_poll1.set_value();

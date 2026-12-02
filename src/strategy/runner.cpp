@@ -2077,20 +2077,36 @@ void Runner::StartPoller() {
         SteadyTime last_poll = std::chrono::steady_clock::now();
         std::unique_lock lock(mPollerMutex);
         for (;;) {
-            while (!mPollerStop && !mLiveTransitionCatchUp && !mVenueCatchUp) {
+            while (!mPollerStop && !mLiveTransitionCatchUp) {
+                const SteadyTime now = std::chrono::steady_clock::now();
                 const auto active_interval =
                     mPushed && mStreamLive ? mOptions.fill_backstop_interval
                                            : mOptions.fill_poll_interval;
-                if (active_interval <= std::chrono::milliseconds::zero()) {
+                std::optional<SteadyTime> due;
+                if (active_interval > std::chrono::milliseconds::zero()) {
+                    due = last_poll + active_interval;
+                }
+                if (mVenueCatchUp) {
+                    // A venue's catch-up polls no sooner than
+                    // fill_poll_interval after the last poll: the rate the
+                    // venue is polled at without a stream, so a stream that
+                    // keeps dropping events cannot spend the venue's request
+                    // budget faster than polling would.
+                    const SteadyTime catch_up_due =
+                        mOptions.fill_poll_interval >
+                                std::chrono::milliseconds::zero()
+                            ? last_poll + mOptions.fill_poll_interval
+                            : now;
+                    due = due ? std::min(*due, catch_up_due) : catch_up_due;
+                }
+                if (!due) {
                     mPollerWake.wait(lock);
                     continue;
                 }
-                const SteadyTime due = last_poll + active_interval;
-                const SteadyTime now = std::chrono::steady_clock::now();
-                if (now >= due) {
+                if (now >= *due) {
                     break;
                 }
-                mPollerWake.wait_until(lock, due);
+                mPollerWake.wait_until(lock, *due);
             }
             if (mPollerStop) {
                 break;

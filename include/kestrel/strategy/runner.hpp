@@ -47,7 +47,8 @@ struct RunnerOptions {
     // The poll period instead while a venue's execution stream
     // (TradingVenue::StreamExecutions) reports `live = true`: the poll is then
     // only a backstop for updates the push missed (on top of immediate
-    // catch-ups on `live = true` transitions and `catch_up = true` notices;
+    // catch-ups on `live = true` transitions, and `catch_up = true` notices,
+    // which poll once fill_poll_interval has passed since the last poll;
     // while `live` is false or not yet confirmed, fill_poll_interval applies).
     // Zero turns the periodic backstop off while keeping transition and
     // `catch_up` polls active; leaving it off live is unsafe because a silent
@@ -207,10 +208,11 @@ EntryCancels EntriesToCancel(
 // venue reports it; once the stream reports `live = true`, the runner catches
 // up over REST (if orders could already be out) and drops polling to
 // fill_backstop_interval, falling back to fill_poll_interval whenever the
-// stream is not yet live or reports `live = false`, and polling immediately on
-// `catch_up = true`. Otherwise fills are found by polling
-// TradingVenue::GetFills every fill_poll_interval. The poll starts from the
-// time Begin() ran, and it assumes the venue's fill times and the runner's
+// stream is not yet live or reports `live = false`, and polling on
+// `catch_up = true` as soon as fill_poll_interval has passed since the last
+// poll (no faster than polling without a stream). Otherwise fills are found by
+// polling TradingVenue::GetFills every fill_poll_interval. The poll starts from
+// the time Begin() ran, and it assumes the venue's fill times and the runner's
 // clock roughly agree; a fill is recognised as a duplicate by its ID for
 // kSeenFillHorizon behind the newest fill seen.
 //
