@@ -276,12 +276,16 @@ refresh token had expired or been refused); there is no need to restart them.
   never wedge; order parsers fail closed on impossible order fields, and
   `Runner::DeliverFill`, `RiskGatedVenue::CatchUpFills`, `SpotBook::OnFill` and
   `SingleOrderPosition::OnFill` retain defense-in-depth checks and log
-  cumulative overfills. Orders acknowledged as `kFilled` are watched until a
-  fill arrives; after 3 empty fill polls the runner warns once and checks
-  `GetOrder(symbol, order_id)` (logging an error and delivering an update if
-  not actually filled). Every 5 minutes in `run` (when no immediate order is
-  settling), the runner compares the strategy's expected base-asset holdings
-  (plus any un-adopted starting balances) against `GetBalances()` /
+  cumulative overfills. Orders acknowledged as `kFilled` are watched until
+  their fills arrive; after 3 empty fill polls the runner warns once, checks
+  `GetOrder(symbol, order_id)`. If the venue confirms it filled, the fills are
+  late, not lost: it logs an error once and keeps waiting for them (ending it
+  would hand the strategy a late fill for an order it was told had ended). If
+  the venue answers `kNotFound`, it ends the order with a synthesized `kExpired`
+  update, as it does after 3 consecutive `kNotFound` lookups on an order that
+  left `GetOpenOrders`. Every 5 minutes in `run` (when no immediate
+  order is settling), the runner compares the strategy's expected base-asset
+  holdings (plus any un-adopted starting balances) against `GetBalances()` /
   `GetPositions()`; if a drift exceeds `lot_size` plus fee slack, it re-polls
   fills once first (skipping the check if a resting quote filled in between),
   then warns on the first unexplained drift and alerts (`error` and

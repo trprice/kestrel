@@ -5,14 +5,19 @@
 
 #include <algorithm>
 #include <atomic>
+#include <condition_variable>
 #include <functional>
 #include <future>
+#include <mutex>
 #include <thread>
 #include <tuple>
 
 #include "error_lines.hpp"
+#include "kestrel/strategy/breakout.hpp"
 #include "kestrel/strategy/market_maker.hpp"
 #include "kestrel/strategy/momentum_rotation.hpp"
+#include "kestrel/strategy/single_order_position.hpp"
+#include "kestrel/strategy/spot_book.hpp"
 #include "kestrel/trading/paper_trading_venue.hpp"
 #include "kestrel/util/notice.hpp"
 #include "strategy_fakes.hpp"
@@ -537,14 +542,37 @@ TEST_F(RunnerTest, DoesNotReportAnOrderThatWasAlreadyClosedWhenAcknowledged) {
 }
 
 TEST_F(RunnerTest, GivesUpOnAnOrderTheVenueDoesNotKnow) {
+    using Level = strategy::LogContext::Level;
+    std::vector<std::pair<Level, std::string>> logs;
+    options.log = strategy::LogContext(
+        "", [&](Level level, std::string_view line) {
+            logs.emplace_back(level, std::string(line));
+        });
     strategy->orders_on_start = 1;
     Build();
     ASSERT_OK(runner->Begin());
-    EXPECT_TRUE(runner->Drain());  // not open, not found
-    EXPECT_TRUE(runner->Drain());
+    EXPECT_TRUE(runner->Drain());  // poll 1: warn, keep tracking
     EXPECT_EQ(venue->get_order_calls, 1);
     EXPECT_TRUE(strategy->updates.empty());
+    EXPECT_TRUE(runner->Drain());  // poll 2: warn, keep tracking
+    EXPECT_EQ(venue->get_order_calls, 2);
+    EXPECT_TRUE(strategy->updates.empty());
+    EXPECT_TRUE(runner->Drain());  // poll 3: error + terminal kExpired update
+    EXPECT_EQ(venue->get_order_calls, 3);
+    ASSERT_EQ(strategy->updates.size(), 1u);
+    EXPECT_EQ(strategy->updates[0],
+              Update("order-1", types::OrderState::kExpired,
+                     types::Decimal::FromInt(0)));
+    EXPECT_TRUE(runner->Drain());  // poll 4: ended, not asked again
+    EXPECT_EQ(venue->get_order_calls, 3);
+    EXPECT_EQ(strategy->updates.size(), 1u);
     runner->End();
+
+    const auto errors = std::ranges::count_if(logs, [](const auto& e) {
+        return e.first == Level::kError &&
+               e.second.find("not found on the venue") != std::string::npos;
+    });
+    EXPECT_EQ(errors, 1);
 }
 
 TEST_F(RunnerTest, RetriesAnOrderLookupThatFailedForOtherReasons) {
@@ -3679,8 +3707,13 @@ TEST_F(RunnerTest, OverdueFilledOrderWarnsOnceAndQueriesGetOrder) {
         EXPECT_EQ(venue->get_order_calls, 0);
         EXPECT_TRUE(runner->Drain());  // poll 2: warns + GetOrder -> kNotFound
         EXPECT_EQ(venue->get_order_calls, 1);
+        ASSERT_EQ(strategy->updates.size(), 1u);
+        EXPECT_EQ(strategy->updates[0],
+                  Update("order-1", types::OrderState::kExpired,
+                         types::Decimal::FromInt(0)));
         EXPECT_TRUE(runner->Drain());  // poll 3: resolved, not asked again
         EXPECT_EQ(venue->get_order_calls, 1);
+        EXPECT_EQ(strategy->updates.size(), 1u);
         runner->End();
 
         const auto count = [&](Level lvl, std::string_view needle) {
@@ -3735,8 +3768,10 @@ TEST_F(RunnerTest, OverdueFilledOrderWarnsOnceAndQueriesGetOrder) {
         EXPECT_TRUE(logged_err);
     }
 
-    // 3. Venue confirms kFilled while GetFills still has nothing: logs error
-    // once without emitting a duplicate kFilled OnOrderUpdate.
+    // 3. Venue confirms kFilled while GetFills still has nothing: its fill
+    // is late, not lost. Logs an error once, ends nothing (a strategy told it
+    // ended would get the late fill for an order it gave up on), stops
+    // looking it up, and the fill finishes it when it arrives.
     {
         std::vector<std::pair<Level, std::string>> logs;
         options = strategy::RunnerOptions{};
@@ -3765,14 +3800,26 @@ TEST_F(RunnerTest, OverdueFilledOrderWarnsOnceAndQueriesGetOrder) {
         ASSERT_OK(runner->Begin());
         EXPECT_TRUE(runner->Drain());
         EXPECT_TRUE(strategy->updates.empty());
+        EXPECT_EQ(venue->get_order_calls, 1);
+        EXPECT_TRUE(runner->Drain());
+        EXPECT_TRUE(runner->Drain());
+        EXPECT_TRUE(strategy->updates.empty());
+        EXPECT_EQ(venue->get_order_calls, 1);  // not looked up again
+
+        types::Fill late = FillAt("f-late", 5);
+        late.order_id = "order-1";
+        venue->fills = {late};
+        EXPECT_TRUE(runner->Drain());
+        EXPECT_EQ(strategy->fills, std::vector<std::string>{"f-late"});
+        EXPECT_TRUE(strategy->updates.empty());
         runner->End();
 
-        const bool logged_err = std::ranges::any_of(logs, [](const auto& e) {
+        const auto errors = std::ranges::count_if(logs, [](const auto& e) {
             return e.first == Level::kError &&
                    e.second.find("confirmed filled on the venue") !=
                        std::string::npos;
         });
-        EXPECT_TRUE(logged_err);
+        EXPECT_EQ(errors, 1);
     }
 
     // 4. Venue acks kFilled, no fill arrives, and GetOrder reveals the order
@@ -4032,6 +4079,8 @@ TEST_F(RunnerTest,
     other_run.quantity = types::Decimal::FromInt(1);
     other_run.state = types::OrderState::kFilled;
     venue->order_states["foreign-4"] = other_run;
+    venue->order_states["order-1"] =
+        StatusOf("order-1", types::OrderState::kFilled, 1);
 
     auto f_own = FillAt("f-own", 6);
     f_own.order_id = "order-1";
@@ -4693,6 +4742,1067 @@ TEST_F(RunnerTest, QuietPushLoopWakesPromptlyToFlushQueuedRestingOrders) {
     EXPECT_LT(elapsed, std::chrono::seconds(4));
     ASSERT_EQ(log->orders.size(), 1u);
     EXPECT_EQ(log->orders[0].order_id, "order-1");
+}
+
+TEST_F(RunnerTest,
+       MissingOrderPollsResetsOnRecoveryIgnoresNetworkAndPreservesMetadata) {
+    using kestrel::testing::D;
+    using Level = strategy::LogContext::Level;
+
+    class FullStatusStrategy : public strategy::Strategy {
+       public:
+        std::string_view Name() const override { return "full-status"; }
+        Requirements Needs() const override {
+            Requirements r;
+            r.symbols = {kSymbol};
+            r.bar_timeframes = {Timeframe::kH1};
+            return r;
+        }
+        void OnStart(strategy::Context& ctx) override {
+            types::OrderRequest req;
+            req.symbol = kSymbol;
+            req.side = types::Side::kSell;
+            req.type = types::OrderType::kLimit;
+            req.quantity = D("1.5");
+            req.limit_price = D("99.50");
+            req.client_order_id = "kst-run59-1";
+            ASSERT_OK(ctx.Venue().PlaceOrder(req));
+        }
+        void OnFill(strategy::Context&, const types::Fill& f) override {
+            fills.push_back(f);
+        }
+        void OnOrderUpdate(strategy::Context&,
+                           const types::OrderStatus& s) override {
+            statuses.push_back(s);
+        }
+        std::vector<types::Fill> fills;
+        std::vector<types::OrderStatus> statuses;
+    };
+
+    // Part A: brief 2-poll kNotFound recovered via GetOpenOrders, then 2-poll
+    // kNotFound recovered via GetOrder(kFilled) -> zero errors, real kFilled.
+    {
+        std::vector<std::pair<Level, std::string>> logs;
+        options = strategy::RunnerOptions{};
+        options.missing_order_polls = 3;
+        options.log = strategy::LogContext(
+            "", [&](Level level, std::string_view line) {
+                logs.emplace_back(level, std::string(line));
+            });
+        venue = std::make_shared<RecordingVenue>();
+        auto strat_owner = std::make_unique<FullStatusStrategy>();
+        auto* strat = strat_owner.get();
+        runner = std::make_unique<strategy::Runner>(
+            data, venue, std::move(strat_owner), options,
+            [] { return Hour(5); });
+        ASSERT_OK(runner->Begin());
+
+        EXPECT_TRUE(runner->Drain());  // kNotFound 1/3
+        EXPECT_TRUE(runner->Drain());  // kNotFound 2/3
+        EXPECT_TRUE(strat->statuses.empty());
+
+        // Reappears in GetOpenOrders unchanged: resets kNotFound count to 0.
+        types::OrderStatus open_ord;
+        open_ord.order_id = "order-1";
+        open_ord.symbol = kSymbol;
+        open_ord.side = types::Side::kSell;
+        open_ord.type = types::OrderType::kLimit;
+        open_ord.quantity = D("1.5");
+        open_ord.state = types::OrderState::kNew;
+        venue->open_orders = {open_ord};
+        EXPECT_TRUE(runner->Drain());
+        EXPECT_TRUE(strat->statuses.empty());
+
+        // Leaves GetOpenOrders again for 2 polls -> still < 3 (reset worked!).
+        venue->open_orders.clear();
+        EXPECT_TRUE(runner->Drain());  // kNotFound 1/3
+        EXPECT_TRUE(runner->Drain());  // kNotFound 2/3
+        EXPECT_TRUE(strat->statuses.empty());
+
+        // Poll 3 of second gap: venue finishes moving order to closed kFilled.
+        types::Fill f = FillAt("f-recovered", 6);
+        f.order_id = "order-1";
+        f.side = types::Side::kSell;
+        f.quantity = D("1.5");
+        venue->fills = {f};
+        open_ord.state = types::OrderState::kFilled;
+        open_ord.filled_quantity = D("1.5");
+        venue->order_states["order-1"] = open_ord;
+        EXPECT_TRUE(runner->Drain());
+        runner->End();
+
+        ASSERT_EQ(strat->fills.size(), 1u);
+        ASSERT_EQ(strat->statuses.size(), 1u);
+        EXPECT_EQ(strat->statuses[0].state, types::OrderState::kFilled);
+        const bool any_error = std::ranges::any_of(
+            logs, [](const auto& e) { return e.first == Level::kError; });
+        EXPECT_FALSE(any_error);
+    }
+
+    // Part B: GetOrder(kNew), pushed update, and transient kNetwork /
+    // kRateLimit errors do not advance kNotFound count; 3 consecutive
+    // kNotFound answers emit complete terminal metadata, and a late fill on a
+    // shared-account venue is still accepted by OwnedOrders.
+    {
+        std::vector<std::pair<Level, std::string>> logs;
+        options = strategy::RunnerOptions{};
+        options.missing_order_polls = 3;
+        options.log = strategy::LogContext(
+            "", [&](Level level, std::string_view line) {
+                logs.emplace_back(level, std::string(line));
+            });
+        venue = std::make_shared<RecordingVenue>();
+        venue->pushes = true;
+        venue->shared_account_fills = true;
+        venue->client_id_prefix = "kst-run59-";
+        auto strat_owner = std::make_unique<FullStatusStrategy>();
+        auto* strat = strat_owner.get();
+        runner = std::make_unique<strategy::Runner>(
+            data, venue, std::move(strat_owner), options,
+            [] { return Hour(5); });
+        ASSERT_OK(runner->Begin());
+
+        EXPECT_TRUE(runner->Drain());  // kNotFound 1/3
+        EXPECT_TRUE(runner->Drain());  // kNotFound 2/3
+
+        // Successful GetOrder(kNew) resets kNotFound count to 0.
+        types::OrderStatus resting;
+        resting.order_id = "order-1";
+        resting.symbol = kSymbol;
+        resting.quantity = D("1.5");
+        resting.state = types::OrderState::kNew;
+        venue->order_states["order-1"] = resting;
+        EXPECT_TRUE(runner->Drain());
+        venue->order_states.erase("order-1");
+
+        EXPECT_TRUE(runner->Drain());  // kNotFound 1/3
+        EXPECT_TRUE(runner->Drain());  // kNotFound 2/3
+
+        // Pushed partial fill + status resets kNotFound count to 0.
+        types::Fill part = FillAt("f-part", 6);
+        part.order_id = "order-1";
+        part.side = types::Side::kSell;
+        part.quantity = D("0.4");
+        types::OrderStatus pushed_part = resting;
+        pushed_part.state = types::OrderState::kPartiallyFilled;
+        pushed_part.filled_quantity = D("0.4");
+        venue->Push(trading::ExecutionUpdate{part, pushed_part});
+        // Drain processes pushed event (resetting to 0), then polls (1/3).
+        EXPECT_TRUE(runner->Drain());
+        ASSERT_EQ(strat->statuses.size(), 1u);
+        EXPECT_EQ(strat->statuses[0].state,
+                  types::OrderState::kPartiallyFilled);
+
+        // Transient non-kNotFound errors neither increment nor reset (stays 1).
+        venue->get_order_error = ErrorCategory::kNetwork;
+        EXPECT_TRUE(runner->Drain());
+        venue->get_order_error = ErrorCategory::kRateLimit;
+        EXPECT_TRUE(runner->Drain());
+        venue->get_order_error.reset();
+        EXPECT_EQ(strat->statuses.size(), 1u);
+
+        // Polls 2/3 and 3/3 of kNotFound end the order with full metadata.
+        EXPECT_TRUE(runner->Drain());  // kNotFound 2/3
+        EXPECT_EQ(strat->statuses.size(), 1u);
+        EXPECT_TRUE(runner->Drain());  // kNotFound 3/3 -> kExpired!
+        ASSERT_EQ(strat->statuses.size(), 2u);
+        const auto& end = strat->statuses[1];
+        EXPECT_EQ(end.order_id, "order-1");
+        EXPECT_EQ(end.client_order_id, "kst-run59-1");
+        EXPECT_EQ(end.symbol, kSymbol);
+        EXPECT_EQ(end.side, types::Side::kSell);
+        EXPECT_EQ(end.type, types::OrderType::kLimit);
+        EXPECT_EQ(end.quantity, D("1.5"));
+        EXPECT_EQ(end.filled_quantity, D("0.4"));
+        EXPECT_EQ(end.limit_price, D("99.50"));
+        EXPECT_EQ(end.state, types::OrderState::kExpired);
+        ASSERT_TRUE(end.reason.has_value());
+        EXPECT_NE(end.reason->find("not found"), std::string::npos);
+
+        // A late fill arriving after expiry is still owned in OwnedOrders
+        // despite GetOrder continuing to return kNotFound.
+        types::Fill late = FillAt("f-late", 7);
+        late.order_id = "order-1";
+        late.side = types::Side::kSell;
+        late.quantity = D("1.1");
+        venue->fills = {late};
+        EXPECT_TRUE(runner->Drain());
+        runner->End();
+
+        ASSERT_EQ(strat->fills.size(), 2u);
+        EXPECT_EQ(strat->fills[1].fill_id, "f-late");
+        const auto err_count = std::ranges::count_if(logs, [](const auto& e) {
+            return e.first == Level::kError &&
+                   e.second.find("not found on the venue") != std::string::npos;
+        });
+        EXPECT_EQ(err_count, 1);
+    }
+
+    // Part C: missing_order_polls = 0 clamps to 1.
+    {
+        options = strategy::RunnerOptions{};
+        options.missing_order_polls = 0;
+        venue = std::make_shared<RecordingVenue>();
+        auto strat_owner = std::make_unique<FullStatusStrategy>();
+        auto* strat = strat_owner.get();
+        runner = std::make_unique<strategy::Runner>(
+            data, venue, std::move(strat_owner), options,
+            [] { return Hour(5); });
+        ASSERT_OK(runner->Begin());
+        EXPECT_TRUE(runner->Drain());
+        runner->End();
+        ASSERT_EQ(strat->statuses.size(), 1u);
+        EXPECT_EQ(strat->statuses[0].state, types::OrderState::kExpired);
+    }
+}
+
+TEST_F(RunnerTest,
+       MissingAndOverdueOrdersUnstickAllStrategyHelpersAndProtectPartials) {
+    using kestrel::testing::D;
+
+    // 1. SingleOrderPosition: a kNew order the venue no longer finds ends; an
+    // acked-kFilled order the venue confirms filled waits for its late fill
+    // rather than ending; and an acked-kFilled order part filled (0.4 of 1.0)
+    // that the venue then answers not found ends with what arrived.
+    {
+        class PositionStrategy : public strategy::Strategy {
+           public:
+            PositionStrategy() : pos(kSymbol, D("1")) {}
+            std::string_view Name() const override { return "pos-helper"; }
+            Requirements Needs() const override {
+                Requirements r;
+                r.symbols = {kSymbol};
+                r.bar_timeframes = {Timeframe::kH1};
+                return r;
+            }
+            void OnBar(strategy::Context& ctx, const types::Symbol&, Timeframe,
+                       const types::Bar&) override {
+                if (!pos.Long()) {
+                    pos.Buy(ctx);
+                } else {
+                    pos.Sell(ctx);
+                }
+            }
+            void OnFill(strategy::Context& ctx,
+                        const types::Fill& f) override {
+                pos.OnFill(ctx, f);
+            }
+            void OnOrderUpdate(strategy::Context& ctx,
+                               const types::OrderStatus& s) override {
+                statuses.push_back(s);
+                pos.OnOrderUpdate(ctx, s);
+            }
+            strategy::SingleOrderPosition pos;
+            std::vector<types::OrderStatus> statuses;
+        };
+
+        options = strategy::RunnerOptions{};
+        options.missing_order_polls = 2;
+        options.overdue_fill_polls = 2;
+        venue = std::make_shared<RecordingVenue>();
+        auto strat_owner = std::make_unique<PositionStrategy>();
+        auto* strat = strat_owner.get();
+        runner = std::make_unique<strategy::Runner>(
+            data, venue, std::move(strat_owner), options,
+            [] { return Hour(5); });
+        ASSERT_OK(runner->Begin());
+
+        // Bar 5 places order-1 (kNew); 2 kNotFound polls unstick Busy().
+        data->Close(5);
+        EXPECT_TRUE(runner->Drain());  // poll 1/2: still busy
+        EXPECT_TRUE(strat->pos.Busy());
+        EXPECT_TRUE(runner->Drain());  // poll 2/2: ended -> Busy() false!
+        EXPECT_FALSE(strat->pos.Busy());
+        EXPECT_FALSE(strat->pos.Long());
+
+        // Bar 6 places order-2 acked kFilled; GetOrder confirms kFilled(1)
+        // while GetFills has nothing yet. The fill is late, not lost: the
+        // order stays out (no update) until its fill arrives.
+        venue->ack_state = types::OrderState::kFilled;
+        types::OrderStatus stuck_filled;
+        stuck_filled.order_id = "order-2";
+        stuck_filled.symbol = kSymbol;
+        stuck_filled.side = types::Side::kBuy;
+        stuck_filled.quantity = D("1");
+        stuck_filled.filled_quantity = D("1");
+        stuck_filled.state = types::OrderState::kFilled;
+        venue->order_states["order-2"] = stuck_filled;
+        data->Close(6);
+        EXPECT_TRUE(runner->Drain());  // poll 1/2
+        EXPECT_TRUE(strat->pos.Busy());
+        EXPECT_TRUE(runner->Drain());  // poll 2/2: confirmed filled, waits
+        EXPECT_TRUE(runner->Drain());
+        EXPECT_TRUE(strat->pos.Busy());
+        ASSERT_EQ(strat->statuses.size(), 1u);
+        types::Fill f_late = FillAt("f-pos-late", 6);
+        f_late.order_id = "order-2";
+        f_late.side = types::Side::kBuy;
+        f_late.quantity = D("1");
+        venue->fills = {f_late};
+        EXPECT_TRUE(runner->Drain());  // the late fill finishes it
+        EXPECT_FALSE(strat->pos.Busy());
+        EXPECT_TRUE(strat->pos.Long());
+        EXPECT_EQ(strat->pos.Held(), D("1"));
+        EXPECT_EQ(strat->statuses.size(), 1u);
+
+        // Bar 7 sells with order-3, acked kFilled: 0.4 of it arrives, the rest
+        // never does, and GetOrder answers not found: it ends with what
+        // arrived, 0.6 still held.
+        venue->fills.clear();
+        data->Close(7);
+        EXPECT_TRUE(runner->Drain());  // empty poll 1/2 before partial fill
+        EXPECT_TRUE(strat->pos.Busy());
+        types::Fill f_part = FillAt("f-pos-part", 7);
+        f_part.order_id = "order-3";
+        f_part.side = types::Side::kSell;
+        f_part.quantity = D("0.4");
+        venue->fills = {f_part};
+        EXPECT_TRUE(runner->Drain());  // delivers 0.4 (resets!) + empty 1/2
+        EXPECT_TRUE(strat->pos.Busy());
+        EXPECT_TRUE(runner->Drain());  // empty poll 2/2 -> not found, ends
+        EXPECT_FALSE(strat->pos.Busy());
+        EXPECT_EQ(strat->pos.Held(), D("0.6"));
+        ASSERT_EQ(strat->statuses.size(), 2u);
+        EXPECT_EQ(strat->statuses[1].reason, "venue answered not found");
+        runner->End();
+    }
+
+    // 2. SpotBook: an acked-kFilled order the venue confirms filled, with no
+    // fill yet, keeps OrdersOut() (no phantom coins, no early end) until its
+    // late fill arrives and counts it once.
+    {
+        class BookStrategy : public strategy::Strategy {
+           public:
+            BookStrategy() : book({kSymbol}, Timeframe::kH1) {}
+            std::string_view Name() const override { return "book-helper"; }
+            Requirements Needs() const override {
+                Requirements r;
+                r.symbols = {kSymbol};
+                r.bar_timeframes = {Timeframe::kH1};
+                return r;
+            }
+            void OnStart(strategy::Context& ctx) override {
+                book.Place(ctx, kSymbol, types::Side::kBuy, D("2"));
+            }
+            void OnFill(strategy::Context&, const types::Fill& f) override {
+                book.OnFill(f);
+            }
+            void OnOrderUpdate(strategy::Context&,
+                               const types::OrderStatus& s) override {
+                last_done = book.OnOrderUpdate(s);
+            }
+            strategy::SpotBook book;
+            std::optional<strategy::SpotBook::Done> last_done;
+        };
+
+        options = strategy::RunnerOptions{};
+        options.overdue_fill_polls = 2;
+        venue = std::make_shared<RecordingVenue>();
+        venue->ack_state = types::OrderState::kFilled;
+        types::OrderStatus confirmed;
+        confirmed.order_id = "order-1";
+        confirmed.symbol = kSymbol;
+        confirmed.quantity = D("2");
+        confirmed.filled_quantity = D("2");
+        confirmed.state = types::OrderState::kFilled;
+        venue->order_states["order-1"] = confirmed;
+
+        auto strat_owner = std::make_unique<BookStrategy>();
+        auto* strat = strat_owner.get();
+        runner = std::make_unique<strategy::Runner>(
+            data, venue, std::move(strat_owner), options,
+            [] { return Hour(5); });
+        ASSERT_OK(runner->Begin());
+        EXPECT_TRUE(strat->book.OrdersOut());
+        EXPECT_TRUE(runner->Drain());  // poll 1/2
+        EXPECT_TRUE(strat->book.OrdersOut());
+        EXPECT_TRUE(runner->Drain());  // poll 2/2: confirmed filled, waits
+        EXPECT_TRUE(runner->Drain());
+        EXPECT_TRUE(strat->book.OrdersOut());
+        EXPECT_FALSE(strat->last_done.has_value());
+        EXPECT_EQ(strat->book.Held(kSymbol), D("0"));
+
+        // Late fill still lands cleanly without double-counting or suppression.
+        types::Fill late = FillAt("f-book-late", 6);
+        late.order_id = "order-1";
+        late.side = types::Side::kBuy;
+        late.quantity = D("2");
+        venue->fills = {late};
+        EXPECT_TRUE(runner->Drain());
+        EXPECT_EQ(strat->book.Held(kSymbol), D("2"));
+        EXPECT_FALSE(strat->book.OrdersOut());
+        runner->End();
+    }
+
+    // 3. Breakout: (a) market entry acked kFilled with 0 fills unsticks
+    // kEntering (BusyWithOrders() -> false); (b) market entry with 0.4 partial
+    // fill and missing remainder transitions GoLong and places protective stop
+    // on 0.4; (c) resting protective stop vanishing with kNotFound is replaced!
+    {
+        strategy::BreakoutParams bp;
+        bp.symbol = kSymbol;
+        bp.quantity = D("1");
+        bp.timeframe = Timeframe::kH1;
+        bp.setup = strategy::BreakoutParams::Setup::kRange;
+        bp.range_bars = 2;
+        bp.confirm = strategy::BreakoutParams::Confirm::kCloses;
+        bp.confirm_closes = 1;
+        bp.arm_bars = 2;
+        bp.target_multiple = D("0");
+        auto bo_owner = std::make_unique<strategy::Breakout>(bp);
+        auto* bo = bo_owner.get();
+
+        auto bdata = std::make_shared<FakeDataSource>();
+        types::Bar b0;
+        b0.open_time = Hour(3);
+        b0.open = D("100");
+        b0.high = D("101");
+        b0.low = D("99");
+        b0.close = D("100");
+        types::Bar b1 = b0;
+        b1.open_time = Hour(4);
+        bdata->history = {b0, b1};
+
+        options = strategy::RunnerOptions{};
+        options.missing_order_polls = 2;
+        options.overdue_fill_polls = 2;
+        venue = std::make_shared<RecordingVenue>();
+        venue->ack_state = types::OrderState::kFilled;
+
+        runner = std::make_unique<strategy::Runner>(
+            bdata, venue, std::move(bo_owner), options, [] { return Hour(5); });
+        ASSERT_OK(runner->Begin());
+
+        // Bar at H5 sets up range [99, 101] -> kWatching.
+        types::Bar b2 = b0;
+        b2.open_time = Hour(5);
+        bdata->bar_callback(kSymbol, Timeframe::kH1, b2);
+        EXPECT_TRUE(runner->Drain());
+
+        // Bar at H6 closes at 102 (> trigger) -> places market entry order-1
+        // (acked kFilled, 0 fills) -> stuck in kEntering until poll 2!
+        types::Bar b3 = b0;
+        b3.open_time = Hour(6);
+        b3.high = D("103");
+        b3.close = D("102");
+        bdata->bar_callback(kSymbol, Timeframe::kH1, b3);
+        EXPECT_TRUE(runner->Drain());  // poll 1/2
+        ASSERT_EQ(venue->orders.size(), 1u);
+        EXPECT_TRUE(bo->BusyWithOrders());
+        EXPECT_TRUE(runner->Drain());  // poll 2/2 -> kExpired -> GoFlat!
+        EXPECT_FALSE(bo->BusyWithOrders());
+
+        // Re-arm on H7 and break out on H8 with a 0.4 partial fill on order-2
+        // (acked kFilled), missing the remaining 0.6 -> GoLong places stop
+        // order-3 (acked kNew) for 0.4!
+        types::Bar b4 = b0;
+        b4.open_time = Hour(7);
+        b4.high = D("102");
+        b4.low = D("100");
+        b4.close = D("101");
+        bdata->bar_callback(kSymbol, Timeframe::kH1, b4);
+        EXPECT_TRUE(runner->Drain());
+
+        types::Bar b5 = b4;
+        b5.open_time = Hour(8);
+        b5.high = D("105");
+        b5.close = D("104");
+        bdata->bar_callback(kSymbol, Timeframe::kH1, b5);
+        EXPECT_TRUE(runner->Drain());  // places order-2; empty poll 1/2
+        ASSERT_EQ(venue->orders.size(), 2u);
+        EXPECT_TRUE(bo->BusyWithOrders());
+
+        // Partial fill 0.4 resets overdue wait; switch ack_state to kNew so the
+        // protective stop placed when order-2 expires rests as active!
+        venue->ack_state = types::OrderState::kNew;
+        types::Fill f_part = FillAt("f-bo-part", 8);
+        f_part.order_id = "order-2";
+        f_part.side = types::Side::kBuy;
+        f_part.quantity = D("0.4");
+        f_part.price = D("104");
+        venue->fills = {f_part};
+        EXPECT_TRUE(runner->Drain());  // delivers 0.4 (resets!) + empty 1/2
+        EXPECT_TRUE(bo->BusyWithOrders());
+        EXPECT_TRUE(runner->Drain());  // empty poll 2/2 -> GoLong + stop!
+        EXPECT_FALSE(bo->BusyWithOrders());
+        ASSERT_EQ(venue->orders.size(), 3u);
+        EXPECT_EQ(venue->orders[2].type, types::OrderType::kStop);
+        EXPECT_EQ(venue->orders[2].side, types::Side::kSell);
+        EXPECT_EQ(venue->orders[2].quantity, D("0.4"));
+
+        // Now order-3 (the resting protective stop) vanishes with kNotFound
+        // twice -> Breakout receives kExpired and places replacement stop
+        // order-4 (resting in open_orders so it stays protected)!
+        venue->before_get_open_orders = [&] {
+            if (venue->orders.size() >= 4u) {
+                types::OrderStatus s4;
+                s4.order_id = "order-4";
+                s4.symbol = kSymbol;
+                s4.side = types::Side::kSell;
+                s4.type = types::OrderType::kStop;
+                s4.quantity = D("0.4");
+                s4.state = types::OrderState::kNew;
+                venue->open_orders = {s4};
+            }
+        };
+        EXPECT_TRUE(runner->Drain());  // order-3 kNotFound 2/2 (poll 1 ran in
+                                       // prior Drain after GoLong!) -> order-4!
+        ASSERT_EQ(venue->orders.size(), 4u);
+        EXPECT_EQ(venue->orders[3].type, types::OrderType::kStop);
+        EXPECT_EQ(venue->orders[3].quantity, D("0.4"));
+        runner->End();
+    }
+
+    // 4. MarketMaker: stop-loss market exit acked kFilled with 0 fills and
+    // GetOrder kNotFound clears mExit on overdue OnOrderUpdate(kExpired) while
+    // mUnconfirmed prevents double-selling on subsequent quotes.
+    {
+        strategy::MarketMakerParams mp;
+        mp.symbol = kSymbol;
+        mp.quantity = D("0.5");
+        mp.max_inventory = D("2");
+        mp.half_spread_bps = D("10");
+        mp.protection.stop_loss = true;
+        mp.protection.stop_loss_bps = D("20");
+        auto mm_owner = std::make_unique<strategy::MarketMaker>(mp);
+
+        options = strategy::RunnerOptions{};
+        options.overdue_fill_polls = 2;
+        venue = std::make_shared<RecordingVenue>();
+        venue->balances = {{"BTC", D("1"), D("1"), D("0")},
+                           {"USD", D("10000"), D("10000"), D("0")}};
+        types::Timestamp sim_now = Hour(5);
+        runner = std::make_unique<strategy::Runner>(
+            data, venue, std::move(mm_owner), options,
+            [&sim_now] { return sim_now; });
+        ASSERT_OK(runner->Begin());
+
+        // Deliver a 0.5 buy fill at 100 so MarketMaker holds +0.5 above start.
+        types::Fill buy = FillAt("f-mm-buy", 5);
+        buy.order_id = "ext-buy";
+        buy.side = types::Side::kBuy;
+        buy.quantity = D("0.5");
+        buy.price = D("100");
+        venue->fills = {buy};
+        EXPECT_TRUE(runner->Drain());
+
+        // Quote drops to 99.50/99.52 (50 bps > 20 bps stop_loss): MarketMaker
+        // sends market sell exit (order-1, acked kFilled, GetOrder kNotFound).
+        venue->ack_state = types::OrderState::kFilled;
+        types::Quote q;
+        q.symbol = kSymbol;
+        q.bid = D("99.50");
+        q.ask = D("99.52");
+        data->quote_callback(q);
+        EXPECT_TRUE(runner->Drain());  // poll 1/2
+        venue->ack_state = types::OrderState::kNew;
+
+        const auto market_sells = [&] {
+            return std::ranges::count_if(venue->orders, [](const auto& r) {
+                return r.type == types::OrderType::kMarket &&
+                       r.side == types::Side::kSell;
+            });
+        };
+        EXPECT_EQ(market_sells(), 1);
+
+        // Poll 2/2 delivers kExpired(filled=0) for order-1; subsequent quote at
+        // 99.50/99.52 must NOT send a duplicate market sell because order-1's
+        // 0.5 remains in mUnconfirmed until balance reconciliation!
+        EXPECT_TRUE(runner->Drain());  // poll 2/2 -> OnOrderUpdate(kExpired)
+        sim_now += std::chrono::seconds(5);
+        data->quote_callback(q);
+        EXPECT_TRUE(runner->Drain());
+        EXPECT_EQ(market_sells(), 1);
+        runner->End();
+    }
+}
+
+TEST_F(RunnerTest,
+       LotRoundedOverdueFilledOrderDeliversRealFilledStatusWithoutError) {
+    using kestrel::testing::D;
+    using Level = strategy::LogContext::Level;
+
+    class RoundedPosStrategy : public strategy::Strategy {
+       public:
+        RoundedPosStrategy() : pos(kSymbol, D("1")) {}
+        std::string_view Name() const override { return "rounded-pos"; }
+        Requirements Needs() const override {
+            Requirements r;
+            r.symbols = {kSymbol};
+            r.bar_timeframes = {Timeframe::kH1};
+            return r;
+        }
+        void OnStart(strategy::Context& ctx) override { pos.Buy(ctx); }
+        void OnFill(strategy::Context& ctx, const types::Fill& f) override {
+            pos.OnFill(ctx, f);
+        }
+        void OnOrderUpdate(strategy::Context& ctx,
+                           const types::OrderStatus& s) override {
+            statuses.push_back(s);
+            pos.OnOrderUpdate(ctx, s);
+        }
+        strategy::SingleOrderPosition pos;
+        std::vector<types::OrderStatus> statuses;
+    };
+
+    std::vector<std::pair<Level, std::string>> logs;
+    options = strategy::RunnerOptions{};
+    options.overdue_fill_polls = 3;
+    options.log = strategy::LogContext(
+        "", [&](Level level, std::string_view line) {
+            logs.emplace_back(level, std::string(line));
+        });
+
+    venue = std::make_shared<RecordingVenue>();
+    venue->ack_state = types::OrderState::kFilled;
+    types::Fill rounded = FillAt("f-rounded", 5);
+    rounded.order_id = "order-1";
+    rounded.side = types::Side::kBuy;
+    rounded.quantity = D("0.99");
+    venue->fills = {rounded};
+
+    types::OrderStatus filled_099;
+    filled_099.order_id = "order-1";
+    filled_099.symbol = kSymbol;
+    filled_099.side = types::Side::kBuy;
+    filled_099.quantity = D("1");
+    filled_099.filled_quantity = D("0.99");
+    filled_099.state = types::OrderState::kFilled;
+    venue->order_states["order-1"] = filled_099;
+
+    auto strat_owner = std::make_unique<RoundedPosStrategy>();
+    auto* strat = strat_owner.get();
+    runner = std::make_unique<strategy::Runner>(
+        data, venue, std::move(strat_owner), options, [] { return Hour(5); });
+    ASSERT_OK(runner->Begin());
+
+    // Drain 1 delivers the 0.99 fill (resetting overdue counter to 0) and runs
+    // follow-up empty poll 1/3; SingleOrderPosition still waits for 1.00.
+    EXPECT_TRUE(runner->Drain());
+    EXPECT_TRUE(strat->pos.Busy());
+    EXPECT_TRUE(strat->statuses.empty());
+
+    // Drain 2 runs empty poll 2/3.
+    EXPECT_TRUE(runner->Drain());
+    EXPECT_TRUE(strat->pos.Busy());
+
+    // Drain 3 hits 3/3, sees GetOrder == kFilled(0.99) <= seen 0.99, and
+    // delivers real OnOrderUpdate(kFilled, 0.99) with zero ERROR logs.
+    EXPECT_TRUE(runner->Drain());
+    runner->End();
+
+    EXPECT_FALSE(strat->pos.Busy());
+    EXPECT_TRUE(strat->pos.Long());
+    EXPECT_EQ(strat->pos.Held(), D("0.99"));
+    ASSERT_EQ(strat->statuses.size(), 1u);
+    EXPECT_EQ(strat->statuses[0].state, types::OrderState::kFilled);
+    EXPECT_EQ(strat->statuses[0].filled_quantity, D("0.99"));
+    const bool any_error = std::ranges::any_of(
+        logs, [](const auto& entry) { return entry.first == Level::kError; });
+    EXPECT_FALSE(any_error);
+}
+
+TEST_F(RunnerTest,
+       QueuedPolledAndPushedOrderRacesPreserveRealUpdatesAndUnstick) {
+    using kestrel::testing::D;
+
+    struct PollStepper {
+        std::mutex mu;
+        std::condition_variable cv;
+        bool armed = false;
+        int entered = 0;
+        int allowed = 0;
+        bool released = false;
+
+        ~PollStepper() { ReleaseAll(); }
+
+        void Arm() {
+            std::lock_guard lk(mu);
+            armed = true;
+        }
+        void BeforePoll() {
+            std::unique_lock lk(mu);
+            if (!armed) {
+                return;
+            }
+            const int my_poll = ++entered;
+            cv.notify_all();
+            cv.wait(lk, [&] { return released || my_poll <= allowed; });
+        }
+        void WaitEntered(int n) {
+            std::unique_lock lk(mu);
+            cv.wait(lk, [&] { return entered >= n; });
+        }
+        void AllowThroughAndWaitNext(int allow_poll) {
+            std::unique_lock lk(mu);
+            allowed = allow_poll;
+            cv.notify_all();
+            cv.wait(lk, [&] { return entered >= allow_poll + 1; });
+        }
+        void ReleaseAll() {
+            std::lock_guard lk(mu);
+            released = true;
+            cv.notify_all();
+        }
+    };
+
+    class GatedPosStrategy : public strategy::Strategy {
+       public:
+        explicit GatedPosStrategy(PollStepper& s)
+            : stepper(s), pos(kSymbol, D("1")) {}
+        std::string_view Name() const override { return "gated-pos"; }
+        Requirements Needs() const override {
+            Requirements r;
+            r.symbols = {kSymbol};
+            r.bar_timeframes = {Timeframe::kH1};
+            return r;
+        }
+        void OnStart(strategy::Context& ctx) override {
+            pos.Buy(ctx);
+            stepper.Arm();
+            started.set_value();
+        }
+        void OnBar(strategy::Context&, const types::Symbol&, Timeframe,
+                   const types::Bar&) override {
+            std::unique_lock lk(bar_mu);
+            bar_parked = true;
+            bar_cv.notify_all();
+            bar_cv.wait(lk, [&] { return bar_released; });
+        }
+        void OnFill(strategy::Context& ctx, const types::Fill& f) override {
+            std::lock_guard lk(state_mu);
+            pos.OnFill(ctx, f);
+            state_cv.notify_all();
+        }
+        void OnOrderUpdate(strategy::Context& ctx,
+                           const types::OrderStatus& s) override {
+            std::lock_guard lk(state_mu);
+            statuses.push_back(s);
+            pos.OnOrderUpdate(ctx, s);
+            state_cv.notify_all();
+        }
+        void WaitParkedInBar() {
+            std::unique_lock lk(bar_mu);
+            bar_cv.wait(lk, [&] { return bar_parked; });
+        }
+        void ReleaseBar() {
+            std::lock_guard lk(bar_mu);
+            bar_released = true;
+            bar_cv.notify_all();
+        }
+
+        PollStepper& stepper;
+        std::promise<void> started;
+        std::mutex bar_mu;
+        std::condition_variable bar_cv;
+        bool bar_parked = false;
+        bool bar_released = false;
+
+        std::mutex state_mu;
+        std::condition_variable state_cv;
+        strategy::SingleOrderPosition pos;
+        std::vector<types::OrderStatus> statuses;
+    };
+
+    const auto make_opts = [] {
+        strategy::RunnerOptions opts;
+        opts.fill_poll_interval = std::chrono::milliseconds(1);
+        opts.stale_quote_warning = std::chrono::milliseconds::zero();
+        opts.holdings_check_interval = std::chrono::milliseconds::zero();
+        opts.cancel_entries_on_stop = false;
+        opts.missing_order_polls = 2;
+        opts.overdue_fill_polls = 2;
+        return opts;
+    };
+
+    // (a) Real active polled update (kPartiallyFilled 0.4) queued in mEvents
+    // ahead of synthesized kExpired: both deliver in order and unstick pos.
+    {
+        PollStepper stepper;
+        auto fdata = std::make_shared<FakeDataSource>();
+        fdata->history = data->history;
+        auto rvenue = std::make_shared<RecordingVenue>();
+        rvenue->before_get_fills = [&] { stepper.BeforePoll(); };
+        auto strat_owner = std::make_unique<GatedPosStrategy>(stepper);
+        auto* strat = strat_owner.get();
+        auto started_fut = strat->started.get_future();
+
+        auto local_runner = std::make_unique<strategy::Runner>(
+            fdata, rvenue, std::move(strat_owner), make_opts(),
+            [] { return Hour(5); });
+        std::thread run_thread([&] { ASSERT_OK(local_runner->Run()); });
+
+        started_fut.wait();
+        stepper.WaitEntered(1);
+        fdata->Close(11);
+        strat->WaitParkedInBar();
+
+        // Poll 1 queues real kPartiallyFilled(0.4) + 0.4 fill.
+        types::Fill f04 = FillAt("f-race-a", 6);
+        f04.order_id = "order-1";
+        f04.side = types::Side::kBuy;
+        f04.quantity = D("0.4");
+        types::OrderStatus s04;
+        s04.order_id = "order-1";
+        s04.symbol = kSymbol;
+        s04.side = types::Side::kBuy;
+        s04.quantity = D("1");
+        s04.filled_quantity = D("0.4");
+        s04.state = types::OrderState::kPartiallyFilled;
+        rvenue->fills = {f04};
+        rvenue->open_orders = {s04};
+        stepper.AllowThroughAndWaitNext(1);
+
+        // Polls 2 & 3 see kNotFound while PolledEvent #1 is still in mEvents.
+        rvenue->open_orders.clear();
+        stepper.AllowThroughAndWaitNext(3);
+
+        stepper.ReleaseAll();
+        strat->ReleaseBar();
+        {
+            std::unique_lock lk(strat->state_mu);
+            strat->state_cv.wait(lk, [&] { return !strat->pos.Busy(); });
+        }
+        local_runner->Stop();
+        run_thread.join();
+
+        ASSERT_EQ(strat->statuses.size(), 2u);
+        EXPECT_EQ(strat->statuses[0].state,
+                  types::OrderState::kPartiallyFilled);
+        EXPECT_EQ(strat->statuses[0].filled_quantity, D("0.4"));
+        EXPECT_EQ(strat->statuses[1].state, types::OrderState::kExpired);
+        EXPECT_EQ(strat->statuses[1].filled_quantity, D("0.4"));
+        EXPECT_TRUE(strat->pos.Long());
+        EXPECT_EQ(strat->pos.Held(), D("0.4"));
+    }
+
+    // (b) Pushed active update (0.3) superseding queued synthesized kExpired
+    // does NOT drop an earlier queued real polled update (0.6) and drops stale
+    // kExpired.
+    {
+        PollStepper stepper;
+        auto fdata = std::make_shared<FakeDataSource>();
+        fdata->history = data->history;
+        auto rvenue = std::make_shared<RecordingVenue>();
+        rvenue->pushes = true;
+        rvenue->pushes_live_on_subscribe = false;
+        rvenue->before_get_fills = [&] { stepper.BeforePoll(); };
+        auto strat_owner = std::make_unique<GatedPosStrategy>(stepper);
+        auto* strat = strat_owner.get();
+        auto started_fut = strat->started.get_future();
+
+        std::mutex turn_mu;
+        std::condition_variable turn_cv;
+        int turns = 0;
+        auto local_runner = std::make_unique<strategy::Runner>(
+            fdata, rvenue, std::move(strat_owner), make_opts(),
+            [] { return Hour(5); });
+        local_runner->SetLoopCallback([&] {
+            std::lock_guard lk(turn_mu);
+            ++turns;
+            turn_cv.notify_all();
+        });
+        std::thread run_thread([&] { ASSERT_OK(local_runner->Run()); });
+
+        started_fut.wait();
+        stepper.WaitEntered(1);
+        fdata->Close(11);
+        strat->WaitParkedInBar();
+
+        // 1) Queue pushed ExecutionEvent(0.3).
+        types::Fill f03 = FillAt("f-b-03", 6);
+        f03.order_id = "order-1";
+        f03.side = types::Side::kBuy;
+        f03.quantity = D("0.3");
+        types::OrderStatus s03;
+        s03.order_id = "order-1";
+        s03.symbol = kSymbol;
+        s03.side = types::Side::kBuy;
+        s03.quantity = D("1");
+        s03.filled_quantity = D("0.3");
+        s03.state = types::OrderState::kPartiallyFilled;
+        rvenue->Push(trading::ExecutionUpdate{.fill = f03, .order = s03});
+
+        // 2) Queue PolledEvent #1 with real kPartiallyFilled(0.6).
+        types::Fill f06 = FillAt("f-b-06", 6);
+        f06.order_id = "order-1";
+        f06.side = types::Side::kBuy;
+        f06.quantity = D("0.3");
+        types::OrderStatus s06 = s03;
+        s06.filled_quantity = D("0.6");
+        rvenue->fills = {f03, f06};
+        rvenue->open_orders = {s06};
+        stepper.AllowThroughAndWaitNext(1);
+
+        // 3) Queue PolledEvent #3 with synthesized kExpired (2 kNotFound).
+        rvenue->open_orders.clear();
+        stepper.AllowThroughAndWaitNext(3);
+        // Restore open_orders before releasing Poll 4 so no new kNotFound runs.
+        rvenue->open_orders = {s06};
+
+        int base_turns = 0;
+        {
+            std::lock_guard lk(turn_mu);
+            base_turns = turns;
+        }
+        stepper.ReleaseAll();
+        strat->ReleaseBar();
+        {
+            std::unique_lock lk(turn_mu);
+            // Bar(11) + Execution(0.3) + Polled#1(0.6) + Polled#2 + Polled#3.
+            turn_cv.wait(lk, [&] { return turns >= base_turns + 5; });
+        }
+        {
+            std::lock_guard lk(strat->state_mu);
+            ASSERT_EQ(strat->statuses.size(), 2u);
+            EXPECT_EQ(strat->statuses[0].state,
+                      types::OrderState::kPartiallyFilled);
+            EXPECT_EQ(strat->statuses[0].filled_quantity, D("0.3"));
+            EXPECT_EQ(strat->statuses[1].state,
+                      types::OrderState::kPartiallyFilled);
+            EXPECT_EQ(strat->statuses[1].filled_quantity, D("0.6"));
+            EXPECT_TRUE(strat->pos.Busy());
+        }
+
+        // Remainder arrives via push -> completes cleanly to Held() == 1.0!
+        types::Fill f04 = FillAt("f-b-04", 6);
+        f04.order_id = "order-1";
+        f04.side = types::Side::kBuy;
+        f04.quantity = D("0.4");
+        types::OrderStatus s10 = s03;
+        s10.filled_quantity = D("1");
+        s10.state = types::OrderState::kFilled;
+        rvenue->Push(trading::ExecutionUpdate{.fill = f04, .order = s10});
+        {
+            std::unique_lock lk(strat->state_mu);
+            strat->state_cv.wait(lk, [&] { return !strat->pos.Busy(); });
+        }
+        local_runner->Stop();
+        run_thread.join();
+
+        EXPECT_TRUE(strat->pos.Long());
+        EXPECT_EQ(strat->pos.Held(), D("1"));
+    }
+
+    // (c) Pushed fill-less kFilled arriving ahead of EndOverdueFilled's
+    // synthesized kExpired is ignored so kExpired still unsticks pos.
+    {
+        PollStepper stepper;
+        auto fdata = std::make_shared<FakeDataSource>();
+        fdata->history = data->history;
+        auto rvenue = std::make_shared<RecordingVenue>();
+        rvenue->ack_state = types::OrderState::kFilled;
+        rvenue->pushes = true;
+        rvenue->pushes_live_on_subscribe = false;
+        rvenue->before_get_fills = [&] { stepper.BeforePoll(); };
+        auto strat_owner = std::make_unique<GatedPosStrategy>(stepper);
+        auto* strat = strat_owner.get();
+        auto started_fut = strat->started.get_future();
+
+        auto local_runner = std::make_unique<strategy::Runner>(
+            fdata, rvenue, std::move(strat_owner), make_opts(),
+            [] { return Hour(5); });
+        std::thread run_thread([&] { ASSERT_OK(local_runner->Run()); });
+
+        started_fut.wait();
+        stepper.WaitEntered(1);
+        fdata->Close(11);
+        strat->WaitParkedInBar();
+
+        // Push redundant fill-less kFilled ahead of EndOverdueFilled poll #2.
+        types::OrderStatus s_filled;
+        s_filled.order_id = "order-1";
+        s_filled.symbol = kSymbol;
+        s_filled.side = types::Side::kBuy;
+        s_filled.quantity = D("1");
+        s_filled.filled_quantity = D("1");
+        s_filled.state = types::OrderState::kFilled;
+        rvenue->Push(trading::ExecutionUpdate{.order = s_filled});
+
+        stepper.AllowThroughAndWaitNext(2);
+        stepper.ReleaseAll();
+        strat->ReleaseBar();
+        {
+            std::unique_lock lk(strat->state_mu);
+            strat->state_cv.wait(lk, [&] { return !strat->pos.Busy(); });
+        }
+        local_runner->Stop();
+        run_thread.join();
+
+        ASSERT_EQ(strat->statuses.size(), 1u);
+        EXPECT_EQ(strat->statuses[0].state, types::OrderState::kExpired);
+        EXPECT_EQ(strat->statuses[0].filled_quantity, D("0"));
+        EXPECT_FALSE(strat->pos.Long());
+    }
+
+    // (d) Pushed full fill arriving ahead of EndOverdueFilled's synthesized
+    // kExpired completes the order and suppresses contradictory kExpired.
+    {
+        PollStepper stepper;
+        auto fdata = std::make_shared<FakeDataSource>();
+        fdata->history = data->history;
+        auto rvenue = std::make_shared<RecordingVenue>();
+        rvenue->ack_state = types::OrderState::kFilled;
+        rvenue->pushes = true;
+        rvenue->pushes_live_on_subscribe = false;
+        rvenue->before_get_fills = [&] { stepper.BeforePoll(); };
+        auto strat_owner = std::make_unique<GatedPosStrategy>(stepper);
+        auto* strat = strat_owner.get();
+        auto started_fut = strat->started.get_future();
+
+        std::mutex turn_mu;
+        std::condition_variable turn_cv;
+        int turns = 0;
+        auto local_runner = std::make_unique<strategy::Runner>(
+            fdata, rvenue, std::move(strat_owner), make_opts(),
+            [] { return Hour(5); });
+        local_runner->SetLoopCallback([&] {
+            std::lock_guard lk(turn_mu);
+            ++turns;
+            turn_cv.notify_all();
+        });
+        std::thread run_thread([&] { ASSERT_OK(local_runner->Run()); });
+
+        started_fut.wait();
+        stepper.WaitEntered(1);
+        fdata->Close(11);
+        strat->WaitParkedInBar();
+
+        types::Fill f_full = FillAt("f-d-full", 6);
+        f_full.order_id = "order-1";
+        f_full.side = types::Side::kBuy;
+        f_full.quantity = D("1");
+        types::OrderStatus s_filled;
+        s_filled.order_id = "order-1";
+        s_filled.symbol = kSymbol;
+        s_filled.side = types::Side::kBuy;
+        s_filled.quantity = D("1");
+        s_filled.filled_quantity = D("1");
+        s_filled.state = types::OrderState::kFilled;
+        rvenue->Push(
+            trading::ExecutionUpdate{.fill = f_full, .order = s_filled});
+
+        stepper.AllowThroughAndWaitNext(2);
+        int base_turns = 0;
+        {
+            std::lock_guard lk(turn_mu);
+            base_turns = turns;
+        }
+        stepper.ReleaseAll();
+        strat->ReleaseBar();
+        {
+            std::unique_lock lk(turn_mu);
+            // Bar(11) + Execution(full) + Polled#2(suppressed).
+            turn_cv.wait(lk, [&] { return turns >= base_turns + 3; });
+        }
+        local_runner->Stop();
+        run_thread.join();
+
+        EXPECT_FALSE(strat->pos.Busy());
+        EXPECT_TRUE(strat->pos.Long());
+        EXPECT_EQ(strat->pos.Held(), D("1"));
+        EXPECT_TRUE(strat->statuses.empty());
+    }
 }
 
 }  // namespace

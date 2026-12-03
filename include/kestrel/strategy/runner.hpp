@@ -157,8 +157,14 @@ struct RunnerOptions {
     // when reconciling spot pair holdings against the account; zero on
     // equities.
     types::Decimal holdings_fee_slack_bps{50, 0};
-    // Fill-poll passes without a fill after an order is acknowledged as
-    // kFilled before warning once and looking the order up with GetOrder.
+    // Consecutive GetOrder kNotFound answers for an active order no longer in
+    // GetOpenOrders before logging an error and ending it with OnOrderUpdate
+    // (under 1 is taken as 1).
+    std::size_t missing_order_polls = 3;
+    // Fill-poll passes without a new fill after an order is acknowledged as
+    // kFilled before warning once and looking the order up with GetOrder:
+    // ended with OnOrderUpdate if the venue answers kNotFound, waited for
+    // (an error logged once) if it confirms the order filled.
     std::size_t overdue_fill_polls = 3;
 };
 
@@ -206,7 +212,8 @@ EntryCancels EntriesToCancel(
 // Orders placed through the strategy's venue are remembered while they are
 // active. The same poll checks them (GetOpenOrders, plus GetOrder for one that
 // has left the open list) and delivers each change of state or filled quantity
-// to OnOrderUpdate, ending with the closed state. No orders, no calls.
+// to OnOrderUpdate, ending with the closed state (or a synthesized kExpired
+// update if the venue repeatedly answers kNotFound). No orders, no calls.
 //
 // Fills are delivered to OnFill once each. When the venue pushes executions
 // (TradingVenue::StreamExecutions), its fills and order changes are queued as

@@ -110,19 +110,81 @@ class OrderTracker : public trading::TradingVenue {
     static constexpr std::size_t kMaxKnownOrders = 100'000;
     static constexpr std::size_t kMaxRecentFillOrders = 10'000;
 
+    struct OrderMeta {
+        std::string order_id;
+        std::string client_order_id;
+        std::string oco_id;
+        types::Symbol symbol;
+        types::Side side = types::Side::kBuy;
+        types::OrderType type = types::OrderType::kMarket;
+        types::TimeInForce time_in_force = types::TimeInForce::kGtc;
+        Decimal quantity;
+        std::optional<Decimal> limit_price;
+        std::optional<Decimal> stop_price;
+        std::optional<Decimal> average_fill_price;
+        types::Timestamp created_time;
+    };
     struct Seen {
         std::string order_id;
         types::Symbol symbol;
         types::OrderState state{};
         Decimal filled;
         bool pending_initial = false;
+        std::size_t not_found_polls = 0;
+        std::uint64_t synthetic_id = 0;
+        bool from_overdue_fill = false;
+        OrderMeta meta;
+    };
+    struct MissingOrder {
+        std::size_t polls = 0;
+        std::optional<types::OrderStatus> terminal;
     };
     struct OverdueOrder {
         std::string order_id;
         types::Symbol symbol;
         Decimal quantity;
+        Decimal seen_quantity;
         std::size_t polls = 0;
         bool first_warning = false;
+    };
+
+   private:
+    struct AwaitingFill {
+        std::string order_id;
+        types::Symbol symbol;
+        Decimal quantity;
+        Decimal seen_quantity;
+        std::set<std::string> seen_fill_ids;
+        std::size_t polls = 0;
+        bool warned = false;
+        OrderMeta meta;
+        // GetOrder confirmed it filled: its fills are late, not lost, so it
+        // is not looked up again and only its fills end it.
+        bool confirmed = false;
+    };
+    struct RollbackEntry {
+        std::string key;
+        std::uint64_t tag = 0;
+        std::optional<AwaitingFill> awaiting;
+    };
+
+   public:
+    class PollGuard {
+       public:
+        explicit PollGuard(OrderTracker& tracker) : mTracker(&tracker) {}
+        PollGuard(const PollGuard&) = delete;
+        PollGuard& operator=(const PollGuard&) = delete;
+        ~PollGuard() {
+            if (mTracker && !mEntries.empty()) {
+                mTracker->RollbackPolled(mEntries);
+            }
+        }
+        void Commit() { mTracker = nullptr; }
+
+       private:
+        friend class OrderTracker;
+        OrderTracker* mTracker;
+        std::vector<RollbackEntry> mEntries;
     };
 
     using OrderCallback = std::function<void(const types::RecordedOrder&)>;
@@ -157,17 +219,43 @@ class OrderTracker : public trading::TradingVenue {
         const types::Symbol norm = NormSymbol(request.symbol);
         mOrders->RememberOrder(ack->order_id, norm);
         const std::string key = OrderKey(norm, ack->order_id);
+        const types::Timestamp placed_at =
+            ack->time != types::Timestamp{} ? ack->time : mClock();
+        OrderMeta meta;
+        meta.order_id = ack->order_id;
+        meta.client_order_id = !ack->client_order_id.empty()
+                                   ? ack->client_order_id
+                                   : request.client_order_id;
+        meta.symbol = norm;
+        meta.side = request.side;
+        meta.type = request.type;
+        meta.time_in_force = request.time_in_force;
+        meta.quantity = request.quantity;
+        meta.limit_price = request.limit_price;
+        meta.stop_price = request.stop_price;
+        meta.created_time = placed_at;
         OrderCallback on_order;
         {
             std::lock_guard lock(mMutex);
             RememberKnownLocked(key, norm, request.quantity);
             if (types::IsActive(ack->state)) {
-                mActive[key] = Seen{ack->order_id, norm, ack->state, Decimal()};
-            } else if (ack->state == types::OrderState::kFilled &&
-                       !HasRecentFillLocked(norm, ack->order_id)) {
-                mAwaitingFill.try_emplace(
-                    key, AwaitingFill{ack->order_id, norm, request.quantity, 0,
-                                      false});
+                mActive[key] =
+                    Seen{ack->order_id, norm, ack->state, Decimal(), false,
+                         0,             0,    false,      std::move(meta)};
+            } else if (ack->state == types::OrderState::kFilled) {
+                const RecentFills recent =
+                    RecentFillsLocked(norm, ack->order_id);
+                const bool fulfilled =
+                    recent.complete ||
+                    (request.quantity.Sign() <= 0
+                         ? recent.quantity.Sign() > 0
+                         : recent.quantity >= request.quantity);
+                if (!fulfilled) {
+                    mAwaitingFill.try_emplace(
+                        key, AwaitingFill{ack->order_id, norm, request.quantity,
+                                          recent.quantity, recent.ids, 0, false,
+                                          std::move(meta)});
+                }
             }
             on_order = mOnOrder;
         }
@@ -179,8 +267,7 @@ class OrderTracker : public trading::TradingVenue {
             recorded.symbol = norm;
             recorded.side = request.side;
             recorded.type = request.type;
-            recorded.placed_at =
-                ack->time != types::Timestamp{} ? ack->time : mClock();
+            recorded.placed_at = placed_at;
             on_order(recorded);
         }
         return ack;
@@ -198,33 +285,59 @@ class OrderTracker : public trading::TradingVenue {
         if (!ack->stop.order_id.empty()) {
             mOrders->RememberOrder(ack->stop.order_id, norm);
         }
+        const types::Timestamp now = mClock();
+        const std::pair<const types::OrderAcknowledgement*, types::OrderType>
+            legs[] = {{&ack->limit, types::OrderType::kLimit},
+                      {&ack->stop, types::OrderType::kStop}};
         OrderCallback on_order;
         {
             std::lock_guard lock(mMutex);
-            for (const auto* leg : {&ack->limit, &ack->stop}) {
+            for (const auto& [leg, type] : legs) {
                 if (leg->order_id.empty()) {
                     continue;
                 }
                 const std::string key = OrderKey(norm, leg->order_id);
                 RememberKnownLocked(key, norm, request.quantity);
+                OrderMeta meta;
+                meta.order_id = leg->order_id;
+                meta.client_order_id = leg->client_order_id;
+                meta.symbol = norm;
+                meta.side = request.side;
+                meta.type = type;
+                meta.time_in_force = types::TimeInForce::kGtc;
+                meta.quantity = request.quantity;
+                if (type == types::OrderType::kLimit) {
+                    meta.limit_price = request.limit_price;
+                } else {
+                    meta.stop_price = request.stop_price;
+                }
+                meta.created_time =
+                    leg->time != types::Timestamp{} ? leg->time : now;
                 if (types::IsActive(leg->state)) {
                     mActive[key] =
-                        Seen{leg->order_id, norm, leg->state, Decimal()};
-                } else if (leg->state == types::OrderState::kFilled &&
-                           !HasRecentFillLocked(norm, leg->order_id)) {
-                    mAwaitingFill.try_emplace(
-                        key, AwaitingFill{leg->order_id, norm,
-                                          request.quantity, 0, false});
+                        Seen{leg->order_id, norm, leg->state, Decimal(), false,
+                             0,             0,    false,      std::move(meta)};
+                } else if (leg->state == types::OrderState::kFilled) {
+                    const RecentFills recent =
+                        RecentFillsLocked(norm, leg->order_id);
+                    const bool fulfilled =
+                        recent.complete ||
+                        (request.quantity.Sign() <= 0
+                             ? recent.quantity.Sign() > 0
+                             : recent.quantity >= request.quantity);
+                    if (!fulfilled) {
+                        mAwaitingFill.try_emplace(
+                            key,
+                            AwaitingFill{leg->order_id, norm, request.quantity,
+                                         recent.quantity, recent.ids, 0, false,
+                                         std::move(meta)});
+                    }
                 }
             }
             on_order = mOnOrder;
         }
         if (on_order) {
             const std::string venue_name(mVenue->Name());
-            const std::pair<const types::OrderAcknowledgement*,
-                            types::OrderType>
-                legs[] = {{&ack->limit, types::OrderType::kLimit},
-                          {&ack->stop, types::OrderType::kStop}};
             for (const auto& [leg, type] : legs) {
                 if (leg->order_id.empty()) {
                     continue;
@@ -237,7 +350,7 @@ class OrderTracker : public trading::TradingVenue {
                 recorded.side = request.side;
                 recorded.type = type;
                 recorded.placed_at =
-                    leg->time != types::Timestamp{} ? leg->time : mClock();
+                    leg->time != types::Timestamp{} ? leg->time : now;
                 on_order(recorded);
             }
         }
@@ -315,49 +428,157 @@ class OrderTracker : public trading::TradingVenue {
         return map.end();
     }
 
-    // Whether `status` is ahead of what was last seen for a tracked order;
-    // changes nothing.
-    bool Changed(const types::OrderStatus& status) const {
+    // Enqueues a real polled `status` when it is ahead of what was last seen
+    // for an active tracked order; updates `Seen` on delivery in TakePolled.
+    bool QueuePolled(const types::OrderStatus& status, PollGuard& guard) {
         std::lock_guard lock(mMutex);
         auto it = FindOrder(mActive, status.symbol, status.order_id);
-        return it != mActive.end() && Ahead(it->second, status);
+        if (it == mActive.end() || it->second.synthetic_id != 0 ||
+            !Ahead(it->second, status)) {
+            return false;
+        }
+        mQueuedPolled[it->first].push_back(0);
+        guard.mEntries.push_back(RollbackEntry{it->first, 0, std::nullopt});
+        return true;
     }
     // The orders last seen active, keyed by `(symbol, order_id)`.
     std::map<std::string, Seen> Active() const {
         std::lock_guard lock(mMutex);
-        return mActive;
+        std::map<std::string, Seen> out;
+        for (const auto& [key, seen] : mActive) {
+            if (seen.synthetic_id == 0 &&
+                (types::IsActive(seen.state) || !seen.pending_initial)) {
+                out.emplace(key, seen);
+            }
+        }
+        return out;
     }
     bool HasAwaitingFill() const {
         std::lock_guard lock(mMutex);
         return !mAwaitingFill.empty();
     }
-    // Records `status` for a tracked order and returns whether it is ahead of
-    // what was last seen; a closed order is forgotten. A status behind the
-    // last one seen (a poll's snapshot overtaken by a pushed update while it
-    // was queued) is ignored, so the strategy never sees an order go back.
+    void NoteFound(const types::Symbol& symbol, const std::string& order_id,
+                   const types::OrderStatus& status) {
+        std::lock_guard lock(mMutex);
+        if (auto it = FindOrder(mActive, symbol, order_id);
+            it != mActive.end() && it->second.synthetic_id == 0) {
+            it->second.not_found_polls = 0;
+            MergeStatusIntoMeta(it->second.meta, status);
+        }
+    }
+    std::optional<MissingOrder> NoteNotFound(const types::Symbol& symbol,
+                                             const std::string& order_id,
+                                             std::size_t threshold,
+                                             PollGuard& guard) {
+        const std::size_t limit = std::max<std::size_t>(threshold, 1);
+        std::lock_guard lock(mMutex);
+        auto it = FindOrder(mActive, symbol, order_id);
+        if (it == mActive.end() || it->second.synthetic_id != 0) {
+            return std::nullopt;
+        }
+        const std::size_t polls = ++it->second.not_found_polls;
+        if (polls < limit) {
+            return MissingOrder{polls, std::nullopt};
+        }
+        const std::uint64_t tag = ++mNextSyntheticId;
+        it->second.synthetic_id = tag;
+        it->second.from_overdue_fill = false;
+        mQueuedPolled[it->first].push_back(tag);
+        guard.mEntries.push_back(RollbackEntry{it->first, tag, std::nullopt});
+        return MissingOrder{
+            polls,
+            SynthesizeExpiredLocked(it->second.meta,
+                                    "venue answered not found")};
+    }
+    // Records a pushed `status` for a tracked order and returns whether it is
+    // ahead of what was last seen; a closed order is forgotten. A status
+    // behind the last one seen is ignored, so the strategy never sees an order
+    // go back.
     bool Note(const types::OrderStatus& status) {
         std::lock_guard lock(mMutex);
         auto it = FindOrder(mActive, status.symbol, status.order_id);
-        if (it == mActive.end() || !Ahead(it->second, status)) {
+        if (it == mActive.end()) {
+            return false;
+        }
+        if (it->second.from_overdue_fill &&
+            status.state == types::OrderState::kFilled) {
+            MergeStatusIntoMeta(it->second.meta, status);
+            return false;
+        }
+        it->second.not_found_polls = 0;
+        MergeStatusIntoMeta(it->second.meta, status);
+        if (types::IsActive(status.state)) {
+            it->second.synthetic_id = 0;
+            it->second.from_overdue_fill = false;
+        }
+        if (!Ahead(it->second, status)) {
             return false;
         }
         if (types::IsActive(status.state)) {
             const types::Symbol sym =
                 it->second.symbol.empty() ? NormSymbol(status.symbol)
                                           : it->second.symbol;
-            it->second = Seen{status.order_id, sym, status.state,
-                              status.filled_quantity, false};
+            it->second.symbol = sym;
+            it->second.meta.symbol = sym;
+            it->second.state = status.state;
+            it->second.filled = status.filled_quantity;
+            it->second.pending_initial = false;
         } else {
             mActive.erase(it);
         }
         return true;
     }
-    void Forget(const types::Symbol& symbol, const std::string& order_id) {
+    // Records a polled `status` on delivery, refreshing `filled_quantity` from
+    // delivered fills when ending a lost or overdue order.
+    std::optional<types::OrderStatus> TakePolled(types::OrderStatus status) {
         std::lock_guard lock(mMutex);
-        if (auto it = FindOrder(mActive, symbol, order_id);
-            it != mActive.end()) {
+        std::uint64_t tag = 0;
+        if (auto q = FindOrder(mQueuedPolled, status.symbol, status.order_id);
+            q != mQueuedPolled.end() && !q->second.empty()) {
+            tag = q->second.front();
+            q->second.pop_front();
+            if (q->second.empty()) {
+                mQueuedPolled.erase(q);
+            }
+        }
+        auto it = FindOrder(mActive, status.symbol, status.order_id);
+        if (it == mActive.end()) {
+            return std::nullopt;
+        }
+        if (tag != 0) {
+            if (it->second.synthetic_id != tag) {
+                return std::nullopt;
+            }
+            const Decimal delivered =
+                DeliveredFilledLocked(it->second.symbol, it->second.order_id);
+            const bool full_overdue =
+                it->second.from_overdue_fill &&
+                it->second.meta.quantity.Sign() > 0 &&
+                delivered >= it->second.meta.quantity;
+            mActive.erase(it);
+            if (full_overdue) {
+                return std::nullopt;
+            }
+            status.filled_quantity = delivered;
+            return status;
+        }
+        if (!Ahead(it->second, status)) {
+            return std::nullopt;
+        }
+        MergeStatusIntoMeta(it->second.meta, status);
+        if (types::IsActive(status.state)) {
+            const types::Symbol sym =
+                it->second.symbol.empty() ? NormSymbol(status.symbol)
+                                          : it->second.symbol;
+            it->second.symbol = sym;
+            it->second.meta.symbol = sym;
+            it->second.state = status.state;
+            it->second.filled = status.filled_quantity;
+            it->second.pending_initial = false;
+        } else {
             mActive.erase(it);
         }
+        return status;
     }
     void Track(const types::OrderStatus& status) {
         if (status.order_id.empty()) {
@@ -369,35 +590,49 @@ class OrderTracker : public trading::TradingVenue {
             mOrders->RememberClientId(status.client_order_id);
         }
         const std::string key = OrderKey(norm, status.order_id);
+        const types::Timestamp created_at =
+            status.created_time != types::Timestamp{} ? status.created_time
+                                                      : mClock();
         std::lock_guard lock(mMutex);
         if (status.quantity.Sign() > 0) {
             RememberKnownLocked(key, norm, status.quantity);
         }
         if (types::IsActive(status.state)) {
-            mActive.try_emplace(key,
-                                Seen{status.order_id, norm, status.state,
-                                     status.filled_quantity, false});
+            OrderMeta meta;
+            meta.order_id = status.order_id;
+            meta.client_order_id = status.client_order_id;
+            meta.oco_id = status.oco_id;
+            meta.symbol = norm;
+            meta.side = status.side;
+            meta.type = status.type;
+            meta.time_in_force = status.time_in_force;
+            meta.quantity = status.quantity;
+            meta.limit_price = status.limit_price;
+            meta.stop_price = status.stop_price;
+            meta.average_fill_price = status.average_fill_price;
+            meta.created_time = created_at;
+            mActive.try_emplace(key, Seen{status.order_id, norm, status.state,
+                                          status.filled_quantity, false, 0,
+                                          0, false, std::move(meta)});
         }
     }
 
-    // Called on each successful GetFills poll: clears kFilled orders whose
-    // fill was returned and increments the wait counter on those still waiting.
+    // Called on each successful GetFills poll: records fills against kFilled
+    // orders and increments the wait counter on those with no new fill.
     void NoteFillPoll(const std::vector<types::Fill>& fills) {
         std::lock_guard lock(mMutex);
+        std::set<std::string> progressed;
         for (const auto& fill : fills) {
             if (!fill.order_id.empty() && fill.price.Sign() > 0 &&
                 fill.quantity.Sign() >= 0 && fill.fee.Sign() >= 0) {
                 const types::Symbol norm = NormSymbol(fill.symbol);
-                RememberFillOrderLocked(OrderKey(norm, fill.order_id));
-                if (auto it = FindOrder(mAwaitingFill, norm, fill.order_id);
-                    it != mAwaitingFill.end()) {
-                    mAwaitingFill.erase(it);
-                }
+                RememberFillLocked(norm, fill, &progressed);
             }
         }
         for (auto& [key, awaiting] : mAwaitingFill) {
-            (void)key;
-            ++awaiting.polls;
+            if (!progressed.contains(key)) {
+                ++awaiting.polls;
+            }
         }
     }
 
@@ -409,32 +644,89 @@ class OrderTracker : public trading::TradingVenue {
         std::lock_guard lock(mMutex);
         for (auto& [key, awaiting] : mAwaitingFill) {
             (void)key;
-            if (awaiting.polls >= threshold) {
+            if (awaiting.polls >= threshold && !awaiting.confirmed) {
                 const bool first = !awaiting.warned;
                 awaiting.warned = true;
-                out.push_back(OverdueOrder{awaiting.order_id, awaiting.symbol,
-                                           awaiting.quantity, awaiting.polls,
-                                           first});
+                out.push_back(OverdueOrder{
+                    awaiting.order_id, awaiting.symbol, awaiting.quantity,
+                    awaiting.seen_quantity, awaiting.polls, first});
             }
         }
         return out;
     }
 
-    void ResolveOverdueFilled(const types::Symbol& symbol,
-                              const std::string& order_id,
-                              const std::optional<types::OrderStatus>& status) {
+    // The venue confirmed an overdue order filled: keep waiting for its fills
+    // rather than end it, since the strategy would then take a late fill for
+    // an order it was told ended. True the first time.
+    bool ConfirmOverdueFilled(const types::Symbol& symbol,
+                              const std::string& order_id) {
         std::lock_guard lock(mMutex);
-        if (auto it = FindOrder(mAwaitingFill, symbol, order_id);
-            it != mAwaitingFill.end()) {
-            mAwaitingFill.erase(it);
+        auto it = FindOrder(mAwaitingFill, symbol, order_id);
+        if (it == mAwaitingFill.end() || it->second.confirmed) {
+            return false;
         }
-        if (status && status->state != types::OrderState::kFilled) {
-            const types::Symbol norm =
-                symbol.empty() ? NormSymbol(status->symbol)
-                               : NormSymbol(symbol);
-            mActive[OrderKey(norm, order_id)] = Seen{
-                order_id, norm, status->state, status->filled_quantity, true};
+        it->second.confirmed = true;
+        return true;
+    }
+
+    bool ResolveOverdueFilled(const types::Symbol& symbol,
+                              const std::string& order_id,
+                              std::size_t threshold,
+                              const types::OrderStatus& status) {
+        std::lock_guard lock(mMutex);
+        auto it = FindOrder(mAwaitingFill, symbol, order_id);
+        if (it == mAwaitingFill.end() || it->second.polls < threshold) {
+            return false;
         }
+        OrderMeta meta = std::move(it->second.meta);
+        mAwaitingFill.erase(it);
+        MergeStatusIntoMeta(meta, status);
+        const types::Symbol norm =
+            symbol.empty() ? NormSymbol(status.symbol) : NormSymbol(symbol);
+        meta.symbol = norm;
+        if (meta.order_id.empty()) {
+            meta.order_id = order_id;
+        }
+        mActive[OrderKey(norm, order_id)] =
+            Seen{order_id, norm, status.state, status.filled_quantity,
+                 true,     0,    0,            false,
+                 std::move(meta)};
+        return true;
+    }
+
+    std::optional<types::OrderStatus> EndOverdueFilled(
+        const types::Symbol& symbol, const std::string& order_id,
+        std::size_t threshold, std::string reason,
+        const types::OrderStatus* looked, PollGuard& guard) {
+        std::lock_guard lock(mMutex);
+        auto it = FindOrder(mAwaitingFill, symbol, order_id);
+        if (it == mAwaitingFill.end() || it->second.polls < threshold) {
+            return std::nullopt;
+        }
+        AwaitingFill saved = it->second;
+        OrderMeta meta = std::move(it->second.meta);
+        mAwaitingFill.erase(it);
+        if (looked) {
+            MergeStatusIntoMeta(meta, *looked);
+        }
+        const types::Symbol norm =
+            meta.symbol.empty() ? NormSymbol(symbol) : meta.symbol;
+        const std::string resolved_id =
+            meta.order_id.empty() ? order_id : meta.order_id;
+        meta.symbol = norm;
+        meta.order_id = resolved_id;
+        types::OrderStatus terminal =
+            SynthesizeExpiredLocked(meta, std::move(reason));
+        const std::string key = OrderKey(norm, resolved_id);
+        const std::uint64_t tag = ++mNextSyntheticId;
+        mActive[key] =
+            Seen{resolved_id, norm,  types::OrderState::kNew,
+                 Decimal(),   true,  0,
+                 tag,         true,  std::move(meta)};
+        mQueuedPolled[key].push_back(tag);
+        guard.mEntries.push_back(
+            RollbackEntry{key, tag, std::move(saved)});
+        return terminal;
     }
 
     // Records a delivered fill against its known order; returns
@@ -446,11 +738,7 @@ class OrderTracker : public trading::TradingVenue {
         }
         const types::Symbol norm = NormSymbol(fill.symbol);
         std::lock_guard lock(mMutex);
-        RememberFillOrderLocked(OrderKey(norm, fill.order_id));
-        if (auto aw = FindOrder(mAwaitingFill, norm, fill.order_id);
-            aw != mAwaitingFill.end()) {
-            mAwaitingFill.erase(aw);
-        }
+        RememberFillLocked(norm, fill, nullptr);
         auto it = FindOrder(mKnown, norm, fill.order_id);
         if (it == mKnown.end() || fill.quantity.Sign() <= 0) {
             return std::nullopt;
@@ -471,29 +759,110 @@ class OrderTracker : public trading::TradingVenue {
         Decimal filled;
         bool overfill_logged = false;
     };
-    struct AwaitingFill {
-        std::string order_id;
-        types::Symbol symbol;
+    struct RecentFills {
         Decimal quantity;
-        std::size_t polls = 0;
-        bool warned = false;
+        std::set<std::string> ids;
+        bool complete = false;
     };
 
-    bool HasRecentFillLocked(std::string_view symbol,
-                             const std::string& order_id) const {
-        if (mRecentFillOrders.contains(OrderKey(symbol, order_id))) {
-            return true;
-        }
-        if (!symbol.empty()) {
-            return mRecentFillOrders.contains(OrderKey({}, order_id));
-        }
-        const std::string suffix = '\n' + order_id;
-        for (const auto& entry : mRecentFillOrders) {
-            if (entry.ends_with(suffix)) {
-                return true;
+    void RollbackPolled(std::vector<RollbackEntry>& entries) {
+        std::lock_guard lock(mMutex);
+        for (auto r = entries.rbegin(); r != entries.rend(); ++r) {
+            if (auto q = mQueuedPolled.find(r->key);
+                q != mQueuedPolled.end() && !q->second.empty() &&
+                q->second.back() == r->tag) {
+                q->second.pop_back();
+                if (q->second.empty()) {
+                    mQueuedPolled.erase(q);
+                }
+            }
+            if (r->tag == 0) {
+                continue;
+            }
+            auto it = mActive.find(r->key);
+            if (it == mActive.end() || it->second.synthetic_id != r->tag) {
+                continue;
+            }
+            if (r->awaiting) {
+                mActive.erase(it);
+                mAwaitingFill.try_emplace(r->key, std::move(*r->awaiting));
+            } else {
+                it->second.synthetic_id = 0;
+                if (it->second.not_found_polls > 0) {
+                    --it->second.not_found_polls;
+                }
             }
         }
-        return false;
+    }
+
+    static void MergeStatusIntoMeta(OrderMeta& meta,
+                                    const types::OrderStatus& status) {
+        if (meta.order_id.empty()) {
+            meta.order_id = status.order_id;
+        }
+        if (!status.client_order_id.empty()) {
+            meta.client_order_id = status.client_order_id;
+        }
+        if (!status.oco_id.empty()) {
+            meta.oco_id = status.oco_id;
+        }
+        if (!status.symbol.empty()) {
+            meta.symbol = NormSymbol(status.symbol);
+        }
+        if (status.quantity.Sign() > 0) {
+            meta.quantity = status.quantity;
+        }
+        if (status.limit_price) {
+            meta.limit_price = status.limit_price;
+        }
+        if (status.stop_price) {
+            meta.stop_price = status.stop_price;
+        }
+        if (status.average_fill_price) {
+            meta.average_fill_price = status.average_fill_price;
+        }
+        if (meta.created_time == types::Timestamp{} &&
+            status.created_time != types::Timestamp{}) {
+            meta.created_time = status.created_time;
+        }
+    }
+
+    Decimal DeliveredFilledLocked(std::string_view symbol,
+                                  const std::string& order_id) const {
+        const auto it = FindOrder(mKnown, symbol, order_id);
+        return it != mKnown.end() ? it->second.filled : Decimal();
+    }
+
+    types::OrderStatus SynthesizeExpiredLocked(const OrderMeta& meta,
+                                               std::string reason) const {
+        types::OrderStatus out;
+        out.order_id = meta.order_id;
+        out.client_order_id = meta.client_order_id;
+        out.oco_id = meta.oco_id;
+        out.symbol = meta.symbol;
+        out.side = meta.side;
+        out.type = meta.type;
+        out.time_in_force = meta.time_in_force;
+        out.quantity = meta.quantity;
+        out.filled_quantity =
+            DeliveredFilledLocked(meta.symbol, meta.order_id);
+        out.limit_price = meta.limit_price;
+        out.stop_price = meta.stop_price;
+        out.average_fill_price = meta.average_fill_price;
+        out.state = types::OrderState::kExpired;
+        out.created_time = meta.created_time;
+        out.updated_time = mClock();
+        out.reason = std::move(reason);
+        return out;
+    }
+
+    RecentFills RecentFillsLocked(std::string_view symbol,
+                                  const std::string& order_id) const {
+        if (auto it = FindOrder(mRecentFillOrders, symbol, order_id);
+            it != mRecentFillOrders.end()) {
+            return it->second;
+        }
+        return {};
     }
 
     void RememberKnownLocked(const std::string& key,
@@ -514,15 +883,40 @@ class OrderTracker : public trading::TradingVenue {
         }
     }
 
-    void RememberFillOrderLocked(const std::string& key) {
-        if (key.empty() || !mRecentFillOrders.insert(key).second) {
-            return;
+    void RememberFillLocked(const types::Symbol& norm, const types::Fill& fill,
+                            std::set<std::string>* progressed) {
+        const std::string key = OrderKey(norm, fill.order_id);
+        if (!key.empty()) {
+            auto [rit, inserted] = mRecentFillOrders.try_emplace(key);
+            if (inserted) {
+                mRecentFillOrderQueue.push_back(key);
+                while (mRecentFillOrders.size() > kMaxRecentFillOrders &&
+                       !mRecentFillOrderQueue.empty()) {
+                    mRecentFillOrders.erase(mRecentFillOrderQueue.front());
+                    mRecentFillOrderQueue.pop_front();
+                }
+            }
+            if (fill.quantity.Sign() == 0) {
+                rit->second.complete = true;
+            } else if (rit->second.ids.insert(fill.fill_id).second) {
+                rit->second.quantity += fill.quantity;
+            }
         }
-        mRecentFillOrderQueue.push_back(key);
-        while (mRecentFillOrders.size() > kMaxRecentFillOrders &&
-               !mRecentFillOrderQueue.empty()) {
-            mRecentFillOrders.erase(mRecentFillOrderQueue.front());
-            mRecentFillOrderQueue.pop_front();
+        if (auto aw = FindOrder(mAwaitingFill, norm, fill.order_id);
+            aw != mAwaitingFill.end()) {
+            if (fill.quantity.Sign() == 0) {
+                mAwaitingFill.erase(aw);
+            } else if (aw->second.seen_fill_ids.insert(fill.fill_id).second) {
+                aw->second.seen_quantity += fill.quantity;
+                aw->second.polls = 0;
+                aw->second.warned = false;
+                if (aw->second.quantity.Sign() <= 0 ||
+                    aw->second.seen_quantity >= aw->second.quantity) {
+                    mAwaitingFill.erase(aw);
+                } else if (progressed) {
+                    progressed->insert(aw->first);
+                }
+            }
         }
     }
 
@@ -546,10 +940,12 @@ class OrderTracker : public trading::TradingVenue {
     mutable std::mutex mMutex;
     OrderCallback mOnOrder;
     std::map<std::string, Seen> mActive;
+    std::uint64_t mNextSyntheticId = 0;
+    std::map<std::string, std::deque<std::uint64_t>> mQueuedPolled;
     std::map<std::string, KnownOrder> mKnown;
     std::deque<std::string> mKnownOrder;
     std::map<std::string, AwaitingFill> mAwaitingFill;
-    std::set<std::string> mRecentFillOrders;
+    std::map<std::string, RecentFills> mRecentFillOrders;
     std::deque<std::string> mRecentFillOrderQueue;
 };
 
@@ -2456,6 +2852,9 @@ std::vector<types::OrderStatus> Runner::FetchOrders() {
         return {};
     }
 
+    const std::size_t max_missing =
+        std::max<std::size_t>(mOptions.missing_order_polls, 1);
+    OrderTracker::PollGuard poll_guard(*mTracker);
     std::vector<types::OrderStatus> changed;
     if (!tracked.empty()) {
         auto open = mVenue->GetOpenOrders();
@@ -2486,26 +2885,48 @@ std::vector<types::OrderStatus> Runner::FetchOrders() {
                 }
                 if (it != open_by_key.end()) {
                     status = *it->second;
+                    mTracker->NoteFound(seen.symbol, seen.order_id, status);
                 } else if (auto id_it = open_by_id.find(seen.order_id);
                            id_it != open_by_id.end()) {
                     status = *id_it->second;
+                    mTracker->NoteFound(seen.symbol, seen.order_id, status);
                 } else {
                     // Not open any more: ask what became of it.
                     auto closed = mVenue->GetOrder(seen.symbol, seen.order_id);
                     if (!closed) {
-                        mLog.Warn("could not look up order {}: {}",
-                                  seen.order_id, closed.error().ToString());
                         if (closed.error().category ==
                             ErrorCategory::kNotFound) {
-                            // Never to be found.
-                            mTracker->Forget(seen.symbol, seen.order_id);
+                            auto missing = mTracker->NoteNotFound(
+                                seen.symbol, seen.order_id, max_missing,
+                                poll_guard);
+                            if (!missing) {
+                                continue;
+                            }
+                            if (missing->terminal) {
+                                mLog.Error(
+                                    "order {} ({}) was not found on the venue "
+                                    "after {} poll(s) ({}); ending it",
+                                    seen.order_id, seen.symbol, missing->polls,
+                                    closed.error().ToString());
+                                changed.push_back(
+                                    std::move(*missing->terminal));
+                            } else {
+                                mLog.Warn(
+                                    "could not look up order {}: {} ({}/{})",
+                                    seen.order_id, closed.error().ToString(),
+                                    missing->polls, max_missing);
+                            }
+                        } else {
+                            mLog.Warn("could not look up order {}: {}",
+                                      seen.order_id, closed.error().ToString());
                         }
                         continue;
                     }
                     status = std::move(*closed);
+                    mTracker->NoteFound(seen.symbol, seen.order_id, status);
                 }
                 // Checked again on delivery, where the tracker is updated.
-                if (mTracker->Changed(status)) {
+                if (mTracker->QueuePolled(status, poll_guard)) {
                     changed.push_back(std::move(status));
                 }
             }
@@ -2514,47 +2935,94 @@ std::vector<types::OrderStatus> Runner::FetchOrders() {
 
     for (const auto& item : overdue) {
         if (item.first_warning) {
-            mLog.Warn(
-                "order {} ({}) was acknowledged as filled, but no fill has "
-                "arrived after {} poll(s); looking it up",
-                item.order_id, item.symbol, item.polls);
+            if (item.seen_quantity.Sign() > 0) {
+                mLog.Warn(
+                    "order {} ({}) was acknowledged as filled, but only {} of "
+                    "{} has arrived after {} poll(s); looking it up",
+                    item.order_id, item.symbol, item.seen_quantity.ToString(),
+                    item.quantity.ToString(), item.polls);
+            } else {
+                mLog.Warn(
+                    "order {} ({}) was acknowledged as filled, but no fill has "
+                    "arrived after {} poll(s); looking it up",
+                    item.order_id, item.symbol, item.polls);
+            }
         }
         auto looked = mVenue->GetOrder(item.symbol, item.order_id);
         if (!looked) {
             if (looked.error().category == ErrorCategory::kNotFound) {
-                mLog.Error(
-                    "order {} ({}) was acknowledged as filled, but the venue "
-                    "reports it not found and no fill arrived",
-                    item.order_id, item.symbol);
-                mTracker->ResolveOverdueFilled(item.symbol, item.order_id,
-                                               std::nullopt);
+                if (auto expired = mTracker->EndOverdueFilled(
+                        item.symbol, item.order_id, mOptions.overdue_fill_polls,
+                        "venue answered not found", nullptr, poll_guard)) {
+                    if (item.seen_quantity.Sign() > 0) {
+                        mLog.Error(
+                            "order {} ({}) was acknowledged as filled, but "
+                            "the venue reports it not found after only {} of "
+                            "{} arrived; ending it",
+                            item.order_id, item.symbol,
+                            item.seen_quantity.ToString(),
+                            item.quantity.ToString());
+                    } else {
+                        mLog.Error(
+                            "order {} ({}) was acknowledged as filled, but "
+                            "the venue reports it not found and no fill "
+                            "arrived; ending it",
+                            item.order_id, item.symbol);
+                    }
+                    changed.push_back(std::move(*expired));
+                }
             } else {
                 mLog.Warn("could not look up overdue filled order {}: {}",
                           item.order_id, looked.error().ToString());
             }
             continue;
         }
+        if (looked->order_id.empty()) {
+            looked->order_id = item.order_id;
+        }
         if (looked->state != types::OrderState::kFilled) {
-            mLog.Error(
-                "order {} ({}) was acknowledged as filled, but the venue now "
-                "reports {} (filled {} of {})",
-                item.order_id, item.symbol, types::ToString(looked->state),
-                looked->filled_quantity.ToString(),
-                looked->quantity.ToString());
-            mTracker->ResolveOverdueFilled(item.symbol, item.order_id, *looked);
-            if (mTracker->Changed(*looked)) {
+            if (mTracker->ResolveOverdueFilled(item.symbol, item.order_id,
+                                               mOptions.overdue_fill_polls,
+                                               *looked)) {
+                mLog.Error(
+                    "order {} ({}) was acknowledged as filled, but the venue "
+                    "now reports {} (filled {} of {})",
+                    item.order_id, item.symbol, types::ToString(looked->state),
+                    looked->filled_quantity.ToString(),
+                    looked->quantity.ToString());
+                if (mTracker->QueuePolled(*looked, poll_guard)) {
+                    changed.push_back(std::move(*looked));
+                }
+            }
+            continue;
+        }
+        if (looked->filled_quantity.Sign() > 0 &&
+            item.seen_quantity >= looked->filled_quantity) {
+            if (mTracker->ResolveOverdueFilled(item.symbol, item.order_id,
+                                               mOptions.overdue_fill_polls,
+                                               *looked) &&
+                mTracker->QueuePolled(*looked, poll_guard)) {
                 changed.push_back(std::move(*looked));
             }
             continue;
         }
-        mLog.Error(
-            "order {} ({}) is confirmed filled on the venue (filled {}), but "
-            "its fill has not appeared in GetFills after {} poll(s)",
-            item.order_id, item.symbol, looked->filled_quantity.ToString(),
-            item.polls);
-        mTracker->ResolveOverdueFilled(item.symbol, item.order_id,
-                                       std::nullopt);
+        // Confirmed filled: its fills are late, not lost. Ending it here
+        // would tell the strategy it ended with only what has arrived, and
+        // the late fill would then come for an order it gave up on (a
+        // breakout entry would leave a position without its stop). Alert
+        // once and keep waiting; the holdings check catches a fill that
+        // never comes.
+        if (mTracker->ConfirmOverdueFilled(item.symbol, item.order_id)) {
+            mLog.Error(
+                "order {} ({}) is confirmed filled on the venue (filled {}), "
+                "but only {} has appeared in GetFills after {} poll(s); "
+                "waiting for its fills",
+                item.order_id, item.symbol,
+                looked->filled_quantity.ToString(),
+                item.seen_quantity.ToString(), item.polls);
+        }
     }
+    poll_guard.Commit();
     return changed;
 }
 
@@ -2616,10 +3084,10 @@ std::size_t Runner::DeliverPolled(const PolledEvent& polled) {
         mRecorder->Flush();
     }
     for (const types::OrderStatus& status : polled.orders) {
-        if (mTracker->Note(status)) {
+        if (auto next = mTracker->TakePolled(status)) {
             ++delivered;
             Guarded("OnOrderUpdate",
-                    [&] { mStrategy->OnOrderUpdate(*this, status); });
+                    [&] { mStrategy->OnOrderUpdate(*this, *next); });
         }
     }
     return delivered;

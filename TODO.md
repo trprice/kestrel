@@ -177,9 +177,13 @@ the header of the code concerned.
   set of data subscriptions) each.
 - Without pushes, `OnOrderUpdate` is found by polling (`GetOpenOrders`, plus
   `GetOrder` for an order that left the list) at `fill_poll_interval`, so a
-  quick state change can be seen late or have intermediate states skipped. An order that vanishes
-  with `kNotFound` is dropped without an update. A strategy that needs to know
-  about an order must have placed it through the runner's venue.
+  quick state change can be seen late or have intermediate states skipped. An
+  order that vanishes with `kNotFound` for `missing_order_polls` polls in a row
+  (default 3) is ended with a synthesized `kExpired` update. An order
+  acknowledged as filled whose fills are late is not: if `GetOrder` confirms
+  it filled, the runner logs an error once and waits for its fills. A strategy that needs to know about an order
+  must have placed it through the runner's venue (or adopted it with
+  `Context::TrackOrder`).
 - `Stop()` is not async-signal-safe (it takes a mutex). `kestrel_app run`
   calls it from a watch thread that collects SIGINT/SIGTERM with
   `sigtimedwait`; any other driver must do the same.
@@ -654,6 +658,11 @@ the header of the code concerned.
 - [x] Run recording: fills and P&L snapshots in the database (`[recording]`)
 
 ### Strategy system and risk gate
+- [x] `Runner`: active orders answered `kNotFound` for `missing_order_polls`
+      consecutive polls (default 3) log an error and end with a synthesized
+      `kExpired` `OnOrderUpdate`; an overdue `kFilled` order the venue confirms
+      filled is alerted and waited for, not ended
+      ([#59](https://github.com/trprice/kestrel/issues/59)).
 - [x] `Strategy` / `Context` / `Requirements` interface
 - [x] `Runner`: queue, warmup, gap backfill, duplicate bars dropped, hook
       exceptions contained, fill polling, `Begin`/`Drain`/`End` for
