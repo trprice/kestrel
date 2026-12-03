@@ -3050,4 +3050,28 @@ TEST(BinanceUSStreamExecutions,
     }
 }
 
+TEST(BinanceUSStreamExecutions, CountsReconnectsAndPreservesCountAfterStop) {
+    StreamFixture f;
+    f.http->Push("/api/v3/time",
+                 "{\"serverTime\":" + std::to_string(kNowMs) + "}");
+    auto venue = f.Venue();
+    auto sub = venue->StreamExecutions([](const ExecutionUpdate&) {});
+    ASSERT_OK(sub);
+    EXPECT_EQ((*sub)->ReconnectCount(), 0u);
+
+    f.wire->Fire(StreamFixture::Wire::Event::kOpen);
+    EXPECT_EQ((*sub)->ReconnectCount(), 0u);
+
+    f.wire->Fire(StreamFixture::Wire::Event::kClose, "1006 dropped");
+    f.wire->Fire(StreamFixture::Wire::Event::kOpen);
+    EXPECT_EQ((*sub)->ReconnectCount(), 1u);
+
+    f.wire->Fire(StreamFixture::Wire::Event::kClose, "1001 rollover");
+    f.wire->Fire(StreamFixture::Wire::Event::kOpen);
+    EXPECT_EQ((*sub)->ReconnectCount(), 2u);
+
+    (*sub)->Stop();
+    EXPECT_EQ((*sub)->ReconnectCount(), 2u);
+}
+
 }  // namespace kestrel::trading

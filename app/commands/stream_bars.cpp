@@ -63,6 +63,8 @@ class StreamBarsCommand : public Command {
         }
         std::this_thread::sleep_for(std::chrono::seconds(mSeconds));
         (*sub)->Stop();
+        spdlog::info("stream-bars: stopped ({} reconnect(s))",
+                     (*sub)->ReconnectCount());
         return 0;
     }
 

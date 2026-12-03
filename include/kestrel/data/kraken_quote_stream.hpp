@@ -3,6 +3,7 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cstdint>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -71,6 +72,9 @@ class KrakenQuoteStream final : public Subscription {
 
     void Start();
     void Stop() override;
+    std::uint64_t ReconnectCount() const noexcept override {
+        return mReconnects.load(std::memory_order_relaxed);
+    }
 
    private:
     void OnEvent(KrakenQuoteSocket::Event event, const std::string& text);
@@ -89,6 +93,8 @@ class KrakenQuoteStream final : public Subscription {
     std::condition_variable mWatchWake;
     bool mStopping = false;
     bool mConnected = false;
+    std::uint64_t mOpens = 0;
+    std::atomic<std::uint64_t> mReconnects{0};
     std::atomic<std::chrono::steady_clock::rep> mLastActivity{0};
     std::thread mWatchdog;
 };

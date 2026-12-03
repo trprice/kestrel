@@ -38,7 +38,7 @@ class BinanceUSBarStream final : public Subscription {
     void Start();
     void Stop() override;
 
-    std::uint64_t ReconnectCount() const noexcept {
+    std::uint64_t ReconnectCount() const noexcept override {
         return mHost.ReconnectCount();
     }
 

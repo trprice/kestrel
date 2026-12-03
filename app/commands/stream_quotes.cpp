@@ -168,6 +168,8 @@ class StreamQuotesCommand : public Command {
             }
         } while (!signalled && std::chrono::steady_clock::now() < end);
         (*sub)->Stop();
+        spdlog::info("stream: stopped ({} reconnect(s))",
+                     (*sub)->ReconnectCount());
         const bool stored = !quote_writer || quote_writer->Close();
         if (alerts) {
             std::string how = signalled ? "stopped early, on a signal" : "done";

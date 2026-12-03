@@ -3185,6 +3185,8 @@ struct SchwabTradingVenue::ExecStreamState {
     bool has_immediate = false;
     bool overflow_catch_up = false;
     std::unique_ptr<data::Subscription> inner;
+    const void* inner_identity = nullptr;
+    std::uint64_t stopped_reconnects = 0;
     std::atomic<bool> stopping{false};
 
     std::mutex join_mutex;
@@ -3208,6 +3210,18 @@ class SchwabTradingVenue::ExecutionSubscription final
         }
     }
 
+    std::uint64_t ReconnectCount() const noexcept override {
+        std::lock_guard lock(mState->mutex);
+        if (mState->inner) {
+            return mState->inner->ReconnectCount();
+        }
+        return mState->stopped_reconnects;
+    }
+
+    const void* StreamIdentity() const noexcept override {
+        return mState->inner_identity ? mState->inner_identity : this;
+    }
+
    private:
     std::shared_ptr<StreamRegistry> mRegistry;
     std::shared_ptr<ExecStreamState> mState;
@@ -3229,11 +3243,16 @@ void SchwabTradingVenue::StopExecStream(ExecStreamState& state) {
     {
         std::lock_guard lock(state.mutex);
         state.stopping.store(true, std::memory_order_release);
+        if (state.inner) {
+            state.stopped_reconnects = state.inner->ReconnectCount();
+        }
         inner = std::move(state.inner);
     }
     state.wake.notify_all();
     if (inner) {
         inner->Stop();
+        std::lock_guard lock(state.mutex);
+        state.stopped_reconnects = inner->ReconnectCount();
     }
     if (ActiveExecStream() == &state) {
         return;
@@ -3368,6 +3387,7 @@ SchwabTradingVenue::StreamExecutions(ExecutionCallback callback) {
 
     {
         std::lock_guard lock(state->mutex);
+        state->inner_identity = (*inner)->StreamIdentity();
         state->inner = std::move(*inner);
     }
     {

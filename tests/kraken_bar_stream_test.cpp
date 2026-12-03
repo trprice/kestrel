@@ -926,7 +926,15 @@ TEST(KrakenDataSourceStreamBars, ValidatesInputsDeduplicatesAndStreams) {
         ]
     })");
     EXPECT_EQ(seen, (std::vector<types::Symbol>{"DOGE/USD"}));
+    EXPECT_EQ((*sub)->ReconnectCount(), 0u);
+    wire->Fire(KrakenBarWire::Event::kClose, "1006 gone");
+    wire->Fire(KrakenBarWire::Event::kOpen);
+    EXPECT_EQ((*sub)->ReconnectCount(), 1u);
+    wire->Fire(KrakenBarWire::Event::kClose, "1001 rollover");
+    wire->Fire(KrakenBarWire::Event::kOpen);
+    EXPECT_EQ((*sub)->ReconnectCount(), 2u);
     (*sub)->Stop();
+    EXPECT_EQ((*sub)->ReconnectCount(), 2u);
 }
 
 }  // namespace

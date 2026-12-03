@@ -94,6 +94,12 @@ struct RunnerOptions {
     // trade in its last minute closes only with the next trade. Zero turns
     // it off.
     std::chrono::milliseconds late_bar_error{std::chrono::minutes(30)};
+    // Run() only: warns when a live venue timestamp is more than this far
+    // ahead of (local clock behind) or behind (local clock ahead, where fills
+    // stamped before startup or the loss baseline can be missed) the local
+    // receipt time, and logs when timestamps return within it. Zero turns it
+    // off.
+    std::chrono::milliseconds clock_skew_warning{std::chrono::seconds(5)};
     // End() cancels the orders open on the strategy's symbols that would open
     // or add to a position (entries), and leaves those that close it (a
     // protective stop), so a position stays protected while nothing runs. It
@@ -265,6 +271,9 @@ class Runner : private Context {
     // Bars dropped because the queue was full (options.max_queued_bars).
     // Thread-safe.
     std::size_t DroppedBars() const;
+    // Stream reconnects across the run's subscriptions (shared connections
+    // counted once). Thread-safe.
+    std::uint64_t StreamReconnects() const;
 
     // The risk gate the strategy trades through, if options.risk was set; use
     // it to halt trading from outside the strategy.
@@ -314,9 +323,14 @@ class Runner : private Context {
     struct QuoteEvent {
         types::Symbol symbol;
         types::Quote quote;
+        std::optional<types::Timestamp> skew_exchange_time;
+        types::Timestamp skew_received{};
+        std::uint64_t reconnects = 0;
+        bool skew_advanced = false;
     };
     struct ExecutionEvent {
         trading::ExecutionUpdate update;
+        types::Timestamp received{};
     };
     // What one poll found: fills (oldest first) and changed order states.
     struct PolledEvent {
@@ -400,7 +414,8 @@ class Runner : private Context {
         bool include_shorts);
     void CheckHoldings(types::Timestamp now);
     // Hands a pushed fill and order change to the strategy.
-    void HandleExecution(const trading::ExecutionUpdate& update);
+    void HandleExecution(const trading::ExecutionUpdate& update,
+                         types::Timestamp received = {});
     // Subscribes to the venue's executions, if it pushes them.
     void SubscribeExecutions();
     // PollFills, then the order changes, on the calling thread; returns how
@@ -429,6 +444,13 @@ class Runner : private Context {
     void CheckQuoteFeeds(types::Timestamp now);
     // A quote arrived for `symbol` at `now`.
     void NoteQuote(const types::Symbol& symbol, types::Timestamp now);
+    void NoteQuoteClockSkew(const QuoteEvent& event);
+    void NoteExecutionClockSkew(const types::Fill& fill,
+                                types::Timestamp received);
+    void RecordClockSkewSample(std::string_view source,
+                               types::Timestamp exchange_time,
+                               types::Timestamp received, bool is_quote);
+    std::uint64_t CountActiveReconnectsLocked() const;
     // When the bar after `last` (of `timeframe`) is due: its close, plus
     // options.late_bar_error. Nullopt for a series not checked (see
     // RunnerOptions::late_bar_error).
@@ -519,7 +541,17 @@ class Runner : private Context {
     std::deque<Event> mEvents;
     // Quotes waiting in mEvents, by symbol: at most one QuoteEvent per symbol
     // is queued, and it takes the quote from here when popped.
-    std::map<types::Symbol, types::Quote> mPendingQuotes;
+    struct PendingQuote {
+        types::Quote quote;
+        std::optional<types::Timestamp> skew_exchange_time;
+        types::Timestamp skew_received{};
+        std::uint64_t reconnects = 0;
+        bool skew_advanced = false;
+    };
+    std::map<types::Symbol, PendingQuote> mPendingQuotes;
+    const data::Subscription* mQuoteSub = nullptr;
+    std::vector<const data::Subscription*> mActiveStreams;
+    std::uint64_t mFinishedStreamReconnects = 0;
     std::size_t mConflated = 0;
     std::size_t mQueuedBars = 0;   // BarEvents in mEvents
     std::size_t mDroppedBars = 0;  // ever
@@ -556,6 +588,16 @@ class Runner : private Context {
     // Run() watches the streams (a backtest never does).
     std::optional<types::Timestamp> mNextBarDue;
     bool mWatchingStreams = false;
+    std::uint64_t mReportedReconnects = 0;
+    struct QuoteSkewBaseline {
+        types::Timestamp exchange_time;
+        std::uint64_t reconnects = 0;
+    };
+    std::map<types::Symbol, QuoteSkewBaseline> mLastQuoteExchangeTime;
+    std::set<types::Symbol, std::less<>> mSkewedSymbols;
+    bool mExecSkewed = false;
+    types::Timestamp mLastExecSkewReceived{};
+    int mWarnedSkewSign = 0;  // +1 local ahead, -1 local behind, 0 clear
     std::size_t mWindowSize = 1;
     types::Timestamp mRunStart;     // when Begin() ran; no fill before counts
     types::Timestamp mFillCursor;   // published cursor for GetFills

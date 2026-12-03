@@ -252,6 +252,7 @@ if(KESTREL_BUILD_TESTS)
     tests/market_hours_test.cpp
     tests/recent_bars_test.cpp
     tests/feed_watch_test.cpp
+    tests/runner_health_test.cpp
     tests/patterns_test.cpp
     tests/breakout_test.cpp
     tests/util_test.cpp

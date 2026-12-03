@@ -430,8 +430,11 @@ std::unique_ptr<SchwabStreamerSocket> MakeSchwabStreamerSocket() {
 class SchwabStreamer::ConsumerSubscription final : public Subscription {
    public:
     ConsumerSubscription(std::shared_ptr<SchwabStreamer> streamer,
-                         std::uint64_t id)
-        : mStreamer(std::move(streamer)), mId(id) {}
+                         std::uint64_t id, std::uint64_t start_reconnects)
+        : mIdentity(streamer.get()),
+          mStartReconnects(start_reconnects),
+          mStreamer(std::move(streamer)),
+          mId(id) {}
     ~ConsumerSubscription() override { Stop(); }
 
     void Stop() override {
@@ -443,16 +446,37 @@ class SchwabStreamer::ConsumerSubscription final : public Subscription {
         if (!streamer) {
             return;
         }
-        if (!streamer->Remove(mId)) {
-            std::lock_guard lock(mMutex);
+        const bool deferred = streamer->Remove(mId);
+        const std::uint64_t count =
+            streamer->ReconnectCount() - mStartReconnects;
+        std::lock_guard lock(mMutex);
+        if (!mStopped) {
+            mStoppedReconnects = count;
+            mStopped = true;
+        }
+        if (!deferred) {
             mStreamer.reset();
         }
     }
 
+    std::uint64_t ReconnectCount() const noexcept override {
+        std::lock_guard lock(mMutex);
+        if (mStopped || !mStreamer) {
+            return mStoppedReconnects;
+        }
+        return mStreamer->ReconnectCount() - mStartReconnects;
+    }
+
+    const void* StreamIdentity() const noexcept override { return mIdentity; }
+
    private:
-    std::mutex mMutex;
+    const void* mIdentity;
+    const std::uint64_t mStartReconnects;
+    mutable std::mutex mMutex;
     std::shared_ptr<SchwabStreamer> mStreamer;
     std::uint64_t mId;
+    std::uint64_t mStoppedReconnects = 0;
+    bool mStopped = false;
 };
 
 std::string_view SchwabStreamer::ServiceName(Service service) {
@@ -766,7 +790,10 @@ types::Result<std::unique_ptr<Subscription>> SchwabStreamer::Add(
                 // reads `consumer` at its top.
                 mConsumers.emplace(id, consumer);
 
+                const std::uint64_t start_reconnects =
+                    mReconnects.load(std::memory_order_relaxed);
                 if (!mSocket) {
+                    mSessionOpens = 0;
                     StartSocket();
                 } else if (mLoggedIn && !added.empty()) {
                     SendKeys(service,
@@ -776,7 +803,7 @@ types::Result<std::unique_ptr<Subscription>> SchwabStreamer::Add(
                 }
                 // Before login, OnResponse subscribes to every key wanted.
                 sub = std::make_unique<ConsumerSubscription>(
-                    shared_from_this(), id);
+                    shared_from_this(), id, start_reconnects);
             }
         }
         if (!need_fetch) {
@@ -823,6 +850,7 @@ bool SchwabStreamer::Remove(std::uint64_t id) {
             mConsumers.erase(it);
             if (mConsumers.empty()) {
                 socket = std::move(mSocket);
+                mSessionOpens = 0;
                 mLoggedIn = false;
                 mAccountActivitySubscribed = false;
                 mResumeAt.reset();
@@ -1033,6 +1061,8 @@ void SchwabStreamer::OnOpen(std::uint64_t generation) {
                 // would act before the wait is over.
                 mSocket->Close();
                 early_return = true;
+            } else if (mSessionOpens++ > 0) {
+                mReconnects.fetch_add(1, std::memory_order_relaxed);
             }
         }
         DeliverAccountActivityLive(was_live, false);

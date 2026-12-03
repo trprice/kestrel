@@ -390,8 +390,10 @@ TEST(KrakenQuoteStream, SubscribesDeliversQuotesAndResetsOnReconnect) {
         [&](const types::Quote& q) { quotes.push_back(q); }, 60s,
         std::make_unique<FakeKrakenSocket>(wire));
     stream.Start();
+    EXPECT_EQ(stream.ReconnectCount(), 0u);
 
     wire->Fire(KrakenWire::Event::kOpen);
+    EXPECT_EQ(stream.ReconnectCount(), 0u);
     ASSERT_EQ(wire->sent.size(), 1u);
     EXPECT_EQ(wire->sent[0]["method"], "subscribe");
     EXPECT_EQ(wire->sent[0]["params"]["channel"], "ticker");
@@ -409,6 +411,7 @@ TEST(KrakenQuoteStream, SubscribesDeliversQuotesAndResetsOnReconnect) {
     // Reconnect clears merged state and re-subscribes.
     wire->Fire(KrakenWire::Event::kClose, "1006 gone");
     wire->Fire(KrakenWire::Event::kOpen);
+    EXPECT_EQ(stream.ReconnectCount(), 1u);
     ASSERT_EQ(wire->sent.size(), 2u);
     wire->Fire(
         KrakenWire::Event::kMessage,
@@ -418,7 +421,12 @@ TEST(KrakenQuoteStream, SubscribesDeliversQuotesAndResetsOnReconnect) {
     EXPECT_EQ(*quotes[1].bid, D("50001.0"));
     EXPECT_FALSE(quotes[1].ask.has_value());
 
+    wire->Fire(KrakenWire::Event::kClose, "1001 rollover");
+    wire->Fire(KrakenWire::Event::kOpen);
+    EXPECT_EQ(stream.ReconnectCount(), 2u);
+
     stream.Stop();
+    EXPECT_EQ(stream.ReconnectCount(), 2u);
     EXPECT_EQ(wire->stopped, 1);
 }
 

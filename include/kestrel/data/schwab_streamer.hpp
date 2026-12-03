@@ -248,6 +248,12 @@ class SchwabStreamer : public std::enable_shared_from_this<SchwabStreamer> {
     types::Result<std::unique_ptr<Subscription>> SubscribeAccountActivity(
         AccountActivityCallback callback);
 
+    // Reconnects after the initial connection of an active streamer session.
+    // Thread-safe.
+    std::uint64_t ReconnectCount() const noexcept {
+        return mReconnects.load(std::memory_order_relaxed);
+    }
+
    private:
     class ConsumerSubscription;
     enum class Service : std::uint8_t {
@@ -344,6 +350,8 @@ class SchwabStreamer : public std::enable_shared_from_this<SchwabStreamer> {
     std::unique_ptr<SchwabStreamerSocket> mSocket;
     std::vector<std::unique_ptr<SchwabStreamerSocket>> mRetiredSockets;
     std::uint64_t mGeneration = 0;  // of mSocket; older events are ignored
+    std::uint64_t mSessionOpens = 0;
+    std::atomic<std::uint64_t> mReconnects{0};
     std::optional<SchwabStreamerInfo> mInfo;  // of mSocket's connection
     std::string mLoginToken;  // the access token of the last LOGIN
     bool mLoggedIn = false;

@@ -1809,6 +1809,10 @@ class KrakenTradingVenue::ExecutionStream
         }
     }
 
+    std::uint64_t ReconnectCount() const noexcept {
+        return mReconnects.load(std::memory_order_relaxed);
+    }
+
    private:
     struct CachedOrder {
         bool ignored_symbol = false;
@@ -2033,6 +2037,9 @@ class KrakenTradingVenue::ExecutionStream
             std::lock_guard lock(mWatchMutex);
             if (mStopping) {
                 return;
+            }
+            if (mOpens++ > 0) {
+                mReconnects.fetch_add(1, std::memory_order_relaxed);
             }
             emit_down = std::exchange(mLive, false);
             mConnected = false;
@@ -2834,6 +2841,8 @@ class KrakenTradingVenue::ExecutionStream
     bool mStopping = false;
     bool mConnected = false;
     bool mLive = false;
+    std::uint64_t mOpens = 0;
+    std::atomic<std::uint64_t> mReconnects{0};
     std::size_t mFailureStreak = 0;
     bool mFailureAlerted = false;
     std::optional<std::chrono::steady_clock::time_point> mPendingCloseDeadline;
@@ -2854,19 +2863,17 @@ class KrakenTradingVenue::ExecutionSubscription final
     ~ExecutionSubscription() override { Stop(); }
 
     void Stop() override {
-        std::shared_ptr<ExecutionStream> stream;
-        {
-            std::lock_guard lock(mMutex);
-            stream = mStream;
-        }
-        if (stream) {
-            stream->Stop();
+        if (mStream) {
+            mStream->Stop();
         }
     }
 
+    std::uint64_t ReconnectCount() const noexcept override {
+        return mStream ? mStream->ReconnectCount() : 0;
+    }
+
    private:
-    std::mutex mMutex;
-    std::shared_ptr<ExecutionStream> mStream;
+    const std::shared_ptr<ExecutionStream> mStream;
 };
 
 KrakenTradingVenue::~KrakenTradingVenue() {

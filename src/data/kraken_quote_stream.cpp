@@ -197,6 +197,9 @@ void KrakenQuoteStream::OnEvent(KrakenQuoteSocket::Event event,
                 std::lock_guard lock(mWatchMutex);
                 if (!mStopping) {
                     mConnected = true;
+                    if (mOpens++ > 0) {
+                        mReconnects.fetch_add(1, std::memory_order_relaxed);
+                    }
                 }
             }
             mWatchWake.notify_all();

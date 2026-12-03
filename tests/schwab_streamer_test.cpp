@@ -1245,5 +1245,62 @@ TEST_F(SchwabStreamerTest, AccountActivityReentrantStopDoesNotDeadlock) {
     EXPECT_EQ(parsed[0].account_number, "10000000000000000000");
 }
 
+TEST_F(SchwabStreamerTest,
+       ReconnectCountAndSharedIdentityTrackQuotesBarsAndAccountActivity) {
+    std::vector<types::Quote> quotes;
+    auto quote_sub = Subscribe({"SPY"}, quotes);
+    auto bar_sub = mStreamer->SubscribeBars(
+        {"SPY"}, types::Timeframe::kM5,
+        [](const types::Symbol&, types::Timeframe, const types::Bar&) {});
+    ASSERT_OK(bar_sub);
+    auto act_sub = mStreamer->SubscribeAccountActivity(
+        [](const SchwabAccountActivity&) {});
+    ASSERT_OK(act_sub);
+
+    EXPECT_EQ(quote_sub->StreamIdentity(), mStreamer.get());
+    EXPECT_EQ((*bar_sub)->StreamIdentity(), mStreamer.get());
+    EXPECT_EQ((*act_sub)->StreamIdentity(), mStreamer.get());
+    EXPECT_EQ(mStreamer->ReconnectCount(), 0u);
+    EXPECT_EQ(quote_sub->ReconnectCount(), 0u);
+    EXPECT_EQ((*bar_sub)->ReconnectCount(), 0u);
+    EXPECT_EQ((*act_sub)->ReconnectCount(), 0u);
+
+    mWire->Connect();
+    EXPECT_EQ(mStreamer->ReconnectCount(), 0u);
+    EXPECT_EQ(quote_sub->ReconnectCount(), 0u);
+
+    mWire->Fire(Event::kClose, "1006 dropped");
+    mWire->Connect();
+    EXPECT_EQ(mStreamer->ReconnectCount(), 1u);
+    EXPECT_EQ(quote_sub->ReconnectCount(), 1u);
+    EXPECT_EQ((*bar_sub)->ReconnectCount(), 1u);
+    EXPECT_EQ((*act_sub)->ReconnectCount(), 1u);
+
+    quote_sub->Stop();
+    EXPECT_EQ(quote_sub->ReconnectCount(), 1u);
+    EXPECT_EQ(quote_sub->StreamIdentity(), mStreamer.get());
+
+    // A second reconnect after quote_sub stopped counts for the remaining
+    // subscriptions, not the stopped one.
+    mWire->Fire(Event::kClose, "1006 dropped again");
+    mWire->Connect();
+    EXPECT_EQ(mStreamer->ReconnectCount(), 2u);
+    EXPECT_EQ(quote_sub->ReconnectCount(), 1u);
+    EXPECT_EQ((*bar_sub)->ReconnectCount(), 2u);
+    EXPECT_EQ((*act_sub)->ReconnectCount(), 2u);
+
+    (*bar_sub)->Stop();
+    (*act_sub)->Stop();
+    EXPECT_EQ((*bar_sub)->ReconnectCount(), 2u);
+    EXPECT_EQ((*act_sub)->ReconnectCount(), 2u);
+
+    // Once all subscriptions have closed the socket, a fresh subscription's
+    // initial connect starts at 0 reconnects rather than counting as a 3rd.
+    auto fresh = Subscribe({"SPY"}, quotes);
+    mWire->Connect();
+    EXPECT_EQ(mStreamer->ReconnectCount(), 2u);
+    EXPECT_EQ(fresh->ReconnectCount(), 0u);
+}
+
 }  // namespace
 }  // namespace kestrel::data

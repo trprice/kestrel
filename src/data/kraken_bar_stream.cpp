@@ -450,6 +450,10 @@ class KrakenBarStream::Impl final
         }
     }
 
+    std::uint64_t ReconnectCount() const noexcept {
+        return mReconnects.load(std::memory_order_relaxed);
+    }
+
    private:
     bool IsStopped() const {
         std::lock_guard lock(mCallbackMutex);
@@ -536,6 +540,9 @@ class KrakenBarStream::Impl final
                     std::lock_guard lock(mStateMutex);
                     if (mStopping) {
                         return;
+                    }
+                    if (mOpens++ > 0) {
+                        mReconnects.fetch_add(1, std::memory_order_relaxed);
                     }
                     mTracker.OnDisconnect();
                     mConnected = true;
@@ -745,6 +752,8 @@ class KrakenBarStream::Impl final
     bool mConnected = false;
     bool mExternalStopClaimed = false;
     bool mTeardownDone = false;
+    std::uint64_t mOpens = 0;
+    std::atomic<std::uint64_t> mReconnects{0};
     KrakenOhlcTracker mTracker;
     std::shared_ptr<KrakenQuoteSocket> mSocket;
     std::thread mWatchdog;
@@ -784,6 +793,10 @@ void KrakenBarStream::Stop() {
     if (mImpl) {
         mImpl->Stop();
     }
+}
+
+std::uint64_t KrakenBarStream::ReconnectCount() const noexcept {
+    return mImpl ? mImpl->ReconnectCount() : 0;
 }
 
 }  // namespace kestrel::data

@@ -4696,6 +4696,50 @@ TEST_F(SchwabTradingVenueTest,
         destroy_venue.join();
         EXPECT_TRUE(callback_exited.load(std::memory_order_acquire));
     }
+
+    // 5. ExecutionSubscription shares SchwabStreamer's identity and preserves
+    // ReconnectCount() across Stop().
+    {
+        auto id_wire = std::make_shared<StreamerWire>();
+        auto id_streamer = std::make_shared<data::SchwabStreamer>(
+            api, "https://api.test/trader/v1",
+            [id_wire] { return std::make_unique<FakeStreamerSocket>(id_wire); },
+            0ms, [this] { return mNow; });
+        SchwabTradingVenue::Options id_opts;
+        id_opts.base_url = "https://api.test/trader/v1";
+        id_opts.symbols = {"SPY"};
+        id_opts.streamer = id_streamer;
+        id_opts.latency = nullptr;
+        id_opts.clock = [this] { return mNow; };
+        SchwabTradingVenue id_venue(api, mData, std::move(id_opts));
+
+        auto quote_sub =
+            id_streamer->SubscribeQuotes({"SPY"}, [](const types::Quote&) {});
+        ASSERT_OK(quote_sub);
+        auto exec_sub =
+            id_venue.StreamExecutions([](const ExecutionUpdate&) {});
+        ASSERT_OK(exec_sub);
+
+        EXPECT_EQ((*exec_sub)->StreamIdentity(), id_streamer.get());
+        EXPECT_EQ((*exec_sub)->StreamIdentity(),
+                  (*quote_sub)->StreamIdentity());
+        EXPECT_EQ((*exec_sub)->ReconnectCount(), 0u);
+
+        id_wire->Connect();
+        id_wire->Respond("ACCT_ACTIVITY", "SUBS", 0, "ok");
+        EXPECT_EQ((*exec_sub)->ReconnectCount(), 0u);
+
+        id_wire->Fire(StreamerWire::Event::kClose, "1006 dropped");
+        id_wire->Connect();
+        id_wire->Respond("ACCT_ACTIVITY", "SUBS", 0, "ok");
+        EXPECT_EQ((*exec_sub)->ReconnectCount(), 1u);
+        EXPECT_EQ((*quote_sub)->ReconnectCount(), 1u);
+
+        (*exec_sub)->Stop();
+        (*quote_sub)->Stop();
+        EXPECT_EQ((*exec_sub)->ReconnectCount(), 1u);
+        EXPECT_EQ((*exec_sub)->StreamIdentity(), id_streamer.get());
+    }
 }
 
 }  // namespace

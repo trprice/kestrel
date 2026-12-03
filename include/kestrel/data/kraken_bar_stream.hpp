@@ -1,6 +1,7 @@
 #pragma once
 
 #include <chrono>
+#include <cstdint>
 #include <functional>
 #include <memory>
 #include <nlohmann/json.hpp>
@@ -96,6 +97,7 @@ class KrakenBarStream final : public Subscription {
 
     void Start();
     void Stop() override;
+    std::uint64_t ReconnectCount() const noexcept override;
 
    private:
     class Impl;

@@ -97,7 +97,6 @@ Sections in priority order: safety first, then what is in use.
 - [#15](https://github.com/trprice/kestrel/issues/15) Sync `account_fills` during live runs and check runs against it
 - [#16](https://github.com/trprice/kestrel/issues/16) Roll out migration 14 on `cpp-dev` and backfill older orders
 - [#17](https://github.com/trprice/kestrel/issues/17) Persist orders' final state and strategy decisions
-- [#18](https://github.com/trprice/kestrel/issues/18) Health checks: stream reconnect counts and a clock-skew warning
 - [#19](https://github.com/trprice/kestrel/issues/19) Run several strategies in one process, sharing data subscriptions
 - [#20](https://github.com/trprice/kestrel/issues/20) Quote `seq` is numbered per process, so two recorders interleave
 - [#21](https://github.com/trprice/kestrel/issues/21) GitHub release workflow
@@ -1208,6 +1207,9 @@ the header of the code concerned.
       fill model
 
 ### Operations
+- [x] Stream reconnect counts (`Subscription::ReconnectCount`, deduplicated
+      for shared streams) and a 5 s live clock-skew warning
+      ([#18](https://github.com/trprice/kestrel/issues/18)).
 - [x] Kestrel's order IDs recorded per run (`run_orders` and
       `account_fills.order_checked`, migration 14; `TradeStore::WriteOrders`,
       `RunRecorder::NoteOrder`, `SetRunId`, `ClientOrderIdPrefix`,

@@ -2882,4 +2882,30 @@ TEST_F(KrakenExecutionsTest,
     (*sub)->Stop();
 }
 
+TEST_F(KrakenExecutionsTest, ExecutionSubscriptionCountsReconnectsAcrossStop) {
+    auto venue = MakeWs({"BTC/USD"}, 0ms);
+    http->Push(R"({"error":[],"result":{"token":"tok-1","expires":900}})");
+    auto sub = venue->StreamExecutions([](const trading::ExecutionUpdate&) {});
+    ASSERT_OK(sub);
+    EXPECT_EQ((*sub)->ReconnectCount(), 0u);
+
+    wire->Fire(ExecWire::Event::kOpen);
+    wire->Fire(ExecWire::Event::kMessage,
+               R"({"method":"subscribe","success":true})");
+    EXPECT_EQ((*sub)->ReconnectCount(), 0u);
+
+    wire->Fire(ExecWire::Event::kClose, "1006 dropped");
+    http->Push(R"({"error":[],"result":{"token":"tok-2","expires":900}})");
+    wire->Fire(ExecWire::Event::kOpen);
+    EXPECT_EQ((*sub)->ReconnectCount(), 1u);
+
+    wire->Fire(ExecWire::Event::kClose, "1001 rollover");
+    http->Push(R"({"error":[],"result":{"token":"tok-3","expires":900}})");
+    wire->Fire(ExecWire::Event::kOpen);
+    EXPECT_EQ((*sub)->ReconnectCount(), 2u);
+
+    (*sub)->Stop();
+    EXPECT_EQ((*sub)->ReconnectCount(), 2u);
+}
+
 }  // namespace

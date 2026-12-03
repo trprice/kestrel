@@ -1449,6 +1449,10 @@ class BinanceUSTradingVenue::ExecutionSubscription final
         }
     }
 
+    std::uint64_t ReconnectCount() const noexcept override {
+        return mCore && mCore->host ? mCore->host->ReconnectCount() : 0;
+    }
+
    private:
     std::shared_ptr<ExecutionStreamCore> mCore;
 };

@@ -293,8 +293,13 @@ refresh token had expired or been refused); there is no need to restart them.
   [database.md](database.md#recording-a-run).
 - `run` warns when a symbol's quote feed has gone quiet for 2 minutes of open
   market time (nights and weekends do not count; `[risk] max_quote_age_ms`
-  also refuses new positions in that symbol until quotes return), logs an
-  error when no quote has come for any symbol for 5 minutes of regular open
+  also refuses new positions in that symbol until quotes return), warns when a
+  live venue timestamp (an advancing quote `exchange_time`, or a quote
+  timestamp in the local future, or a pushed execution fill) is more than 5 s
+  ahead of or behind local receipt time (a fast local clock can cause
+  `GetFills` and the daily-loss baseline to miss fills stamped before startup;
+  initial resting quote snapshots are ignored unless in the local future), logs
+  an error when no quote has come for any symbol for 5 minutes of regular open
   market time (`stream` does too) or when a daily (or longer) bar is 30
   minutes late, and logs when each returns; see
   [configuration.md](configuration.md#alerts). With `[alerts] heartbeat_slug`
@@ -305,7 +310,11 @@ refresh token had expired or been refused); there is no need to restart them.
   pings its WebSocket every 20 s and reconnects one whose reply does not come
   back by the next ping; Kraken's quote, bar and executions streams and
   Schwab's streamer also reconnect a connection that has sent nothing, not even
-  a heartbeat, for 60 s.
+  a heartbeat, for 60 s. `run` logs stream reconnects as they happen and logs
+  a stop summary of reconnects, conflated quotes and dropped bars (counting a
+  shared `SchwabStreamer` connection once across its quote, bar and execution
+  subscriptions); `stream` and `stream-bars` log their reconnect count when
+  they stop.
 
 The strategies, with their parameters, are described in
 [strategies/](strategies/README.md), and the risk limits in

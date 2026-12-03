@@ -638,15 +638,43 @@ void Runner::Push(Event event) {
 }
 
 void Runner::PushQuote(const types::Quote& quote) {
+    const types::Timestamp received =
+        quote.received_time > types::Timestamp{} ? quote.received_time
+                                                 : mClock();
+    const std::optional<types::Timestamp> valid_exch =
+        quote.exchange_time && *quote.exchange_time > types::Timestamp{}
+            ? quote.exchange_time
+            : std::nullopt;
     {
         std::lock_guard lock(mMutex);
-        auto [it, inserted] = mPendingQuotes.try_emplace(quote.symbol, quote);
+        const std::uint64_t reconnects =
+            mQuoteSub ? mQuoteSub->ReconnectCount() : 0;
+        auto [it, inserted] = mPendingQuotes.try_emplace(
+            quote.symbol,
+            PendingQuote{quote, valid_exch,
+                         valid_exch ? received : types::Timestamp{}, reconnects,
+                         false});
         if (!inserted) {
-            it->second.MergeFrom(quote);
+            if (reconnects != it->second.reconnects) {
+                it->second.reconnects = reconnects;
+                it->second.skew_exchange_time = valid_exch;
+                it->second.skew_received =
+                    valid_exch ? received : types::Timestamp{};
+                it->second.skew_advanced = false;
+            } else if (valid_exch &&
+                       (!it->second.skew_exchange_time ||
+                        *valid_exch > *it->second.skew_exchange_time)) {
+                it->second.skew_advanced =
+                    it->second.skew_advanced ||
+                    it->second.skew_exchange_time.has_value();
+                it->second.skew_exchange_time = valid_exch;
+                it->second.skew_received = received;
+            }
+            it->second.quote.MergeFrom(quote);
             ++mConflated;
             return;  // the queued event will carry the merged quote
         }
-        mEvents.push_back(QuoteEvent{quote.symbol, {}});
+        mEvents.push_back(QuoteEvent{quote.symbol, {}, {}, {}, 0, false});
     }
     mWake.notify_one();
 }
@@ -689,6 +717,36 @@ std::size_t Runner::DroppedBars() const {
     return mDroppedBars;
 }
 
+std::uint64_t Runner::CountActiveReconnectsLocked() const {
+    std::vector<std::pair<const void*, std::uint64_t>> by_stream;
+    by_stream.reserve(mActiveStreams.size());
+    for (const data::Subscription* sub : mActiveStreams) {
+        const void* id = sub->StreamIdentity();
+        const std::uint64_t count = sub->ReconnectCount();
+        const auto it = std::ranges::find_if(
+            by_stream, [id](const auto& entry) { return entry.first == id; });
+        if (it == by_stream.end()) {
+            by_stream.emplace_back(id, count);
+        } else {
+            it->second = std::max(it->second, count);
+        }
+    }
+    std::uint64_t total = 0;
+    for (const auto& [id, count] : by_stream) {
+        (void)id;
+        total += count;
+    }
+    return total;
+}
+
+std::uint64_t Runner::StreamReconnects() const {
+    std::lock_guard lock(mMutex);
+    if (!mActiveStreams.empty()) {
+        return CountActiveReconnectsLocked();
+    }
+    return mFinishedStreamReconnects;
+}
+
 Runner::Event Runner::TakeFront() {
     Event event = std::move(mEvents.front());
     mEvents.pop_front();
@@ -697,7 +755,11 @@ Runner::Event Runner::TakeFront() {
     }
     if (auto* quote = std::get_if<QuoteEvent>(&event)) {
         auto pending = mPendingQuotes.extract(quote->symbol);
-        quote->quote = std::move(pending.mapped());
+        quote->skew_exchange_time = pending.mapped().skew_exchange_time;
+        quote->skew_received = pending.mapped().skew_received;
+        quote->reconnects = pending.mapped().reconnects;
+        quote->skew_advanced = pending.mapped().skew_advanced;
+        quote->quote = std::move(pending.mapped().quote);
     }
     return event;
 }
@@ -817,6 +879,30 @@ types::Result<void> Runner::Begin() {
                   ids);
     }
 
+    {
+        std::lock_guard lock(mMutex);
+        mQuoteSub = nullptr;
+        mActiveStreams.clear();
+        mFinishedStreamReconnects = 0;
+    }
+    mReportedReconnects = 0;
+    mLastQuoteExchangeTime.clear();
+    mSkewedSymbols.clear();
+    mExecSkewed = false;
+    mLastExecSkewReceived = {};
+    mWarnedSkewSign = 0;
+    const auto clear_subscriptions = [this] {
+        for (auto& sub : mSubscriptions) {
+            sub->Stop();
+        }
+        {
+            std::lock_guard lock(mMutex);
+            mQuoteSub = nullptr;
+            mActiveStreams.clear();
+        }
+        mSubscriptions.clear();
+    };
+
     // Subscribe before the warmup fetch so a bar that closes in between is
     // queued rather than lost; DeliverBar drops the overlap.
     for (types::Timeframe timeframe : requirements.bar_timeframes) {
@@ -827,8 +913,12 @@ types::Result<void> Runner::Begin() {
                 PushBar(BarEvent{symbol, tf, bar});
             });
         if (!sub) {
-            mSubscriptions.clear();
+            clear_subscriptions();
             return std::unexpected(sub.error());
+        }
+        {
+            std::lock_guard lock(mMutex);
+            mActiveStreams.push_back(sub->get());
         }
         mSubscriptions.push_back(std::move(*sub));
     }
@@ -862,12 +952,14 @@ types::Result<void> Runner::Begin() {
                 if (mPaper) {
                     mPaper->OnQuote(quote);
                 }
-                if (mStrategyQuotes || mGate || mRecorder) {
+                if (mStrategyQuotes || mGate || mRecorder ||
+                    mOptions.clock_skew_warning >
+                        std::chrono::milliseconds::zero()) {
                     PushQuote(quote);
                 }
             });
         if (!sub) {
-            mSubscriptions.clear();
+            clear_subscriptions();
             types::Error error = sub.error();
             if (!requirements.quotes) {
                 error.message = std::string("quotes for ") +
@@ -878,18 +970,23 @@ types::Result<void> Runner::Begin() {
             }
             return std::unexpected(std::move(error));
         }
+        {
+            std::lock_guard lock(mMutex);
+            mQuoteSub = sub->get();
+            mActiveStreams.push_back(sub->get());
+        }
         mSubscriptions.push_back(std::move(*sub));
     }
 
     auto ready = Warmup(requirements);
     if (!ready) {
-        mSubscriptions.clear();
+        clear_subscriptions();
         return ready;
     }
 
     auto basis = LoadStartingBasis(quote_stream);
     if (!basis) {
-        mSubscriptions.clear();
+        clear_subscriptions();
         return std::unexpected(basis.error());
     }
     if (mGate) {
@@ -1111,6 +1208,153 @@ void Runner::NoteQuote(const types::Symbol& symbol, types::Timestamp now) {
     it->second = now;
 }
 
+void Runner::NoteQuoteClockSkew(const QuoteEvent& event) {
+    if (!mWatchingStreams ||
+        mOptions.clock_skew_warning <= std::chrono::milliseconds::zero() ||
+        !event.skew_exchange_time ||
+        *event.skew_exchange_time <= types::Timestamp{}) {
+        return;
+    }
+    const types::Timestamp rx =
+        event.skew_received > types::Timestamp{} ? event.skew_received
+                                                 : mClock();
+    const types::Timestamp exch = *event.skew_exchange_time;
+    const auto [it, inserted] = mLastQuoteExchangeTime.try_emplace(
+        event.symbol, QuoteSkewBaseline{exch, event.reconnects});
+    if (!inserted && event.reconnects < it->second.reconnects) {
+        return;
+    }
+    if (inserted || event.reconnects > it->second.reconnects) {
+        it->second = QuoteSkewBaseline{exch, event.reconnects};
+        // Initial snapshot on this connection: an old resting quote is normal
+        // on a quiet symbol unless exchange_time already advanced across
+        // conflated frames on the same connection, whereas a venue timestamp in
+        // our future is always clock skew.
+        if (!event.skew_advanced && rx > exch &&
+            rx - exch > mOptions.clock_skew_warning) {
+            return;
+        }
+        RecordClockSkewSample(event.symbol, exch, rx, true);
+        return;
+    }
+    if (exch <= it->second.exchange_time) {
+        // Carried-forward or older exchange timestamp (e.g. a size-only or
+        // bookTicker update): neither a new live clock sample nor recovery.
+        return;
+    }
+    it->second.exchange_time = exch;
+    RecordClockSkewSample(event.symbol, exch, rx, true);
+}
+
+void Runner::NoteExecutionClockSkew(const types::Fill& fill,
+                                    types::Timestamp received) {
+    if (!mWatchingStreams || mPaper ||
+        mOptions.clock_skew_warning <= std::chrono::milliseconds::zero()) {
+        return;
+    }
+    if (fill.time <= types::Timestamp{} || fill.price.Sign() <= 0 ||
+        fill.quantity.Sign() <= 0 || fill.fee.Sign() < 0) {
+        return;
+    }
+    const types::Timestamp rx =
+        received > types::Timestamp{} ? received : mClock();
+    const std::string_view source =
+        fill.symbol.empty() ? std::string_view("executions")
+                            : std::string_view(fill.symbol);
+    RecordClockSkewSample(source, fill.time, rx, false);
+}
+
+void Runner::RecordClockSkewSample(std::string_view source,
+                                   types::Timestamp exchange_time,
+                                   types::Timestamp received, bool is_quote) {
+    const auto format_skew = [](types::Timestamp::duration d) -> std::string {
+        const auto ms =
+            std::chrono::duration_cast<std::chrono::milliseconds>(d).count();
+        if (ms >= 1000 && ms % 1000 == 0) {
+            return std::to_string(ms / 1000) + " s";
+        }
+        if (ms >= 1000) {
+            const auto whole = ms / 1000;
+            auto frac = std::to_string(ms % 1000);
+            frac.insert(0, 3 - frac.size(), '0');
+            while (!frac.empty() && frac.back() == '0') {
+                frac.pop_back();
+            }
+            return std::to_string(whole) + "." + frac + " s";
+        }
+        return std::to_string(ms) + " ms";
+    };
+
+    const auto threshold = mOptions.clock_skew_warning;
+    if (received > exchange_time && received - exchange_time > threshold) {
+        const auto ahead = received - exchange_time;
+        if (is_quote) {
+            mSkewedSymbols.emplace(source);
+        } else {
+            mExecSkewed = true;
+            mLastExecSkewReceived = received;
+        }
+        if (mWarnedSkewSign != 1) {
+            mWarnedSkewSign = 1;
+            mLog.Warn(
+                "clock skew on {}: local clock is {} ahead of the venue "
+                "(received {}, venue {}); fills stamped before startup or the "
+                "loss baseline can be missed",
+                source, format_skew(ahead), types::FormatIso8601(received),
+                types::FormatIso8601(exchange_time));
+        }
+        return;
+    }
+    if (exchange_time > received && exchange_time - received > threshold) {
+        const auto behind = exchange_time - received;
+        if (is_quote) {
+            mSkewedSymbols.emplace(source);
+        } else {
+            mExecSkewed = true;
+            mLastExecSkewReceived = received;
+        }
+        if (mWarnedSkewSign != -1) {
+            mWarnedSkewSign = -1;
+            mLog.Warn(
+                "clock skew on {}: local clock is {} behind the venue "
+                "(received {}, venue {})",
+                source, format_skew(behind), types::FormatIso8601(received),
+                types::FormatIso8601(exchange_time));
+        }
+        return;
+    }
+
+    bool changed = false;
+    if (is_quote) {
+        if (auto it = mSkewedSymbols.find(source); it != mSkewedSymbols.end()) {
+            mSkewedSymbols.erase(it);
+            changed = true;
+        }
+        if (mExecSkewed && received > mLastExecSkewReceived) {
+            mExecSkewed = false;
+            changed = true;
+        }
+    } else {
+        if (mExecSkewed) {
+            mExecSkewed = false;
+            changed = true;
+        }
+        if (!source.empty()) {
+            if (auto it = mSkewedSymbols.find(source);
+                it != mSkewedSymbols.end()) {
+                mSkewedSymbols.erase(it);
+                changed = true;
+            }
+        }
+    }
+    if (changed && mSkewedSymbols.empty() && !mExecSkewed &&
+        mWarnedSkewSign != 0) {
+        mWarnedSkewSign = 0;
+        mLog.Info("clock skew cleared (venue timestamp within {})",
+                  format_skew(threshold));
+    }
+}
+
 void Runner::CheckQuoteFeeds(types::Timestamp now) {
     const bool warn =
         mOptions.stale_quote_warning > std::chrono::milliseconds::zero();
@@ -1220,6 +1464,12 @@ void Runner::CheckStreams(types::Timestamp now) {
     if (mNextBarDue && now >= *mNextBarDue) {
         CheckBarFeeds(now);
         mNextBarDue = NextBarDue();
+    }
+    const std::uint64_t reconnects = StreamReconnects();
+    if (reconnects > mReportedReconnects) {
+        const std::uint64_t delta = reconnects - mReportedReconnects;
+        mReportedReconnects = reconnects;
+        mLog.Info("stream reconnected ({} new, {} total)", delta, reconnects);
     }
 }
 
@@ -1480,7 +1730,26 @@ void Runner::End() {
     for (auto& sub : mSubscriptions) {
         sub->Stop();
     }
+    std::uint64_t final_reconnects = 0;
+    std::size_t conflated = 0;
+    std::size_t dropped = 0;
+    {
+        std::lock_guard lock(mMutex);
+        final_reconnects = CountActiveReconnectsLocked();
+        mFinishedStreamReconnects = final_reconnects;
+        mQuoteSub = nullptr;
+        mActiveStreams.clear();
+        conflated = mConflated;
+        dropped = mDroppedBars;
+    }
+    const bool watched = std::exchange(mWatchingStreams, false);
     mSubscriptions.clear();
+    if (watched || final_reconnects > 0 || conflated > 0 || dropped > 0) {
+        mLog.Info(
+            "stream summary: {} reconnect(s), {} conflated quote(s), {} "
+            "dropped bar(s)",
+            final_reconnects, conflated, dropped);
+    }
     {
         std::lock_guard lock(mPollerMutex);
         mSubscribingExecutions = false;
@@ -1536,10 +1805,11 @@ types::Result<void> Runner::Run() {
             const SteadyTime idle = steady + mMaxIdleSleep;
             deadline = deadline ? std::min(*deadline, idle) : idle;
         }
-        if (mQuoteFeed || (!mLastQuote.empty() &&
-                           (mOptions.stale_quote_warning >
-                                std::chrono::milliseconds::zero() ||
-                            (mGate && mOptions.risk->max_quote_age)))) {
+        if (!mSubscriptions.empty() || mQuoteFeed ||
+            (!mLastQuote.empty() &&
+             (mOptions.stale_quote_warning >
+                  std::chrono::milliseconds::zero() ||
+              (mGate && mOptions.risk->max_quote_age)))) {
             // Often enough to notice a feed gone quiet with nothing else
             // arriving.
             const SteadyTime check = steady + std::chrono::seconds(10);
@@ -1638,7 +1908,7 @@ void Runner::SubscribeExecutions() {
                 NoteStreamExecution(update);
             }
             if (update.fill || update.order) {
-                Push(ExecutionEvent{update});
+                Push(ExecutionEvent{update, mClock()});
             }
         });
     {
@@ -1657,6 +1927,10 @@ void Runner::SubscribeExecutions() {
                       sub.error().ToString());
         }
         return;
+    }
+    {
+        std::lock_guard lock(mMutex);
+        mActiveStreams.push_back(sub->get());
     }
     mPushed = true;
     mSubscriptions.push_back(std::move(*sub));
@@ -1709,10 +1983,22 @@ std::chrono::milliseconds Runner::CurrentPollInterval() {
                        : mOptions.fill_poll_interval;
 }
 
-void Runner::HandleExecution(const trading::ExecutionUpdate& update) {
+void Runner::HandleExecution(const trading::ExecutionUpdate& update,
+                             types::Timestamp received) {
     if (update.fill) {
+        const types::Fill& fill = *update.fill;
+        const bool was_seen =
+            !fill.fill_id.empty() && mSeenFills.contains(fill.fill_id);
+        const types::Timestamp horizon = mFillCursor - kSeenFillHorizon;
         std::optional<types::Timestamp> pushed_unverified;
-        DeliverFill(*update.fill, &pushed_unverified);
+        const bool delivered = DeliverFill(fill, &pushed_unverified);
+        if (delivered ||
+            (!was_seen && fill.time < horizon &&
+             (mTracker->Orders()->KnowsOrder(fill.order_id, fill.symbol) ||
+              (!fill.client_order_id.empty() &&
+               mVenue->OwnsClientOrderId(fill.client_order_id))))) {
+            NoteExecutionClockSkew(fill, received);
+        }
         if (pushed_unverified) {
             mPendingUnverified =
                 mPendingUnverified
@@ -1736,11 +2022,12 @@ bool Runner::Handle(const Event& event) {
     if (const auto* bar = std::get_if<BarEvent>(&event)) {
         HandleBar(*bar);
     } else if (const auto* execution = std::get_if<ExecutionEvent>(&event)) {
-        HandleExecution(execution->update);
+        HandleExecution(execution->update, execution->received);
     } else if (const auto* polled = std::get_if<PolledEvent>(&event)) {
         DeliverPolled(*polled);
     } else if (const auto* quote = std::get_if<QuoteEvent>(&event)) {
         NoteQuote(quote->quote.symbol, mClock());
+        NoteQuoteClockSkew(*quote);
         if (mGate || mRecorder) {
             if (auto price = QuotePrice(quote->quote)) {
                 // The runner's own quotes reach the gate only in the hours
@@ -1917,7 +2204,7 @@ std::optional<Runner::StartupMark> Runner::StartupReferencePrice(
         if (it == mPendingQuotes.end()) {
             return std::nullopt;
         }
-        const auto price = QuotePrice(it->second);
+        const auto price = QuotePrice(it->second.quote);
         return price && price->Sign() > 0 ? price : std::nullopt;
     };
     if (const auto price = pending_quote_price()) {
@@ -1963,12 +2250,12 @@ std::optional<Runner::StartupMark> Runner::StartupReferencePrice(
             if (it == mPendingQuotes.end()) {
                 return false;
             }
-            const auto p = QuotePrice(it->second);
+            const auto p = QuotePrice(it->second.quote);
             return p && p->Sign() > 0;
         });
         if (const auto it = mPendingQuotes.find(symbol);
             it != mPendingQuotes.end()) {
-            if (const auto price = QuotePrice(it->second);
+            if (const auto price = QuotePrice(it->second.quote);
                 price && price->Sign() > 0) {
                 return StartupMark{*price, true};
             }

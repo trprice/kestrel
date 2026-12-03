@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstdint>
 #include <functional>
 #include <memory>
 #include <string>
@@ -24,6 +25,12 @@ class Subscription {
     Subscription(const Subscription&) = delete;
     Subscription& operator=(const Subscription&) = delete;
     virtual void Stop() = 0;
+    // Reconnects after the initial connection (0 before the 2nd open).
+    // Thread-safe.
+    virtual std::uint64_t ReconnectCount() const noexcept { return 0; }
+    // Underlying connection identity, so subscriptions sharing one WebSocket
+    // (such as SchwabStreamer) are counted once. Thread-safe.
+    virtual const void* StreamIdentity() const noexcept { return this; }
 };
 
 // THREADING: the callback is invoked from the WebSocket library's background
