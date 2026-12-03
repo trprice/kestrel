@@ -1483,9 +1483,15 @@ TEST(Breakout, AnUnansweredExitThatWentThroughGetsNoStop) {
 
 TEST(Breakout, AnUnansweredExitGetsNoStopWhenTheHoldingIsUnknown) {
     Breakout strategy(FlattenAtClose());
-    FakeContext context;  // no position or BTC balance listed
+    FakeContext context;
+    context.venue.fail_balances = true;
     FlattenUnanswered(strategy, context);
     EXPECT_EQ(context.venue.orders.size(), 2u);
+    // Unknown on the retry too: sent again rather than leaving the long open.
+    Feed(strategy, context, kQuietBar);
+    ASSERT_EQ(context.venue.orders.size(), 3u);
+    EXPECT_EQ(context.venue.orders[2].side, Side::kSell);
+    EXPECT_EQ(context.venue.orders[2].type, types::OrderType::kMarket);
 }
 
 TEST(Breakout, AnUnansweredExitPastTheStopGetsNoStop) {
@@ -1641,6 +1647,598 @@ TEST(Breakout, AShortsUnansweredCoverWaitsForTheNextBar) {
     FlattenUnanswered(strategy, context, Side::kSell, "11.99");
     // No buy-stop beside a cover that may have gone through.
     EXPECT_EQ(context.venue.orders.size(), 2u);
+}
+
+TEST(Breakout, AnUnansweredSpotExitAlreadySoldIsNotSentAgain) {
+    std::vector<std::string> errors;
+    std::vector<std::string> infos;
+    const LogContext log("breakout",
+                         [&](LogContext::Level level, std::string_view line) {
+                             if (level == LogContext::Level::kError) {
+                                 errors.emplace_back(line);
+                             } else if (level == LogContext::Level::kInfo) {
+                                 infos.emplace_back(line);
+                             }
+                         });
+
+    // At the timeout BTC is still held, so a plain stop (order-3) goes back;
+    // then the unanswered sale fills on the venue (spot balances omit zero
+    // BTC and list only USD) while GetFills has not delivered its fill yet.
+    Breakout strategy(FlattenAtClose());
+    FakeContext context;
+    context.log = log;
+    HoldsBtc(context, "1");
+    FlattenUnanswered(strategy, context);
+    ASSERT_EQ(context.venue.orders.size(), 3u);
+    EXPECT_EQ(context.venue.orders[2].type, types::OrderType::kStop);
+
+    context.venue.balances = {{"USD", D("1000"), D("1000"), D("0")}};
+    Feed(strategy, context, kQuietBar);
+    // The stop put back is cancelled, no second market sell is sent, and
+    // BusyWithOrders stays true until the delayed fill arrives.
+    EXPECT_EQ(context.venue.cancels,
+              (std::vector<std::string>{"order-2", "order-3"}));
+    EXPECT_EQ(SellsFrom(context, 3), 0);
+    EXPECT_TRUE(strategy.BusyWithOrders());
+
+    // Subsequent bars and closing hooks (even if balances fail meanwhile)
+    // neither resend nor log an error.
+    context.venue.fail_balances = true;
+    Feed(strategy, context, kQuietBar);
+    strategy.OnSessionClosing(context, Hour(30));
+    EXPECT_EQ(SellsFrom(context, 3), 0);
+    EXPECT_TRUE(errors.empty());
+
+    // When the delayed fill arrives, it closes the trade cleanly without
+    // "unexpected sell ... while flat", and the next setup can arm.
+    context.venue.fail_balances = false;
+    strategy.OnFill(context, FillOf("exit-unseen", Side::kSell, "1", "12"));
+    EXPECT_TRUE(errors.empty());
+    EXPECT_FALSE(strategy.BusyWithOrders());
+    ASSERT_TRUE(strategy.HeldPositions().has_value());
+    EXPECT_EQ(strategy.HeldPositions()->at(kSymbol), D("0"));
+    ASSERT_FALSE(infos.empty());
+    EXPECT_EQ(infos.back(),
+              "breakout symbol=BTC/USD: long closed by order exit-unseen at "
+              "12; entered at 13.01");
+
+    Feed(strategy, context, {"12", "14", "10", "12"});
+    Feed(strategy, context, {"12", "13", "10", "12"});
+    Feed(strategy, context, {"12", "15", "10", "12"});
+    Feed(strategy, context, {"12", "13", "11", "12"});
+    ASSERT_EQ(context.venue.orders.size(), 4u);
+    EXPECT_EQ(context.venue.orders[3].side, Side::kBuy);
+    EXPECT_EQ(context.venue.orders[3].type, types::OrderType::kStop);
+}
+
+TEST(Breakout, AnUnansweredExitWhoseFillNeverArrivesGoesByTheHolding) {
+    // Where the exit's fill is never delivered (on Schwab the runner cannot
+    // tell an unanswered order's fill is this run's), waiting for it would
+    // keep the strategy busy for good: after two bars it goes by the venue.
+    for (const bool still_held : {false, true}) {
+        SCOPED_TRACE(still_held ? "still held" : "sold");
+        std::vector<std::string> errors;
+        const LogContext log(
+            "breakout", [&](LogContext::Level level, std::string_view line) {
+                if (level == LogContext::Level::kError) {
+                    errors.emplace_back(line);
+                }
+            });
+        Breakout strategy(FlattenAtClose());
+        FakeContext context;
+        context.log = log;
+        HoldsBtc(context, "1");
+        FlattenUnanswered(strategy, context);
+        ASSERT_EQ(context.venue.orders.size(), 3u);
+
+        // The venue shows the sale: kExiting, waiting for its fill.
+        context.venue.balances = {{"USD", D("1000"), D("1000"), D("0")}};
+        Feed(strategy, context, kQuietBar);
+        EXPECT_TRUE(strategy.BusyWithOrders());
+        Feed(strategy, context, kQuietBar);  // one bar: still waiting
+        EXPECT_TRUE(strategy.BusyWithOrders());
+        EXPECT_TRUE(errors.empty());
+        EXPECT_EQ(SellsFrom(context, 3), 0);
+
+        if (still_held) {
+            // A read that showed it sold was wrong: the coins are back.
+            HoldsBtc(context, "1");
+        }
+        Feed(strategy, context, kQuietBar);  // two bars: decides
+        ASSERT_EQ(errors.size(), 1u);
+        if (still_held) {
+            EXPECT_NE(errors[0].find("still shows the position"),
+                      std::string::npos);
+            EXPECT_EQ(SellsFrom(context, 3), 1);  // exits again
+        } else {
+            EXPECT_NE(errors[0].find("treating it as sold"),
+                      std::string::npos);
+            EXPECT_FALSE(strategy.BusyWithOrders());
+            EXPECT_EQ(SellsFrom(context, 3), 0);
+            ASSERT_TRUE(strategy.HeldPositions().has_value());
+            EXPECT_EQ(strategy.HeldPositions()->at(kSymbol), D("0"));
+        }
+    }
+}
+
+TEST(Breakout, AnUnansweredSpotExitCountsBaseFeeDustAsSold) {
+    Breakout strategy(FlattenAtClose());
+    FakeContext context;
+    Feed(strategy, context);
+    auto buy = FillOf("order-1", Side::kBuy, "1", "13.01");
+    buy.fee = D("0.00105");
+    buy.fee_asset = "BTC";
+    strategy.OnFill(context, buy);  // 0.99895 held, 0.9989 sellable
+    ASSERT_EQ(context.venue.orders.size(), 2u);
+
+    // The 0.9989 market exit sold, leaving 0.00005 sub-lot dust on the venue.
+    HoldsBtc(context, "0.00005");
+    context.venue.cancel_result = trading::CancelOutcome::kCancelled;
+    context.venue.reject_type = types::OrderType::kMarket;
+    context.venue.reject_type_category = types::ErrorCategory::kTimeout;
+    strategy.OnSessionClosing(context, Hour(6));
+    context.venue.reject_type.reset();
+    context.venue.reject_type_category.reset();
+
+    EXPECT_EQ(context.venue.orders.size(), 2u);  // no stop
+    Feed(strategy, context, kQuietBar);
+    EXPECT_EQ(context.venue.orders.size(), 2u);  // no second sell
+    strategy.OnFill(context,
+                    FillOf("exit-unseen", Side::kSell, "0.9989", "12"));
+    EXPECT_FALSE(strategy.BusyWithOrders());
+}
+
+// A FakeContext with optional GetPositions failure independent of
+// GetOpenOrders.
+class SymbolContext : public FakeContext {
+   public:
+    SymbolContext() {
+        custom_venue.balances = {{"USD", D("10000"), D("10000"), D("0")}};
+    }
+    trading::TradingVenue& Venue() override { return custom_venue; }
+    types::Result<types::SymbolInfo> SymbolInfo(
+        const types::Symbol& sym) override {
+        return types::SymbolInfo{sym, D("0.01"), D("0.0001"), D("0.0001"), {}};
+    }
+
+    struct CustomVenue : kestrel::testing::RecordingVenue {
+        bool fail_positions_only = false;
+        types::Result<std::vector<types::Position>> GetPositions() override {
+            if (fail_positions_only) {
+                return types::MakeError(types::ErrorCategory::kNetwork, "down");
+            }
+            return RecordingVenue::GetPositions();
+        }
+    };
+
+    CustomVenue custom_venue;
+};
+
+types::Fill SymbolFill(const std::string& symbol, const char* order_id,
+                       Side side, const char* quantity, const char* price) {
+    auto fill = FillOf(order_id, side, quantity, price);
+    fill.symbol = symbol;
+    return fill;
+}
+
+types::Position PositionOf(const std::string& symbol, const char* quantity) {
+    types::Position position;
+    position.symbol = symbol;
+    position.quantity = D(quantity);
+    return position;
+}
+
+TEST(Breakout, AnUnansweredEquityExitChecksPositionsWithoutReadingBalances) {
+    auto params = FlattenAtClose();
+    params.symbol = "SPY";
+
+    // Sold flat: Schwab and Paper omit flat equity positions, and balances
+    // hold only USD (failing balances here proves GetBalances is not called).
+    {
+        std::vector<std::string> errors;
+        Breakout strategy(params);
+        SymbolContext context;
+        context.log = LogContext(
+            "breakout", [&](LogContext::Level level, std::string_view line) {
+                if (level == LogContext::Level::kError) {
+                    errors.emplace_back(line);
+                }
+            });
+        context.custom_venue.fail_balances = true;
+        strategy.OnBar(context, "SPY", Timeframe::kH1, context.bars.back());
+        strategy.OnFill(context,
+                        SymbolFill("SPY", "order-1", Side::kBuy, "1", "13.01"));
+        ASSERT_EQ(context.custom_venue.orders.size(), 2u);
+
+        context.custom_venue.cancel_result = trading::CancelOutcome::kCancelled;
+        context.custom_venue.reject_type = types::OrderType::kMarket;
+        context.custom_venue.reject_type_category =
+            types::ErrorCategory::kTimeout;
+        strategy.OnSessionClosing(context, Hour(6));
+        context.custom_venue.reject_type.reset();
+        context.custom_venue.reject_type_category.reset();
+
+        EXPECT_EQ(context.custom_venue.get_balances_calls, 0);
+        EXPECT_EQ(context.custom_venue.orders.size(), 2u);
+        strategy.OnBar(context, "SPY", Timeframe::kH1, context.Add(kQuietBar));
+        strategy.OnSessionOpen(context);
+        strategy.OnSessionClosing(context, Hour(30));
+        EXPECT_EQ(context.custom_venue.get_balances_calls, 0);
+        EXPECT_EQ(context.custom_venue.orders.size(), 2u);  // no second sell
+        EXPECT_TRUE(errors.empty());
+
+        strategy.OnFill(
+            context, SymbolFill("SPY", "exit-unseen", Side::kSell, "1", "12"));
+        EXPECT_TRUE(errors.empty());
+        EXPECT_FALSE(strategy.BusyWithOrders());
+    }
+
+    // Still held in GetPositions: puts the stop back and resends on the retry.
+    {
+        Breakout strategy(params);
+        SymbolContext context;
+        context.custom_venue.positions = {PositionOf("SPY", "1")};
+        strategy.OnBar(context, "SPY", Timeframe::kH1, context.bars.back());
+        strategy.OnFill(context,
+                        SymbolFill("SPY", "order-1", Side::kBuy, "1", "13.01"));
+        context.custom_venue.cancel_result = trading::CancelOutcome::kCancelled;
+        context.custom_venue.reject_type = types::OrderType::kMarket;
+        context.custom_venue.reject_type_category =
+            types::ErrorCategory::kTimeout;
+        strategy.OnSessionClosing(context, Hour(6));
+        context.custom_venue.reject_type.reset();
+        context.custom_venue.reject_type_category.reset();
+
+        ASSERT_EQ(context.custom_venue.orders.size(), 3u);
+        EXPECT_EQ(context.custom_venue.orders[2].type, types::OrderType::kStop);
+        strategy.OnBar(context, "SPY", Timeframe::kH1, context.Add(kQuietBar));
+        ASSERT_EQ(context.custom_venue.orders.size(), 4u);
+        EXPECT_EQ(context.custom_venue.orders[3].type,
+                  types::OrderType::kMarket);
+    }
+
+    // Unknown (GetPositions fails while GetOpenOrders answers): no stop at
+    // once, and resends on the next bar.
+    {
+        Breakout strategy(params);
+        SymbolContext context;
+        context.custom_venue.fail_positions_only = true;
+        strategy.OnBar(context, "SPY", Timeframe::kH1, context.bars.back());
+        strategy.OnFill(context,
+                        SymbolFill("SPY", "order-1", Side::kBuy, "1", "13.01"));
+        context.custom_venue.cancel_result = trading::CancelOutcome::kCancelled;
+        context.custom_venue.reject_type = types::OrderType::kMarket;
+        context.custom_venue.reject_type_category =
+            types::ErrorCategory::kTimeout;
+        strategy.OnSessionClosing(context, Hour(6));
+        context.custom_venue.reject_type.reset();
+        context.custom_venue.reject_type_category.reset();
+
+        EXPECT_EQ(context.custom_venue.orders.size(), 2u);
+        strategy.OnBar(context, "SPY", Timeframe::kH1, context.Add(kQuietBar));
+        ASSERT_EQ(context.custom_venue.orders.size(), 3u);
+        EXPECT_EQ(context.custom_venue.orders[2].type,
+                  types::OrderType::kMarket);
+    }
+}
+
+TEST(Breakout, AShortsUnansweredCoverChecksNegativePositionBeforeResending) {
+    // Still short (-1 in GetPositions): resends the market buy-to-cover on
+    // the next bar.
+    {
+        Breakout strategy(AsShort(FlattenAtClose()));
+        FakeContext context;
+        ShortSetup(context);
+        context.venue.positions = {PositionOf(kSymbol, "-1")};
+        FlattenUnanswered(strategy, context, Side::kSell, "11.99");
+        EXPECT_EQ(context.venue.orders.size(), 2u);
+        Feed(strategy, context, {"12.5", "13", "12", "12.5"});
+        ASSERT_EQ(context.venue.orders.size(), 3u);
+        EXPECT_EQ(context.venue.orders[2].side, Side::kBuy);
+        EXPECT_EQ(context.venue.orders[2].type, types::OrderType::kMarket);
+        EXPECT_EQ(context.venue.orders[2].quantity, D("1"));
+    }
+
+    // Already covered flat (omitted from GetPositions, even with a positive
+    // BTC balance listed): does not send a second market buy, and absorbs the
+    // delayed cover fill cleanly without "unexpected buy ... while flat".
+    {
+        std::vector<std::string> errors;
+        std::vector<std::string> infos;
+        Breakout strategy(AsShort(FlattenAtClose()));
+        FakeContext context;
+        context.log = LogContext(
+            "breakout", [&](LogContext::Level level, std::string_view line) {
+                if (level == LogContext::Level::kError) {
+                    errors.emplace_back(line);
+                } else if (level == LogContext::Level::kInfo) {
+                    infos.emplace_back(line);
+                }
+            });
+        ShortSetup(context);
+        HoldsBtc(context, "5");  // ignored for shorts
+        FlattenUnanswered(strategy, context, Side::kSell, "11.99");
+        EXPECT_EQ(context.venue.orders.size(), 2u);
+        errors.clear();  // clear the expected bare-short error from Exit()
+
+        Feed(strategy, context, {"12.5", "13", "12", "12.5"});
+        strategy.OnSessionClosing(context, Hour(30));
+        EXPECT_EQ(context.venue.orders.size(), 2u);  // no second buy
+        EXPECT_EQ(context.venue.get_balances_calls, 0);
+        EXPECT_TRUE(errors.empty());
+        EXPECT_TRUE(strategy.BusyWithOrders());
+
+        strategy.OnFill(context,
+                        FillOf("cover-unseen", Side::kBuy, "1", "11"));
+        EXPECT_TRUE(errors.empty());
+        EXPECT_FALSE(strategy.BusyWithOrders());
+        ASSERT_TRUE(strategy.HeldPositions().has_value());
+        EXPECT_EQ(strategy.HeldPositions()->at(kSymbol), D("0"));
+        ASSERT_FALSE(infos.empty());
+        EXPECT_EQ(infos.back(),
+                  "breakout symbol=BTC/USD: short closed by order cover-unseen "
+                  "at 11; entered at 11.99");
+    }
+
+    // Unknown (GetPositions fails while GetOpenOrders answers): resends the
+    // market cover on the next bar.
+    {
+        Breakout strategy(AsShort(FlattenAtClose()));
+        SymbolContext context;
+        ShortSetup(context);
+        context.custom_venue.fail_positions_only = true;
+        strategy.OnBar(context, kSymbol, Timeframe::kH1, context.bars.back());
+        strategy.OnFill(context, FillOf("order-1", Side::kSell, "1", "11.99"));
+        context.custom_venue.cancel_result = trading::CancelOutcome::kCancelled;
+        context.custom_venue.reject_type = types::OrderType::kMarket;
+        context.custom_venue.reject_type_category =
+            types::ErrorCategory::kTimeout;
+        strategy.OnSessionClosing(context, Hour(6));
+        context.custom_venue.reject_type.reset();
+        context.custom_venue.reject_type_category.reset();
+
+        EXPECT_EQ(context.custom_venue.orders.size(), 2u);
+        strategy.OnBar(context, kSymbol, Timeframe::kH1,
+                       context.Add({"12.5", "13", "12", "12.5"}));
+        ASSERT_EQ(context.custom_venue.orders.size(), 3u);
+        EXPECT_EQ(context.custom_venue.orders[2].side, Side::kBuy);
+        EXPECT_EQ(context.custom_venue.orders[2].type,
+                  types::OrderType::kMarket);
+    }
+
+    // Reversed long -> short (direction == kLong, mShort == true): kSold keeps
+    // mShort true until the delayed buy-to-cover fill arrives.
+    {
+        std::vector<std::string> errors;
+        auto params = FlattenAtClose();
+        params.reverse = true;
+        Breakout strategy(params);
+        FakeContext context;
+        context.log = LogContext(
+            "breakout", [&](LogContext::Level level, std::string_view line) {
+                if (level == LogContext::Level::kError) {
+                    errors.emplace_back(line);
+                }
+            });
+        Feed(strategy, context);
+        strategy.OnFill(context, FillOf("order-1", Side::kBuy, "1", "13.01"));
+        // Stopped out (order-2) -> market short entry (order-3) -> short stop
+        // (order-4).
+        strategy.OnFill(context, FillOf("order-2", Side::kSell, "1", "10.98"));
+        strategy.OnFill(context, FillOf("order-3", Side::kSell, "1", "10.98"));
+        ASSERT_EQ(context.venue.orders.size(), 4u);
+
+        context.venue.cancel_result = trading::CancelOutcome::kCancelled;
+        context.venue.reject_type = types::OrderType::kMarket;
+        context.venue.reject_type_category = types::ErrorCategory::kTimeout;
+        strategy.OnSessionClosing(context, Hour(6));
+        context.venue.reject_type.reset();
+        context.venue.reject_type_category.reset();
+        errors.clear();
+
+        Feed(strategy, context, {"10.5", "11", "10", "10.5"});
+        EXPECT_EQ(context.venue.orders.size(), 4u);  // no second cover
+        strategy.OnFill(context,
+                        FillOf("cover-unseen", Side::kBuy, "1", "10.5"));
+        EXPECT_TRUE(errors.empty());
+        EXPECT_FALSE(strategy.BusyWithOrders());
+    }
+}
+
+TEST(Breakout, APartlyFilledUnansweredExitSellsTheRemainderOnceItsFillArrives) {
+    Breakout strategy(FlattenAtClose());
+    FakeContext context;
+    context.venue.positions = {PositionOf(kSymbol, "0.4")};
+    FlattenUnanswered(strategy, context);
+    EXPECT_EQ(context.venue.orders.size(), 2u);
+
+    // Before the 0.6 fill arrives, 0.4 < 1 is not resent as a 1.0 sell.
+    Feed(strategy, context, kQuietBar);
+    EXPECT_EQ(context.venue.orders.size(), 2u);
+
+    // Once the 0.6 fill reduces mHeld to 0.4, a transient read error
+    // (kUnknown) waits in kExiting rather than sending a duplicate sell; when
+    // the read recovers showing 0.4 held, the remaining 0.4 is sold.
+    strategy.OnFill(context, FillOf("exit-part", Side::kSell, "0.6", "12"));
+    context.venue.positions.clear();
+    context.venue.fail_balances = true;
+    Feed(strategy, context, kQuietBar);
+    EXPECT_EQ(context.venue.orders.size(), 2u);
+
+    context.venue.fail_balances = false;
+    context.venue.positions = {PositionOf(kSymbol, "0.4")};
+    Feed(strategy, context, kQuietBar);
+    ASSERT_EQ(context.venue.orders.size(), 3u);
+    EXPECT_EQ(context.venue.orders[2].side, Side::kSell);
+    EXPECT_EQ(context.venue.orders[2].type, types::OrderType::kMarket);
+    EXPECT_EQ(context.venue.orders[2].quantity, D("0.4"));
+    strategy.OnFill(context, FillOf("order-3", Side::kSell, "0.4", "12"));
+    EXPECT_FALSE(strategy.BusyWithOrders());
+
+    // Full 2-leg fill (0.6 + 0.4 = 1.0, venue already flat 0) with a read
+    // error between the two legs: sends no duplicate 0.4 sell and absorbs the
+    // second leg cleanly.
+    std::vector<std::string> errors;
+    Breakout two_legs(FlattenAtClose());
+    FakeContext two_ctx;
+    two_ctx.log = LogContext(
+        "breakout", [&](LogContext::Level level, std::string_view line) {
+            if (level == LogContext::Level::kError) {
+                errors.emplace_back(line);
+            }
+        });
+    HoldsBtc(two_ctx, "0");
+    FlattenUnanswered(two_legs, two_ctx);
+    Feed(two_legs, two_ctx, kQuietBar);
+    two_legs.OnFill(two_ctx, FillOf("exit-two", Side::kSell, "0.6", "12"));
+    two_ctx.venue.fail_balances = true;
+    Feed(two_legs, two_ctx, kQuietBar);
+    EXPECT_EQ(two_ctx.venue.orders.size(), 2u);  // no duplicate 0.4 sell
+    two_ctx.venue.fail_balances = false;
+    Feed(two_legs, two_ctx, kQuietBar);
+    EXPECT_EQ(two_ctx.venue.orders.size(), 2u);  // now sees 0 -> stays exiting
+    two_legs.OnFill(two_ctx, FillOf("exit-two", Side::kSell, "0.4", "12"));
+    EXPECT_TRUE(errors.empty());
+    EXPECT_FALSE(two_legs.BusyWithOrders());
+}
+
+TEST(Breakout, ADoubleTimeoutOnExitAndStopStillChecksTheHolding) {
+    // Both the exit and the stop put back get no answer, and the exit
+    // actually filled on the venue meanwhile.
+    // (a) GetOpenOrders is empty: no duplicate exit is sent.
+    {
+        std::vector<std::string> errors;
+        Breakout strategy(FlattenAtClose());
+        FakeContext context;
+        context.log = LogContext(
+            "breakout", [&](LogContext::Level level, std::string_view line) {
+                if (level == LogContext::Level::kError) {
+                    errors.emplace_back(line);
+                }
+            });
+        HoldsBtc(context, "1");
+        Feed(strategy, context);
+        strategy.OnFill(context, FillOf("order-1", Side::kBuy, "1", "13.01"));
+        context.venue.cancel_result = trading::CancelOutcome::kCancelled;
+        context.venue.reject_category = types::ErrorCategory::kTimeout;
+        strategy.OnSessionClosing(context, Hour(6));
+        context.venue.reject_category.reset();
+        errors.clear();
+
+        HoldsBtc(context, "0");  // the exit filled
+        Feed(strategy, context, kQuietBar);
+        EXPECT_EQ(context.venue.orders.size(), 2u);  // no duplicate exit
+        strategy.OnFill(context, FillOf("exit-unseen", Side::kSell, "1", "12"));
+        EXPECT_TRUE(errors.empty());
+        EXPECT_FALSE(strategy.BusyWithOrders());
+    }
+
+    // (b) Margin/equity account where stop-late rested alongside the filled
+    // exit: stop-late is cancelled (not adopted) and no second exit is sent.
+    {
+        auto params = FlattenAtClose();
+        params.symbol = "SPY";
+        Breakout strategy(params);
+        SymbolContext context;
+        context.custom_venue.positions = {PositionOf("SPY", "1")};
+        strategy.OnBar(context, "SPY", Timeframe::kH1, context.bars.back());
+        strategy.OnFill(context,
+                        SymbolFill("SPY", "order-1", Side::kBuy, "1", "13.01"));
+        context.custom_venue.cancel_result = trading::CancelOutcome::kCancelled;
+        context.custom_venue.reject_category = types::ErrorCategory::kTimeout;
+        strategy.OnSessionClosing(context, Hour(6));
+        context.custom_venue.reject_category.reset();
+
+        context.custom_venue.positions.clear();  // sold flat
+        types::OrderStatus stop_late = OpenOrder(
+            "stop-late", Side::kSell, types::OrderType::kStop, "1", "10.98");
+        stop_late.symbol = "SPY";
+        context.custom_venue.open_orders = {stop_late};
+        strategy.OnBar(context, "SPY", Timeframe::kH1, context.Add(kQuietBar));
+        EXPECT_TRUE(context.tracked_orders.empty());
+        EXPECT_EQ(context.custom_venue.cancels,
+                  (std::vector<std::string>{"order-2", "stop-late"}));
+        EXPECT_EQ(context.custom_venue.orders.size(), 2u);
+        strategy.OnFill(
+            context, SymbolFill("SPY", "exit-unseen", Side::kSell, "1", "12"));
+        EXPECT_FALSE(strategy.BusyWithOrders());
+    }
+
+    // (c) Both exit-late and stop-late are open: stop-late is cancelled and
+    // exit-late is adopted.
+    {
+        Breakout strategy(FlattenAtClose());
+        FakeContext context;
+        HoldsBtc(context, "1");
+        Feed(strategy, context);
+        strategy.OnFill(context, FillOf("order-1", Side::kBuy, "1", "13.01"));
+        context.venue.cancel_result = trading::CancelOutcome::kCancelled;
+        context.venue.reject_category = types::ErrorCategory::kTimeout;
+        strategy.OnSessionClosing(context, Hour(6));
+        context.venue.reject_category.reset();
+
+        context.venue.open_orders = {
+            OpenOrder("exit-late", Side::kSell, types::OrderType::kMarket, "1"),
+            OpenOrder("stop-late", Side::kSell, types::OrderType::kStop, "1",
+                      "10.98")};
+        Feed(strategy, context, kQuietBar);
+        EXPECT_EQ(context.tracked_orders,
+                  std::vector<std::string>{"exit-late"});
+        EXPECT_EQ(context.venue.cancels,
+                  (std::vector<std::string>{"order-2", "stop-late"}));
+        EXPECT_EQ(context.venue.orders.size(), 2u);
+    }
+}
+
+TEST(Breakout, ARejectedPutBackStopKeepsTheUnansweredExitTracked) {
+    // Unknown holding when the put-back stop (order-3) rejects: places no new
+    // stop and keeps mUnansweredExit set so a later kSold does not resend.
+    {
+        Breakout strategy(FlattenAtClose());
+        FakeContext context;
+        HoldsBtc(context, "1");
+        FlattenUnanswered(strategy, context);
+        ASSERT_EQ(context.venue.orders.size(), 3u);  // stop order-3 put back
+
+        context.venue.fail_balances = true;
+        types::OrderStatus rejected;
+        rejected.order_id = "order-3";
+        rejected.state = types::OrderState::kRejected;
+        strategy.OnOrderUpdate(context, rejected);
+        EXPECT_EQ(context.venue.orders.size(), 3u);  // no stop on kUnknown
+        EXPECT_TRUE(strategy.BusyWithOrders());
+
+        context.venue.fail_balances = false;
+        HoldsBtc(context, "0");  // the exit had filled
+        Feed(strategy, context, kQuietBar);
+        EXPECT_EQ(context.venue.orders.size(), 3u);  // no second market sell
+    }
+
+    // Still held when order-3 rejects: replaces it with order-4 while keeping
+    // mUnansweredExit set; when the exit fills before the next bar, order-4 is
+    // cancelled and no duplicate market sell is sent.
+    {
+        Breakout strategy(FlattenAtClose());
+        FakeContext context;
+        HoldsBtc(context, "1");
+        FlattenUnanswered(strategy, context);
+        ASSERT_EQ(context.venue.orders.size(), 3u);
+
+        types::OrderStatus rejected;
+        rejected.order_id = "order-3";
+        rejected.state = types::OrderState::kRejected;
+        strategy.OnOrderUpdate(context, rejected);
+        ASSERT_EQ(context.venue.orders.size(), 4u);
+        EXPECT_EQ(context.venue.orders[3].type, types::OrderType::kStop);
+
+        HoldsBtc(context, "0");  // the unanswered exit filled meanwhile
+        Feed(strategy, context, kQuietBar);
+        EXPECT_EQ(context.venue.cancels,
+                  (std::vector<std::string>{"order-2", "order-4"}));
+        EXPECT_EQ(SellsFrom(context, 4), 0);
+        strategy.OnFill(context, FillOf("exit-unseen", Side::kSell, "1", "12"));
+        EXPECT_FALSE(strategy.BusyWithOrders());
+    }
 }
 
 TEST(Breakout, ARefusedRetryOfAnUnansweredExitIsNotRepeated) {

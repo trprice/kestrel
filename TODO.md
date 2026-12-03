@@ -127,7 +127,6 @@ Sections in priority order: safety first, then what is in use.
 - [#42](https://github.com/trprice/kestrel/issues/42) `ma_crossover` trades only on the bar of a cross
 - [#43](https://github.com/trprice/kestrel/issues/43) `breakout`: a target due at an intraday close is forgotten
 - [#44](https://github.com/trprice/kestrel/issues/44) `breakout` with `flatten_at_close` misses orders still out at the hook
-- [#45](https://github.com/trprice/kestrel/issues/45) `breakout`: an unanswered exit can be sent twice
 - [#46](https://github.com/trprice/kestrel/issues/46) `momentum_rotation`: the lookback can land on a weekend on stock bars
 - [#47](https://github.com/trprice/kestrel/issues/47) `mean_reversion`: allow turning the RSI exit off
 - [#48](https://github.com/trprice/kestrel/issues/48) `market_maker`: a lost exit and a lost quote fill can double-count
@@ -966,6 +965,9 @@ the header of the code concerned.
       regular-session filter uses the calendar (early closes, holidays).
 
 ### Breakout strategy
+- [x] `breakout`: check the holding (`StillHeld`: held, sold, unknown) before
+      resending an unanswered exit
+      ([#45](https://github.com/trprice/kestrel/issues/45)).
 - [x] `breakout` (`strategy/breakout.hpp`): long-only breakout of an NR,
       inside-bar or N-bar range setup, with a buy-stop entry (or `closes` /
       `percent` confirmation), a protective stop below the setup, a target

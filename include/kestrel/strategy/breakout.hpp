@@ -120,7 +120,8 @@ class Breakout : public Strategy {
     }
     bool BusyWithOrders() const override {
         return mState == State::kEntering || mState == State::kExiting ||
-               mUnansweredCloser != UnansweredCloser::kNone || !mStrays.empty();
+               mUnansweredCloser != UnansweredCloser::kNone ||
+               mUnansweredExit || !mStrays.empty();
     }
 
    private:
@@ -144,7 +145,8 @@ class Breakout : public Strategy {
                     // mLevels->trigger
         kEntering,  // a market buy is out (mEntryId)
         kLong,      // holding; the protective stop rests (mStopId)
-        kExiting,   // a market sell is out (mExitId)
+        kExiting,   // a market sell is out (mExitId), or an unanswered exit
+                    // already filled on the venue (mExitId empty)
         kPending,   // daily bars: an entry (mDue) waits for the next open
     };
     // The entry an armed or pending setup places.
@@ -153,11 +155,14 @@ class Breakout : public Strategy {
         kMarket,     // a market buy after confirming closes
         kThrowback,  // the throwback's limit
     };
-    // What an unanswered PlaceStop or Exit call tried to place, so
-    // GetOpenOrders can adopt or clear it before another closing order is sent.
-    enum class UnansweredCloser { kNone, kStop, kOco, kExit };
+    // What an unanswered PlaceStop call tried to place, so GetOpenOrders can
+    // adopt or clear it before another closing order is sent. An unanswered
+    // Exit is tracked separately by mUnansweredExit so a protective stop put
+    // back without an answer does not overwrite it.
+    enum class UnansweredCloser { kNone, kStop, kOco };
     enum class ReconcileOutcome { kClear, kDeferred };
     enum class StopPlacement { kPlaced, kDeferred, kRefused };
+    enum class Holding { kHeld, kSold, kUnknown };
     struct SizingBudget {
         types::Decimal risk;
         std::optional<types::Decimal> max_notional;
@@ -189,13 +194,15 @@ class Breakout : public Strategy {
     void EnterAtMarket(
         Context& context,
         std::optional<types::Decimal> reference_price = std::nullopt);
-    // Resolves an earlier unanswered stop, OCO or exit via GetOpenOrders:
-    // adopts a matching order or pair (calling Context::TrackOrder), or
-    // cancels any other open closing orders when the market is open. Returns
-    // kDeferred if the venue could not be read, an exit was adopted into
-    // kExiting, the market is closed with unadoptable orders, or a cancel/fill
-    // is still settling.
-    ReconcileOutcome ReconcileUnansweredClosers(Context& context);
+    // Resolves an earlier unanswered stop, OCO or exit via GetOpenOrders (and,
+    // for mUnansweredExit, StillHeld): adopts a matching order or pair
+    // (calling Context::TrackOrder), moves into kExiting when an unanswered
+    // exit already sold on the venue, or cancels any other open closing orders
+    // when the market is open. With `for_stop`, keeps mUnansweredExit set for
+    // the exit's own retry and defers stop placement on kUnknown or a short.
+    ReconcileOutcome ReconcileUnansweredClosers(Context& context,
+                                                bool for_stop = false,
+                                                bool known_held = false);
     // Places the protective stop (or target+stop OCO pair with resting_target)
     // for mHeld at mLevels->stop. Outcomes:
     //   kPlaced   resting (or adopted from GetOpenOrders, then moved if
@@ -203,11 +210,16 @@ class Breakout : public Strategy {
     //   kDeferred unanswered (MayHaveTakenEffect), rate-limited, half-placed,
     //             or still reconciling an earlier unanswered closer
     //   kRefused  definitively rejected or closed unfilled on arrival
-    StopPlacement PlaceStop(Context& context);
-    // Whether the venue still shows the long's mHeld: the symbol's position,
-    // else the base asset's balance. False when it cannot tell (no position
-    // or base balance listed, or the reads fail).
-    bool StillHeld(Context& context) const;
+    StopPlacement PlaceStop(Context& context, bool known_held = false);
+    // Whether the venue still shows mHeld (short: -mHeld): the symbol's
+    // position, or for a long spot pair the base asset's balance. kSold when
+    // flat or below the expected holding; kUnknown when the read fails.
+    Holding StillHeld(Context& context) const;
+    void SettlePartFilledExit(Context& context);
+    // kExiting on an unanswered exit judged already sold: after a couple of
+    // bars without its fill, goes by StillHeld (sold: flat; held: exit again;
+    // unknown: wait on).
+    void AwaitUnansweredExitFill(Context& context);
     // Long, on a close that is no exit: raises mLevels->stop as breakeven_r
     // and trail_bars say, and marks the stop to be moved.
     void RaiseStop(Context& context, const types::Bar& bar);
@@ -301,6 +313,7 @@ class Breakout : public Strategy {
     std::optional<types::Decimal> mTarget;
     Due mDue = Due::kStop;
     UnansweredCloser mUnansweredCloser = UnansweredCloser::kNone;
+    bool mUnansweredExit = false;
     std::size_t mReconcileFailures = 0;
     // kLong: an exit due at the next open (daily bars), or deferred because an
     // unanswered closer or stop cancel has not settled yet.
@@ -314,9 +327,12 @@ class Breakout : public Strategy {
     // target"), for the line that says which one closed it: the ids above
     // can be cleared before an order's last fill comes in.
     std::map<std::string, const char*> mClosers;
-    bool mTargetHit = false;      // the target has sold some of the position
-    bool mTargetRefused = false;  // refused this trade: the close checks it
-    bool mNoOco = false;          // the venue has no one-cancels-other
+    bool mTargetHit = false;       // the target has sold some of the position
+    bool mTargetRefused = false;   // refused this trade: the close checks it
+    bool mExitPartFilled = false;  // kExiting without mExitId: part filled
+    // Bars spent in kExiting waiting for an unanswered exit's fill.
+    std::size_t mUnansweredExitBars = 0;
+    bool mNoOco = false;           // the venue has no one-cancels-other
 };
 
 }  // namespace kestrel::strategy

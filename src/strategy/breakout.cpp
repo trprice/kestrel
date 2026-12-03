@@ -317,6 +317,8 @@ void Breakout::OnBar(Context& context, const types::Symbol& symbol,
         return;
     }
     RetryStrays(context);
+    SettlePartFilledExit(context);
+    AwaitUnansweredExitFill(context);
     const types::Bar bar = Mirror(raw);
     // Each state's handler says whether this bar, having ended what that
     // state was waiting for, may also arm a new setup.
@@ -418,7 +420,8 @@ void Breakout::LongBar(Context& context, const types::Bar& bar) {
     }
     const auto reconcile = ReconcileUnansweredClosers(context);
     if (mState != State::kLong) {
-        return;  // an unanswered exit was adopted into kExiting
+        return;  // an unanswered exit was adopted or already filled into
+                 // kExiting
     }
     const char* due = mExitDue;
     if (!due) {
@@ -731,9 +734,12 @@ void Breakout::GoFlat() {
     mTargetId.clear();
     mClosers.clear();
     mUnansweredCloser = UnansweredCloser::kNone;
+    mUnansweredExit = false;
     mReconcileFailures = 0;
     mTargetHit = false;
     mTargetRefused = false;
+    mExitPartFilled = false;
+    mUnansweredExitBars = 0;
 }
 
 void Breakout::CancelOther(Context& context, std::string& id,
@@ -789,8 +795,8 @@ void Breakout::RetryStrays(Context& context) {
 }
 
 Breakout::ReconcileOutcome Breakout::ReconcileUnansweredClosers(
-    Context& context) {
-    if (mUnansweredCloser == UnansweredCloser::kNone) {
+    Context& context, bool for_stop, bool known_held) {
+    if (mUnansweredCloser == UnansweredCloser::kNone && !mUnansweredExit) {
         return ReconcileOutcome::kClear;
     }
     auto open = context.Venue().GetOpenOrders();
@@ -824,9 +830,57 @@ Breakout::ReconcileOutcome Breakout::ReconcileUnansweredClosers(
         }
         untracked.push_back(&order);
     }
+
+    std::optional<Holding> cached_holding;
+    const auto get_holding = [&]() {
+        if (!cached_holding) {
+            cached_holding = known_held ? Holding::kHeld : StillHeld(context);
+        }
+        return *cached_holding;
+    };
+
+    const auto settle_unanswered_exit = [&]() -> ReconcileOutcome {
+        if (!mUnansweredExit) {
+            return ReconcileOutcome::kClear;
+        }
+        const Holding holding = get_holding();
+        if (holding == Holding::kSold) {
+            CancelOther(context, mStopId, "protective stop");
+            CancelOther(context, mTargetId, "target");
+            mExitId.clear();
+            mExitPartFilled = false;
+            mUnansweredExitBars = 0;
+            mState = State::kExiting;
+            mUnansweredCloser = UnansweredCloser::kNone;
+            mUnansweredExit = false;
+            Log(context).Warn(
+                "unanswered exit already filled on the venue; waiting for its "
+                "fill");
+            return ReconcileOutcome::kDeferred;
+        }
+        if (for_stop) {
+            // Putting a stop back while an unanswered exit is still pending
+            // (from Exit, OnOrderUpdate, MoveStop or a late entry fill): keep
+            // mUnansweredExit set for the exit's retry, and never rest a stop
+            // on a short, past the stop, or when the holding is unknown.
+            const auto bars = Bars(context);
+            const bool through =
+                !bars.empty() && bars.back().close <= mLevels->stop;
+            if (mShort || through || holding != Holding::kHeld) {
+                return ReconcileOutcome::kDeferred;
+            }
+            return ReconcileOutcome::kClear;
+        }
+        if (!context.MarketOpen()) {
+            return ReconcileOutcome::kDeferred;
+        }
+        mUnansweredExit = false;
+        return ReconcileOutcome::kClear;
+    };
+
     if (untracked.empty()) {
         mUnansweredCloser = UnansweredCloser::kNone;
-        return ReconcileOutcome::kClear;
+        return settle_unanswered_exit();
     }
 
     Decimal expected_quantity = RoundDownToLot(context, mParams.symbol, mHeld);
@@ -840,30 +894,51 @@ Breakout::ReconcileOutcome Breakout::ReconcileUnansweredClosers(
 
     // An unanswered market exit still working (e.g. queued on the venue) moves
     // us into kExiting without sending a second sell.
-    if (mUnansweredCloser == UnansweredCloser::kExit && untracked.size() == 1 &&
-        untracked[0]->type == types::OrderType::kMarket &&
-        matches_held(*untracked[0])) {
-        const auto& exit = *untracked[0];
-        // A stop put back while the exit was unanswered must not sell too.
-        CancelOther(context, mStopId, "protective stop");
-        CancelOther(context, mTargetId, "target");
-        context.TrackOrder(exit);
-        mExitId = exit.order_id;
-        mClosers[mExitId] = "the exit";
-        mExitDue = nullptr;
-        mState = State::kExiting;
-        mUnansweredCloser = UnansweredCloser::kNone;
-        Log(context).Warn("adopted unanswered exit {}", mExitId);
-        return ReconcileOutcome::kDeferred;
+    if (mUnansweredExit) {
+        const types::OrderStatus* exit = nullptr;
+        bool other_market = false;
+        for (const auto* order : untracked) {
+            if (order->type == types::OrderType::kMarket) {
+                if (!exit && matches_held(*order)) {
+                    exit = order;
+                } else {
+                    other_market = true;
+                }
+            }
+        }
+        if (exit && !other_market) {
+            // A stop put back while the exit was unanswered must not sell too.
+            CancelOther(context, mStopId, "protective stop");
+            CancelOther(context, mTargetId, "target");
+            for (const auto* order : untracked) {
+                if (order != exit) {
+                    std::string id = order->order_id;
+                    CancelOther(context, id,
+                                order->type == types::OrderType::kLimit
+                                    ? "target"
+                                    : "protective stop");
+                }
+            }
+            context.TrackOrder(*exit);
+            mExitId = exit->order_id;
+            mExitPartFilled = false;
+            mClosers[mExitId] = "the exit";
+            mExitDue = nullptr;
+            mState = State::kExiting;
+            mUnansweredCloser = UnansweredCloser::kNone;
+            mUnansweredExit = false;
+            Log(context).Warn("adopted unanswered exit {}", mExitId);
+            return ReconcileOutcome::kDeferred;
+        }
     }
 
     // A lone matching stop leg (from a plain stop, or an OCO whose target leg
     // did not rest) already protects the position: adopt it rather than cancel
-    // a working stop, and if its stop price differs, mark mStopMoved so
-    // MoveStop replaces it at mLevels->stop when open.
-    if (mUnansweredCloser != UnansweredCloser::kExit && untracked.size() == 1 &&
+    // a working stop, unless an unanswered exit already sold the position.
+    if (mUnansweredCloser != UnansweredCloser::kNone && untracked.size() == 1 &&
         untracked[0]->type == types::OrderType::kStop &&
-        matches_held(*untracked[0])) {
+        matches_held(*untracked[0]) &&
+        (!mUnansweredExit || get_holding() != Holding::kSold)) {
         const auto& stop = *untracked[0];
         context.TrackOrder(stop);
         mStopId = stop.order_id;
@@ -877,10 +952,11 @@ Breakout::ReconcileOutcome Breakout::ReconcileUnansweredClosers(
         }
         mUnansweredCloser = UnansweredCloser::kNone;
         Log(context).Warn("adopted unanswered protective stop {}", mStopId);
-        return ReconcileOutcome::kClear;
+        return settle_unanswered_exit();
     }
 
-    if (mUnansweredCloser == UnansweredCloser::kOco && untracked.size() == 2) {
+    if (mUnansweredCloser == UnansweredCloser::kOco && untracked.size() == 2 &&
+        (!mUnansweredExit || get_holding() != Holding::kSold)) {
         const types::OrderStatus* limit = nullptr;
         const types::OrderStatus* stop = nullptr;
         for (const auto* order : untracked) {
@@ -909,19 +985,23 @@ Breakout::ReconcileOutcome Breakout::ReconcileUnansweredClosers(
             Log(context).Warn(
                 "adopted unanswered target {} and protective stop {}",
                 mTargetId, mStopId);
-            return ReconcileOutcome::kClear;
+            return settle_unanswered_exit();
         }
     }
 
     // While the market is closed no replacement can be placed, so leave any
-    // non-matching protection resting until OnSessionOpen can replace it.
-    if (!context.MarketOpen()) {
+    // non-matching protection resting until OnSessionOpen can replace it —
+    // unless an unanswered exit already sold the position, in which case any
+    // resting order on the closing side must come down now.
+    if (!context.MarketOpen() &&
+        (!mUnansweredExit || get_holding() != Holding::kSold)) {
         return ReconcileOutcome::kDeferred;
     }
 
     // Open orders from the unanswered call cannot serve as-is (a lone target
-    // leg without a stop, a partly filled target, or an old size after a late
-    // entry fill): cancel them before placing anything new.
+    // leg without a stop, a partly filled target, an old size after a late
+    // entry fill, or a stop left behind after an unanswered exit filled):
+    // cancel them before placing anything new.
     bool cleared = true;
     for (const auto* order : untracked) {
         mClosers.try_emplace(
@@ -950,14 +1030,17 @@ Breakout::ReconcileOutcome Breakout::ReconcileUnansweredClosers(
                               types::ToString(order->type), order->order_id);
         }
     }
-    if (cleared) {
-        mUnansweredCloser = UnansweredCloser::kNone;
+    if (!cleared) {
+        return ReconcileOutcome::kDeferred;
     }
-    return cleared ? ReconcileOutcome::kClear : ReconcileOutcome::kDeferred;
+    mUnansweredCloser = UnansweredCloser::kNone;
+    return settle_unanswered_exit();
 }
 
-Breakout::StopPlacement Breakout::PlaceStop(Context& context) {
-    if (ReconcileUnansweredClosers(context) != ReconcileOutcome::kClear) {
+Breakout::StopPlacement Breakout::PlaceStop(Context& context,
+                                            bool known_held) {
+    if (ReconcileUnansweredClosers(context, true, known_held) !=
+        ReconcileOutcome::kClear) {
         return StopPlacement::kDeferred;
     }
     if (!mStopId.empty()) {
@@ -1221,6 +1304,8 @@ void Breakout::Exit(Context& context, const char* why) {
     if (ack && !ClosedUnfilled(ack->state)) {
         mExitDue = nullptr;
         mExitId = ack->order_id;
+        mExitPartFilled = false;
+        mUnansweredExit = false;
         mClosers[mExitId] = "the exit";
         mState = State::kExiting;
         return;
@@ -1229,8 +1314,8 @@ void Breakout::Exit(Context& context, const char* why) {
         Log(context).Warn("exit failed: {}", ack.error().ToString());
         if (ack.error().MayHaveTakenEffect()) {
             // The market exit may have been placed: try it again on the next
-            // bar, after GetOpenOrders has been checked for it.
-            mUnansweredCloser = UnansweredCloser::kExit;
+            // bar, after GetOpenOrders and the holding have been checked.
+            mUnansweredExit = true;
             mExitDue = why;
             // The stop was cancelled above. Put it back now rather than leave
             // the long bare for a bar, but only where it can protect: not a
@@ -1242,24 +1327,20 @@ void Breakout::Exit(Context& context, const char* why) {
             const auto bars = Bars(context);
             const bool through =
                 !bars.empty() && bars.back().close <= mLevels->stop;
-            if (mShort || through || !StillHeld(context)) {
-                Log(context).Error(
-                    "held without a protective stop until the exit is tried "
-                    "again");
+            const Holding holding =
+                (mShort || through) ? Holding::kUnknown : StillHeld(context);
+            if (holding != Holding::kHeld) {
+                if (holding != Holding::kSold) {
+                    Log(context).Error(
+                        "held without a protective stop until the exit is "
+                        "tried again");
+                }
                 return;
             }
             // PlaceStop checks GetOpenOrders first and adopts the exit if it
-            // is still working.
-            PlaceStop(context);
-            if (mState == State::kLong &&
-                mUnansweredCloser == UnansweredCloser::kNone) {
-                // The exit was not adopted: check again on the next bar before
-                // it is sent again, in case it shows up late. A stop that got
-                // no answer itself keeps its own mark (kStop), so it is
-                // adopted rather than cancelled; an unreadable GetOpenOrders
-                // has left kExit as it is.
-                mUnansweredCloser = UnansweredCloser::kExit;
-            }
+            // is still working; otherwise mUnansweredExit stays set for the
+            // next bar, even if this stop gets no answer itself.
+            PlaceStop(context, true);
             return;
         }
         if (ack.error().category == types::ErrorCategory::kRateLimit) {
@@ -1274,27 +1355,105 @@ void Breakout::Exit(Context& context, const char* why) {
     }
 }
 
-bool Breakout::StillHeld(Context& context) const {
-    if (auto positions = context.Venue().GetPositions()) {
-        for (const auto& position : *positions) {
-            if (position.symbol == mParams.symbol) {
-                return position.quantity >= mHeld;
+Breakout::Holding Breakout::StillHeld(Context& context) const {
+    if (mHeld.Sign() <= 0) {
+        return Holding::kSold;
+    }
+    Decimal expected = RoundDownToLot(context, mParams.symbol, mHeld);
+    if (expected.Sign() <= 0) {
+        expected = mHeld;
+    }
+    auto positions = context.Venue().GetPositions();
+    if (!positions) {
+        return Holding::kUnknown;
+    }
+    for (const auto& position : *positions) {
+        if (position.symbol == mParams.symbol) {
+            if (mShort) {
+                return position.quantity <= -expected ? Holding::kHeld
+                                                      : Holding::kSold;
             }
+            return position.quantity >= expected ? Holding::kHeld
+                                                 : Holding::kSold;
         }
     }
-    if (mBaseAsset.empty()) {
-        return false;
+    const auto parts = types::SplitSymbol(mParams.symbol);
+    if (!parts) {
+        return Holding::kUnknown;
+    }
+    if (!parts->quote.has_value() || mShort) {
+        // Position-tracked (an equity, or any short): flat positions are
+        // omitted by GetPositions(), so no entry means flat.
+        return Holding::kSold;
     }
     auto balances = context.Venue().GetBalances();
     if (!balances) {
-        return false;
+        return Holding::kUnknown;
     }
     for (const auto& balance : *balances) {
-        if (balance.asset == mBaseAsset) {
-            return balance.total >= mHeld;
+        if (balance.asset == parts->base) {
+            return balance.total >= expected ? Holding::kHeld : Holding::kSold;
         }
     }
-    return false;
+    return Holding::kSold;
+}
+
+void Breakout::SettlePartFilledExit(Context& context) {
+    if (mState != State::kExiting || !mExitId.empty() || !mExitPartFilled ||
+        !context.MarketOpen()) {
+        return;
+    }
+    switch (StillHeld(context)) {
+        case Holding::kUnknown:
+            return;  // retry on the next bar or hook once readable
+        case Holding::kSold:
+            mExitPartFilled = false;
+            return;  // the rest filled too; still waiting for its fill
+        case Holding::kHeld:
+            mExitPartFilled = false;
+            mState = State::kLong;
+            if (!mExitDue) {
+                mExitDue = "unanswered exit, the rest";
+            }
+            return;
+    }
+}
+
+void Breakout::AwaitUnansweredExitFill(Context& context) {
+    if (mState != State::kExiting || !mExitId.empty() || mExitPartFilled) {
+        return;
+    }
+    // The fill of an exit that got no answer can fail to come: on Schwab,
+    // which has no client order IDs, the runner cannot tell it is this
+    // run's and does not deliver it. Wait a couple of bars, then go by the
+    // venue's holding rather than wait for good.
+    constexpr std::size_t kWaitBars = 2;
+    if (++mUnansweredExitBars < kWaitBars) {
+        return;
+    }
+    switch (StillHeld(context)) {
+        case Holding::kUnknown:
+            return;  // look again next bar
+        case Holding::kSold:
+            Log(context).Error(
+                "the unanswered exit's fill has not arrived after {} bars, "
+                "and the venue shows the position gone; treating it as sold",
+                mUnansweredExitBars);
+            mHeld = Decimal();
+            GoFlat();
+            return;
+        case Holding::kHeld:
+            Log(context).Error(
+                "the unanswered exit's fill has not arrived after {} bars, and "
+                "the venue still shows the position; exiting again",
+                mUnansweredExitBars);
+            mUnansweredExitBars = 0;
+            mState = State::kLong;
+            if (!mExitDue) {
+                mExitDue = "unanswered exit, still held";
+            }
+            return;
+    }
 }
 
 void Breakout::Disarm(Context& context) {
@@ -1410,6 +1569,9 @@ void Breakout::OnFill(Context& context, const types::Fill& raw) {
                            StateName());
     }
     mHeld = std::max(mHeld - fill.quantity, Decimal());
+    if (mState == State::kExiting && mExitId.empty() && mHeld.Sign() > 0) {
+        mExitPartFilled = true;
+    }
     if (!mTargetId.empty() && fill.order_id == mTargetId) {
         const bool first = !std::exchange(mTargetHit, true);
         if (first && mState == State::kLong && mHeld.Sign() > 0) {
@@ -1530,7 +1692,7 @@ void Breakout::OnOrderUpdate(Context& context,
     // Orders cancelled on purpose have had their IDs cleared already. The
     // runner delivers an update's fills before its state, so mHeld counts
     // whatever part of the order filled.
-    if (status.order_id == mEntryId &&
+    if (!mEntryId.empty() && status.order_id == mEntryId &&
         (mState == State::kArmed || mState == State::kEntering)) {
         Log(context).Warn("entry {} closed: {}, {} of {} filled",
                           status.order_id, types::ToString(status.state),
@@ -1540,13 +1702,15 @@ void Breakout::OnOrderUpdate(Context& context,
         } else {
             GoFlat();
         }
-    } else if (status.order_id == mTargetId && mState == State::kLong) {
+    } else if (!mTargetId.empty() && status.order_id == mTargetId &&
+               mState == State::kLong) {
         // The pair closes together: the stop's own update follows.
         mTargetId.clear();
         if (status.state == OrderState::kRejected) {
             mTargetRefused = true;  // the price is past it: the close checks
         }
-    } else if (status.order_id == mStopId && mState == State::kLong) {
+    } else if (!mStopId.empty() && status.order_id == mStopId &&
+               mState == State::kLong) {
         mStopId.clear();
         if (mTargetHit && !mTargetId.empty()) {
             return;  // the target already filled in full; its fills finish it
@@ -1574,7 +1738,8 @@ void Breakout::OnOrderUpdate(Context& context,
             "protective stop {} closed: {}; placing it again for {}",
             status.order_id, types::ToString(status.state), mHeld.ToString());
         PlaceStop(context);
-    } else if (status.order_id == mExitId && mState == State::kExiting) {
+    } else if (!mExitId.empty() && status.order_id == mExitId &&
+               mState == State::kExiting) {
         Log(context).Warn("exit {} closed: {}; {} still held", status.order_id,
                           types::ToString(status.state), mHeld.ToString());
         mExitId.clear();
@@ -1584,6 +1749,7 @@ void Breakout::OnOrderUpdate(Context& context,
 }
 
 void Breakout::OnSessionOpen(Context& context) {
+    SettlePartFilledExit(context);
     if (mState == State::kPending) {
         const std::size_t left = mBarsLeft;
         const Levels levels = *mLevels;
@@ -1619,6 +1785,9 @@ void Breakout::OnSessionOpen(Context& context) {
 }
 
 void Breakout::OnSessionClosing(Context& context, types::Timestamp) {
+    if (mParams.flatten_at_close) {
+        SettlePartFilledExit(context);
+    }
     switch (mState) {
         case State::kArmed: {
             const std::size_t left = mBarsLeft;
