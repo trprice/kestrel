@@ -3,10 +3,16 @@
 #include <gtest/gtest.h>
 
 #include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <cstdint>
 #include <filesystem>
 #include <functional>
+#include <memory>
 #include <mutex>
-#include <thread>
+#include <optional>
+#include <utility>
+#include <vector>
 
 #include "kestrel/types/market_hours.hpp"
 #include "test_helpers.hpp"
@@ -606,26 +612,100 @@ TEST_F(SchwabDataSourceTest, UnknownSymbolsAndOtherAssetsAreRefused) {
 // Daily bars: StreamBars fetches each day's candle once the day has ended.
 class SchwabDailyBarsTest : public SchwabDataSourceTest {
    protected:
-    // A source whose clock starts at `start` and runs with real time, and
-    // that waits `delay`, then `retry`, for at most `patience`.
+    // Stepped clock shared with the data source and daily-bar poller: never
+    // advances on its own, and records each timestamp the poller parks until.
+    class SteppedClock {
+       public:
+        explicit SteppedClock(types::Timestamp start)
+            : mNowMs(types::ToEpochMillis(start)) {}
+
+        types::Timestamp Now() const {
+            return types::FromEpochMillis(
+                mNowMs.load(std::memory_order_acquire));
+        }
+
+        void Park(types::Timestamp until, std::function<void()> wake) {
+            {
+                std::lock_guard lock(mMutex);
+                mParkedUntil = until;
+                mWake = std::move(wake);
+            }
+            mCv.notify_all();
+        }
+
+        std::optional<types::Timestamp> WaitUntilParked() {
+            std::unique_lock lock(mMutex);
+            if (!mCv.wait_for(lock, 5s,
+                              [this] { return mParkedUntil.has_value(); })) {
+                return std::nullopt;
+            }
+            return mParkedUntil;
+        }
+
+        void AdvanceTo(types::Timestamp target) {
+            std::function<void()> wake;
+            {
+                std::lock_guard lock(mMutex);
+                EXPECT_GE(target, Now());
+                mNowMs.store(types::ToEpochMillis(target),
+                             std::memory_order_release);
+                if (mParkedUntil) {
+                    if (target >= *mParkedUntil) {
+                        mParkedUntil.reset();
+                        wake = std::exchange(mWake, {});
+                    } else {
+                        wake = mWake;
+                    }
+                }
+            }
+            if (wake) {
+                wake();
+            }
+        }
+
+       private:
+        std::atomic<std::int64_t> mNowMs;
+        std::mutex mMutex;
+        std::condition_variable mCv;
+        std::optional<types::Timestamp> mParkedUntil;
+        std::function<void()> mWake;
+    };
+
+    // A source whose stepped clock starts at `start`, and that waits `delay`
+    // (50 ms), then `retry` (20 ms), for at most `patience`.
     SchwabDataSource DailySource(types::Timestamp start,
                                  std::chrono::milliseconds patience = 2s) {
+        mClock = std::make_shared<SteppedClock>(start);
         SchwabDataSource::Options options;
         options.base_url = "https://api.test/marketdata/v1";
-        const auto began = std::chrono::steady_clock::now();
-        options.clock = [start, began] {
-            return start +
-                   std::chrono::duration_cast<std::chrono::milliseconds>(
-                       std::chrono::steady_clock::now() - began);
-        };
+        options.clock = [clock = mClock] { return clock->Now(); };
         options.daily_bar_delay = 50ms;
         options.daily_bar_retry = 20ms;
         options.daily_bar_patience = patience;
+        options.daily_bar_park = [clock = mClock](types::Timestamp until,
+                                                  std::function<void()> wake) {
+            clock->Park(until, std::move(wake));
+        };
         return SchwabDataSource(
             std::make_shared<SchwabApi>(mAuth, mHttp,
                                         SchwabApi::Options{1000, 1000}),
             std::move(options));
     }
+
+    // Waits for the poller to park, steps the clock to that deadline, and
+    // waits for the poller to finish that wake and park at the next one.
+    std::optional<types::Timestamp> StepWake() {
+        const auto wake_at = mClock->WaitUntilParked();
+        if (!wake_at) {
+            return std::nullopt;
+        }
+        mClock->AdvanceTo(*wake_at);
+        if (!mClock->WaitUntilParked()) {
+            return std::nullopt;
+        }
+        return wake_at;
+    }
+
     // Price history answers with `candles` (the calendar's /markets gets a
     // 404, so it keeps to its rules).
     void ReplyDaily(std::function<std::vector<std::string>()> candles) {
@@ -638,14 +718,8 @@ class SchwabDailyBarsTest : public SchwabDataSourceTest {
                 net::HttpResponse{200, Candles(candles()), {}});
         };
     }
-    // Waits up to 5 s for `done`.
-    static bool WaitFor(const std::function<bool()>& done) {
-        for (int i = 0; i < 500 && !done(); ++i) {
-            std::this_thread::sleep_for(10ms);
-        }
-        return done();
-    }
 
+    std::shared_ptr<SteppedClock> mClock;
     std::mutex mBarsMutex;
     std::vector<std::pair<types::Symbol, types::Bar>> mBars;
     BarCallback Collect() {
@@ -672,8 +746,12 @@ TEST_F(SchwabDailyBarsTest, ADaysBarIsFetchedOnceTheDayHasEnded) {
     auto source = DailySource(At("2026-11-05T23:59:59.900Z"));
     auto sub = source.StreamBars({"brk.b"}, Timeframe::kD1, Collect());
     ASSERT_OK(sub);
-    ASSERT_TRUE(WaitFor([&] { return BarCount() >= 1; }));
-    (*sub)->Stop();
+    ASSERT_EQ(mClock->WaitUntilParked(), At("2026-11-06T00:00:00.050Z"));
+    EXPECT_TRUE(mHttp->To("/pricehistory").empty());
+    ASSERT_EQ(StepWake(), At("2026-11-06T00:00:00.050Z"));
+    EXPECT_EQ(mClock->WaitUntilParked(), At("2026-11-07T00:00:00.050Z"));
+    sub->reset();
+    mClock->AdvanceTo(At("2026-11-07T00:00:00.050Z"));
 
     // Wednesday's bar closed before the subscription: only Thursday's.
     ASSERT_EQ(mBars.size(), 1u);
@@ -706,7 +784,8 @@ TEST_F(SchwabDailyBarsTest, ACallbackThatThrowsDoesNotStopThePoller) {
                               collect(symbol, tf, bar);
                           });
     ASSERT_OK(sub);
-    ASSERT_TRUE(WaitFor([&] { return BarCount() >= 1; }));
+    ASSERT_EQ(StepWake(), At("2026-11-06T00:00:00.050Z"));
+    EXPECT_EQ(mClock->WaitUntilParked(), At("2026-11-07T00:00:00.050Z"));
     (*sub)->Stop();
     ASSERT_EQ(mBars.size(), 1u);
     EXPECT_EQ(mBars[0].first, "XLF");
@@ -725,8 +804,11 @@ TEST_F(SchwabDailyBarsTest, ALateBarIsAskedForAgainUntilItComes) {
     auto source = DailySource(At("2026-11-05T23:59:59.900Z"));
     auto sub = source.StreamBars({"SPY", "XLF"}, Timeframe::kD1, Collect());
     ASSERT_OK(sub);
-    ASSERT_TRUE(WaitFor([&] { return BarCount() >= 2; }));
-    std::this_thread::sleep_for(100ms);
+    ASSERT_EQ(StepWake(), At("2026-11-06T00:00:00.050Z"));
+    EXPECT_EQ(mHttp->To("/pricehistory").size(), 2u);
+    EXPECT_EQ(BarCount(), 0u);
+    ASSERT_EQ(StepWake(), At("2026-11-06T00:00:00.070Z"));
+    EXPECT_EQ(mClock->WaitUntilParked(), At("2026-11-07T00:00:00.050Z"));
     (*sub)->Stop();
 
     // Each symbol was asked twice (the answers count across both), and
@@ -739,19 +821,42 @@ TEST_F(SchwabDailyBarsTest, ALateBarIsAskedForAgainUntilItComes) {
 }
 
 TEST_F(SchwabDailyBarsTest, AMissingBarIsGivenUpOnAfterThePatience) {
-    ReplyDaily([] { return std::vector{Candle("2026-11-04T06:00:00Z")}; });
+    std::atomic<bool> backfilled{false};
+    ReplyDaily([&backfilled] {
+        if (backfilled.load()) {
+            return std::vector{Candle("2026-11-04T06:00:00Z", "101"),
+                               Candle("2026-11-05T06:00:00Z", "102"),
+                               Candle("2026-11-06T06:00:00Z", "103")};
+        }
+        return std::vector{Candle("2026-11-04T06:00:00Z", "101")};
+    });
     auto source = DailySource(At("2026-11-05T23:59:59.900Z"), 100ms);
     auto sub = source.StreamBars({"SPY"}, Timeframe::kD1, Collect());
     ASSERT_OK(sub);
-    ASSERT_TRUE(
-        WaitFor([&] { return mHttp->To("/pricehistory").size() >= 2; }));
-    std::this_thread::sleep_for(300ms);
-    const auto asked = mHttp->To("/pricehistory").size();
-    std::this_thread::sleep_for(200ms);
-    (*sub)->Stop();
-    EXPECT_EQ(mHttp->To("/pricehistory").size(), asked);
-    EXPECT_LE(asked, 8u);
+    // Tries at +50 ms, +70 ms and +90 ms; +110 ms exceeds the 100 ms patience,
+    // so the poller gives up for the night and parks until after Friday.
+    ASSERT_EQ(StepWake(), At("2026-11-06T00:00:00.050Z"));
+    ASSERT_EQ(StepWake(), At("2026-11-06T00:00:00.070Z"));
+    ASSERT_EQ(StepWake(), At("2026-11-06T00:00:00.090Z"));
+    EXPECT_EQ(mClock->WaitUntilParked(), At("2026-11-07T00:00:00.050Z"));
+    EXPECT_EQ(mHttp->To("/pricehistory").size(), 3u);
     EXPECT_EQ(BarCount(), 0u);
+
+    // Advancing through Friday makes no more requests; after Friday ends,
+    // both Thursday's missing bar and Friday's bar are fetched together.
+    mClock->AdvanceTo(At("2026-11-06T12:00:00Z"));
+    EXPECT_EQ(mHttp->To("/pricehistory").size(), 3u);
+    backfilled.store(true);
+    ASSERT_EQ(StepWake(), At("2026-11-07T00:00:00.050Z"));
+    EXPECT_EQ(mClock->WaitUntilParked(), At("2026-11-08T00:00:00.050Z"));
+    (*sub)->Stop();
+
+    EXPECT_EQ(mHttp->To("/pricehistory").size(), 4u);
+    ASSERT_EQ(mBars.size(), 2u);
+    EXPECT_EQ(mBars[0].second.open_time, At("2026-11-05T00:00:00Z"));
+    EXPECT_EQ(mBars[0].second.close, types::Decimal::FromInt(102));
+    EXPECT_EQ(mBars[1].second.open_time, At("2026-11-06T00:00:00Z"));
+    EXPECT_EQ(mBars[1].second.close, types::Decimal::FromInt(103));
 }
 
 TEST_F(SchwabDailyBarsTest, ADayWithoutASessionIsNotAskedAbout) {
@@ -760,10 +865,102 @@ TEST_F(SchwabDailyBarsTest, ADayWithoutASessionIsNotAskedAbout) {
     auto source = DailySource(At("2026-11-07T23:59:59.900Z"));
     auto sub = source.StreamBars({"SPY"}, Timeframe::kD1, Collect());
     ASSERT_OK(sub);
-    std::this_thread::sleep_for(300ms);
+    ASSERT_EQ(StepWake(), At("2026-11-08T00:00:00.050Z"));
+    ASSERT_EQ(StepWake(), At("2026-11-09T00:00:00.050Z"));
+    EXPECT_EQ(mClock->WaitUntilParked(), At("2026-11-10T00:00:00.050Z"));
     (*sub)->Stop();
     EXPECT_TRUE(mHttp->To("/pricehistory").empty());
     EXPECT_EQ(BarCount(), 0u);
+}
+
+TEST_F(SchwabDailyBarsTest, StopWakesARealTimePoller) {
+    std::mutex mutex;
+    std::condition_variable cv;
+    int clock_reads = 0;
+    SchwabDataSource::Options options;
+    options.base_url = "https://api.test/marketdata/v1";
+    options.clock = [&] {
+        {
+            std::lock_guard lock(mutex);
+            ++clock_reads;
+        }
+        cv.notify_all();
+        return At("2026-11-05T12:00:00Z");
+    };
+    // Leave daily_bar_park null so SleepUntil uses wait_for over the 12-hour
+    // wait until midnight + daily_bar_delay.
+    SchwabDataSource source(
+        std::make_shared<SchwabApi>(mAuth, mHttp,
+                                    SchwabApi::Options{1000, 1000}),
+        std::move(options));
+    auto sub = source.StreamBars({"SPY"}, Timeframe::kD1, Collect());
+    ASSERT_OK(sub);
+    {
+        std::unique_lock lock(mutex);
+        // 1: constructor's yesterday; 2: Work()'s day_end; 3: SleepUntil's
+        // now under mGate->mutex right before wait_for.
+        ASSERT_TRUE(cv.wait_for(lock, 5s, [&] { return clock_reads >= 3; }));
+    }
+    (*sub)->Stop();
+    EXPECT_TRUE(mHttp->To("/pricehistory").empty());
+    EXPECT_EQ(BarCount(), 0u);
+}
+
+TEST_F(SchwabDailyBarsTest,
+       ParkedWakeIsSafeUnderCallerLockAndAfterDestruction) {
+    ReplyDaily([] { return std::vector{Candle("2026-11-05T06:00:00Z")}; });
+    std::mutex mutex;
+    std::condition_variable cv;
+    types::Timestamp now = At("2026-11-05T23:59:59.900Z");
+    std::optional<types::Timestamp> parked;
+    std::function<void()> wake;
+
+    SchwabDataSource::Options options;
+    options.base_url = "https://api.test/marketdata/v1";
+    options.daily_bar_delay = 50ms;
+    options.clock = [&] {
+        std::lock_guard lock(mutex);
+        return now;
+    };
+    options.daily_bar_park = [&](types::Timestamp until,
+                                 std::function<void()> w) {
+        {
+            std::lock_guard lock(mutex);
+            parked = until;
+            wake = std::move(w);
+        }
+        cv.notify_all();
+    };
+    SchwabDataSource source(
+        std::make_shared<SchwabApi>(mAuth, mHttp,
+                                    SchwabApi::Options{1000, 1000}),
+        std::move(options));
+    auto sub = source.StreamBars({"SPY"}, Timeframe::kD1, Collect());
+    ASSERT_OK(sub);
+    {
+        std::unique_lock lock(mutex);
+        ASSERT_TRUE(cv.wait_for(lock, 5s, [&] { return parked.has_value(); }));
+        EXPECT_EQ(*parked, At("2026-11-06T00:00:00.050Z"));
+        // Calling wake() while holding the same mutex that clock() acquires
+        // exercises Gate::mutex's leaf-lock invariant.
+        now = *parked;
+        parked.reset();
+        wake();
+        ASSERT_TRUE(cv.wait_for(lock, 5s, [&] { return parked.has_value(); }));
+        EXPECT_EQ(*parked, At("2026-11-07T00:00:00.050Z"));
+    }
+    EXPECT_EQ(BarCount(), 1u);
+
+    // Destroy the subscription while parked, then invoke both SteppedClock's
+    // and this test's stale wake callbacks after ~DailyBarPoller().
+    sub->reset();
+    {
+        std::lock_guard lock(mutex);
+        now = At("2026-11-07T00:00:00.050Z");
+        ASSERT_TRUE(static_cast<bool>(wake));
+        wake();
+    }
+    EXPECT_EQ(mHttp->To("/pricehistory").size(), 1u);
 }
 
 TEST_F(SchwabDailyBarsTest, RefusesSymbolsSchwabCannotTake) {

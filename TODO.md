@@ -1257,6 +1257,8 @@ the header of the code concerned.
       (`sql::ParseNumber`, `sql::ParseDecimal`).
 
 ### Engineering
+- [x] `SchwabDailyBarsTest` runs on a stepped clock (`daily_bar_park`) instead
+      of real time ([#61](https://github.com/trprice/kestrel/issues/61)).
 - [x] Third-asset fees (e.g. BNB) valued at market price in `PnlTracker`,
       `RiskGatedVenue` and `RunRecorder` (`<fee_asset>/<quote>` or inverse
       `<quote>/<fee_asset>`, with a cached 1m/1h bar lookup from `Runner` when

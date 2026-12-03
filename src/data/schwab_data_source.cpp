@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <condition_variable>
+#include <cstdint>
 #include <map>
 #include <mutex>
 #include <thread>
@@ -458,11 +459,13 @@ class DailyBarPoller final : public Subscription {
    public:
     using Fetch = std::function<types::Result<std::vector<types::Bar>>(
         const types::Symbol&, types::Timestamp, types::Timestamp)>;
+    using Park = std::function<void(types::Timestamp, std::function<void()>)>;
     struct Timing {
         milliseconds delay;
         milliseconds retry;
         milliseconds patience;
         std::function<types::Timestamp()> clock;
+        Park park;
     };
 
     DailyBarPoller(std::vector<types::Symbol> symbols, Fetch fetch,
@@ -486,10 +489,10 @@ class DailyBarPoller final : public Subscription {
 
     void Stop() override {
         {
-            std::lock_guard lock(mMutex);
-            mStopping = true;
+            std::lock_guard lock(mGate->mutex);
+            mGate->stopping = true;
         }
-        mWake.notify_all();
+        mGate->wake.notify_all();
         if (mWorker.joinable() &&
             mWorker.get_id() != std::this_thread::get_id()) {
             mWorker.join();
@@ -497,17 +500,56 @@ class DailyBarPoller final : public Subscription {
     }
 
    private:
+    struct Gate {
+        std::mutex mutex;  // leaf lock: guards stopping and wakes
+        std::condition_variable wake;
+        std::uint64_t wakes = 0;
+        bool stopping = false;
+    };
+
     // Waits until the clock reaches `until`; false once stopped.
     bool SleepUntil(types::Timestamp until) {
-        std::unique_lock lock(mMutex);
-        while (!mStopping) {
-            const types::Timestamp now = mTiming.clock();
-            if (now >= until) {
+        std::unique_lock lock(mGate->mutex);
+        if (!mTiming.park) {
+            while (!mGate->stopping) {
+                const types::Timestamp now = mTiming.clock();
+                if (now >= until) {
+                    return true;
+                }
+                mGate->wake.wait_for(lock, until - now);
+            }
+            return false;
+        }
+        if (mGate->stopping) {
+            return false;
+        }
+        lock.unlock();
+        if (mTiming.clock() >= until) {
+            return true;
+        }
+        mTiming.park(until, [weak = std::weak_ptr<Gate>(mGate)] {
+            if (auto gate = weak.lock()) {
+                {
+                    std::lock_guard wake_lock(gate->mutex);
+                    ++gate->wakes;
+                }
+                gate->wake.notify_all();
+            }
+        });
+        lock.lock();
+        for (;;) {
+            if (mGate->stopping) {
+                return false;
+            }
+            const std::uint64_t seen = mGate->wakes;
+            lock.unlock();
+            if (mTiming.clock() >= until) {
                 return true;
             }
-            mWake.wait_for(lock, until - now);
+            lock.lock();
+            mGate->wake.wait(
+                lock, [&] { return mGate->stopping || mGate->wakes != seen; });
         }
-        return false;
     }
 
     void Work() {
@@ -570,9 +612,7 @@ class DailyBarPoller final : public Subscription {
     std::shared_ptr<const types::MarketHours> mRegular;
     Timing mTiming;
     std::map<types::Symbol, types::Timestamp> mLast;  // the worker's alone
-    std::mutex mMutex;                                // guards mStopping
-    std::condition_variable mWake;
-    bool mStopping = false;
+    std::shared_ptr<Gate> mGate = std::make_shared<Gate>();
     std::thread mWorker;  // last: starts once the rest is built
 };
 
@@ -636,7 +676,8 @@ types::Result<std::unique_ptr<Subscription>> SchwabDataSource::StreamBars(
             std::move(callback), mRegular,
             DailyBarPoller::Timing{
                 mOptions.daily_bar_delay, mOptions.daily_bar_retry,
-                mOptions.daily_bar_patience, mOptions.clock});
+                mOptions.daily_bar_patience, mOptions.clock,
+                mOptions.daily_bar_park});
     }
     if (timeframe != Timeframe::kM1 && timeframe != Timeframe::kM5 &&
         timeframe != Timeframe::kM10 && timeframe != Timeframe::kM15 &&

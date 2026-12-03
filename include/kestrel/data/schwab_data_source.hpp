@@ -161,6 +161,10 @@ class SchwabDataSource : public DataSource {
         std::chrono::milliseconds daily_bar_delay{std::chrono::minutes(2)};
         std::chrono::milliseconds daily_bar_retry{std::chrono::minutes(5)};
         std::chrono::milliseconds daily_bar_patience{std::chrono::hours(3)};
+        // Called when the daily-bar poller waits until a time, with a wake
+        // callback to re-check `clock` (for tests; null sleeps in real time).
+        std::function<void(types::Timestamp, std::function<void()>)>
+            daily_bar_park;
     };
 
     explicit SchwabDataSource(std::shared_ptr<SchwabApi> api)
