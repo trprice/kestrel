@@ -1138,13 +1138,13 @@ Result<KrakenConfiguration> KrakenConfiguration::Parse(std::string_view text,
     if (!ws_auth_url) {
         return std::unexpected(ws_auth_url.error());
     }
-    bool live_trading = false;
+    bool live_trading = true;
     if (const auto* node = section ? section->get("live_trading") : nullptr) {
         if (!node->is_boolean()) {
             return MakeError(ErrorCategory::kInvalidArgument,
                              "[kraken] live_trading must be true or false");
         }
-        live_trading = node->value_or(false);
+        live_trading = node->value_or(true);
     }
     return KrakenConfiguration(std::move(common->settings),
                                std::move(*rest_url), std::move(*ws_url),

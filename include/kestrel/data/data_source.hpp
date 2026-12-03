@@ -32,8 +32,11 @@ class Subscription {
 // different symbols are delivered serially, in arrival order.
 using QuoteCallback = std::function<void(const types::Quote&)>;
 
-// Called once per completed bar from the same background thread, with the
-// same rules as QuoteCallback.
+// Called once per completed bar, never from the thread that called
+// StreamBars, with the same rules as QuoteCallback. Calls never overlap and
+// come in order, though a stream may make them from more than one background
+// thread (Kraken's: its socket thread, and its watchdog when a bar is finished
+// by the clock rather than by the next interval's first trade).
 using BarCallback = std::function<void(const types::Symbol&, types::Timeframe,
                                        const types::Bar&)>;
 

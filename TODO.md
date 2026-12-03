@@ -1,11 +1,10 @@
 # Kestrel TODO
 
-The strategy, risk and backtest code runs on Binance.US, in paper mode and
-live, and on Kraken and Schwab in paper mode. Schwab's trading venue traded on
-a real account on Nov 13 2026 (see Done), and Kraken's trading venue is
-written, but `run` trades live on Kraken and Schwab only with `live_trading =
-true` in `[kraken]` or `[schwab]` (see In progress; `NoLiveVenue` in
-`factory.cpp`).
+The strategy, risk and backtest code runs on Binance.US and Kraken, in paper
+mode and live, and on Schwab in paper mode. Schwab's trading venue traded on a
+real account on Nov 13 2026 (see Done), and `run` trades live on Schwab only
+with `live_trading = true` in `[schwab]` (see In progress; `NoLiveVenue` in
+`factory.cpp`; `[kraken] live_trading = false` also turns live Kraken off).
 
 Open work is tracked as [GitHub issues](https://github.com/trprice/kestrel/issues)
 (converted from this file on Dec 2 2026); each item below links to its issue,
@@ -22,9 +21,8 @@ were done, and on Dec 2 once pushed executions on Binance.US, Schwab and Kraken
 were done (see Done). Each step's details are in its issues, labelled
 `priority: N`; the live checks are under In progress.
 
-1. The Schwab real-account checks, then `live_trading` on by default; Kraken's
-   bar stream, then the same there (In progress; [#2], [#57]), when live
-   trading there is planned.
+1. The Schwab real-account checks, then `live_trading` on by default
+   (In progress; [#2]), when live trading there is planned.
 2. The `Migrate()` failure tests (Engineering; [#51]), then quote retention by
    venue (Operations; [#13]).
 3. Continuous crypto recording (Operations; [#12]), once retention is in.
@@ -38,7 +36,6 @@ were done (see Done). Each step's details are in its issues, labelled
 [#27]: https://github.com/trprice/kestrel/issues/27
 [#29]: https://github.com/trprice/kestrel/issues/29
 [#51]: https://github.com/trprice/kestrel/issues/51
-[#57]: https://github.com/trprice/kestrel/issues/57
 
 Not now: new strategies, the indicator backlog, MSVC, paper shorting fees.
 
@@ -56,11 +53,13 @@ and what the live API showed beyond Schwab's documents, is in
 
 ### Kraken trading venue
 
-`KrakenTradingVenue` is written and unit-tested (`AddOrder`, `validate=true`
-for `order --test`, `CancelOrder`, symbol-scoped `CancelAll`, `OpenOrders`,
+`KrakenTradingVenue` is written, checked live, and on by default (`[kraken]
+live_trading = false` turns live `run` off): `AddOrder`, `validate=true` for
+`order --test`, `CancelOrder`, symbol-scoped `CancelAll`, `OpenOrders`,
 `QueryOrders`, `TradesHistory`, `BalanceEx` and `StreamExecutions` over the
 private v2 `executions` WebSocket, with unknown-outcome lookup by
-`cl_ord_id`). Live `run` stays off until `[kraken] live_trading = true`.
+`cl_ord_id`, and `KrakenDataSource::StreamBars` over the public v2 `ohlc`
+WebSocket.
 
 #### Next steps
 - [x] `account` on a real Kraken account (Nov 16 2026): the signed calls were
@@ -72,7 +71,8 @@ private v2 `executions` WebSocket, with unknown-outcome lookup by
       `order --test`, a resting limit cancelled, a crossing `post_only`
       rejected, and a market buy and sell whose fills arrived over
       `StreamExecutions` and matched `TradesHistory`.
-- [#57](https://github.com/trprice/kestrel/issues/57) Kraken: stream bars so bar-based strategies can run, then default `live_trading` on
+- [x] Stream bars over the v2 `ohlc` WebSocket and default `[kraken]
+      live_trading` on (Dec 2 2026, [#57](https://github.com/trprice/kestrel/issues/57)).
 - [#4](https://github.com/trprice/kestrel/issues/4) Kraken: `CancelOrder` reports cancelled on `pending: true`
 - [#5](https://github.com/trprice/kestrel/issues/5) Kraken: the unknown-outcome lookup reads one page of `ClosedOrders`
 - [#6](https://github.com/trprice/kestrel/issues/6) Kraken: batch cancels in `CancelAll` via `CancelOrderBatch`
@@ -525,8 +525,7 @@ the header of the code concerned.
 ### Venues and data
 - Schwab's limitations are in
   [docs/venues/schwab.md](docs/venues/schwab.md#known-limitations).
-- The Kraken trading venue (live `run` is off until `[kraken] live_trading =
-  true`):
+- The Kraken trading venue (`[kraken] live_trading` defaults to `true`):
   - Polling: 30 s REST backstop while the v2 `executions` stream is live (15 s
     while not live), and the risk gate's loss watch every 30 s, to stay inside
     the Starter tier's counter decay of 0.33/s (`TradesHistory` costs 2).
@@ -566,13 +565,13 @@ the header of the code concerned.
   write is dropped, not retried.
 - `PaperTradingVenue` has no leverage, and its shorts (`allow_short`) pay no
   borrow fee and are never called.
-- `run` refuses live mode on Kraken and Schwab unless `live_trading = true` is
-  set in `[kraken]` or `[schwab]` (`ValidateForRun` / `NoLiveVenue` in
-  `factory.cpp`).
+- `run` refuses live mode on Schwab unless `live_trading = true` is set in
+  `[schwab]`, and on Kraken if `live_trading = false` is set in `[kraken]`
+  (`ValidateForRun` / `NoLiveVenue` in `factory.cpp`).
 - Stream liveness: every WebSocket pings every 20 s, and IXWebSocket closes
   and reconnects one whose pong has not come back by the next ping; Kraken's
-  quote stream and Schwab's streamer also reconnect after 60 s without a
-  message. `run` logs a symbol's
+  quote, bar and executions streams and Schwab's streamer also reconnect after
+  60 s without a message. `run` logs a symbol's
   quote feed quiet for 2 minutes of open market time (and with `[risk]
   max_quote_age_ms` the gate refuses new positions in it until quotes return),
   `run` and `stream` log an error when no symbol has had a quote for 5 minutes
@@ -883,6 +882,8 @@ the header of the code concerned.
       strategies) to every runner, recorder and strategy log line
 
 ### Venues
+- [x] Kraken `StreamBars` over the public v2 `ohlc` WebSocket (`1m` to `15d`)
+      and `[kraken] live_trading` defaulted on ([#57](https://github.com/trprice/kestrel/issues/57)).
 - [x] Binance.US WebSocket host (`BinanceUSWsHost`): shared socket, JSON, 60 s
       silence watchdog and `CallGuarded` dispatch across Binance.US streams.
 - [x] Binance.US pushed executions (`StreamExecutions`): signed WebSocket API

@@ -830,9 +830,10 @@ constexpr StrategyEntry kStrategies[] = {
     {"mean_reversion", BuildMeanReversion},
 };
 
-// Why `run` may not trade live with `cfg`, or nothing if it may. Kraken's and
-// Schwab's venues stay off until `live_trading = true`, until each has been
-// checked in full on a real account.
+// Why `run` may not trade live with `cfg`, or nothing if it may. Schwab's
+// venue stays off until `[schwab] live_trading = true`, until it has been
+// checked in full on a real account; Kraken's is on by default and can be
+// turned off with `[kraken] live_trading = false`.
 std::optional<std::string> NoLiveVenue(const config::Configuration& cfg) {
     switch (cfg.GetProvider()) {
         case config::Provider::kBinanceUS:
@@ -852,9 +853,8 @@ std::optional<std::string> NoLiveVenue(const config::Configuration& cfg) {
                 kraken && kraken->LiveTrading()) {
                 return std::nullopt;
             }
-            return "live trading on kraken is off until the venue has been "
-                   "checked on a real account; set [kraken] live_trading = "
-                   "true to turn it on";
+            return "live trading on kraken is disabled ([kraken] "
+                   "live_trading = false)";
         case config::Provider::kDatabento:
             return "databento is a historical market-data provider and has no "
                    "live trading venue";

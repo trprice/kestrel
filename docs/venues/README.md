@@ -7,7 +7,7 @@ provider's own details are in its document:
 | Provider | Document | Market | Live trading |
 |---|---|---|---|
 | `binanceus` | below, under [Binance.US](#binanceus) | crypto spot | yes |
-| `kraken` | below, under [Kraken](#kraken) | crypto spot | written; `run` off until `[kraken] live_trading = true` |
+| `kraken` | below, under [Kraken](#kraken) | crypto spot | yes |
 | `schwab` | [schwab.md](schwab.md) | US stocks and ETFs | market orders checked live; off until `[schwab] live_trading = true` |
 | `databento` | [databento.md](databento.md) | US stocks and ETFs (historical) | no (`databento` import + `backtest` only) |
 
@@ -71,8 +71,8 @@ stored bars and quotes instead of a live feed.
 
 `kestrel_app` builds both halves in one place, `factory.cpp`
 (`CreateComponents`), from the provider and mode. `run` refuses live mode on
-Kraken and Schwab until `live_trading = true` is set in `[kraken]` or
-`[schwab]` (`NoLiveVenue` in `factory.cpp`).
+Schwab until `live_trading = true` is set in `[schwab]` (and on Kraken if
+`[kraken] live_trading = false` is set; `NoLiveVenue` in `factory.cpp`).
 
 ## The layers between a strategy and the venue
 
@@ -255,14 +255,17 @@ kept in `[paper] default_quote_asset` (default `USD`).
 ## Kraken
 
 - **Market data** needs no credentials: REST bars (only the newest 720 of a
-  timeframe; older ranges are `kUnsupported`) and symbol info (`tick_size`,
-  `ordermin`, `lot_decimals` and `costmin`), and quotes over the v2 WebSocket.
-  No bar stream, so bar strategies get their bars from `GetBars`, and no public
-  trade history.
+  timeframe; older ranges are `kUnsupported`), symbol info (`tick_size`,
+  `ordermin`, `lot_decimals` and `costmin`; e.g. `0.00006` BTC minimum on
+  `BTC/USDT`), and quotes and bars (`1m` to `15d` on the v2 `ohlc` channel,
+  emitted once each candle closes, either on the next interval's first update
+  or after a short quiet-boundary grace window while connected, and an
+  interval without trades as a zero-volume bar at the previous close, as REST
+  has it) over the v2 WebSocket. No public trade history.
 - **Trading** (`KrakenTradingVenue`) posts signed requests to
   `/0/private/*`: `API-Key` and `API-Sign`, an HMAC-SHA512 over the path and
-  a SHA-256 of the `nonce` and form body. `run` refuses live mode until
-  `[kraken] live_trading = true`.
+  a SHA-256 of the `nonce` and form body. Live `run` is on by default; set
+  `[kraken] live_trading = false` to turn it off.
 - **Nonces:** nonce assignment and the HTTP round trip share one lock per
   venue instance, so threads never deliver nonces out of order when the API
   key's nonce window is zero. A slow poll can delay a placement by one round
@@ -295,7 +298,10 @@ kept in `[paper] default_quote_asset` (default `USD`).
   the base asset.
 - **Fee rates:** `GetFees` reads the account's maker and taker fees on given
   pairs, with the next volume tier, from `TradeVolume`; `account` prints them
-  for the `[general] symbols`.
+  for the `[general] symbols`. At zero 30-day volume (up to 2,500 USD),
+  Kraken's tier is 40 bps maker and 80 bps taker (about 1.6% on a taker round
+  trip, far above the `taker_fee_bps = 2` used in earlier paper and backtest
+  configurations).
 - **Client order IDs:** each order gets a `cl_ord_id`, either `kst<tag><n>`
   (at most 18 characters) or the caller's own (a UUID, or 1-18 letters,
   digits, `-` or `_`). When a placement ends without an answer, the venue

@@ -238,8 +238,9 @@ refresh token had expired or been refused); there is no need to restart them.
   takes quotes; for a bar strategy, only in the hours its bars cover (a
   backtest of a bar strategy feeds it bar closes only).
   Without `[risk]` it warns and trades unchecked in paper mode. Live mode is
-  refused without `[risk]`, and on Kraken and Schwab unless `live_trading =
-  true` is set in `[kraken]` or `[schwab]`; Binance.US runs live by default.
+  refused without `[risk]`, on Schwab unless `[schwab] live_trading = true` is
+  set, and on Kraken if `[kraken] live_trading = false` is set; Binance.US and
+  Kraken run live by default.
   Read [One trader per account](#one-trader-per-account) before a live run.
 - **`run` cancels every open order first.** Before the strategy starts,
   `run` cancels every order open on the `[general] symbols`, whoever placed
@@ -302,8 +303,9 @@ refresh token had expired or been refused); there is no need to restart them.
   and the heartbeat beforehand with `kestrel_app -c config/kestrel.toml alert`
   and `kestrel_app -c config/kestrel.toml alert --heartbeat`. Every stream
   pings its WebSocket every 20 s and reconnects one whose reply does not come
-  back by the next ping; Kraken's quote stream and Schwab's streamer also
-  reconnect a connection that has sent nothing, not even a heartbeat, for 60 s.
+  back by the next ping; Kraken's quote, bar and executions streams and
+  Schwab's streamer also reconnect a connection that has sent nothing, not even
+  a heartbeat, for 60 s.
 
 The strategies, with their parameters, are described in
 [strategies/](strategies/README.md), and the risk limits in

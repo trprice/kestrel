@@ -4,6 +4,7 @@
 
 #include <algorithm>
 
+#include "kestrel/data/kraken_bar_stream.hpp"
 #include "kestrel/data/kraken_quote_stream.hpp"
 #include "kestrel/data/symbols.hpp"
 #include "kestrel/util/json.hpp"
@@ -283,8 +284,58 @@ Result<std::unique_ptr<Subscription>> KrakenDataSource::StreamQuotes(
         }
         ws_symbols.push_back(*native);
     }
+    auto socket = mOptions.make_socket ? mOptions.make_socket() : nullptr;
     auto stream = std::make_unique<KrakenQuoteStream>(
-        mOptions.ws_url, std::move(ws_symbols), std::move(callback));
+        mOptions.ws_url, std::move(ws_symbols), std::move(callback),
+        mOptions.ws_silence_timeout, std::move(socket));
+    stream->Start();
+    return std::unique_ptr<Subscription>(std::move(stream));
+}
+
+Result<std::unique_ptr<Subscription>> KrakenDataSource::StreamBars(
+    const std::vector<std::string>& symbols, types::Timeframe timeframe,
+    BarCallback callback) {
+    if (symbols.empty()) {
+        return MakeError(ErrorCategory::kInvalidArgument,
+                         "StreamBars: no symbols");
+    }
+    if (!callback) {
+        return MakeError(ErrorCategory::kInvalidArgument,
+                         "StreamBars: no callback");
+    }
+    auto interval = KrakenInterval(timeframe);
+    if (!interval) {
+        return std::unexpected(interval.error());
+    }
+    std::vector<std::string> ws_symbols;
+    std::vector<types::Symbol> norm_symbols;
+    for (const auto& s : symbols) {
+        auto normalized_input = types::NormalizeSymbol(s);
+        if (!normalized_input) {
+            return std::unexpected(normalized_input.error());
+        }
+        auto raw_pair = ToKrakenSymbol(*normalized_input);
+        if (!raw_pair) {
+            return std::unexpected(raw_pair.error());
+        }
+        auto norm = FromKrakenSymbol(*raw_pair);
+        if (!norm) {
+            return std::unexpected(norm.error());
+        }
+        auto canonical_ws = ToKrakenSymbol(*norm);
+        if (!canonical_ws) {
+            return std::unexpected(canonical_ws.error());
+        }
+        if (std::ranges::find(norm_symbols, *norm) == norm_symbols.end()) {
+            ws_symbols.push_back(std::move(*canonical_ws));
+            norm_symbols.push_back(std::move(*norm));
+        }
+    }
+    auto socket = mOptions.make_socket ? mOptions.make_socket() : nullptr;
+    auto stream = std::make_unique<KrakenBarStream>(
+        mOptions.ws_url, std::move(ws_symbols), std::move(norm_symbols),
+        timeframe, *interval, std::move(callback), mOptions.ws_silence_timeout,
+        mOptions.ws_bar_flush_grace, std::move(socket), mOptions.clock);
     stream->Start();
     return std::unique_ptr<Subscription>(std::move(stream));
 }

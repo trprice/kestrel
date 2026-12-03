@@ -1557,19 +1557,30 @@ TEST(Factory, CreateRunnerRefusesWhatCannotRun) {
     ASSERT_OK(typo);
     EXPECT_NE(RunnerFailure(*typo).message.find("risk: "), std::string::npos);
 
-    // Live mode without limits, and live mode on a stub venue.
+    // Live mode without limits, live Kraken on by default, and live Kraken
+    // refused when [kraken] live_trading = false.
     auto live = config::BinanceUSConfiguration::Parse(
         WithTables(strategy, "live"), env);
     ASSERT_OK(live);
     EXPECT_EQ(RunnerFailure(*live).category,
               types::ErrorCategory::kInvalidArgument);
-    auto limited = config::KrakenConfiguration::Parse(
+    auto kraken_live = config::KrakenConfiguration::Parse(
         WithTables(std::string(strategy) + "[risk]\nmax_open_orders=1\n",
                    "live"),
         NoEnv({{"KESTREL_KRAKEN_API_KEY", "key"},
                {"KESTREL_KRAKEN_API_SECRET", "c2VjcmV0"}}));
-    ASSERT_OK(limited);
-    EXPECT_EQ(RunnerFailure(*limited).category,
+    ASSERT_OK(kraken_live);
+    EXPECT_TRUE(CreateRunner("ma_crossover", *kraken_live).has_value());
+
+    auto disabled = config::KrakenConfiguration::Parse(
+        WithTables(std::string(strategy) +
+                       "[kraken]\nlive_trading=false\n"
+                       "[risk]\nmax_open_orders=1\n",
+                   "live"),
+        NoEnv({{"KESTREL_KRAKEN_API_KEY", "key"},
+               {"KESTREL_KRAKEN_API_SECRET", "c2VjcmV0"}}));
+    ASSERT_OK(disabled);
+    EXPECT_EQ(RunnerFailure(*disabled).category,
               types::ErrorCategory::kNotImplemented);
 }
 
@@ -2056,14 +2067,29 @@ TEST(Factory, ValidateForRunRefusesUnsafeLiveModes) {
     EXPECT_TRUE(
         ValidateForRun(*schwab_on, schwab_on->GetRiskLimits()).has_value());
 
-    // Kraken's venue is off until [kraken] live_trading turns it on, too.
+    // Kraken's venue is on by default; [kraken] live_trading = false turns it
+    // off.
     const auto kraken_env = NoEnv({{"KESTREL_KRAKEN_API_KEY", "key"},
                                    {"KESTREL_KRAKEN_API_SECRET", "c2VjcmV0"}});
     const std::string kraken_base =
         "[general]\nprovider='kraken'\nmode='live'\nsymbols=['BTC/USD']\n"
         "[risk]\nmax_open_orders=1\n";
-    auto kraken_off =
+    auto kraken_default =
         config::KrakenConfiguration::Parse(kraken_base, kraken_env);
+    ASSERT_OK(kraken_default);
+    EXPECT_TRUE(kraken_default->LiveTrading());
+    EXPECT_TRUE(ValidateForRun(*kraken_default, kraken_default->GetRiskLimits())
+                    .has_value());
+
+    auto kraken_on = config::KrakenConfiguration::Parse(
+        kraken_base + "[kraken]\nlive_trading=true\n", kraken_env);
+    ASSERT_OK(kraken_on);
+    EXPECT_TRUE(kraken_on->LiveTrading());
+    EXPECT_TRUE(
+        ValidateForRun(*kraken_on, kraken_on->GetRiskLimits()).has_value());
+
+    auto kraken_off = config::KrakenConfiguration::Parse(
+        kraken_base + "[kraken]\nlive_trading=false\n", kraken_env);
     ASSERT_OK(kraken_off);
     EXPECT_FALSE(kraken_off->LiveTrading());
     auto kraken_refused =
@@ -2071,14 +2097,9 @@ TEST(Factory, ValidateForRunRefusesUnsafeLiveModes) {
     ASSERT_FALSE(kraken_refused.has_value());
     EXPECT_EQ(kraken_refused.error().category,
               types::ErrorCategory::kNotImplemented);
-    EXPECT_NE(kraken_refused.error().message.find("live_trading"),
-              std::string::npos);
-    auto kraken_on = config::KrakenConfiguration::Parse(
-        kraken_base + "[kraken]\nlive_trading=true\n", kraken_env);
-    ASSERT_OK(kraken_on);
-    EXPECT_TRUE(kraken_on->LiveTrading());
-    EXPECT_TRUE(
-        ValidateForRun(*kraken_on, kraken_on->GetRiskLimits()).has_value());
+    EXPECT_EQ(kraken_refused.error().message,
+              "live trading on kraken is disabled ([kraken] live_trading = "
+              "false)");
     EXPECT_FALSE(config::KrakenConfiguration::Parse(
                      kraken_base + "[kraken]\nlive_trading='yes'\n", kraken_env)
                      .has_value());

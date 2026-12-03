@@ -102,10 +102,10 @@ FROM show_chunks('quotes', older_than => INTERVAL '2 days') c;
 ```
 
 Saving bars is an upsert, so re-pulling a range is harmless. `stream-bars`
-(`DataSource::StreamBars`, implemented for Binance.US klines and Schwab's
-1-minute chart stream) emits each bar
-once, when it closes. Bars closed while the socket was down are not replayed;
-backfill with `bars --store`.
+(`DataSource::StreamBars`, implemented for Binance.US klines, Kraken `ohlc`
+and Schwab's 1-minute chart stream and daily poller) emits each bar once, when
+it closes. Bars closed while the socket was down are not replayed; backfill
+with `bars --store`.
 
 `stream <seconds> --store` writes every streamed quote to the `quotes`
 hypertable, with the merged bid/ask/last and, from Binance.US, the side that

@@ -74,6 +74,7 @@ add_library(kestrel
   src/data/symbols.cpp
   src/data/kraken_data_source.cpp
   src/data/kraken_quote_stream.cpp
+  src/data/kraken_bar_stream.cpp
   src/data/schwab_auth.cpp
   src/data/schwab_data_source.cpp
   src/data/schwab_streamer.cpp
@@ -256,6 +257,7 @@ if(KESTREL_BUILD_TESTS)
     tests/util_test.cpp
     tests/alerts_test.cpp
     tests/kraken_data_source_test.cpp
+    tests/kraken_bar_stream_test.cpp
     tests/binanceus_ws_host_test.cpp
     tests/binanceus_data_source_test.cpp
     tests/binanceus_bar_stream_test.cpp

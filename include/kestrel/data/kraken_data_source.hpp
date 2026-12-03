@@ -1,5 +1,6 @@
 #pragma once
 
+#include <chrono>
 #include <functional>
 #include <map>
 #include <memory>
@@ -8,6 +9,7 @@
 #include <string>
 
 #include "kestrel/data/data_source.hpp"
+#include "kestrel/data/kraken_quote_stream.hpp"
 #include "kestrel/net/http_client.hpp"
 #include "kestrel/util/rate_limiter.hpp"
 #include "kestrel/util/retry.hpp"
@@ -35,6 +37,11 @@ class KrakenDataSource : public DataSource {
         std::function<types::Timestamp()> clock =
             types::Now;  // injectable for tests
         util::Sleeper sleeper = util::DefaultSleep;
+        std::chrono::milliseconds ws_silence_timeout =
+            std::chrono::seconds(60);
+        std::chrono::milliseconds ws_bar_flush_grace =
+            std::chrono::seconds(5);
+        std::function<std::unique_ptr<KrakenQuoteSocket>()> make_socket;
     };
 
     explicit KrakenDataSource(std::shared_ptr<net::HttpClient> http,
@@ -54,6 +61,10 @@ class KrakenDataSource : public DataSource {
     types::Result<std::unique_ptr<Subscription>> StreamQuotes(
         const std::vector<std::string>& symbols,
         QuoteCallback callback) override;
+
+    types::Result<std::unique_ptr<Subscription>> StreamBars(
+        const std::vector<std::string>& symbols, types::Timeframe timeframe,
+        BarCallback callback) override;
 
     types::Result<types::SymbolInfo> GetSymbolInfo(
         const types::Symbol& symbol) override;

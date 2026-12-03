@@ -9,8 +9,8 @@ symbols  = ["BTC/USD", "ETH/USD"]
 
 [paper]                        # only used in paper mode
 initial_balances = { USD = "10000" }
-maker_fee_bps = 25             # 0.25%
-taker_fee_bps = 40             # 0.40%
+maker_fee_bps = 40             # 0.40%: Kraken's tier at zero 30-day volume
+taker_fee_bps = 80             # 0.80%
 slippage_bps  = 5              # market orders fill 0.05% through the touch
 cap_limit_fills_at_quote_size = false
 # When a resting limit order counts as filled:
@@ -70,9 +70,10 @@ limit_fill_model = "cross"
 # slow_period = 30
 
 [kraken]
-# rest_url    = "https://api.kraken.com"
-# ws_url      = "wss://ws.kraken.com/v2"
-# ws_auth_url = "wss://ws-auth.kraken.com/v2"
+# rest_url     = "https://api.kraken.com"
+# ws_url       = "wss://ws.kraken.com/v2"
+# ws_auth_url  = "wss://ws-auth.kraken.com/v2"
+# live_trading = true          # set false to block live runs
 
 [database]                     # optional; needed for init-db and --store
 # host    = "localhost"        # omit to use the local socket

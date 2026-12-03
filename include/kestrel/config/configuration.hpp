@@ -234,8 +234,8 @@ class KrakenConfiguration : public Configuration {
     const std::optional<KrakenCredentials>& Credentials() const {
         return mCredentials;
     }
-    // [kraken] live_trading: allows `run` in live mode on Kraken. Default
-    // false until the trading venue has been checked on a real account.
+    // [kraken] live_trading: whether `run` may trade live on Kraken (default
+    // true; set false to block live runs).
     bool LiveTrading() const { return mLiveTrading; }
 
    private:
@@ -253,7 +253,7 @@ class KrakenConfiguration : public Configuration {
     std::string mWsUrl;
     std::string mWsAuthUrl;
     std::optional<KrakenCredentials> mCredentials;
-    bool mLiveTrading = false;
+    bool mLiveTrading = true;
 };
 
 class BinanceUSConfiguration : public Configuration {
