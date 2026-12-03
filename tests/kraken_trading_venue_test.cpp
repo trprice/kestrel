@@ -643,6 +643,379 @@ TEST_F(KrakenTradingVenueTest,
               types::ErrorCategory::kParse);
 }
 
+TEST_F(KrakenTradingVenueTest,
+       CancelOrderConfirmsPendingCancelsWithGetOrderAndPropagatesUnsettled) {
+    auto venue = Make({"BTC/USD"});
+
+    // 1. pending: true confirmed canceled on the first QueryOrders ->
+    // kCancelled with zero sleeps.
+    sleeps.clear();
+    http->ClearRequests();
+    http->Push(R"({"error":[],"result":{"count":0,"pending":true}})");
+    http->Push(R"({"error":[],"result":{"O-PEND-NOW":{
+        "status":"canceled","opentm":1700000000,"closetm":1700000001,
+        "descr":{"pair":"XBTUSD","type":"buy","ordertype":"limit",
+                 "price":"50000.0"},
+        "vol":"0.1","vol_exec":"0"
+    }}})");
+    auto now_ok = venue->CancelOrder("O-PEND-NOW");
+    ASSERT_OK(now_ok);
+    EXPECT_EQ(*now_ok, trading::CancelOutcome::kCancelled);
+    EXPECT_TRUE(sleeps.empty());
+    ASSERT_EQ(http->Requests().size(), 2u);
+    EXPECT_EQ(http->Requests()[1].url,
+              "https://api.kraken.test/0/private/QueryOrders");
+
+    // 2. pending: true still open on first QueryOrders, then canceled after 1
+    // sleep -> kCancelled.
+    sleeps.clear();
+    http->Push(R"({"error":[],"result":{"count":0,"pending":true}})");
+    http->Push(R"({"error":[],"result":{"O-PEND-1S":{
+        "status":"open","opentm":1700000000,
+        "descr":{"pair":"XBTUSD","type":"buy","ordertype":"limit",
+                 "price":"50000.0"},
+        "vol":"0.1","vol_exec":"0"
+    }}})");
+    http->Push(R"({"error":[],"result":{"O-PEND-1S":{
+        "status":"canceled","reason":"User requested","opentm":1700000000,
+        "closetm":1700000001,
+        "descr":{"pair":"XBTUSD","type":"buy","ordertype":"limit",
+                 "price":"50000.0"},
+        "vol":"0.1","vol_exec":"0"
+    }}})");
+    auto after_one = venue->CancelOrder("O-PEND-1S");
+    ASSERT_OK(after_one);
+    EXPECT_EQ(*after_one, trading::CancelOutcome::kCancelled);
+    EXPECT_EQ(sleeps, std::vector<std::chrono::milliseconds>{1000ms});
+
+    // 3. pending: true (even with count: 1) across `pending` and partially
+    // filled `open`, then canceled on the 2nd retry -> kCancelled.
+    sleeps.clear();
+    http->Push(R"({"error":[],"result":{"count":1,"pending":true}})");
+    http->Push(R"({"error":[],"result":{"O-PEND-2S":{
+        "status":"pending","opentm":1700000000,
+        "descr":{"pair":"XBTUSD","type":"sell","ordertype":"limit",
+                 "price":"51000.0"},
+        "vol":"0.1","vol_exec":"0"
+    }}})");
+    http->Push(R"({"error":[],"result":{"O-PEND-2S":{
+        "status":"open","opentm":1700000000,
+        "descr":{"pair":"XBTUSD","type":"sell","ordertype":"limit",
+                 "price":"51000.0"},
+        "vol":"0.1","vol_exec":"0.04","cost":"2040.0"
+    }}})");
+    http->Push(R"({"error":[],"result":{"O-PEND-2S":{
+        "status":"canceled","opentm":1700000000,"closetm":1700000002,
+        "descr":{"pair":"XBTUSD","type":"sell","ordertype":"limit",
+                 "price":"51000.0"},
+        "vol":"0.1","vol_exec":"0.04","cost":"2040.0"
+    }}})");
+    auto after_two = venue->CancelOrder("O-PEND-2S");
+    ASSERT_OK(after_two);
+    EXPECT_EQ(*after_two, trading::CancelOutcome::kCancelled);
+    EXPECT_EQ(sleeps, (std::vector<std::chrono::milliseconds>{1000ms, 1000ms}));
+
+    // 4. pending: true confirmed closed (filled) -> kAlreadyFilled.
+    sleeps.clear();
+    http->Push(R"({"error":[],"result":{"pending":true}})");
+    http->Push(R"({"error":[],"result":{"O-PEND-FILL":{
+        "status":"open","opentm":1700000000,
+        "descr":{"pair":"XBTUSD","type":"buy","ordertype":"limit",
+                 "price":"50000.0"},
+        "vol":"0.1","vol_exec":"0"
+    }}})");
+    http->Push(R"({"error":[],"result":{"O-PEND-FILL":{
+        "status":"closed","opentm":1700000000,"closetm":1700000001,
+        "descr":{"pair":"XBTUSD","type":"buy","ordertype":"limit",
+                 "price":"50000.0"},
+        "vol":"0.1","vol_exec":"0.1","cost":"5000.0"
+    }}})");
+    auto filled = venue->CancelOrder("O-PEND-FILL");
+    ASSERT_OK(filled);
+    EXPECT_EQ(*filled, trading::CancelOutcome::kAlreadyFilled);
+    EXPECT_EQ(sleeps, std::vector<std::chrono::milliseconds>{1000ms});
+
+    // 5. pending: true confirmed expired or post-only rejected ->
+    // kAlreadyClosed.
+    http->Push(R"({"error":[],"result":{"count":0,"pending":true}})");
+    http->Push(R"({"error":[],"result":{"O-PEND-EXP":{
+        "status":"expired","opentm":1700000000,"closetm":1700000002,
+        "descr":{"pair":"XBTUSD","type":"buy","ordertype":"limit",
+                 "price":"50000.0"},
+        "vol":"0.1","vol_exec":"0"
+    }}})");
+    auto expired = venue->CancelOrder("O-PEND-EXP");
+    ASSERT_OK(expired);
+    EXPECT_EQ(*expired, trading::CancelOutcome::kAlreadyClosed);
+
+    http->Push(R"({"error":[],"result":{"count":0,"pending":true}})");
+    http->Push(R"({"error":[],"result":{"O-PEND-POST":{
+        "status":"canceled","reason":"Post only order","opentm":1700000000,
+        "closetm":1700000000.1,
+        "descr":{"pair":"XBTUSD","type":"buy","ordertype":"limit",
+                 "price":"50000.0"},
+        "vol":"0.1","vol_exec":"0"
+    }}})");
+    auto post_rej = venue->CancelOrder("O-PEND-POST");
+    ASSERT_OK(post_rej);
+    EXPECT_EQ(*post_rej, trading::CancelOutcome::kAlreadyClosed);
+
+    // 6. pending: true still active after all retries -> kServer error with
+    // MayHaveTakenEffect() == true, never kCancelled.
+    sleeps.clear();
+    http->Push(R"({"error":[],"result":{"count":0,"pending":true}})");
+    for (int i = 0; i < 3; ++i) {
+        http->Push(R"({"error":[],"result":{"O-STILL-OPEN":{
+            "status":"open","opentm":1700000000,
+            "descr":{"pair":"XBTUSD","type":"buy","ordertype":"limit",
+                     "price":"50000.0"},
+            "vol":"0.1","vol_exec":"0"
+        }}})");
+    }
+    auto still_open = venue->CancelOrder("O-STILL-OPEN");
+    ASSERT_FALSE(still_open);
+    EXPECT_EQ(still_open.error().category, types::ErrorCategory::kServer);
+    EXPECT_TRUE(still_open.error().MayHaveTakenEffect());
+    EXPECT_NE(still_open.error().message.find(
+                  "cancel of order O-STILL-OPEN is still pending"),
+              std::string::npos);
+    EXPECT_EQ(sleeps, (std::vector<std::chrono::milliseconds>{1000ms, 1000ms}));
+
+    // 7. CancelAll includes pending-confirmed cancels in `cancelled`, omits
+    // filled and post-only rejected orders, and surfaces a still-pending order
+    // as a failure while continuing to cancel remaining open orders.
+    http->Push(R"({"error":[],"result":{"open":{
+        "O-ALL-1-OK":{"status":"open","opentm":1700000000,
+                      "descr":{"pair":"XBTUSD","type":"buy",
+                               "ordertype":"limit","price":"49000.0"},
+                      "vol":"0.1","vol_exec":"0"},
+        "O-ALL-2-FILL":{"status":"open","opentm":1700000001,
+                        "descr":{"pair":"XBTUSD","type":"sell",
+                                 "ordertype":"limit","price":"51000.0"},
+                        "vol":"0.1","vol_exec":"0"},
+        "O-ALL-3-POST":{"status":"open","opentm":1700000002,
+                        "descr":{"pair":"XBTUSD","type":"buy",
+                                 "ordertype":"limit","price":"50000.0"},
+                        "vol":"0.1","vol_exec":"0"}
+    }}})");
+    http->Push(R"({"error":[],"result":{"count":0,"pending":true}})");
+    http->Push(R"({"error":[],"result":{"O-ALL-1-OK":{
+        "status":"canceled","opentm":1700000000,"closetm":1700000003,
+        "descr":{"pair":"XBTUSD","type":"buy","ordertype":"limit",
+                 "price":"49000.0"},
+        "vol":"0.1","vol_exec":"0"
+    }}})");
+    http->Push(R"({"error":[],"result":{"count":0,"pending":true}})");
+    http->Push(R"({"error":[],"result":{"O-ALL-2-FILL":{
+        "status":"closed","opentm":1700000001,"closetm":1700000003,
+        "descr":{"pair":"XBTUSD","type":"sell","ordertype":"limit",
+                 "price":"51000.0"},
+        "vol":"0.1","vol_exec":"0.1","cost":"5100.0"
+    }}})");
+    http->Push(R"({"error":[],"result":{"count":0,"pending":true}})");
+    http->Push(R"({"error":[],"result":{"O-ALL-3-POST":{
+        "status":"canceled","reason":"Post only order","opentm":1700000002,
+        "descr":{"pair":"XBTUSD","type":"buy","ordertype":"limit",
+                 "price":"50000.0"},
+        "vol":"0.1","vol_exec":"0"
+    }}})");
+    auto all_ok = venue->CancelAll();
+    ASSERT_OK(all_ok);
+    EXPECT_EQ(*all_ok, std::vector<std::string>{"O-ALL-1-OK"});
+
+    http->Push(R"({"error":[],"result":{"open":{
+        "O-ALL-1-STUCK":{"status":"open","opentm":1700000000,
+                         "descr":{"pair":"XBTUSD","type":"buy",
+                                  "ordertype":"limit","price":"49000.0"},
+                         "vol":"0.1","vol_exec":"0"},
+        "O-ALL-2-NEXT":{"status":"open","opentm":1700000001,
+                        "descr":{"pair":"XBTUSD","type":"sell",
+                                 "ordertype":"limit","price":"51000.0"},
+                        "vol":"0.1","vol_exec":"0"}
+    }}})");
+    http->Push(R"({"error":[],"result":{"count":0,"pending":true}})");
+    for (int i = 0; i < 3; ++i) {
+        http->Push(R"({"error":[],"result":{"O-ALL-1-STUCK":{
+            "status":"open","opentm":1700000000,
+            "descr":{"pair":"XBTUSD","type":"buy","ordertype":"limit",
+                     "price":"49000.0"},
+            "vol":"0.1","vol_exec":"0"
+        }}})");
+    }
+    http->Push(R"({"error":[],"result":{"count":0,"pending":true}})");
+    http->Push(R"({"error":[],"result":{"O-ALL-2-NEXT":{
+        "status":"canceled","opentm":1700000001,"closetm":1700000004,
+        "descr":{"pair":"XBTUSD","type":"sell","ordertype":"limit",
+                 "price":"51000.0"},
+        "vol":"0.1","vol_exec":"0"
+    }}})");
+    auto all_stuck = venue->CancelAll();
+    ASSERT_FALSE(all_stuck);
+    EXPECT_EQ(all_stuck.error().category, types::ErrorCategory::kServer);
+    EXPECT_TRUE(all_stuck.error().MayHaveTakenEffect());
+    EXPECT_NE(all_stuck.error().message.find(
+                  "cancel of order O-ALL-1-STUCK is still pending"),
+              std::string::npos);
+    EXPECT_NE(
+        all_stuck.error().message.find("1 of 2 cancels failed; 1 cancelled"),
+        std::string::npos);
+
+    // 8. QueryOrders error handling during pending confirmation:
+    // (a) transient network error inside GetOrder recovers via RetryPolicy;
+    sleeps.clear();
+    http->Push(R"({"error":[],"result":{"count":0,"pending":true}})");
+    http->PushError({types::ErrorCategory::kNetwork, "reset by peer",
+                     std::nullopt, std::nullopt, std::nullopt});
+    http->Push(R"({"error":[],"result":{"O-NET-OK":{
+        "status":"open","opentm":1700000000,
+        "descr":{"pair":"XBTUSD","type":"buy","ordertype":"limit",
+                 "price":"50000.0"},
+        "vol":"0.1","vol_exec":"0"
+    }}})");
+    http->Push(R"({"error":[],"result":{"O-NET-OK":{
+        "status":"canceled","opentm":1700000000,"closetm":1700000001,
+        "descr":{"pair":"XBTUSD","type":"buy","ordertype":"limit",
+                 "price":"50000.0"},
+        "vol":"0.1","vol_exec":"0"
+    }}})");
+    auto net_ok = venue->CancelOrder("O-NET-OK");
+    ASSERT_OK(net_ok);
+    EXPECT_EQ(*net_ok, trading::CancelOutcome::kCancelled);
+    EXPECT_EQ(sleeps, (std::vector<std::chrono::milliseconds>{5ms, 1000ms}));
+
+    // (b) brief kNotFound lag recovers on retry; persistent kNotFound after
+    // pending: true reports kServer (MayHaveTakenEffect) rather than kNotFound
+    // so callers keep tracking the in-flight order;
+    sleeps.clear();
+    http->Push(R"({"error":[],"result":{"count":0,"pending":true}})");
+    http->Push(R"({"error":[],"result":{}})");
+    http->Push(R"({"error":[],"result":{"O-LAG-OK":{
+        "status":"canceled","opentm":1700000000,"closetm":1700000001,
+        "descr":{"pair":"XBTUSD","type":"buy","ordertype":"limit",
+                 "price":"50000.0"},
+        "vol":"0.1","vol_exec":"0"
+    }}})");
+    auto lag_ok = venue->CancelOrder("O-LAG-OK");
+    ASSERT_OK(lag_ok);
+    EXPECT_EQ(*lag_ok, trading::CancelOutcome::kCancelled);
+    EXPECT_EQ(sleeps, std::vector<std::chrono::milliseconds>{1000ms});
+
+    sleeps.clear();
+    http->Push(R"({"error":[],"result":{"count":0,"pending":true}})");
+    for (int i = 0; i < 3; ++i) {
+        http->Push(R"({"error":["EOrder:Unknown order"]})");
+    }
+    auto missing = venue->CancelOrder("O-PEND-GONE");
+    ASSERT_FALSE(missing);
+    EXPECT_EQ(missing.error().category, types::ErrorCategory::kServer);
+    EXPECT_TRUE(missing.error().MayHaveTakenEffect());
+    EXPECT_NE(missing.error().message.find(
+                  "cancel of order O-PEND-GONE is still pending "
+                  "(order not found in QueryOrders)"),
+              std::string::npos);
+    EXPECT_EQ(sleeps, (std::vector<std::chrono::milliseconds>{1000ms, 1000ms}));
+
+    // (c) permanent kAuth and exhausted kRateLimit propagate without outer
+    // lookup retries.
+    sleeps.clear();
+    http->ClearRequests();
+    http->Push(R"({"error":[],"result":{"count":0,"pending":true}})");
+    http->Push(R"({"error":["EAPI:Invalid key"]})");
+    auto auth_err = venue->CancelOrder("O-PEND-AUTH");
+    ASSERT_FALSE(auth_err);
+    EXPECT_EQ(auth_err.error().category, types::ErrorCategory::kAuth);
+    EXPECT_TRUE(sleeps.empty());
+    EXPECT_EQ(http->Requests().size(), 2u);
+    ExpectNoSecretsIn(auth_err.error().ToString());
+
+    sleeps.clear();
+    http->ClearRequests();
+    http->Push(R"({"error":[],"result":{"count":0,"pending":true}})");
+    for (int i = 0; i < 5; ++i) {
+        http->Push(R"({"error":["EAPI:Rate limit exceeded"]})");
+    }
+    auto rate_err = venue->CancelOrder("O-PEND-RATE");
+    ASSERT_FALSE(rate_err);
+    EXPECT_EQ(rate_err.error().category, types::ErrorCategory::kRateLimit);
+    EXPECT_EQ(http->Requests().size(), 6u);
+    EXPECT_EQ(sleeps.size(), 4u);
+
+    // 9. Explicit `pending: false` and malformed 2xx CancelOrder bodies:
+    // `{"count":1,"pending":false}` cancels directly with zero QueryOrders;
+    // `{"count":0,"pending":false}` delegates to CancelOutcomeOf; non-object
+    // result, non-boolean pending, missing count, and negative/bad count check
+    // GetOrder via MayHaveTakenEffect() (kParse while open, kCancelled when
+    // confirmed canceled).
+    sleeps.clear();
+    http->ClearRequests();
+    http->Push(R"({"error":[],"result":{"count":1,"pending":false}})");
+    auto pend_false_1 = venue->CancelOrder("O-PF-ONE");
+    ASSERT_OK(pend_false_1);
+    EXPECT_EQ(*pend_false_1, trading::CancelOutcome::kCancelled);
+    EXPECT_EQ(http->Requests().size(), 1u);
+    EXPECT_TRUE(sleeps.empty());
+
+    http->Push(R"({"error":[],"result":{"count":0,"pending":false}})");
+    http->Push(R"({"error":[],"result":{"O-PF-ZERO":{
+        "status":"canceled","reason":"User requested","opentm":1700000000,
+        "closetm":1700000001,
+        "descr":{"pair":"XBTUSD","type":"buy","ordertype":"limit",
+                 "price":"50000.0"},
+        "vol":"0.1","vol_exec":"0"
+    }}})");
+    auto pend_false_0 = venue->CancelOrder("O-PF-ZERO");
+    ASSERT_OK(pend_false_0);
+    EXPECT_EQ(*pend_false_0, trading::CancelOutcome::kAlreadyClosed);
+
+    const auto push_open_order = [&](const char* id) {
+        http->Push(std::string(R"({"error":[],"result":{")") + id + R"(":{
+            "status":"open","opentm":1700000000,
+            "descr":{"pair":"XBTUSD","type":"buy","ordertype":"limit",
+                     "price":"50000.0"},
+            "vol":"0.1","vol_exec":"0"
+        }}})");
+    };
+
+    http->Push(R"({"error":[],"result":[]})");
+    push_open_order("O-ARR-RES");
+    auto arr_res = venue->CancelOrder("O-ARR-RES");
+    ASSERT_FALSE(arr_res);
+    EXPECT_EQ(arr_res.error().category, types::ErrorCategory::kParse);
+    EXPECT_TRUE(arr_res.error().MayHaveTakenEffect());
+
+    http->Push(R"({"error":[],"result":{"count":1,"pending":"true"}})");
+    push_open_order("O-MAL-PEND");
+    auto mal_pend = venue->CancelOrder("O-MAL-PEND");
+    ASSERT_FALSE(mal_pend);
+    EXPECT_EQ(mal_pend.error().category, types::ErrorCategory::kParse);
+    EXPECT_TRUE(mal_pend.error().MayHaveTakenEffect());
+
+    http->Push(R"({"error":[],"result":{}})");
+    push_open_order("O-NO-COUNT");
+    auto no_count = venue->CancelOrder("O-NO-COUNT");
+    ASSERT_FALSE(no_count);
+    EXPECT_EQ(no_count.error().category, types::ErrorCategory::kParse);
+    EXPECT_TRUE(no_count.error().MayHaveTakenEffect());
+
+    http->Push(R"({"error":[],"result":{"count":-1}})");
+    push_open_order("O-NEG-COUNT");
+    auto neg_count = venue->CancelOrder("O-NEG-COUNT");
+    ASSERT_FALSE(neg_count);
+    EXPECT_EQ(neg_count.error().category, types::ErrorCategory::kParse);
+    EXPECT_TRUE(neg_count.error().MayHaveTakenEffect());
+
+    http->Push(R"({"error":[],"result":{"count":"bad"}})");
+    http->Push(R"({"error":[],"result":{"O-BAD-REC":{
+        "status":"canceled","opentm":1700000000,"closetm":1700000001,
+        "descr":{"pair":"XBTUSD","type":"buy","ordertype":"limit",
+                 "price":"50000.0"},
+        "vol":"0.1","vol_exec":"0"
+    }}})");
+    auto bad_recovered = venue->CancelOrder("O-BAD-REC");
+    ASSERT_OK(bad_recovered);
+    EXPECT_EQ(*bad_recovered, trading::CancelOutcome::kCancelled);
+}
+
 TEST_F(KrakenTradingVenueTest, ParsesOpenAndClosedOrdersViaGetOrder) {
     auto venue = Make();
     http->Push(R"({"error":[],"result":{"O-STOP":{

@@ -73,7 +73,8 @@ WebSocket.
       `StreamExecutions` and matched `TradesHistory`.
 - [x] Stream bars over the v2 `ohlc` WebSocket and default `[kraken]
       live_trading` on (Dec 2 2026, [#57](https://github.com/trprice/kestrel/issues/57)).
-- [#4](https://github.com/trprice/kestrel/issues/4) Kraken: `CancelOrder` reports cancelled on `pending: true`
+- [x] Confirm `CancelOrder` with `GetOrder` when Kraken replies `pending: true`
+      (Dec 3 2026, [#4](https://github.com/trprice/kestrel/issues/4)).
 - [#5](https://github.com/trprice/kestrel/issues/5) Kraken: the unknown-outcome lookup reads one page of `ClosedOrders`
 - [#6](https://github.com/trprice/kestrel/issues/6) Kraken: batch cancels in `CancelAll` via `CancelOrderBatch`
 

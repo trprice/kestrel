@@ -1041,6 +1041,46 @@ Result<CancelOutcome> KrakenTradingVenue::CancelOutcomeOf(
     }
 }
 
+Result<CancelOutcome> KrakenTradingVenue::ConfirmPendingCancel(
+    const std::string& order_id) {
+    // GetOrder already retries transient REST and rate-limit failures via
+    // mOptions.retry; only active states and kNotFound (read-side lag behind
+    // the matching engine) are polled again across kLookupPause. If kNotFound
+    // persists after CancelOrder replied pending: true, report kServer rather
+    // than kNotFound so callers never treat an in-flight order as gone.
+    auto order = GetOrder(order_id);
+    for (int retry = 0;
+         retry < kLookups &&
+         ((order && types::IsActive(order->state)) ||
+          (!order && order.error().category == ErrorCategory::kNotFound));
+         ++retry) {
+        mOptions.sleeper(kLookupPause);
+        order = GetOrder(order_id);
+    }
+    if (!order) {
+        if (order.error().category == ErrorCategory::kNotFound) {
+            return MakeError(
+                ErrorCategory::kServer,
+                "kraken: cancel of order " + order_id +
+                    " is still pending (order not found in QueryOrders)");
+        }
+        return std::unexpected(order.error());
+    }
+    switch (order->state) {
+        case types::OrderState::kCancelled:
+            return CancelOutcome::kCancelled;
+        case types::OrderState::kFilled:
+            return CancelOutcome::kAlreadyFilled;
+        case types::OrderState::kRejected:
+        case types::OrderState::kExpired:
+            return CancelOutcome::kAlreadyClosed;
+        default:
+            return MakeError(
+                ErrorCategory::kServer,
+                "kraken: cancel of order " + order_id + " is still pending");
+    }
+}
+
 Result<CancelOutcome> KrakenTradingVenue::CancelOrder(
     const std::string& order_id) {
     if (!ValidOrderId(order_id)) {
@@ -1051,18 +1091,32 @@ Result<CancelOutcome> KrakenTradingVenue::CancelOrder(
         PostPrivate("CancelOrder", {{"txid", order_id}}, kOrderCall, false);
     if (result) {
         if (!result->is_object()) {
-            return CancelOutcomeOf(order_id);
-        }
-        const bool pending = result->contains("pending") &&
-                             (*result)["pending"].is_boolean() &&
-                             (*result)["pending"].get<bool>();
-        if (result->contains("count") && !pending) {
-            auto count = util::JsonDecimal((*result)["count"]);
-            if (!count || count->IsZero()) {
-                return CancelOutcomeOf(order_id);
+            result = std::unexpected(
+                Malformed("CancelOrder: result is not an object"));
+        } else if (const auto pending = result->find("pending");
+                   pending != result->end() && !pending->is_null()) {
+            if (!pending->is_boolean()) {
+                result = std::unexpected(
+                    Malformed("CancelOrder: \"pending\" is not a boolean"));
+            } else if (pending->get<bool>()) {
+                return ConfirmPendingCancel(order_id);
             }
         }
-        return CancelOutcome::kCancelled;
+        if (result) {
+            const auto count_it = result->find("count");
+            if (count_it == result->end() || count_it->is_null()) {
+                result = std::unexpected(
+                    Malformed("CancelOrder: missing \"count\""));
+            } else if (auto count = util::JsonDecimal(*count_it);
+                       !count || count->IsNegative()) {
+                result =
+                    std::unexpected(Malformed("CancelOrder: bad \"count\""));
+            } else if (count->IsZero()) {
+                return CancelOutcomeOf(order_id);
+            } else {
+                return CancelOutcome::kCancelled;
+            }
+        }
     }
     if (IsUnknownOrderError(result.error())) {
         return CancelOutcomeOf(order_id);

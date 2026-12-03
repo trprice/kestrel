@@ -237,6 +237,8 @@ class KrakenTradingVenue : public TradingVenue {
         CallCost cost, const std::string& client_id,
         std::optional<types::Timestamp> not_before);
     types::Result<CancelOutcome> CancelOutcomeOf(const std::string& order_id);
+    types::Result<CancelOutcome> ConfirmPendingCancel(
+        const std::string& order_id);
 
     types::Result<types::Symbol> ResolveSymbol(std::string_view native) const;
     // Maps a Kraken pair to a configured symbol: returns the normalized symbol
