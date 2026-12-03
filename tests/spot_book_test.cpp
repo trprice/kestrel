@@ -203,5 +203,60 @@ TEST(SpotBook, AnUpdateAheadOfTheFillsCountsThemOnce) {
     EXPECT_EQ(book.Held("A/USD"), D("1.49"));
 }
 
+TEST(SpotBook,
+     UnansweredOrdersStayOutAdoptUpdatesOrFillsAndClearOnGraceExpiry) {
+    BookContext context;
+    context.Price("A/USD", "10");
+    context.Price("B/USD", "10");
+    SpotBook book({"A/USD", "B/USD"}, Timeframe::kD1);
+
+    // 1. Unanswered buy marks OrdersOut() and HasPending("A/USD").
+    context.venue.reject_category = types::ErrorCategory::kTimeout;
+    EXPECT_FALSE(book.Place(context, "A/USD", Side::kBuy, D("2")));
+    EXPECT_TRUE(book.OrdersOut());
+    EXPECT_EQ(book.OrderCount(), 1u);
+    EXPECT_TRUE(book.HasPending("A/USD"));
+    EXPECT_FALSE(book.SellOut());
+
+    // Adopted active on OnOrderUpdate -> moves from pending to mOrders.
+    types::OrderStatus active;
+    active.order_id = "ord-a1";
+    active.symbol = "A/USD";
+    active.side = Side::kBuy;
+    active.state = types::OrderState::kNew;
+    active.quantity = D("2");
+    EXPECT_FALSE(book.OnOrderUpdate(active));
+    EXPECT_FALSE(book.HasPending("A/USD"));
+    EXPECT_TRUE(book.OrdersOut());
+
+    book.OnFill(FillOf("ord-a1", Side::kBuy, "2"));
+    EXPECT_FALSE(book.OrdersOut());
+    EXPECT_EQ(book.Held("A/USD"), D("2"));
+
+    // 2. Unanswered sell sets SellOut(), then clears on grace-expiry kExpired
+    // (empty order_id) without corrupting mCounted or Held().
+    context.venue.reject_category = types::ErrorCategory::kNetwork;
+    EXPECT_FALSE(book.Place(context, "A/USD", Side::kSell, D("2")));
+    EXPECT_TRUE(book.OrdersOut());
+    EXPECT_TRUE(book.SellOut());
+
+    types::OrderStatus expired;
+    expired.symbol = "A/USD";
+    expired.side = Side::kSell;
+    expired.state = types::OrderState::kExpired;
+    const auto done = book.OnOrderUpdate(expired);
+    ASSERT_TRUE(done);
+    EXPECT_TRUE(done->sell);
+    EXPECT_FALSE(done->filled);
+    EXPECT_EQ(done->symbol, "A/USD");
+    EXPECT_FALSE(book.OrdersOut());
+    EXPECT_FALSE(book.SellOut());
+    EXPECT_EQ(book.Held("A/USD"), D("2"));
+
+    // Late fill arriving after grace expiry still updates holdings cleanly!
+    book.OnFill(FillOf("late-sell", Side::kSell, "2"));
+    EXPECT_EQ(book.Held("A/USD"), D("0"));
+}
+
 }  // namespace
 }  // namespace kestrel::strategy

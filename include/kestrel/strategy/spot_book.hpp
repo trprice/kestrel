@@ -40,15 +40,17 @@ class SpotBook {
     // An order found closed without its closing update.
     struct Closed {
         bool sell = false;
+        bool filled = false;
         types::Symbol symbol;
     };
     // Asks the venue about each order still out (one whose closing update
     // never came would hold up every rebalance), counts what those found
     // closed filled, and drops them.
     std::vector<Closed> Reconcile(Context& context);
-    bool OrdersOut() const { return !mOrders.empty(); }
-    std::size_t OrderCount() const { return mOrders.size(); }
+    bool OrdersOut() const { return !mOrders.empty() || !mPending.empty(); }
+    std::size_t OrderCount() const { return mOrders.size() + mPending.size(); }
     bool SellOut() const;
+    bool HasPending(const types::Symbol& symbol) const;
 
     // Bought and not yet sold.
     types::Decimal Held(const types::Symbol& symbol) const;
@@ -105,7 +107,16 @@ class SpotBook {
     void CountFilled(const std::string& order_id, const OrderInfo& info,
                      const types::Symbol& symbol,
                      const types::Decimal& filled_quantity);
+    struct PendingOrder {
+        bool sell = false;
+        types::Symbol symbol;
+        std::string client_order_id;
+        types::Decimal quantity;
+        types::Decimal filled;
+        trading::PendingPlacement placement;
+    };
     std::map<std::string, OrderInfo> mOrders;  // active orders by ID
+    std::vector<PendingOrder> mPending;        // unanswered orders
     // Of orders found closed by Reconcile, what was counted from their status
     // and not yet seen as fills: those fills are not counted again.
     std::map<std::string, types::Decimal> mCounted;

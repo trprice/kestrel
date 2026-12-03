@@ -1614,4 +1614,123 @@ TEST_F(RiskGateTest,
     sub->reset();
 }
 
+TEST_F(RiskGateTest,
+       UnansweredPlacementHoldsNewEntriesWhileAllowingExitsStopsAndCancels) {
+    kestrel::testing::Notices notices;
+    limits.max_daily_loss = D("500");
+    venue->oco = true;
+    venue->cancel_result = trading::CancelOutcome::kCancelled;
+    Build();
+    ASSERT_OK(gate->ResetDailyBaseline());
+
+    // 1. Unanswered entry (kTimeout) holds new entries on BTC/USD (emitting a
+    // notice), while other symbols and cancels remain unaffected.
+    venue->reject_category = ErrorCategory::kTimeout;
+    auto unanswered = gate->PlaceOrder(Market(Side::kBuy, "1", kSymbol));
+    ASSERT_FALSE(unanswered);
+    EXPECT_TRUE(unanswered.error().MayHaveTakenEffect());
+    EXPECT_TRUE(gate->IsEntryHeld(kSymbol));
+    EXPECT_FALSE(gate->IsSymbolHalted(kSymbol));
+    EXPECT_GE(notices.Count("holding new entries in BTC/USD"), 1u);
+    ASSERT_TRUE(gate->LastPendingPlacement().has_value());
+    const std::uint64_t hold_id = gate->LastPendingPlacement()->id;
+    EXPECT_GT(hold_id, 0u);
+
+    venue->reject_category.reset();
+    // Duplicate entry on BTC/USD (PlaceOrder and buy PlaceOco) is blocked!
+    ExpectRejected(Market(Side::kBuy, "1", kSymbol));
+    types::OcoRequest buy_oco{kSymbol, Side::kBuy, D("1"), D("95"), D("105")};
+    auto blocked_oco = gate->PlaceOco(buy_oco);
+    ASSERT_FALSE(blocked_oco);
+    EXPECT_EQ(blocked_oco.error().category, ErrorCategory::kRejected);
+
+    // Other symbols and cancels are never blocked.
+    ASSERT_OK(gate->PlaceOrder(Market(Side::kBuy, "1", "ETH/USD")));
+    ASSERT_OK(gate->CancelOrder("open-99"));
+    ASSERT_OK(gate->CancelAll());
+
+    // Without shorts, a sale passes the hold even with nothing held or the
+    // holdings unreadable: it cannot add to a position (the venue refuses
+    // what is not held), and an exit must never be blocked.
+    venue->fail_balances = true;
+    ASSERT_OK(gate->PlaceOrder(Market(Side::kSell, "1", kSymbol)));
+    venue->fail_balances = false;
+
+    // 2. Adopted/starting spot balance on non-short pair allows market exit,
+    // protective stop, and closing OCO even when GetPositions() is empty!
+    venue->balances = {{"BTC", D("1.5"), D("1.5"), D("0")}};
+    OrderRequest stop_close = Market(Side::kSell, "1", kSymbol);
+    stop_close.type = OrderType::kStop;
+    stop_close.stop_price = D("90");
+    ASSERT_OK(gate->PlaceOrder(stop_close));
+    ASSERT_OK(gate->PlaceOrder(Market(Side::kSell, "1.5", kSymbol)));
+    types::OcoRequest sell_oco{kSymbol, Side::kSell, D("1"), D("120"), D("90")};
+    ASSERT_OK(gate->PlaceOco(sell_oco));
+    // So does selling more than held (the venue refuses the excess).
+    ASSERT_OK(gate->PlaceOrder(Market(Side::kSell, "2", kSymbol)));
+
+    // 3. Even if an exit/stop ITSELF fails with kTimeout while held, retrying
+    // that exit/stop is NOT blocked!
+    venue->reject_category = ErrorCategory::kNetwork;
+    auto failed_exit = gate->PlaceOrder(Market(Side::kSell, "1", kSymbol));
+    ASSERT_FALSE(failed_exit);
+    const std::uint64_t exit_hold_id = gate->LastPendingPlacement()->id;
+    venue->reject_category.reset();
+    ASSERT_OK(gate->PlaceOrder(Market(Side::kSell, "1", kSymbol)));
+    ASSERT_OK(gate->PlaceOrder(stop_close));
+
+    // Release the unanswered exit hold; the entry hold remains until its fill
+    // arrives or ReleaseEntryHold is called.
+    gate->ReleaseEntryHold(kSymbol, exit_hold_id);
+    EXPECT_TRUE(gate->IsEntryHeld(kSymbol));
+
+    // 4. When CatchUpFills observes the unanswered entry's full fill (matched
+    // via OwnedOrders), the entry hold auto-releases inside Admit so the next
+    // entry succeeds immediately!
+    venue->shared_account_fills = true;
+    types::OrderStatus claimed_st;
+    claimed_st.order_id = "late-ord-1";
+    claimed_st.symbol = kSymbol;
+    claimed_st.side = Side::kBuy;
+    claimed_st.type = OrderType::kMarket;
+    claimed_st.quantity = D("1");
+    claimed_st.filled_quantity = D("1");
+    claimed_st.state = types::OrderState::kFilled;
+    claimed_st.created_time = now;
+    venue->order_states["late-ord-1"] = claimed_st;
+
+    types::Fill late_fill;
+    late_fill.fill_id = "f-late-1";
+    late_fill.order_id = "late-ord-1";
+    late_fill.symbol = kSymbol;
+    late_fill.side = Side::kBuy;
+    late_fill.quantity = D("1");
+    late_fill.price = D("100");
+    late_fill.time = now + std::chrono::seconds(1);
+    venue->fills = {late_fill};
+    now += std::chrono::seconds(2);
+
+    ASSERT_OK(gate->PlaceOrder(Market(Side::kBuy, "1", kSymbol)));
+    EXPECT_FALSE(gate->IsEntryHeld(kSymbol));
+
+    // 5. Short position cover is allowed while entry-held when shorts=true.
+    RiskLimits short_limits;
+    short_limits.shorts = true;
+    auto svenue = std::make_shared<RecordingVenue>();
+    svenue->positions = {{types::Symbol("SPY"), D("-10"), D("500"), D("0")}};
+    RiskGatedVenue sgate(svenue, short_limits, [this] { return now; });
+    svenue->reject_category = ErrorCategory::kTimeout;
+    ASSERT_FALSE(sgate.PlaceOrder(Market(Side::kSell, "5", "SPY")));
+    EXPECT_TRUE(sgate.IsEntryHeld("SPY"));
+    svenue->reject_category.reset();
+    // Adding to the short is blocked, covering <= 10 shares is allowed!
+    auto add_short = sgate.PlaceOrder(Market(Side::kSell, "5", "SPY"));
+    ASSERT_FALSE(add_short);
+    EXPECT_EQ(add_short.error().category, ErrorCategory::kRejected);
+    ASSERT_OK(sgate.PlaceOrder(Market(Side::kBuy, "10", "SPY")));
+    auto over_cover = sgate.PlaceOrder(Market(Side::kBuy, "11", "SPY"));
+    ASSERT_FALSE(over_cover);
+    EXPECT_EQ(over_cover.error().category, ErrorCategory::kRejected);
+}
+
 }  // namespace

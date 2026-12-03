@@ -745,6 +745,7 @@ Result<types::OrderStatus> KrakenTradingVenue::LookupClientOrder(
 
 Result<types::OrderAcknowledgement> KrakenTradingVenue::PlaceOrder(
     const types::OrderRequest& request) {
+    ClearLastPendingPlacement(this);
     std::string client_id;
     types::OrderRequest ruled;
     auto params = OrderParams(request, client_id, &ruled);
@@ -756,11 +757,11 @@ Result<types::OrderAcknowledgement> KrakenTradingVenue::PlaceOrder(
     // with an older closed order; bound ClosedOrders by time only when the
     // caller supplied `client_order_id`, avoiding false misses if the local
     // clock runs ahead of Kraken's.
+    const types::Timestamp placed_at = mOptions.clock();
     const std::optional<types::Timestamp> not_before =
         request.client_order_id.empty()
             ? std::nullopt
-            : std::optional<types::Timestamp>(mOptions.clock() -
-                                              kClosedLookupSlack);
+            : std::optional<types::Timestamp>(placed_at - kClosedLookupSlack);
     auto result = PostPrivate("AddOrder", *params, kOrderCall, false);
     std::optional<types::Error> send_error;
     if (!result) {
@@ -865,7 +866,52 @@ Result<types::OrderAcknowledgement> KrakenTradingVenue::PlaceOrder(
     }
     types::Error error = std::move(*send_error);
     NoteLookup(error, "order " + client_id, looked.failure);
+    PendingPlacement pending;
+    pending.symbol = ruled.symbol;
+    pending.legs.push_back(PendingOrderLeg{
+        std::move(ruled), client_id, !request.client_order_id.empty()});
+    pending.placed_at = placed_at;
+    SetLastPendingPlacement(this, std::move(pending));
     return std::unexpected(std::move(error));
+}
+
+std::optional<PendingPlacement> KrakenTradingVenue::LastPendingPlacement()
+    const {
+    return GetLastPendingPlacement(this);
+}
+
+Result<PendingLookupResult> KrakenTradingVenue::LookupPendingPlacement(
+    const PendingPlacement& pending) {
+    if (pending.legs.empty() || pending.legs[0].client_order_id.empty()) {
+        return PendingLookupResult{};
+    }
+    const auto& leg = pending.legs[0];
+    const std::optional<types::Timestamp> not_before =
+        leg.caller_client_id &&
+                pending.placed_at.time_since_epoch().count() > 0
+            ? std::optional<types::Timestamp>(pending.placed_at -
+                                              kClosedLookupSlack)
+            : std::nullopt;
+    auto found = LookupClientOrder(leg.client_order_id, not_before);
+    if (!found) {
+        if (found.error().category == ErrorCategory::kNotFound) {
+            return PendingLookupResult{};
+        }
+        return std::unexpected(found.error());
+    }
+    if (auto bad =
+            CheckPlacedOrder(*found, leg.request, leg.client_order_id, true)) {
+        spdlog::error("kraken: order {} acknowledgement mismatch: {}",
+                      leg.client_order_id, *bad);
+        if (!found->order_id.empty() && types::IsActive(found->state)) {
+            if (auto cancelled = CancelOrder(found->order_id); !cancelled) {
+                spdlog::warn("kraken: cannot cancel mismatched order {}: {}",
+                             found->order_id, cancelled.error().ToString());
+            }
+        }
+        return std::unexpected(AckMismatchError("kraken", *bad));
+    }
+    return PendingLookupResult{{std::move(*found)}};
 }
 
 Result<types::OrderStatus> KrakenTradingVenue::ParseOrder(

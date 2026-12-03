@@ -116,6 +116,13 @@ class SchwabTradingVenue : public TradingVenue {
     types::Result<std::unique_ptr<data::Subscription>> StreamExecutions(
         ExecutionCallback callback) override;
     bool HasSharedAccountFills() const override { return true; }
+    bool ReportsPendingPlacements() const override { return true; }
+    std::optional<PendingPlacement> LastPendingPlacement() const override;
+    types::Result<PendingLookupResult> LookupPendingPlacement(
+        const PendingPlacement& pending) override;
+    void ClaimPendingOrder(const std::string& order_id,
+                           const std::string& client_order_id = {},
+                           const std::string& oco_id = {}) override;
 
     // Checks `request` against the symbol's tick and lot, then has Schwab
     // check it (POST previewOrder) without placing it.

@@ -784,6 +784,7 @@ Result<void> BinanceUSTradingVenue::TestOrder(
 
 Result<types::OrderAcknowledgement> BinanceUSTradingVenue::PlaceOrder(
     const types::OrderRequest& request) {
+    ClearLastPendingPlacement(this);
     std::string native;
     std::string client_id;
     types::OrderRequest ruled;
@@ -876,6 +877,12 @@ Result<types::OrderAcknowledgement> BinanceUSTradingVenue::PlaceOrder(
     }
     types::Error error = std::move(*send_error);
     NoteLookup(error, "order " + client_id, looked.failure);
+    PendingPlacement pending;
+    pending.symbol = ruled.symbol;
+    pending.legs.push_back(PendingOrderLeg{
+        std::move(ruled), client_id, !request.client_order_id.empty()});
+    pending.placed_at = placed_local;
+    SetLastPendingPlacement(this, std::move(pending));
     return std::unexpected(std::move(error));
 }
 
@@ -915,6 +922,7 @@ std::string BinanceUSTradingVenue::CancelList(const std::string& native,
 
 Result<types::OcoAcknowledgement> BinanceUSTradingVenue::PlaceOco(
     const types::OcoRequest& request) {
+    ClearLastPendingPlacement(this);
     const bool sell = request.side == types::Side::kSell;
     if (request.limit_price.Sign() <= 0 || request.stop_price.Sign() <= 0 ||
         (sell ? request.limit_price <= request.stop_price
@@ -1057,6 +1065,16 @@ Result<types::OcoAcknowledgement> BinanceUSTradingVenue::PlaceOco(
         } else {
             NoteLookup(error, "OCO " + list_id, looked.failure);
         }
+        PendingPlacement pending;
+        pending.symbol = ruled_limit.symbol;
+        pending.is_oco = true;
+        pending.oco_list_client_id = list_id;
+        pending.legs.push_back(
+            PendingOrderLeg{std::move(ruled_limit), limit_id, false});
+        pending.legs.push_back(
+            PendingOrderLeg{std::move(ruled_stop), stop_id, false});
+        pending.placed_at = placed_local;
+        SetLastPendingPlacement(this, std::move(pending));
         return std::unexpected(std::move(error));
     }
     // The legs' reports: the LIMIT_MAKER and the STOP_LOSS.
@@ -1102,6 +1120,16 @@ Result<types::OcoAcknowledgement> BinanceUSTradingVenue::PlaceOco(
             // Not tracked without both legs: take it down. kServer tells the
             // caller the pair may still rest if the cancel failed, so a
             // strategy reconciles GetOpenOrders before placing again.
+            PendingPlacement pending;
+            pending.symbol = ruled_limit.symbol;
+            pending.is_oco = true;
+            pending.oco_list_client_id = list_id;
+            pending.legs.push_back(
+                PendingOrderLeg{std::move(ruled_limit), limit_id, false});
+            pending.legs.push_back(
+                PendingOrderLeg{std::move(ruled_stop), stop_id, false});
+            pending.placed_at = placed_local;
+            SetLastPendingPlacement(this, std::move(pending));
             return MakeError(
                 ErrorCategory::kServer,
                 "binanceus: OCO " + list_id +
@@ -1119,6 +1147,79 @@ Result<types::OcoAcknowledgement> BinanceUSTradingVenue::PlaceOco(
         ack.limit.time = ack.stop.time = types::FromEpochMillis(*time);
     }
     return ack;
+}
+
+std::optional<PendingPlacement>
+BinanceUSTradingVenue::LastPendingPlacement() const {
+    return GetLastPendingPlacement(this);
+}
+
+Result<PendingLookupResult> BinanceUSTradingVenue::LookupPendingPlacement(
+    const PendingPlacement& pending) {
+    if (pending.legs.empty()) {
+        return PendingLookupResult{};
+    }
+    auto native = data::ToBinanceUSSymbol(pending.symbol);
+    if (!native) {
+        return std::unexpected(native.error());
+    }
+    PendingLookupResult out;
+    for (const auto& leg : pending.legs) {
+        if (leg.client_order_id.empty()) {
+            return PendingLookupResult{};
+        }
+        auto found =
+            LookupClientOrder(*native, leg.client_order_id, pending.placed_at);
+        if (!found) {
+            if (found.error().category == ErrorCategory::kNotFound) {
+                continue;
+            }
+            return std::unexpected(found.error());
+        }
+        if (auto bad =
+                CheckPlacedOrder(*found, leg.request, leg.client_order_id,
+                                 true)) {
+            spdlog::error("binanceus: order {} acknowledgement mismatch: {}",
+                          leg.client_order_id, *bad);
+            if (!found->order_id.empty() && types::IsActive(found->state)) {
+                if (auto cancelled =
+                        CancelOrderOnSymbol(found->symbol, found->order_id);
+                    !cancelled) {
+                    spdlog::warn(
+                        "binanceus: cannot cancel mismatched order {}: {}",
+                        found->order_id, cancelled.error().ToString());
+                }
+            }
+            return std::unexpected(AckMismatchError("binanceus", *bad));
+        }
+        out.found.push_back(std::move(*found));
+    }
+    if (pending.is_oco) {
+        if (out.found.size() != pending.legs.size()) {
+            out.found.clear();
+            return out;
+        }
+        if (out.found.size() == 2) {
+            std::optional<std::string> bad;
+            if (out.found[0].order_id == out.found[1].order_id) {
+                bad = "OCO limit and stop legs share order_id '" +
+                      out.found[0].order_id + "'";
+            } else if (out.found[0].oco_id != out.found[1].oco_id) {
+                bad = "OCO limit and stop legs have mismatched orderListId ('" +
+                      out.found[0].oco_id + "' vs '" + out.found[1].oco_id +
+                      "')";
+            }
+            if (bad) {
+                spdlog::error("binanceus: OCO {} acknowledgement mismatch: {}",
+                              pending.oco_list_client_id, *bad);
+                return std::unexpected(AckMismatchError("binanceus", *bad));
+            }
+        }
+    }
+    for (const auto& found : out.found) {
+        Remember(found.order_id, found.symbol);
+    }
+    return out;
 }
 
 Result<CancelOutcome> BinanceUSTradingVenue::CancelOutcomeOf(

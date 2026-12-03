@@ -193,7 +193,8 @@ void MomentumRotation::Rebalance(Context& context) {
             ++kept;
             continue;
         }
-        if (mBook.Place(context, symbol, Side::kSell, quantity)) {
+        if (mBook.Place(context, symbol, Side::kSell, quantity) ||
+            mBook.HasPending(symbol)) {
             mSelling[symbol] = mBook.Held(symbol) - quantity;
         } else {
             ++kept;  // still held
@@ -259,7 +260,8 @@ void MomentumRotation::Enter(Context& context) {
                                mBook.Quote(), symbol);
             continue;
         }
-        if (mBook.Place(context, symbol, Side::kBuy, quantity)) {
+        if (mBook.Place(context, symbol, Side::kBuy, quantity) ||
+            mBook.HasPending(symbol)) {
             *cash = *cash - quantity * *price;
         }
     }
@@ -279,7 +281,10 @@ void MomentumRotation::OnOrderUpdate(Context& context,
         return;
     }
     if (!done->filled) {
-        context.Log().Warn("order {} for {} closed: {}", status.order_id,
+        context.Log().Warn("order {} for {} closed: {}",
+                           status.order_id.empty()
+                               ? std::string_view("unanswered")
+                               : std::string_view(status.order_id),
                            done->symbol, types::ToString(status.state));
         if (done->sell) {
             mSelling.erase(done->symbol);  // no more of it will sell

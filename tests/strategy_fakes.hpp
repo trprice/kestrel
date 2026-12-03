@@ -10,6 +10,7 @@
 #include <utility>
 #include <vector>
 
+#include "kestrel/trading/order_recovery.hpp"
 #include "kestrel/trading/trade_log.hpp"
 #include "kestrel/trading/trading_venue.hpp"
 
@@ -184,6 +185,52 @@ class RecordingVenue : public trading::TradingVenue {
     bool HasSharedAccountFills() const override { return shared_account_fills; }
     std::string ClientOrderIdPrefix() const override {
         return client_id_prefix;
+    }
+    std::optional<trading::PendingPlacement> LastPendingPlacement()
+        const override {
+        return trading::GetLastPendingPlacement(this);
+    }
+    types::Result<trading::PendingLookupResult> LookupPendingPlacement(
+        const trading::PendingPlacement& pending) override {
+        auto res = TradingVenue::LookupPendingPlacement(pending);
+        if (!res || res->found.size() >= pending.legs.size() ||
+            order_states.empty()) {
+            return res;
+        }
+        if (get_order_error) {
+            return types::MakeError(*get_order_error, "lookup failed");
+        }
+        std::unordered_set<std::string> used;
+        for (const auto& s : res->found) {
+            used.insert(s.order_id);
+        }
+        for (const auto& leg : pending.legs) {
+            for (const auto& [oid, st] : order_states) {
+                if (oid.empty() || used.contains(oid) ||
+                    pending.known_before.contains(oid)) {
+                    continue;
+                }
+                if (!leg.client_order_id.empty() &&
+                    !st.client_order_id.empty()) {
+                    if (st.client_order_id == leg.client_order_id &&
+                        st.symbol == leg.request.symbol) {
+                        res->found.push_back(st);
+                        used.insert(oid);
+                        break;
+                    }
+                    continue;
+                }
+                if (leg.client_order_id.empty() && st.client_order_id.empty() &&
+                    trading::MatchesPendingOrder(st, leg.request,
+                                                 pending.placed_at,
+                                                 pending.known_before)) {
+                    res->found.push_back(st);
+                    used.insert(oid);
+                    break;
+                }
+            }
+        }
+        return res;
     }
 
     // Pushes `update` as the venue would.

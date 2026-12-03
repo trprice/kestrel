@@ -262,6 +262,47 @@ bool RiskGatedVenue::IsSymbolHalted(const types::Symbol& symbol) const {
     return mHaltedSymbols.contains(norm);
 }
 
+void RiskGatedVenue::HoldEntryLocked(const types::Symbol& symbol,
+                                     std::uint64_t placement_id,
+                                     const std::string& reason) {
+    if (placement_id == 0) {
+        return;
+    }
+    const types::Symbol norm = types::NormalizeSymbol(symbol).value_or(symbol);
+    auto& ids = mHeldEntries[norm];
+    const bool first = ids.empty();
+    ids.insert(placement_id);
+    if (first) {
+        util::Notice("risk: holding new entries in " + norm +
+                     " until unanswered order settles: " + reason);
+    }
+}
+
+bool RiskGatedVenue::IsEntryHeld(const types::Symbol& symbol) const {
+    const types::Symbol norm = types::NormalizeSymbol(symbol).value_or(symbol);
+    std::lock_guard lock(mMutex);
+    const auto it = mHeldEntries.find(norm);
+    return it != mHeldEntries.end() && !it->second.empty();
+}
+
+void RiskGatedVenue::ReleaseEntryHold(const types::Symbol& symbol,
+                                      std::uint64_t placement_id) {
+    const types::Symbol norm = types::NormalizeSymbol(symbol).value_or(symbol);
+    std::lock_guard lock(mMutex);
+    auto it = mHeldEntries.find(norm);
+    if (it == mHeldEntries.end()) {
+        return;
+    }
+    if (placement_id == 0) {
+        mHeldEntries.erase(it);
+        return;
+    }
+    it->second.erase(placement_id);
+    if (it->second.empty()) {
+        mHeldEntries.erase(it);
+    }
+}
+
 void RiskGatedVenue::NewDay(std::chrono::sys_days day) {
     mPnl.ResetRealized();
     mConsecutiveLosses = 0;
@@ -362,6 +403,28 @@ types::Result<void> RiskGatedVenue::CatchUpFills(types::Timestamp now) {
                                  : mLimits.shorts && held.IsNegative();
         if (closing) {
             mConsecutiveLosses = gained.Sign() < 0 ? mConsecutiveLosses + 1 : 0;
+        }
+        if (!mHeldEntries.empty() && !fill.order_id.empty() &&
+            fill.quantity.Sign() > 0) {
+            const types::Symbol norm =
+                types::NormalizeSymbol(fill.symbol).value_or(fill.symbol);
+            if (auto held_it = mHeldEntries.find(norm);
+                held_it != mHeldEntries.end()) {
+                if (auto claimed =
+                        mOrders->FindClaimedByOrder(fill.order_id, norm)) {
+                    const std::string fq_key = norm + '\n' + fill.order_id;
+                    Decimal& seen_qty = mHeldFillQuantities[fq_key];
+                    seen_qty += fill.quantity;
+                    if (claimed->request.quantity.Sign() <= 0 ||
+                        seen_qty >= claimed->request.quantity) {
+                        mHeldFillQuantities.erase(fq_key);
+                        held_it->second.erase(claimed->placement_id);
+                        if (held_it->second.empty()) {
+                            mHeldEntries.erase(held_it);
+                        }
+                    }
+                }
+            }
         }
         mFillCursor = std::max(mFillCursor, fill.time);
     }
@@ -471,6 +534,15 @@ void RiskGatedVenue::Close(const types::Symbol& symbol, const Decimal& held,
     if (!placed) {
         if (IsAckMismatch(placed.error())) {
             HaltSymbolLocked(symbol, placed.error().message);
+        } else if (placed.error().MayHaveTakenEffect()) {
+            std::optional<PendingPlacement> pending =
+                mVenue->ReportsPendingPlacements()
+                    ? mVenue->LastPendingPlacement()
+                    : std::optional<PendingPlacement>(
+                          BuildPendingPlacement(close, now));
+            if (pending) {
+                mOrders->RememberPending(*pending);
+            }
         }
         spdlog::error("risk: could not close {} {} ({}): {}",
                       quantity.ToString(), symbol, reason,
@@ -864,6 +936,7 @@ types::Result<void> RiskGatedVenue::CheckSize(
 
 types::Result<types::OrderAcknowledgement> RiskGatedVenue::PlaceOrder(
     const types::OrderRequest& request) {
+    ClearLastPendingPlacement(this);
     std::lock_guard lock(mMutex);
     types::OrderRequest normalized = request;
     normalized.symbol =
@@ -878,6 +951,17 @@ types::Result<types::OrderAcknowledgement> RiskGatedVenue::PlaceOrder(
     if (!placed) {
         if (IsAckMismatch(placed.error())) {
             HaltSymbolLocked(normalized.symbol, placed.error().message);
+        } else if (placed.error().MayHaveTakenEffect()) {
+            std::optional<PendingPlacement> pending =
+                mVenue->ReportsPendingPlacements()
+                    ? mVenue->LastPendingPlacement()
+                    : std::optional<PendingPlacement>(
+                          BuildPendingPlacement(normalized, mClock()));
+            if (pending) {
+                const std::uint64_t id = mOrders->RememberPending(*pending);
+                HoldEntryLocked(normalized.symbol, id, placed.error().message);
+                SetLastPendingPlacement(this, std::move(*pending));
+            }
         }
         return placed;
     }
@@ -900,6 +984,7 @@ types::Result<types::OrderAcknowledgement> RiskGatedVenue::PlaceOrder(
 
 types::Result<types::OcoAcknowledgement> RiskGatedVenue::PlaceOco(
     const types::OcoRequest& request) {
+    ClearLastPendingPlacement(this);
     std::lock_guard lock(mMutex);
     // Checked as its limit order, counting as two orders: both rest, though
     // only one can fill. For a buy OCO, the stop price is above the limit
@@ -920,6 +1005,19 @@ types::Result<types::OcoAcknowledgement> RiskGatedVenue::PlaceOco(
     if (!placed) {
         if (IsAckMismatch(placed.error())) {
             HaltSymbolLocked(limit.symbol, placed.error().message);
+        } else if (placed.error().MayHaveTakenEffect()) {
+            types::OcoRequest norm_oco = request;
+            norm_oco.symbol = limit.symbol;
+            std::optional<PendingPlacement> pending =
+                mVenue->ReportsPendingPlacements()
+                    ? mVenue->LastPendingPlacement()
+                    : std::optional<PendingPlacement>(
+                          BuildPendingOcoPlacement(norm_oco, mClock()));
+            if (pending) {
+                const std::uint64_t id = mOrders->RememberPending(*pending);
+                HoldEntryLocked(limit.symbol, id, placed.error().message);
+                SetLastPendingPlacement(this, std::move(*pending));
+            }
         }
         return placed;
     }
@@ -955,6 +1053,103 @@ types::Result<types::OcoAcknowledgement> RiskGatedVenue::PlaceOco(
     return placed;
 }
 
+types::Result<bool> RiskGatedVenue::ReducesHeldEntryLocked(
+    const types::OrderRequest& request, types::Timestamp now, bool& caught_up,
+    std::optional<std::vector<types::Position>>& cached_positions) {
+    if (request.side == Side::kSell && !mLimits.shorts) {
+        // Without shorts a sale cannot add to a position (the venue refuses
+        // what is not held), so an exit always passes, even when the holdings
+        // cannot be read.
+        return true;
+    }
+    if (!caught_up) {
+        if (auto caught = CatchUpFills(now)) {
+            caught_up = true;
+        } else {
+            spdlog::warn(
+                "risk: could not read fills while checking unanswered-order "
+                "hold: {}",
+                caught.error().ToString());
+        }
+    }
+    if (const auto it = mHeldEntries.find(request.symbol);
+        it == mHeldEntries.end() || it->second.empty()) {
+        return true;
+    }
+    Decimal long_held;
+    Decimal short_held;
+    if (caught_up || mCounting) {
+        for (const auto& pos : mPnl.Positions()) {
+            const types::Symbol sym =
+                types::NormalizeSymbol(pos.symbol).value_or(pos.symbol);
+            if (sym == request.symbol) {
+                if (pos.quantity.Sign() > 0) {
+                    long_held = std::max(long_held, pos.quantity);
+                } else if (mLimits.shorts && pos.quantity.Sign() < 0) {
+                    short_held = std::max(short_held, -pos.quantity);
+                }
+            }
+        }
+    }
+    const bool already_reduces =
+        request.side == Side::kSell ? request.quantity <= long_held
+                                    : request.quantity <= short_held;
+    if (already_reduces) {
+        return true;
+    }
+    std::optional<types::Error> pos_error;
+    if (!cached_positions) {
+        auto fetched = mVenue->GetPositions();
+        if (fetched) {
+            cached_positions = std::move(*fetched);
+        } else {
+            pos_error = fetched.error();
+        }
+    }
+    if (cached_positions) {
+        for (const auto& pos : *cached_positions) {
+            const types::Symbol sym =
+                types::NormalizeSymbol(pos.symbol).value_or(pos.symbol);
+            if (sym == request.symbol) {
+                if (pos.quantity.Sign() > 0) {
+                    long_held = std::max(long_held, pos.quantity);
+                } else if (pos.quantity.Sign() < 0) {
+                    short_held = std::max(short_held, -pos.quantity);
+                }
+            }
+        }
+    }
+    if (request.side == Side::kSell) {
+        if (request.quantity <= long_held) {
+            return true;
+        }
+        if (!mLimits.shorts && short_held.IsZero()) {
+            if (const auto parts = types::SplitSymbol(request.symbol);
+                parts && parts->quote.has_value()) {
+                auto balances = mVenue->GetBalances();
+                if (!balances) {
+                    return Reject("could not read balances: " +
+                                  balances.error().ToString());
+                }
+                for (const auto& bal : *balances) {
+                    if (bal.asset == parts->base && bal.total.Sign() > 0) {
+                        long_held = std::max(long_held, bal.total);
+                    }
+                }
+            }
+        }
+        if (request.quantity <= long_held) {
+            return true;
+        }
+    } else if (request.quantity <= short_held) {
+        return true;
+    }
+    if (pos_error) {
+        return Reject("could not read positions: " + pos_error->ToString());
+    }
+    return false;
+}
+
 types::Result<void> RiskGatedVenue::Admit(const types::OrderRequest& request,
                                           std::size_t orders) {
     const types::Timestamp now = mClock();
@@ -987,6 +1182,21 @@ types::Result<void> RiskGatedVenue::Admit(const types::OrderRequest& request,
                           watched.error().ToString());
         }
         caught_up = watched.has_value();
+    }
+    const auto held_entry_it = mHeldEntries.find(request.symbol);
+    const bool entry_held =
+        held_entry_it != mHeldEntries.end() && !held_entry_it->second.empty();
+    std::optional<std::vector<types::Position>> cached_positions;
+    if (entry_held) {
+        auto reduces_entry_hold = ReducesHeldEntryLocked(
+            request, now, caught_up, cached_positions);
+        if (!reduces_entry_hold) {
+            return std::unexpected(reduces_entry_hold.error());
+        }
+        if (!*reduces_entry_hold) {
+            return Reject("unanswered order on " + request.symbol +
+                          " has not settled yet");
+        }
     }
     bool loss_limit = false;  // blocked by a reached loss limit, not a halt
     if (mHalted) {
@@ -1034,10 +1244,13 @@ types::Result<void> RiskGatedVenue::Admit(const types::OrderRequest& request,
                         mLimits.max_total_notional || mLimits.max_symbol_share;
     std::map<types::Symbol, Decimal> holdings;
     if (blocked || sizing) {
-        auto fetched = mVenue->GetPositions();
-        if (!fetched) {
-            return Reject("could not read positions: " +
-                          fetched.error().ToString());
+        if (!cached_positions) {
+            auto fetched = mVenue->GetPositions();
+            if (!fetched) {
+                return Reject("could not read positions: " +
+                              fetched.error().ToString());
+            }
+            cached_positions = std::move(*fetched);
         }
         auto caught = caught_up ? types::Result<void>{} : CatchUpFills(now);
         if (!caught && !blocked) {
@@ -1051,7 +1264,7 @@ types::Result<void> RiskGatedVenue::Admit(const types::OrderRequest& request,
                 "position counts as held: {}",
                 caught.error().ToString());
         }
-        holdings = Holdings(*fetched, caught.has_value());
+        holdings = Holdings(*cached_positions, caught.has_value());
     }
     const auto found = holdings.find(request.symbol);
     const Decimal held = found != holdings.end() ? found->second : Decimal();

@@ -3634,4 +3634,266 @@ TEST(Breakout, GappedEntryBuyStopPartiallyFillsAndProtectsFilledLots) {
     EXPECT_TRUE(res->positions.empty());
 }
 
+TEST(Breakout,
+     UnansweredEntriesAdoptActiveOrdersAndLateFillsForLongThrowbackAndShort) {
+    // 1. Long buy-stop (Arm): unanswered kTimeout sets BusyWithOrders(), avoids
+    // CancelOrder("") if arm_bars elapses first, cancels immediately when
+    // adopted after expiry, or enters + places protective stop on fill.
+    {
+        std::vector<std::string> errors;
+        FakeContext ctx;
+        ctx.log = LogContext(
+            "breakout", [&](LogContext::Level lvl, std::string_view line) {
+                if (lvl == LogContext::Level::kError) {
+                    errors.emplace_back(line);
+                }
+            });
+        Breakout strategy(Params());  // arm_bars = 1
+        ctx.venue.reject_category = types::ErrorCategory::kTimeout;
+        Feed(strategy, ctx);
+        EXPECT_TRUE(strategy.BusyWithOrders());
+
+        // Quiet bar elapses arm_bars while mEntryId is still unknown: must NOT
+        // send CancelOrder("").
+        ctx.venue.reject_category.reset();
+        Feed(strategy, ctx, kQuietBar);
+        EXPECT_TRUE(ctx.venue.cancels.empty());
+        EXPECT_TRUE(strategy.BusyWithOrders());
+
+        // Poll finds the order active -> adopted and immediately disarmed!
+        ctx.venue.cancel_result = trading::CancelOutcome::kCancelled;
+        types::OrderStatus active;
+        active.order_id = "late-stop-1";
+        active.symbol = kSymbol;
+        active.side = Side::kBuy;
+        active.type = types::OrderType::kStop;
+        active.quantity = D("1");
+        active.state = types::OrderState::kNew;
+        strategy.OnOrderUpdate(ctx, active);
+        EXPECT_FALSE(strategy.BusyWithOrders());
+        ASSERT_EQ(ctx.tracked_orders, std::vector<std::string>{"late-stop-1"});
+        ASSERT_EQ(ctx.venue.cancels, std::vector<std::string>{"late-stop-1"});
+        EXPECT_TRUE(errors.empty());
+    }
+
+    // 2. Throwback limit (ArmThrowback): unanswered kNetwork preserves mLevels,
+    // clears BusyWithOrders() on grace expiry, and adopts a post-grace-expiry
+    // late fill with its protective stop!
+    {
+        std::vector<std::string> errors;
+        FakeContext ctx;
+        ctx.log = LogContext(
+            "breakout", [&](LogContext::Level lvl, std::string_view line) {
+                if (lvl == LogContext::Level::kError) {
+                    errors.emplace_back(line);
+                }
+            });
+        auto p = Params();
+        p.entry = BreakoutParams::Entry::kThrowback;
+        Breakout strategy(p);
+        // Watching NR4 (high 13, trigger 13.01, stop 10.98).
+        Feed(strategy, ctx);
+
+        // Confirming close above 13.01 triggers ArmThrowback -> kNetwork!
+        ctx.venue.reject_category = types::ErrorCategory::kNetwork;
+        Feed(strategy, ctx, {"12.5", "14", "12.5", "13.5"});
+        EXPECT_TRUE(strategy.BusyWithOrders());
+        ctx.venue.reject_category.reset();
+
+        // Grace period expires unfound (empty order_id, kExpired).
+        types::OrderStatus expired;
+        expired.symbol = kSymbol;
+        expired.side = Side::kBuy;
+        expired.state = types::OrderState::kExpired;
+        strategy.OnOrderUpdate(ctx, expired);
+        EXPECT_FALSE(strategy.BusyWithOrders());
+
+        // Very late throwback fill arrives after grace expiry -> adopts mLevels
+        // and places protective stop at 10.98 with zero error logs!
+        strategy.OnFill(ctx, FillOf("late-tb-1", Side::kBuy, "1", "13"));
+        EXPECT_TRUE(errors.empty());
+        ASSERT_EQ(ctx.venue.orders.size(), 1u);
+        EXPECT_EQ(ctx.venue.orders[0].side, Side::kSell);
+        EXPECT_EQ(ctx.venue.orders[0].type, types::OrderType::kStop);
+        EXPECT_EQ(ctx.venue.orders[0].quantity, D("1"));
+        EXPECT_EQ(ctx.venue.orders[0].stop_price, D("10.98"));
+    }
+
+    // 3. Short market entry (direction = kShort, confirm = kCloses): unanswered
+    // kTimeout -> grace expiry -> late short fill adopts short position and
+    // places protective BUY stop above the setup!
+    {
+        std::vector<std::string> errors;
+        FakeContext ctx;
+        ctx.bars.clear();
+        const types::Decimal about = D("25");
+        for (const auto& b : std::vector<std::array<const char*, 4>>{
+                 {"12", "14", "10", "12"},
+                 {"12", "13", "10", "12"},
+                 {"12", "15", "10", "12"},
+                 {"12", "14", "10", "12"},
+                 {"12", "13", "11", "12"}}) {
+            types::Bar bar;
+            bar.open_time = Hour(static_cast<int>(ctx.bars.size()));
+            bar.open = about - D(b[0]);
+            bar.high = about - D(b[2]);
+            bar.low = about - D(b[1]);
+            bar.close = about - D(b[3]);
+            ctx.bars.push_back(bar);
+        }
+        ctx.log = LogContext(
+            "breakout", [&](LogContext::Level lvl, std::string_view line) {
+                if (lvl == LogContext::Level::kError) {
+                    errors.emplace_back(line);
+                }
+            });
+
+        auto sp = Params();
+        sp.direction = BreakoutParams::Direction::kShort;
+        sp.confirm = BreakoutParams::Confirm::kCloses;
+        sp.confirm_closes = 1;
+        Breakout strategy(sp);
+        Feed(strategy, ctx);  // watching short NR4 (trigger 11.99, stop 14.02)
+
+        // Close below 11.99 triggers EnterAtMarket (sell) -> kTimeout!
+        ctx.venue.reject_category = types::ErrorCategory::kTimeout;
+        types::Bar breakdown;
+        breakdown.open_time = Hour(5);
+        breakdown.open = D("12.5");
+        breakdown.high = D("12.5");
+        breakdown.low = D("11");
+        breakdown.close = D("11.5");
+        ctx.bars.push_back(breakdown);
+        strategy.OnBar(ctx, kSymbol, Timeframe::kH1, breakdown);
+        EXPECT_TRUE(strategy.BusyWithOrders());
+        ctx.venue.reject_category.reset();
+
+        types::OrderStatus expired;
+        expired.symbol = kSymbol;
+        expired.side = Side::kSell;
+        expired.state = types::OrderState::kExpired;
+        strategy.OnOrderUpdate(ctx, expired);
+        EXPECT_FALSE(strategy.BusyWithOrders());
+
+        // Late short fill arrives -> adopts short (-1) and places buy-stop at
+        // 14.02!
+        strategy.OnFill(ctx, FillOf("late-short-1", Side::kSell, "1", "11.5"));
+        EXPECT_TRUE(errors.empty());
+        const auto held = strategy.HeldPositions();
+        ASSERT_TRUE(held.has_value());
+        EXPECT_EQ(held->at(kSymbol), D("-1"));
+        ASSERT_EQ(ctx.venue.orders.size(), 1u);
+        EXPECT_EQ(ctx.venue.orders[0].side, Side::kBuy);
+        EXPECT_EQ(ctx.venue.orders[0].type, types::OrderType::kStop);
+        EXPECT_EQ(ctx.venue.orders[0].quantity, D("1"));
+        EXPECT_EQ(ctx.venue.orders[0].stop_price, D("14.02"));
+    }
+
+    // 4. Reversal (reverse = true): unanswered short reversal market entry
+    // preserves mShort/mReversal across grace expiry and adopts late fill!
+    {
+        std::vector<std::string> errors;
+        FakeContext ctx;
+        ctx.log = LogContext(
+            "breakout", [&](LogContext::Level lvl, std::string_view line) {
+                if (lvl == LogContext::Level::kError) {
+                    errors.emplace_back(line);
+                }
+            });
+        auto rp = Params();
+        rp.reverse = true;
+        Breakout strategy(rp);
+        Feed(strategy, ctx);  // arms order-1 (buy-stop @ 13.01, stop 10.98)
+        strategy.OnFill(ctx, FillOf("order-1", Side::kBuy, "1", "13.01"));
+        // order-2 is the protective sell-stop @ 10.98. When it fills, Reverse
+        // places a short market sell -> make that unanswered!
+        ctx.venue.reject_category = types::ErrorCategory::kTimeout;
+        strategy.OnFill(ctx, FillOf("order-2", Side::kSell, "1", "10.98"));
+        EXPECT_TRUE(strategy.BusyWithOrders());
+        ctx.venue.reject_category.reset();
+
+        types::OrderStatus expired;
+        expired.symbol = kSymbol;
+        expired.side = Side::kSell;
+        expired.state = types::OrderState::kExpired;
+        strategy.OnOrderUpdate(ctx, expired);
+        EXPECT_FALSE(strategy.BusyWithOrders());
+
+        // Late fill of the reversal short arrives -> adopts short with stop
+        // above failed.high (13 + 10 bps = 13.02)!
+        strategy.OnFill(ctx, FillOf("late-rev-1", Side::kSell, "1", "10.98"));
+        EXPECT_TRUE(errors.empty());
+        ASSERT_EQ(ctx.venue.orders.size(), 3u);
+        EXPECT_EQ(ctx.venue.orders[2].side, Side::kBuy);
+        EXPECT_EQ(ctx.venue.orders[2].type, types::OrderType::kStop);
+        EXPECT_EQ(ctx.venue.orders[2].stop_price, D("13.02"));
+    }
+
+    // 5. Partial fill on mUnansweredEntry after OnSessionClosing sets
+    // mDisarmOnAdopt: disarms the resting remainder and protects (or flattens
+    // when flatten_at_close = true); and a partial fill with empty order_id
+    // retains mUnansweredEntry + mDisarmOnAdopt until OnOrderUpdate arrives!
+    for (const bool flatten : {false, true}) {
+        FakeContext ctx;
+        auto p = Params();
+        p.flatten_at_close = flatten;
+        Breakout strategy(p);
+        ctx.venue.reject_category = types::ErrorCategory::kTimeout;
+        Feed(strategy, ctx);  // Arm buy-stop 1 @ 13.01 -> unanswered!
+        ctx.venue.reject_category.reset();
+        ctx.venue.cancel_result = trading::CancelOutcome::kCancelled;
+
+        strategy.OnSessionClosing(ctx, Hour(8));  // sets mDisarmOnAdopt = true
+        EXPECT_TRUE(ctx.venue.cancels.empty());
+
+        // Partial fill (0.4 of 1.0) arrives BEFORE OnOrderUpdate.
+        strategy.OnFill(ctx, FillOf("entry-44", Side::kBuy, "0.4", "13.01"));
+        if (!flatten) {
+            ASSERT_EQ(ctx.venue.cancels, std::vector<std::string>{"entry-44"});
+            ASSERT_EQ(ctx.venue.orders.size(), 1u);
+            EXPECT_EQ(ctx.venue.orders[0].type, types::OrderType::kStop);
+            EXPECT_EQ(ctx.venue.orders[0].side, Side::kSell);
+            EXPECT_EQ(ctx.venue.orders[0].quantity, D("0.4"));
+            EXPECT_EQ(ctx.venue.orders[0].stop_price, D("10.98"));
+        } else {
+            ASSERT_EQ(ctx.venue.cancels,
+                      (std::vector<std::string>{"entry-44", "order-1"}));
+            ASSERT_GE(ctx.venue.orders.size(), 2u);
+            EXPECT_EQ(ctx.venue.orders.back().type, types::OrderType::kMarket);
+            EXPECT_EQ(ctx.venue.orders.back().side, Side::kSell);
+            EXPECT_EQ(ctx.venue.orders.back().quantity, D("0.4"));
+        }
+    }
+    {
+        FakeContext ctx;
+        Breakout strategy(Params());
+        ctx.venue.reject_category = types::ErrorCategory::kTimeout;
+        Feed(strategy, ctx);
+        ctx.venue.reject_category.reset();
+        ctx.venue.cancel_result = trading::CancelOutcome::kCancelled;
+        strategy.OnSessionClosing(ctx, Hour(8));
+
+        // Partial fill with empty order_id keeps mUnansweredEntry and
+        // mDisarmOnAdopt intact until OnOrderUpdate delivers order_id!
+        strategy.OnFill(ctx, FillOf("", Side::kBuy, "0.4", "13.01"));
+        EXPECT_TRUE(ctx.venue.cancels.empty());
+        EXPECT_TRUE(ctx.venue.orders.empty());
+
+        types::OrderStatus part;
+        part.order_id = "entry-45";
+        part.symbol = kSymbol;
+        part.side = Side::kBuy;
+        part.type = types::OrderType::kStop;
+        part.quantity = D("1");
+        part.filled_quantity = D("0.4");
+        part.state = types::OrderState::kPartiallyFilled;
+        strategy.OnOrderUpdate(ctx, part);
+
+        ASSERT_EQ(ctx.venue.cancels, std::vector<std::string>{"entry-45"});
+        ASSERT_EQ(ctx.venue.orders.size(), 1u);
+        EXPECT_EQ(ctx.venue.orders[0].type, types::OrderType::kStop);
+        EXPECT_EQ(ctx.venue.orders[0].quantity, D("0.4"));
+    }
+}
+
 }  // namespace kestrel::strategy

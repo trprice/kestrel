@@ -40,6 +40,30 @@ types::Decimal ReceivedOnBuy(const types::Fill& fill,
 types::Decimal RoundDownToLot(Context& context, const types::Symbol& symbol,
                               const types::Decimal& quantity);
 
+// Whether `error` from a PlaceOrder or PlaceOco call on `venue` means the
+// order may have taken effect on the venue (excluding acknowledgement
+// mismatches and pre-send errors that never reached the venue).
+bool MayHavePlaced(const trading::TradingVenue& venue,
+                   const types::Error& error);
+
+enum class SubmitOutcome { kAccepted, kRefused, kUnanswered };
+
+struct Submission {
+    SubmitOutcome outcome = SubmitOutcome::kRefused;
+    std::optional<types::OrderAcknowledgement> ack;
+    std::string client_order_id;
+    std::optional<trading::PendingPlacement> pending;
+
+    explicit operator bool() const {
+        return outcome == SubmitOutcome::kAccepted;
+    }
+};
+
+// Places the order and distinguishes an accepted order, a definite refusal or
+// immediate unfilled close, and an unanswered call that may have taken effect.
+Submission SubmitOrder(Context& context, const types::OrderRequest& request,
+                       std::string_view what);
+
 // Places the order. If the venue refuses it, or acknowledges it already
 // closed without a fill (no fill will come), logs a warning through
 // context.Log() and returns nothing.

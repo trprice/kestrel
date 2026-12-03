@@ -196,6 +196,10 @@ class KrakenTradingVenue : public TradingVenue {
     bool HasSharedAccountFills() const override { return true; }
     std::string ClientOrderIdPrefix() const override;
     bool OwnsClientOrderId(std::string_view client_order_id) const override;
+    bool ReportsPendingPlacements() const override { return true; }
+    std::optional<PendingPlacement> LastPendingPlacement() const override;
+    types::Result<PendingLookupResult> LookupPendingPlacement(
+        const PendingPlacement& pending) override;
 
    private:
     class ExecutionStream;

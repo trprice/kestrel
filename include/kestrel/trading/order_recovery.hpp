@@ -1,6 +1,8 @@
 #pragma once
 
+#include <chrono>
 #include <cstddef>
+#include <cstdint>
 #include <deque>
 #include <functional>
 #include <mutex>
@@ -70,6 +72,34 @@ std::optional<std::string> CheckPlacedOrder(
     const types::OrderStatus& status, const types::OrderRequest& ruled_request,
     std::string_view expected_client_id = {}, bool require_client_id = false);
 
+// Thread-local publication helpers for TradingVenue::LastPendingPlacement().
+void ClearLastPendingPlacement(const TradingVenue* venue);
+void SetLastPendingPlacement(const TradingVenue* venue,
+                             PendingPlacement placement);
+std::optional<PendingPlacement> GetLastPendingPlacement(
+    const TradingVenue* venue);
+
+PendingPlacement BuildPendingPlacement(const types::OrderRequest& request,
+                                       types::Timestamp placed_at);
+PendingPlacement BuildPendingOcoPlacement(const types::OcoRequest& request,
+                                          types::Timestamp placed_at);
+
+inline constexpr std::chrono::seconds kPendingClockSkew{60};
+// An unanswered placement that reached the venue is created there within
+// seconds; an order with the same details created later than this after it
+// is someone else's (a manual trade), not ours.
+inline constexpr std::chrono::minutes kPendingMatchWindow{5};
+// Unclaimed pending slots older than this, against the newest placement's
+// time, are dropped.
+inline constexpr std::chrono::hours kPendingSlotLifetime{24};
+
+// Whether `order` matches an unanswered `request` placed at `placed_at` (with
+// `known_before` order IDs excluded).
+bool MatchesPendingOrder(const types::OrderStatus& order,
+                         const types::OrderRequest& request,
+                         types::Timestamp placed_at,
+                         const std::unordered_set<std::string>& known_before);
+
 enum class FillOwnership {
     kOwned,       // placed or adopted by this run
     kForeign,     // placed by another run or manually on the account
@@ -84,10 +114,11 @@ struct OwnershipVerdict {
 // Thread-safe registry of order IDs and client order IDs belonging to this
 // run, shared by RiskGatedVenue and Runner so live account-wide GetFills
 // streams ignore manual or concurrent runs' fills. Leaf lock: Classify never
-// holds its mutex while calling venue.GetOrder.
+// holds its mutex while calling venue.GetOrder or venue.ClaimPendingOrder.
 class OwnedOrders {
    public:
     static constexpr std::size_t kMaxEntries = 100'000;
+    static constexpr std::size_t kMaxPending = 1'000;
 
     struct BoundedSet {
         std::size_t capacity = kMaxEntries;
@@ -102,11 +133,35 @@ class OwnedOrders {
         bool Contains(const std::string& key) const;
     };
 
+    struct ClaimedPending {
+        std::uint64_t placement_id = 0;
+        std::size_t leg_index = 0;
+        types::OrderRequest request;
+        std::string client_order_id;
+        types::Timestamp placed_at{};
+        std::string order_id;
+    };
+
     void RememberOrder(const std::string& order_id,
                        std::string_view symbol = {});
     void RememberClientId(const std::string& client_id);
     bool KnowsOrder(const std::string& order_id,
                     std::string_view symbol = {}) const;
+
+    // Registers `placement` (assigning `placement.id` if zero) so late orders
+    // and fills without client order IDs (Schwab) can be claimed 1-for-1 by
+    // content, even after the runner's entry-hold grace period has expired.
+    std::uint64_t RememberPending(PendingPlacement& placement);
+    void ClaimPending(std::uint64_t placement_id, std::size_t leg_index,
+                      const std::string& order_id,
+                      std::string_view symbol = {});
+    std::optional<ClaimedPending> FindClaimedByOrder(
+        const std::string& order_id, std::string_view symbol = {}) const;
+    std::vector<ClaimedPending> FindClaimedByPlacement(
+        std::uint64_t placement_id) const;
+    bool HasClaimedPlacement(std::uint64_t placement_id) const;
+    std::optional<ClaimedPending> TryClaimStatus(
+        const types::OrderStatus& status, TradingVenue& venue);
 
     // Returns true the first time `fill_id` is noted as a foreign fill, so
     // shared callers log each ignored foreign fill at most once.
@@ -115,6 +170,16 @@ class OwnedOrders {
     OwnershipVerdict Classify(const types::Fill& fill, TradingVenue& venue);
 
    private:
+    struct PendingSlot {
+        std::uint64_t placement_id = 0;
+        std::size_t leg_index = 0;
+        types::OrderRequest request;
+        std::string client_order_id;
+        types::Timestamp placed_at{};
+        std::unordered_set<std::string> known_before;
+        std::string claimed_order_id;
+    };
+
     static std::string OrderKey(std::string_view symbol,
                                 const std::string& order_id);
     bool KnowsOrderLocked(std::string_view symbol,
@@ -123,12 +188,16 @@ class OwnedOrders {
     // (`venue_owns`, asked outside the lock) or the caller supplied it.
     bool MatchesClientLocked(std::string_view client_id,
                              bool venue_owns) const;
+    void MarkClientPendingLocked(std::string_view client_id,
+                                 const std::string& order_id);
 
     mutable std::mutex mMutex;
+    std::uint64_t mNextPendingId = 0;
     BoundedSet mOwned;
     BoundedSet mClientIds;
     BoundedSet mForeign;
     BoundedSet mWarnedForeignFills;
+    std::deque<PendingSlot> mPending;
 };
 
 // Thread-safe bounded tracker for impossible trade/fill rows skipped in

@@ -166,6 +166,11 @@ struct RunnerOptions {
     // ended with OnOrderUpdate if the venue answers kNotFound, waited for
     // (an error logged once) if it confirms the order filled.
     std::size_t overdue_fill_polls = 3;
+    // Poll passes to hold new entries on a symbol and look for an order whose
+    // PlaceOrder or PlaceOco failed with Error::MayHaveTakenEffect() before
+    // logging an error, releasing the hold, and ending it with OnOrderUpdate
+    // (under 1 is taken as 1).
+    std::size_t unanswered_order_polls = 3;
 };
 
 // Which of `open` (the orders open on the venue) are entries, to cancel when a

@@ -89,6 +89,9 @@ class TrendEnsemble : public Strategy {
         // trades whatever the threshold. The count, not which models: one in
         // and another out leaves the weight as it was.
         std::optional<std::size_t> traded_long;
+        // Signal of an unanswered order, committed to traded_long only if the
+        // order is adopted or fills.
+        std::optional<std::size_t> pending_traded_long;
     };
 
     // Counts the bars of `symbol` after the last counted one into its models.

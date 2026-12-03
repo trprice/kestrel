@@ -2304,4 +2304,185 @@ TEST(MarketMakerProtectionTest,
     EXPECT_EQ(MarketOrders(m)[1].quantity, D("0.5"));
 }
 
+TEST(MarketMakerTest,
+     IgnoresStaleActiveUpdateForPulledQuoteAndAdoptsUnansweredOrders) {
+    auto p = Params();
+    p.quiet_pull = std::chrono::milliseconds(1000);
+    p.protection.stop_loss = true;
+    Maker m("1", p);
+
+    // 1. Resting quotes order-1 (bid @ 99.90) and order-2 (ask @ 100.10) are
+    // pulled on quiet_pull; a late active OnOrderUpdate for order-1 must be
+    // ignored (neither re-adopted nor cancelled again).
+    m.Quote("99.99", "100.01");
+    ASSERT_EQ(m.Orders().size(), 2u);
+    m.context.now += seconds(1);
+    m.strategy.OnTimer(m.context);
+    ASSERT_EQ(m.context.venue.cancelled,
+              (std::vector<std::string>{"order-1", "order-2"}));
+
+    types::OrderStatus stale = StatusOf("order-1", OrderState::kNew);
+    stale.symbol = kSymbol;
+    stale.side = Side::kBuy;
+    stale.type = types::OrderType::kLimit;
+    stale.quantity = D("0.5");
+    stale.limit_price = D("99.90");
+    m.strategy.OnOrderUpdate(m.context, stale);
+    EXPECT_FALSE(m.strategy.BusyWithOrders());
+    EXPECT_EQ(m.context.venue.cancelled.size(), 2u);
+
+    // Next quote places fresh quotes (proving mBids[0] was NOT re-occupied by
+    // stale order-1), and here PlaceOrder times out -> recorded in mUnanswered!
+    m.context.venue.reject_category = types::ErrorCategory::kTimeout;
+    m.Quote("99.99", "100.01");
+    m.context.venue.reject_category.reset();
+    EXPECT_TRUE(m.strategy.BusyWithOrders());
+
+    // Even while mUnanswered holds a pending bid @ 99.90, a late active update
+    // for the previously pulled order-1 is still ignored!
+    m.strategy.OnOrderUpdate(m.context, stale);
+    EXPECT_TRUE(m.strategy.BusyWithOrders());
+
+    // Genuine unanswered bid order-3 @ 99.90 IS adopted, and unanswered ask
+    // clears on grace-expiry kExpired!
+    types::OrderStatus live_bid = StatusOf("order-3", OrderState::kNew);
+    live_bid.symbol = kSymbol;
+    live_bid.side = Side::kBuy;
+    live_bid.type = types::OrderType::kLimit;
+    live_bid.quantity = D("0.5");
+    live_bid.limit_price = D("99.90");
+    m.strategy.OnOrderUpdate(m.context, live_bid);
+    EXPECT_TRUE(m.strategy.BusyWithOrders());  // ask still unanswered
+
+    types::OrderStatus ask_exp = StatusOf("", OrderState::kExpired);
+    ask_exp.symbol = kSymbol;
+    ask_exp.side = Side::kSell;
+    ask_exp.type = types::OrderType::kLimit;
+    ask_exp.quantity = D("0.5");
+    ask_exp.limit_price = D("100.10");
+    m.strategy.OnOrderUpdate(m.context, ask_exp);
+    EXPECT_FALSE(m.strategy.BusyWithOrders());
+
+    // Prove order-3 was adopted into mBids[0]: quiet_pull cancels order-3!
+    m.context.now += seconds(1);
+    m.strategy.OnTimer(m.context);
+    ASSERT_EQ(m.context.venue.cancelled.size(), 3u);
+    EXPECT_EQ(m.context.venue.cancelled.back(), "order-3");
+
+    // 2. Unanswered market exit (stop_loss): holds off duplicate exits until
+    // adopted or grace-expired!
+    m.strategy.OnFill(m.context, FillOf(Side::kBuy, "0.5"));  // +0.5 at 100
+    m.context.venue.reject_category = types::ErrorCategory::kTimeout;
+    m.Quote("99.50", "99.52");  // stop_loss triggers unanswered market sell
+    m.context.venue.reject_category.reset();
+    EXPECT_TRUE(m.strategy.BusyWithOrders());
+    EXPECT_TRUE(MarketOrders(m).empty());
+
+    // Subsequent quote before resolution must NOT fire a duplicate market sell.
+    m.context.now += seconds(1);
+    m.Quote("99.50", "99.52");
+    EXPECT_TRUE(MarketOrders(m).empty());
+
+    // Grace-expiry kExpired clears unanswered exit -> next quote retries exit!
+    types::OrderStatus exit_exp = StatusOf("", OrderState::kExpired);
+    exit_exp.symbol = kSymbol;
+    exit_exp.side = Side::kSell;
+    exit_exp.type = types::OrderType::kMarket;
+    exit_exp.quantity = D("0.5");
+    m.strategy.OnOrderUpdate(m.context, exit_exp);
+    EXPECT_FALSE(m.strategy.BusyWithOrders());
+
+    m.context.now += seconds(1);
+    m.Quote("99.50", "99.52");
+    ASSERT_EQ(MarketOrders(m).size(), 1u);
+    EXPECT_EQ(MarketOrders(m)[0].quantity, D("0.5"));
+}
+
+TEST(MarketMakerTest,
+     ClosedOrderUpdatesAndFillsKeepUnansweredAliveAndQuietPullPullsAdopted) {
+    auto p = Params();
+    p.max_quote_age = std::chrono::milliseconds(5000);
+    p.quiet_pull = std::chrono::milliseconds(1000);
+    Maker m("2", p);  // ample inventory + room on both sides
+
+    m.Quote("99.99", "100.01");  // order-1 bid @ 99.90, order-2 ask @ 100.10
+    ASSERT_EQ(m.Orders().size(), 2u);
+
+    // At +6 s, Manage() pulls order-1 and order-2 (too old) and sends
+    // replacements at the SAME prices, which fail with kTimeout (with minted
+    // client_order_id on the bid).
+    m.context.now += seconds(6);
+    m.context.venue.reject_category = types::ErrorCategory::kTimeout;
+    trading::PendingPlacement pending_bid;
+    pending_bid.symbol = kSymbol;
+    types::OrderRequest bid_req;
+    bid_req.symbol = kSymbol;
+    bid_req.side = Side::kBuy;
+    bid_req.type = types::OrderType::kLimit;
+    bid_req.quantity = D("0.5");
+    bid_req.limit_price = D("99.90");
+    pending_bid.legs.push_back(
+        trading::PendingOrderLeg{bid_req, "cid-bid-new", false});
+    trading::SetLastPendingPlacement(&m.context.venue, pending_bid);
+    m.Quote("99.99", "100.01");
+    trading::ClearLastPendingPlacement(&m.context.venue);
+    m.context.venue.reject_category.reset();
+    ASSERT_EQ(m.context.venue.cancelled,
+              (std::vector<std::string>{"order-1", "order-2"}));
+    EXPECT_TRUE(m.strategy.BusyWithOrders());
+
+    // 1. Pulled order-1's kCancelled update (same price, empty client_order_id)
+    // must NOT erase the unanswered replacement bid!
+    types::OrderStatus old_cancel = StatusOf("order-1", OrderState::kCancelled);
+    old_cancel.symbol = kSymbol;
+    old_cancel.side = Side::kBuy;
+    old_cancel.type = types::OrderType::kLimit;
+    old_cancel.quantity = D("0.5");
+    old_cancel.limit_price = D("99.90");
+    m.strategy.OnOrderUpdate(m.context, old_cancel);
+
+    // 2. A late fill on closed order-1 AND a fill with a different
+    // client_order_id must NOT consume the unanswered "cid-bid-new" bid!
+    auto closed_fill = FillOf(Side::kBuy, "0.5", "order-1");
+    closed_fill.price = D("99.90");
+    m.strategy.OnFill(m.context, closed_fill);
+
+    auto other_cid_fill = FillOf(Side::kBuy, "0.5", "foreign-99");
+    other_cid_fill.price = D("99.90");
+    other_cid_fill.client_order_id = "cid-other";
+    m.strategy.OnFill(m.context, other_cid_fill);
+
+    // The real unanswered bid ("cid-bid-new", order-3) arrives active and IS
+    // adopted!
+    types::OrderStatus real_bid = StatusOf("order-3", OrderState::kNew);
+    real_bid.client_order_id = "cid-bid-new";
+    real_bid.symbol = kSymbol;
+    real_bid.side = Side::kBuy;
+    real_bid.type = types::OrderType::kLimit;
+    real_bid.quantity = D("0.5");
+    real_bid.limit_price = D("99.90");
+    m.strategy.OnOrderUpdate(m.context, real_bid);
+
+    // 3. quiet_pull fires (+1 s): pulls order-3 and sets mQuietPulled = true
+    // while the unanswered ask @ 100.10 is still pending. When order-4 (the
+    // unanswered ask) arrives active during silence, MarketMaker adopts AND
+    // immediately pulls order-4 instead of leaving it resting!
+    m.context.now += seconds(1);
+    m.strategy.OnTimer(m.context);
+    ASSERT_EQ(m.context.venue.cancelled,
+              (std::vector<std::string>{"order-1", "order-2", "order-3"}));
+
+    types::OrderStatus late_ask = StatusOf("order-4", OrderState::kNew);
+    late_ask.symbol = kSymbol;
+    late_ask.side = Side::kSell;
+    late_ask.type = types::OrderType::kLimit;
+    late_ask.quantity = D("0.5");
+    late_ask.limit_price = D("100.10");
+    m.strategy.OnOrderUpdate(m.context, late_ask);
+    EXPECT_FALSE(m.strategy.BusyWithOrders());
+    EXPECT_EQ(
+        m.context.venue.cancelled,
+        (std::vector<std::string>{"order-1", "order-2", "order-3", "order-4"}));
+}
+
 }  // namespace

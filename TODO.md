@@ -659,6 +659,8 @@ the header of the code concerned.
 - [x] Run recording: fills and P&L snapshots in the database (`[recording]`)
 
 ### Strategy system and risk gate
+- [x] Hold new entries, alert, and claim late fills after unanswered placements
+      ([#58](https://github.com/trprice/kestrel/issues/58)).
 - [x] `Runner`: active orders answered `kNotFound` for `missing_order_polls`
       consecutive polls (default 3) log an error and end with a synthesized
       `kExpired` `OnOrderUpdate`; an overdue `kFilled` order the venue confirms
@@ -975,6 +977,8 @@ the header of the code concerned.
       regular-session filter uses the calendar (early closes, holidays).
 
 ### Breakout strategy
+- [x] `breakout`: hold unanswered entries and adopt recovered orders or late
+      fills ([#58](https://github.com/trprice/kestrel/issues/58)).
 - [x] `breakout`: check the holding (`StillHeld`: held, sold, unknown) before
       resending an unanswered exit
       ([#45](https://github.com/trprice/kestrel/issues/45)).

@@ -1653,6 +1653,22 @@ struct FakeComponents {
         bool OwnsClientOrderId(std::string_view id) const override {
             return mVenue->OwnsClientOrderId(id);
         }
+        bool ReportsPendingPlacements() const override {
+            return mVenue->ReportsPendingPlacements();
+        }
+        std::optional<trading::PendingPlacement> LastPendingPlacement()
+            const override {
+            return mVenue->LastPendingPlacement();
+        }
+        types::Result<trading::PendingLookupResult> LookupPendingPlacement(
+            const trading::PendingPlacement& pending) override {
+            return mVenue->LookupPendingPlacement(pending);
+        }
+        void ClaimPendingOrder(const std::string& order_id,
+                               const std::string& client_order_id = {},
+                               const std::string& oco_id = {}) override {
+            mVenue->ClaimPendingOrder(order_id, client_order_id, oco_id);
+        }
 
        private:
         std::shared_ptr<trading::TradingVenue> mVenue;

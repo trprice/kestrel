@@ -2,8 +2,10 @@
 
 #include <algorithm>
 #include <stdexcept>
+#include <utility>
 
 #include "kestrel/strategy/orders.hpp"
+#include "kestrel/trading/order_recovery.hpp"
 
 namespace kestrel::strategy {
 
@@ -99,11 +101,49 @@ std::vector<SpotBook::Closed> SpotBook::Reconcile(Context& context) {
         const types::Symbol sym = status && !status->symbol.empty()
                                       ? status->symbol
                                       : it->second.symbol;
+        const bool any_filled =
+            (status && (status->state == OrderState::kFilled ||
+                        status->filled_quantity.Sign() > 0)) ||
+            it->second.filled.Sign() > 0;
         if (status) {
             CountFilled(it->first, it->second, sym, status->filled_quantity);
         }
-        closed.push_back({it->second.sell, sym});
+        closed.push_back({it->second.sell, any_filled, sym});
         it = mOrders.erase(it);
+    }
+    for (auto it = mPending.begin(); it != mPending.end();) {
+        auto looked = context.Venue().LookupPendingPlacement(it->placement);
+        if (!looked || looked->found.empty()) {
+            ++it;
+            continue;
+        }
+        const auto& status = looked->found[0];
+        if (!status.order_id.empty() && types::IsActive(status.state)) {
+            context.TrackOrder(status);
+            mOrders[status.order_id] =
+                OrderInfo{it->sell, it->symbol, it->quantity, it->filled};
+            it = mPending.erase(it);
+            continue;
+        }
+        if (IsClosed(status.state)) {
+            context.Log().Warn("unanswered order {} had closed",
+                               status.order_id);
+            const types::Symbol sym =
+                !status.symbol.empty() ? status.symbol : it->symbol;
+            const bool any_filled = status.state == OrderState::kFilled ||
+                                    status.filled_quantity.Sign() > 0 ||
+                                    it->filled.Sign() > 0;
+            if (!status.order_id.empty()) {
+                CountFilled(status.order_id,
+                            OrderInfo{it->sell, it->symbol, it->quantity,
+                                      it->filled},
+                            sym, status.filled_quantity);
+            }
+            closed.push_back({it->sell, any_filled, sym});
+            it = mPending.erase(it);
+            continue;
+        }
+        ++it;
     }
     return closed;
 }
@@ -111,7 +151,7 @@ std::vector<SpotBook::Closed> SpotBook::Reconcile(Context& context) {
 void SpotBook::CountFilled(const std::string& order_id, const OrderInfo& info,
                            const types::Symbol& symbol,
                            const Decimal& filled_quantity) {
-    if (filled_quantity <= info.filled || symbol.empty()) {
+    if (order_id.empty() || filled_quantity <= info.filled || symbol.empty()) {
         return;
     }
     const Decimal delta = filled_quantity - info.filled;
@@ -122,7 +162,15 @@ void SpotBook::CountFilled(const std::string& order_id, const OrderInfo& info,
 
 bool SpotBook::SellOut() const {
     return std::ranges::any_of(
-        mOrders, [](const auto& order) { return order.second.sell; });
+               mOrders, [](const auto& order) { return order.second.sell; }) ||
+           std::ranges::any_of(
+               mPending, [](const PendingOrder& p) { return p.sell; });
+}
+
+bool SpotBook::HasPending(const types::Symbol& symbol) const {
+    return std::ranges::any_of(mPending, [&](const PendingOrder& p) {
+        return p.symbol == symbol;
+    });
 }
 
 Decimal SpotBook::Held(const types::Symbol& symbol) const {
@@ -214,23 +262,31 @@ std::optional<std::string> SpotBook::Place(Context& context,
     request.side = side;
     request.type = types::OrderType::kMarket;
     request.quantity = quantity;
-    const auto ack =
-        Submit(context, request,
-               std::string(types::ToString(side)) + " " + quantity.ToString());
-    if (!ack) {
+    const auto sub = SubmitOrder(
+        context, request,
+        std::string(types::ToString(side)) + " " + quantity.ToString());
+    if (sub.outcome == SubmitOutcome::kRefused) {
+        return std::nullopt;
+    }
+    if (sub.outcome == SubmitOutcome::kUnanswered) {
+        trading::PendingPlacement placement = sub.pending.value_or(
+            trading::BuildPendingPlacement(request, context.Now()));
+        mPending.push_back(PendingOrder{side == Side::kSell, symbol,
+                                        sub.client_order_id, quantity,
+                                        Decimal(), std::move(placement)});
         return std::nullopt;
     }
     context.Log().Info("{} {} {} (order {}, {})", types::ToString(side),
-                       quantity.ToString(), symbol, ack->order_id,
-                       types::ToString(ack->state));
+                       quantity.ToString(), symbol, sub.ack->order_id,
+                       types::ToString(sub.ack->state));
     // Tracked even when it filled at once (a market order on the paper venue
     // or Binance.US): its cash has moved but its fill is still on the way,
     // and until that is counted the holdings are out of date.
-    if (!ClosedUnfilled(ack->state)) {
-        mOrders[ack->order_id] =
+    if (!ClosedUnfilled(sub.ack->state)) {
+        mOrders[sub.ack->order_id] =
             OrderInfo{side == Side::kSell, symbol, quantity, {}};
     }
-    return ack->order_id;
+    return sub.ack->order_id;
 }
 
 void SpotBook::OnFill(const types::Fill& fill) {
@@ -246,6 +302,25 @@ void SpotBook::OnFill(const types::Fill& fill) {
         ord->second.filled += fill.quantity;
         if (ord->second.filled >= ord->second.quantity) {
             mOrders.erase(ord);  // all of it filled and counted
+        }
+    } else {
+        const bool is_sell = fill.side == Side::kSell;
+        for (auto p = mPending.begin(); p != mPending.end(); ++p) {
+            if (p->symbol != fill.symbol || p->sell != is_sell ||
+                (!p->client_order_id.empty() &&
+                 !fill.client_order_id.empty() &&
+                 p->client_order_id != fill.client_order_id)) {
+                continue;
+            }
+            p->filled += fill.quantity;
+            if (p->filled >= p->quantity) {
+                mPending.erase(p);
+            } else if (!fill.order_id.empty()) {
+                mOrders[fill.order_id] =
+                    OrderInfo{p->sell, p->symbol, p->quantity, p->filled};
+                mPending.erase(p);
+            }
+            break;
         }
     }
     // A fill of an order Reconcile counted from its status: not again.
@@ -273,20 +348,54 @@ void SpotBook::OnFill(const types::Fill& fill) {
 
 std::optional<SpotBook::Done> SpotBook::OnOrderUpdate(
     const types::OrderStatus& status) {
-    if (!IsClosed(status.state)) {
+    if (!status.order_id.empty()) {
+        if (const auto it = mOrders.find(status.order_id);
+            it != mOrders.end()) {
+            if (!IsClosed(status.state)) {
+                return std::nullopt;
+            }
+            Done done{it->second.sell, status.state == OrderState::kFilled,
+                      !status.symbol.empty() ? status.symbol
+                                             : it->second.symbol};
+            // Its fills may not have been seen yet (an update can come before
+            // them): counted from the status, and not again when they come.
+            CountFilled(it->first, it->second, done.symbol,
+                        status.filled_quantity);
+            mOrders.erase(it);
+            return done;
+        }
+    }
+    const bool is_sell = status.side == Side::kSell;
+    for (auto p = mPending.begin(); p != mPending.end(); ++p) {
+        if ((!status.symbol.empty() && status.symbol != p->symbol) ||
+            p->sell != is_sell ||
+            (!p->client_order_id.empty() && !status.client_order_id.empty() &&
+             p->client_order_id != status.client_order_id)) {
+            continue;
+        }
+        if (types::IsActive(status.state)) {
+            if (!status.order_id.empty()) {
+                mOrders[status.order_id] =
+                    OrderInfo{p->sell, p->symbol, p->quantity, p->filled};
+                mPending.erase(p);
+            }
+            return std::nullopt;
+        }
+        if (IsClosed(status.state)) {
+            Done done{p->sell, status.state == OrderState::kFilled,
+                      !status.symbol.empty() ? status.symbol : p->symbol};
+            if (!status.order_id.empty()) {
+                CountFilled(
+                    status.order_id,
+                    OrderInfo{p->sell, p->symbol, p->quantity, p->filled},
+                    done.symbol, status.filled_quantity);
+            }
+            mPending.erase(p);
+            return done;
+        }
         return std::nullopt;
     }
-    const auto it = mOrders.find(status.order_id);
-    if (it == mOrders.end()) {
-        return std::nullopt;
-    }
-    Done done{it->second.sell, status.state == OrderState::kFilled,
-              !status.symbol.empty() ? status.symbol : it->second.symbol};
-    // Its fills may not have been seen yet (an update can come before them):
-    // counted from the status, and not again when they come.
-    CountFilled(it->first, it->second, done.symbol, status.filled_quantity);
-    mOrders.erase(it);
-    return done;
+    return std::nullopt;
 }
 
 bool PeriodGate::Complete() const {

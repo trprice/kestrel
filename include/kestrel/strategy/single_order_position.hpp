@@ -54,11 +54,13 @@ class SingleOrderPosition {
 
     struct Order {
         std::string id;
+        std::string client_id;
         types::Side side = types::Side::kBuy;
         types::Decimal requested;
         types::Decimal expected;  // `requested`, or what it filled once closed
         types::Decimal filled;
         bool closed = false;
+        bool unanswered = false;
     };
 
     bool Place(Context& context, types::Side side,

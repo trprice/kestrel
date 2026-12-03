@@ -257,6 +257,15 @@ class RiskGatedVenue : public TradingVenue {
     void HaltSymbol(const types::Symbol& symbol, const std::string& reason);
     bool IsSymbolHalted(const types::Symbol& symbol) const;
 
+    // Temporary per-symbol entry hold while an unanswered PlaceOrder or
+    // PlaceOco is reconciled. Blocks new entries on `symbol` while allowing
+    // exits, protective stops, closing OCOs, short covers, spot-balance closes,
+    // and cancels.
+    bool IsEntryHeld(const types::Symbol& symbol) const;
+    void ReleaseEntryHold(const types::Symbol& symbol,
+                          std::uint64_t placement_id = 0);
+    bool AllowsShort() const { return mLimits.shorts; }
+
     // Shared owned-order registry so Runner and RiskGatedVenue share one set
     // of placed/adopted order IDs and GetOrder ownership lookups.
     std::shared_ptr<OwnedOrders> Orders() const { return mOrders; }
@@ -303,6 +312,19 @@ class RiskGatedVenue : public TradingVenue {
     bool OwnsClientOrderId(std::string_view client_order_id) const override {
         return mVenue->OwnsClientOrderId(client_order_id);
     }
+    bool ReportsPendingPlacements() const override { return true; }
+    std::optional<PendingPlacement> LastPendingPlacement() const override {
+        return GetLastPendingPlacement(this);
+    }
+    types::Result<PendingLookupResult> LookupPendingPlacement(
+        const PendingPlacement& pending) override {
+        return mVenue->LookupPendingPlacement(pending);
+    }
+    void ClaimPendingOrder(const std::string& order_id,
+                           const std::string& client_order_id = {},
+                           const std::string& oco_id = {}) override {
+        mVenue->ClaimPendingOrder(order_id, client_order_id, oco_id);
+    }
     types::Result<std::vector<types::Position>> GetPositions() override {
         return mVenue->GetPositions();
     }
@@ -323,6 +345,13 @@ class RiskGatedVenue : public TradingVenue {
     // All require mMutex.
     void HaltSymbolLocked(const types::Symbol& symbol,
                           const std::string& reason);
+    void HoldEntryLocked(const types::Symbol& symbol,
+                         std::uint64_t placement_id,
+                         const std::string& reason);
+    types::Result<bool> ReducesHeldEntryLocked(
+        const types::OrderRequest& request, types::Timestamp now,
+        bool& caught_up,
+        std::optional<std::vector<types::Position>>& cached_positions);
     void ResetBaseline(const std::vector<types::Position>& positions,
                        types::Timestamp since,
                        std::span<const std::string> seen_fill_ids);
@@ -414,6 +443,8 @@ class RiskGatedVenue : public TradingVenue {
 
     mutable std::mutex mMutex;  // serializes checking and placing orders
     std::map<types::Symbol, std::string> mHaltedSymbols;
+    std::map<types::Symbol, std::set<std::uint64_t>> mHeldEntries;
+    std::map<std::string, types::Decimal> mHeldFillQuantities;
     std::deque<types::Timestamp> mRecentOrders;
     // The daily loss count. mFillCursor is the newest fill time seen, or an
     // hour before the last read if later; fills at or after it come back on

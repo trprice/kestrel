@@ -201,6 +201,7 @@ class PaperTradingVenue : public TradingVenue {
     // Scopes generated order IDs to `runs.run_id` (`PAPER-<run_id>-O000001`) so
     // recorded paper runs do not overwrite each other's `run_orders` rows.
     void SetRunId(std::int64_t run_id);
+    bool AllowsShort() const { return mOptions.allow_short; }
 
     using TradingVenue::GetOrder;
     std::string_view Name() const override { return "paper"; }

@@ -7,6 +7,7 @@
 #include <string>
 #include <vector>
 
+#include "kestrel/strategy/orders.hpp"
 #include "kestrel/strategy/patterns.hpp"
 #include "kestrel/strategy/strategy.hpp"
 #include "kestrel/types/decimal.hpp"
@@ -120,6 +121,7 @@ class Breakout : public Strategy {
     }
     bool BusyWithOrders() const override {
         return mState == State::kEntering || mState == State::kExiting ||
+               mUnansweredEntry.has_value() ||
                mUnansweredCloser != UnansweredCloser::kNone ||
                mUnansweredExit || !mStrays.empty();
     }
@@ -254,6 +256,8 @@ class Breakout : public Strategy {
     types::OrderRequest ToVenueTerms(types::OrderRequest request) const;
     // Places an order; the ID if the venue took it and it is still active.
     // `request` is in the trade's terms: mirrored for a short.
+    Submission PlaceEntry(Context& context, types::OrderRequest request,
+                          const char* what);
     std::optional<std::string> Place(Context& context,
                                      types::OrderRequest request,
                                      const char* what);
@@ -312,6 +316,18 @@ class Breakout : public Strategy {
     bool mBaseFeePaid = false;      // whether a buy paid a base-asset fee
     std::optional<types::Decimal> mTarget;
     Due mDue = Due::kStop;
+    struct UnansweredEntry {
+        Levels levels;
+        types::Decimal quantity;
+        Due due = Due::kStop;
+        bool is_short = false;
+        bool is_reversal = false;
+        std::string client_order_id;
+        std::size_t trade = 0;
+    };
+    std::optional<UnansweredEntry> mUnansweredEntry;
+    std::optional<UnansweredEntry> mLateEntry;
+    bool mDisarmOnAdopt = false;
     UnansweredCloser mUnansweredCloser = UnansweredCloser::kNone;
     bool mUnansweredExit = false;
     std::size_t mReconcileFailures = 0;

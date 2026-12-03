@@ -281,8 +281,23 @@ void TrendEnsemble::Rebalance(Context& context, types::Timestamp period) {
     mPending.reset();
     if (mBook.OrdersOut()) {
         for (const auto& closed : mBook.Reconcile(context)) {
+            if (!closed.symbol.empty()) {
+                if (auto st = mState.find(closed.symbol); st != mState.end() &&
+                    st->second.pending_traded_long) {
+                    if (closed.filled) {
+                        st->second.traded_long = st->second.pending_traded_long;
+                    }
+                    st->second.pending_traded_long.reset();
+                }
+            }
             if (closed.sell && !closed.symbol.empty()) {
                 mSelling.erase(closed.symbol);
+            }
+        }
+        for (auto& [sym, st] : mState) {
+            if (st.pending_traded_long && !mBook.HasPending(sym)) {
+                st.traded_long =
+                    std::exchange(st.pending_traded_long, std::nullopt);
             }
         }
         if (mBook.OrdersOut()) {
@@ -361,6 +376,10 @@ void TrendEnsemble::Rebalance(Context& context, types::Timestamp period) {
             if (mBook.Place(context, symbol, Side::kSell, quantity)) {
                 mSelling[symbol] = mBook.Held(symbol) - quantity;
                 state.traded_long = longs;
+                state.pending_traded_long.reset();
+            } else if (mBook.HasPending(symbol)) {
+                mSelling[symbol] = mBook.Held(symbol) - quantity;
+                state.pending_traded_long = longs;
             }
         } else {
             mEntries[symbol] = Entry{target, longs, near};
@@ -418,15 +437,28 @@ void TrendEnsemble::Enter(Context& context) {
             }
             continue;
         }
+        auto& state = mState.at(symbol);
         if (mBook.Place(context, symbol, Side::kBuy, quantity)) {
             *cash -= quantity * *price;
-            mState.at(symbol).traded_long = entry.longs;
+            state.traded_long = entry.longs;
+            state.pending_traded_long.reset();
+        } else if (mBook.HasPending(symbol)) {
+            *cash -= quantity * *price;
+            state.pending_traded_long = entry.longs;
         }
     }
 }
 
 void TrendEnsemble::OnFill(Context& context, const types::Fill& fill) {
     mBook.OnFill(fill);
+    if (fill.price.Sign() > 0 && fill.quantity.Sign() > 0 &&
+        fill.fee.Sign() >= 0) {
+        if (auto it = mState.find(fill.symbol);
+            it != mState.end() && it->second.pending_traded_long) {
+            it->second.traded_long =
+                std::exchange(it->second.pending_traded_long, std::nullopt);
+        }
+    }
     if (fill.side == Side::kSell) {
         TryEnter(context);
     }
@@ -448,10 +480,29 @@ void TrendEnsemble::OnOrderUpdate(Context& context,
                                   const types::OrderStatus& status) {
     const auto done = mBook.OnOrderUpdate(status);
     if (!done) {
+        if (!status.symbol.empty()) {
+            if (auto it = mState.find(status.symbol);
+                it != mState.end() && it->second.pending_traded_long &&
+                !mBook.HasPending(status.symbol)) {
+                context.TrackOrder(status);
+                it->second.traded_long = std::exchange(
+                    it->second.pending_traded_long, std::nullopt);
+            }
+        }
         return;
     }
+    if (auto it = mState.find(done->symbol);
+        it != mState.end() && it->second.pending_traded_long) {
+        if (done->filled || status.filled_quantity.Sign() > 0) {
+            it->second.traded_long = it->second.pending_traded_long;
+        }
+        it->second.pending_traded_long.reset();
+    }
     if (!done->filled) {
-        context.Log().Warn("order {} for {} closed: {}", status.order_id,
+        context.Log().Warn("order {} for {} closed: {}",
+                           status.order_id.empty()
+                               ? std::string_view("unanswered")
+                               : std::string_view(status.order_id),
                            done->symbol, types::ToString(status.state));
         if (done->sell) {
             mSelling.erase(done->symbol);  // no more of it will sell

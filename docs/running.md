@@ -283,7 +283,18 @@ refresh token had expired or been refused); there is no need to restart them.
   would hand the strategy a late fill for an order it was told had ended). If
   the venue answers `kNotFound`, it ends the order with a synthesized `kExpired`
   update, as it does after 3 consecutive `kNotFound` lookups on an order that
-  left `GetOpenOrders`. Every 5 minutes in `run` (when no immediate
+  left `GetOpenOrders`. When `PlaceOrder` or `PlaceOco` ends without a
+  definitive answer (`Error::MayHaveTakenEffect()`), `Runner` and
+  `RiskGatedVenue` alert immediately (`error` and `util::Notice`), hold new
+  entries on that symbol while still allowing position-reducing exits, stops,
+  closing OCOs and cancels (without shorts, every sale), and check the venue on
+  each poll (matching client order IDs on Binance.US and Kraken, and on Schwab,
+  which has none, an order with the same details created within 5 minutes of
+  the placement) for up to `unanswered_order_polls` (default 3) before alerting
+  again and releasing the hold. A Schwab slot left unclaimed is kept for a day
+  to claim a late fill, but never for an order created later than that
+  window, so a manual order of the same size is not taken for it.
+  Every 5 minutes in `run` (when no immediate
   order is settling), the runner compares the strategy's expected base-asset
   holdings (plus any un-adopted starting balances) against `GetBalances()` /
   `GetPositions()`; if a drift exceeds `lot_size` plus fee slack, it re-polls

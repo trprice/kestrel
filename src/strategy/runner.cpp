@@ -147,6 +147,14 @@ class OrderTracker : public trading::TradingVenue {
         std::size_t polls = 0;
         bool first_warning = false;
     };
+    struct UnansweredPollItem {
+        trading::PendingPlacement pending;
+        std::size_t polls = 0;
+    };
+    struct UnansweredStep {
+        std::size_t polls = 0;
+        std::vector<types::OrderStatus> terminals;
+    };
 
    private:
     struct AwaitingFill {
@@ -162,10 +170,31 @@ class OrderTracker : public trading::TradingVenue {
         // is not looked up again and only its fills end it.
         bool confirmed = false;
     };
-    struct RollbackEntry {
-        std::string key;
+    struct UnansweredLeg {
+        OrderMeta meta;
+        bool resolved = false;
+    };
+    struct UnansweredEntry {
+        trading::PendingPlacement pending;
+        std::vector<UnansweredLeg> legs;
+        std::size_t polls = 0;
+        std::uint64_t synthetic_id = 0;
+    };
+    struct QueuedUnanswered {
+        std::uint64_t placement_id = 0;
+        std::size_t leg_index = 0;
         std::uint64_t tag = 0;
-        std::optional<AwaitingFill> awaiting;
+        bool last_leg = false;
+    };
+    struct RollbackEntry {
+        std::string key{};
+        std::uint64_t tag = 0;
+        std::optional<AwaitingFill> awaiting{};
+        std::uint64_t unanswered_id = 0;
+        bool added_active = false;
+        bool added_awaiting = false;
+        std::optional<std::pair<types::Symbol, std::uint64_t>> attached_hold{};
+        std::optional<UnansweredEntry> saved_unanswered{};
     };
 
    public:
@@ -188,17 +217,27 @@ class OrderTracker : public trading::TradingVenue {
     };
 
     using OrderCallback = std::function<void(const types::RecordedOrder&)>;
+    using ReleaseHoldCallback =
+        std::function<void(const types::Symbol&, std::uint64_t)>;
 
     OrderTracker(std::shared_ptr<trading::TradingVenue> venue,
                  std::shared_ptr<trading::OwnedOrders> orders,
-                 std::function<types::Timestamp()> clock)
+                 std::function<types::Timestamp()> clock, bool allow_short,
+                 LogContext log)
         : mVenue(std::move(venue)),
           mOrders(orders ? std::move(orders)
                          : std::make_shared<trading::OwnedOrders>()),
-          mClock(std::move(clock)) {}
+          mClock(std::move(clock)),
+          mAllowShort(allow_short),
+          mLog(std::move(log)) {}
 
     const std::shared_ptr<trading::OwnedOrders>& Orders() const {
         return mOrders;
+    }
+
+    void SetLog(LogContext log) {
+        std::lock_guard lock(mMutex);
+        mLog = std::move(log);
     }
 
     void SetOrderCallback(OrderCallback callback) {
@@ -206,17 +245,52 @@ class OrderTracker : public trading::TradingVenue {
         mOnOrder = std::move(callback);
     }
 
+    void SetReleaseHoldCallback(ReleaseHoldCallback callback) {
+        std::lock_guard lock(mMutex);
+        mOnReleaseHold = std::move(callback);
+    }
+
+    bool IsEntryHeld(const types::Symbol& symbol) const {
+        const types::Symbol norm = NormSymbol(symbol);
+        std::lock_guard lock(mMutex);
+        const auto it = mHeldEntries.find(norm);
+        return it != mHeldEntries.end() && !it->second.empty();
+    }
+
     std::string_view Name() const override { return mVenue->Name(); }
     types::Result<types::OrderAcknowledgement> PlaceOrder(
         const types::OrderRequest& request) override {
+        trading::ClearLastPendingPlacement(this);
+        const types::Symbol norm = NormSymbol(request.symbol);
+        if (auto allowed =
+                CheckEntryHold(norm, request.side, request.quantity);
+            !allowed) {
+            return std::unexpected(allowed.error());
+        }
         if (!request.client_order_id.empty()) {
             mOrders->RememberClientId(request.client_order_id);
         }
         auto ack = mVenue->PlaceOrder(request);
-        if (!ack || ack->order_id.empty()) {
+        if (!ack) {
+            if (!trading::IsAckMismatch(ack.error()) &&
+                ack.error().MayHaveTakenEffect()) {
+                types::OrderRequest norm_req = request;
+                norm_req.symbol = norm;
+                std::optional<trading::PendingPlacement> pending =
+                    mVenue->ReportsPendingPlacements()
+                        ? mVenue->LastPendingPlacement()
+                        : std::optional<trading::PendingPlacement>(
+                              trading::BuildPendingPlacement(norm_req,
+                                                             mClock()));
+                if (pending) {
+                    RecordUnanswered(std::move(*pending), ack.error(), false);
+                }
+            }
             return ack;
         }
-        const types::Symbol norm = NormSymbol(request.symbol);
+        if (ack->order_id.empty()) {
+            return ack;
+        }
         mOrders->RememberOrder(ack->order_id, norm);
         const std::string key = OrderKey(norm, ack->order_id);
         const types::Timestamp placed_at =
@@ -274,11 +348,31 @@ class OrderTracker : public trading::TradingVenue {
     }
     types::Result<types::OcoAcknowledgement> PlaceOco(
         const types::OcoRequest& request) override {
+        trading::ClearLastPendingPlacement(this);
+        const types::Symbol norm = NormSymbol(request.symbol);
+        if (auto allowed =
+                CheckEntryHold(norm, request.side, request.quantity);
+            !allowed) {
+            return std::unexpected(allowed.error());
+        }
         auto ack = mVenue->PlaceOco(request);
         if (!ack) {
+            if (!trading::IsAckMismatch(ack.error()) &&
+                ack.error().MayHaveTakenEffect()) {
+                types::OcoRequest norm_req = request;
+                norm_req.symbol = norm;
+                std::optional<trading::PendingPlacement> pending =
+                    mVenue->ReportsPendingPlacements()
+                        ? mVenue->LastPendingPlacement()
+                        : std::optional<trading::PendingPlacement>(
+                              trading::BuildPendingOcoPlacement(norm_req,
+                                                                mClock()));
+                if (pending) {
+                    RecordUnanswered(std::move(*pending), ack.error(), true);
+                }
+            }
             return ack;
         }
-        const types::Symbol norm = NormSymbol(request.symbol);
         if (!ack->limit.order_id.empty()) {
             mOrders->RememberOrder(ack->limit.order_id, norm);
         }
@@ -397,6 +491,199 @@ class OrderTracker : public trading::TradingVenue {
     bool OwnsClientOrderId(std::string_view client_order_id) const override {
         return mVenue->OwnsClientOrderId(client_order_id);
     }
+    bool ReportsPendingPlacements() const override { return true; }
+    std::optional<trading::PendingPlacement> LastPendingPlacement()
+        const override {
+        return trading::GetLastPendingPlacement(this);
+    }
+    types::Result<trading::PendingLookupResult> LookupUnansweredForPoll(
+        const trading::PendingPlacement& pending) {
+        const std::size_t expected_legs =
+            std::max<std::size_t>(pending.legs.size(), 1);
+        if (pending.id != 0) {
+            const auto claimed = mOrders->FindClaimedByPlacement(pending.id);
+            if (claimed.size() >= expected_legs) {
+                return LookupClaimedLegs(claimed);
+            }
+        }
+        return mVenue->LookupPendingPlacement(pending);
+    }
+    types::Result<trading::PendingLookupResult> LookupPendingPlacement(
+        const trading::PendingPlacement& pending) override {
+        if (pending.id == 0) {
+            return mVenue->LookupPendingPlacement(pending);
+        }
+        const std::size_t expected_legs =
+            std::max<std::size_t>(pending.legs.size(), 1);
+        const auto already_claimed =
+            mOrders->FindClaimedByPlacement(pending.id);
+        if (already_claimed.size() >= expected_legs) {
+            auto res = LookupClaimedLegs(already_claimed);
+            if (res && !res->found.empty()) {
+                std::vector<std::pair<types::Symbol, std::uint64_t>> releases;
+                ReleaseHoldCallback on_release;
+                {
+                    std::lock_guard lock(mMutex);
+                    mUnanswered.erase(pending.id);
+                    DrainPlacementHoldLocked(pending.id, pending.symbol,
+                                             releases);
+                    on_release = mOnReleaseHold;
+                }
+                if (on_release) {
+                    for (const auto& [sym, pid] : releases) {
+                        on_release(sym, pid);
+                    }
+                }
+            }
+            return res;
+        }
+        auto res = mVenue->LookupPendingPlacement(pending);
+        if (!res || res->found.empty()) {
+            return res;
+        }
+        std::vector<types::RecordedOrder> to_record;
+        OrderCallback on_order;
+        std::vector<std::pair<types::Symbol, std::uint64_t>> releases;
+        ReleaseHoldCallback on_release;
+        LogContext log_copy;
+        types::Symbol hold_sym;
+        std::string summary;
+        bool logged = false;
+        const std::string venue_name(mVenue->Name());
+        {
+            std::lock_guard lock(mMutex);
+            auto u_it = mUnanswered.find(pending.id);
+            if (u_it != mUnanswered.end()) {
+                hold_sym = u_it->second.pending.symbol;
+                bool claimed_any = false;
+                bool any_filled = false;
+                for (std::size_t i = 0; i < res->found.size(); ++i) {
+                    types::OrderStatus& status = res->found[i];
+                    if (status.order_id.empty()) {
+                        continue;
+                    }
+                    std::size_t leg_idx = i;
+                    if (u_it->second.legs.size() == 2) {
+                        if (status.type == types::OrderType::kStop) {
+                            leg_idx = 1;
+                        } else if (status.type == types::OrderType::kLimit) {
+                            leg_idx = 0;
+                        }
+                    }
+                    if (leg_idx >= u_it->second.legs.size()) {
+                        leg_idx = 0;
+                    }
+                    auto& leg = u_it->second.legs[leg_idx];
+                    const types::Symbol norm = !status.symbol.empty()
+                                                   ? NormSymbol(status.symbol)
+                                                   : leg.meta.symbol;
+                    status.symbol = norm;
+                    if (status.client_order_id.empty() &&
+                        !leg.meta.client_order_id.empty()) {
+                        status.client_order_id = leg.meta.client_order_id;
+                    }
+                    if (leg.resolved) {
+                        continue;
+                    }
+                    leg.resolved = true;
+                    claimed_any = true;
+                    if (status.state == types::OrderState::kFilled) {
+                        any_filled = true;
+                    }
+                    mOrders->ClaimPending(pending.id, leg_idx, status.order_id,
+                                          norm);
+                    MergeStatusIntoMeta(leg.meta, status);
+                    const std::string key = OrderKey(norm, status.order_id);
+                    RememberKnownLocked(key, norm, leg.meta.quantity);
+                    if (mOnOrder) {
+                        types::RecordedOrder rec;
+                        rec.venue = venue_name;
+                        rec.order_id = status.order_id;
+                        rec.client_order_id = leg.meta.client_order_id;
+                        rec.symbol = norm;
+                        rec.side = leg.meta.side;
+                        rec.type = leg.meta.type;
+                        rec.placed_at =
+                            leg.meta.created_time != types::Timestamp{}
+                                ? leg.meta.created_time
+                                : mClock();
+                        to_record.push_back(std::move(rec));
+                    }
+                    if (types::IsActive(status.state)) {
+                        mActive[key] = Seen{
+                            status.order_id, norm, status.state,
+                            status.filled_quantity, false, 0, 0, false,
+                            leg.meta};
+                    } else if (status.state == types::OrderState::kFilled) {
+                        const RecentFills recent =
+                            RecentFillsLocked(norm, status.order_id);
+                        const Decimal expected_qty =
+                            status.filled_quantity.Sign() > 0
+                                ? status.filled_quantity
+                                : leg.meta.quantity;
+                        const bool fulfilled =
+                            recent.complete ||
+                            (expected_qty.Sign() <= 0
+                                 ? recent.quantity.Sign() > 0
+                                 : recent.quantity >= expected_qty);
+                        if (!fulfilled) {
+                            mAwaitingFill.try_emplace(
+                                key, AwaitingFill{status.order_id, norm,
+                                                  expected_qty, recent.quantity,
+                                                  recent.ids, 0, false,
+                                                  leg.meta});
+                        }
+                    }
+                    if (!summary.empty()) {
+                        summary += ", ";
+                    }
+                    summary += status.order_id + " (" +
+                               std::string(types::ToString(status.state)) + ")";
+                }
+                const bool all_resolved = std::ranges::all_of(
+                    u_it->second.legs,
+                    [](const UnansweredLeg& l) { return l.resolved; });
+                const bool done = all_resolved ||
+                                  (u_it->second.pending.is_oco && any_filled);
+                if (claimed_any) {
+                    on_order = mOnOrder;
+                    log_copy = mLog;
+                    logged = done;
+                }
+                if (done) {
+                    on_release = mOnReleaseHold;
+                    mUnanswered.erase(u_it);
+                    DrainPlacementHoldLocked(pending.id, hold_sym, releases);
+                }
+            } else if (mOrders->FindClaimedByPlacement(pending.id).size() >=
+                       expected_legs) {
+                DrainPlacementHoldLocked(pending.id, pending.symbol, releases);
+                on_release = mOnReleaseHold;
+            }
+        }
+        if (logged) {
+            log_copy.Warn(
+                "unanswered order on {} found on the venue: {}; releasing "
+                "entry hold",
+                hold_sym, summary);
+        }
+        if (on_order) {
+            for (const auto& rec : to_record) {
+                on_order(rec);
+            }
+        }
+        if (on_release) {
+            for (const auto& [sym, pid] : releases) {
+                on_release(sym, pid);
+            }
+        }
+        return res;
+    }
+    void ClaimPendingOrder(const std::string& order_id,
+                           const std::string& client_order_id = {},
+                           const std::string& oco_id = {}) override {
+        mVenue->ClaimPendingOrder(order_id, client_order_id, oco_id);
+    }
 
     static std::string NormSymbol(std::string_view symbol) {
         if (symbol.empty()) {
@@ -455,7 +742,195 @@ class OrderTracker : public trading::TradingVenue {
     }
     bool HasAwaitingFill() const {
         std::lock_guard lock(mMutex);
-        return !mAwaitingFill.empty();
+        return !mAwaitingFill.empty() || !mUnanswered.empty();
+    }
+    std::vector<UnansweredPollItem> PendingUnanswered() const {
+        std::lock_guard lock(mMutex);
+        std::vector<UnansweredPollItem> out;
+        for (const auto& [id, entry] : mUnanswered) {
+            (void)id;
+            if (entry.synthetic_id == 0) {
+                out.push_back(UnansweredPollItem{entry.pending, entry.polls});
+            }
+        }
+        return out;
+    }
+    bool ResolveUnanswered(std::uint64_t placement_id,
+                           const std::vector<types::OrderStatus>& found_legs,
+                           PollGuard& guard,
+                           std::vector<types::OrderStatus>& changed) {
+        const bool any_valid =
+            std::ranges::any_of(found_legs, [](const types::OrderStatus& s) {
+                return !s.order_id.empty();
+            });
+        if (!any_valid) {
+            return false;
+        }
+        std::vector<types::RecordedOrder> to_record;
+        OrderCallback on_order;
+        const std::string venue_name(mVenue->Name());
+        {
+            std::lock_guard lock(mMutex);
+            auto u_it = mUnanswered.find(placement_id);
+            if (u_it == mUnanswered.end() || u_it->second.synthetic_id != 0) {
+                return false;
+            }
+            UnansweredEntry saved_entry = u_it->second;
+            types::Symbol hold_sym = u_it->second.pending.symbol;
+            std::string last_new_key;
+            bool any_filled = false;
+            for (std::size_t i = 0; i < found_legs.size(); ++i) {
+                types::OrderStatus status = found_legs[i];
+                if (status.order_id.empty()) {
+                    continue;
+                }
+                std::size_t leg_idx = i;
+                if (u_it->second.legs.size() == 2) {
+                    if (status.type == types::OrderType::kStop) {
+                        leg_idx = 1;
+                    } else if (status.type == types::OrderType::kLimit) {
+                        leg_idx = 0;
+                    }
+                }
+                if (leg_idx >= u_it->second.legs.size()) {
+                    leg_idx = 0;
+                }
+                auto& leg = u_it->second.legs[leg_idx];
+                if (leg.resolved) {
+                    continue;
+                }
+                leg.resolved = true;
+                if (status.state == types::OrderState::kFilled) {
+                    any_filled = true;
+                }
+                const types::Symbol norm =
+                    !status.symbol.empty() ? NormSymbol(status.symbol)
+                                           : leg.meta.symbol;
+                status.symbol = norm;
+                if (status.client_order_id.empty() &&
+                    !leg.meta.client_order_id.empty()) {
+                    status.client_order_id = leg.meta.client_order_id;
+                }
+                mOrders->ClaimPending(placement_id, leg_idx, status.order_id,
+                                      norm);
+                MergeStatusIntoMeta(leg.meta, status);
+                const std::string key = OrderKey(norm, status.order_id);
+                const bool had_active = mActive.contains(key);
+                const bool had_awaiting = mAwaitingFill.contains(key);
+                RememberKnownLocked(key, norm, leg.meta.quantity);
+                if (mOnOrder) {
+                    types::RecordedOrder rec;
+                    rec.venue = venue_name;
+                    rec.order_id = status.order_id;
+                    rec.client_order_id = leg.meta.client_order_id;
+                    rec.symbol = norm;
+                    rec.side = leg.meta.side;
+                    rec.type = leg.meta.type;
+                    rec.placed_at = leg.meta.created_time != types::Timestamp{}
+                                        ? leg.meta.created_time
+                                        : mClock();
+                    to_record.push_back(std::move(rec));
+                }
+                if (status.state == types::OrderState::kFilled) {
+                    const RecentFills recent =
+                        RecentFillsLocked(norm, status.order_id);
+                    const Decimal expected_qty =
+                        status.filled_quantity.Sign() > 0
+                            ? status.filled_quantity
+                            : leg.meta.quantity;
+                    const bool fulfilled =
+                        recent.complete ||
+                        (expected_qty.Sign() <= 0
+                             ? recent.quantity.Sign() > 0
+                             : recent.quantity >= expected_qty);
+                    if (!fulfilled) {
+                        mAwaitingFill.try_emplace(
+                            key,
+                            AwaitingFill{status.order_id, norm, expected_qty,
+                                         recent.quantity, recent.ids, 0, false,
+                                         leg.meta});
+                    }
+                }
+                const bool added_awaiting =
+                    !had_awaiting && mAwaitingFill.contains(key);
+                mActive[key] =
+                    Seen{status.order_id, norm, types::OrderState::kNew,
+                         Decimal(),       true, 0,
+                         0,               false, leg.meta};
+                mQueuedPolled[key].push_back(0);
+                RollbackEntry rb;
+                rb.key = key;
+                rb.added_active = !had_active;
+                rb.added_awaiting = added_awaiting;
+                guard.mEntries.push_back(std::move(rb));
+                last_new_key = key;
+                changed.push_back(std::move(status));
+            }
+            if (last_new_key.empty()) {
+                return false;
+            }
+            on_order = mOnOrder;
+            guard.mEntries.back().saved_unanswered = std::move(saved_entry);
+            const bool all_resolved = std::ranges::all_of(
+                u_it->second.legs,
+                [](const UnansweredLeg& l) { return l.resolved; });
+            if (all_resolved ||
+                (u_it->second.pending.is_oco && any_filled)) {
+                mUnanswered.erase(u_it);
+                mHoldReleaseOnDelivery[last_new_key].emplace_back(
+                    hold_sym, placement_id);
+                guard.mEntries.back().attached_hold =
+                    std::make_pair(std::move(hold_sym), placement_id);
+            }
+        }
+        if (on_order) {
+            for (const auto& rec : to_record) {
+                on_order(rec);
+            }
+        }
+        return true;
+    }
+    std::optional<UnansweredStep> NoteUnansweredNotFound(
+        std::uint64_t placement_id, std::size_t threshold, PollGuard& guard,
+        types::OrderState terminal_state = types::OrderState::kExpired,
+        const std::string& reason =
+            "unanswered order was not found on the venue") {
+        const std::size_t limit = std::max<std::size_t>(threshold, 1);
+        std::lock_guard lock(mMutex);
+        auto it = mUnanswered.find(placement_id);
+        if (it == mUnanswered.end() || it->second.synthetic_id != 0) {
+            return std::nullopt;
+        }
+        const std::size_t polls = ++it->second.polls;
+        if (polls < limit) {
+            return UnansweredStep{polls, {}};
+        }
+        const std::uint64_t tag = ++mNextSyntheticId;
+        it->second.synthetic_id = tag;
+        UnansweredStep out{polls, {}};
+        std::vector<std::size_t> unresolved_indices;
+        for (std::size_t i = 0; i < it->second.legs.size(); ++i) {
+            if (!it->second.legs[i].resolved) {
+                unresolved_indices.push_back(i);
+            }
+        }
+        if (unresolved_indices.empty() && !it->second.legs.empty()) {
+            unresolved_indices.push_back(0);
+        }
+        for (std::size_t idx = 0; idx < unresolved_indices.size(); ++idx) {
+            const std::size_t leg_i = unresolved_indices[idx];
+            types::OrderStatus terminal =
+                SynthesizeExpiredLocked(it->second.legs[leg_i].meta, reason);
+            terminal.state = terminal_state;
+            terminal.order_id.clear();
+            const bool is_last = idx + 1 == unresolved_indices.size();
+            mQueuedUnanswered.push_back(
+                QueuedUnanswered{placement_id, leg_i, tag, is_last});
+            guard.mEntries.push_back(
+                RollbackEntry{{}, tag, std::nullopt, placement_id});
+            out.terminals.push_back(std::move(terminal));
+        }
+        return out;
     }
     void NoteFound(const types::Symbol& symbol, const std::string& order_id,
                    const types::OrderStatus& status) {
@@ -495,90 +970,256 @@ class OrderTracker : public trading::TradingVenue {
     // behind the last one seen is ignored, so the strategy never sees an order
     // go back.
     bool Note(const types::OrderStatus& status) {
-        std::lock_guard lock(mMutex);
-        auto it = FindOrder(mActive, status.symbol, status.order_id);
-        if (it == mActive.end()) {
-            return false;
+        std::optional<types::RecordedOrder> to_record;
+        OrderCallback on_order;
+        std::vector<std::pair<types::Symbol, std::uint64_t>> releases;
+        ReleaseHoldCallback on_release;
+        bool notify = false;
+        {
+            std::unique_lock lock(mMutex);
+            auto it = FindOrder(mActive, status.symbol, status.order_id);
+            if (it == mActive.end() && !status.order_id.empty() &&
+                !mUnanswered.empty()) {
+                lock.unlock();
+                const auto claimed =
+                    mOrders->TryClaimStatus(status, *mVenue);
+                lock.lock();
+                it = FindOrder(mActive, status.symbol, status.order_id);
+                if (it == mActive.end()) {
+                    std::optional<std::pair<std::uint64_t, std::size_t>> match;
+                    if (claimed) {
+                        match.emplace(claimed->placement_id,
+                                      claimed->leg_index);
+                    } else if (!mVenue->HasSharedAccountFills()) {
+                        match = MatchUnansweredLocked(
+                            NormSymbol(status.symbol), status.side,
+                            status.client_order_id, status.order_id);
+                    }
+                    if (match) {
+                        auto u_it = mUnanswered.find(match->first);
+                        if (u_it != mUnanswered.end() &&
+                            match->second < u_it->second.legs.size()) {
+                            auto& leg = u_it->second.legs[match->second];
+                            const types::Symbol norm =
+                                !status.symbol.empty()
+                                    ? NormSymbol(status.symbol)
+                                    : leg.meta.symbol;
+                            mOrders->ClaimPending(match->first, match->second,
+                                                  status.order_id, norm);
+                            MergeStatusIntoMeta(leg.meta, status);
+                            const std::string key =
+                                OrderKey(norm, status.order_id);
+                            RememberKnownLocked(key, norm, leg.meta.quantity);
+                            if (mOnOrder) {
+                                types::RecordedOrder rec;
+                                rec.venue = std::string(mVenue->Name());
+                                rec.order_id = status.order_id;
+                                rec.client_order_id = leg.meta.client_order_id;
+                                rec.symbol = norm;
+                                rec.side = leg.meta.side;
+                                rec.type = leg.meta.type;
+                                rec.placed_at =
+                                    leg.meta.created_time != types::Timestamp{}
+                                        ? leg.meta.created_time
+                                        : mClock();
+                                to_record = std::move(rec);
+                                on_order = mOnOrder;
+                            }
+                            if (status.state == types::OrderState::kFilled) {
+                                const RecentFills recent =
+                                    RecentFillsLocked(norm, status.order_id);
+                                const Decimal expected_qty =
+                                    status.filled_quantity.Sign() > 0
+                                        ? status.filled_quantity
+                                        : leg.meta.quantity;
+                                const bool fulfilled =
+                                    recent.complete ||
+                                    (expected_qty.Sign() <= 0
+                                         ? recent.quantity.Sign() > 0
+                                         : recent.quantity >= expected_qty);
+                                if (!fulfilled) {
+                                    mAwaitingFill.try_emplace(
+                                        key,
+                                        AwaitingFill{status.order_id, norm,
+                                                     expected_qty,
+                                                     recent.quantity,
+                                                     recent.ids, 0, false,
+                                                     leg.meta});
+                                }
+                            }
+                            mActive[key] = Seen{
+                                status.order_id, norm, types::OrderState::kNew,
+                                Decimal(),       true, 0,
+                                0,               false, leg.meta};
+                            leg.resolved = true;
+                            const bool all_resolved = std::ranges::all_of(
+                                u_it->second.legs,
+                                [](const UnansweredLeg& l) {
+                                    return l.resolved;
+                                });
+                            if (all_resolved ||
+                                status.state == types::OrderState::kFilled) {
+                                const types::Symbol hold_sym =
+                                    u_it->second.pending.symbol;
+                                const std::uint64_t pid = match->first;
+                                mUnanswered.erase(u_it);
+                                ReleaseHoldLocked(hold_sym, pid);
+                                releases.emplace_back(hold_sym, pid);
+                                on_release = mOnReleaseHold;
+                            }
+                            it = mActive.find(key);
+                        }
+                    }
+                }
+            }
+            if (it != mActive.end()) {
+                if (it->second.from_overdue_fill &&
+                    status.state == types::OrderState::kFilled) {
+                    MergeStatusIntoMeta(it->second.meta, status);
+                } else {
+                    it->second.not_found_polls = 0;
+                    MergeStatusIntoMeta(it->second.meta, status);
+                    if (types::IsActive(status.state)) {
+                        it->second.synthetic_id = 0;
+                        it->second.from_overdue_fill = false;
+                    }
+                    if (Ahead(it->second, status)) {
+                        if (types::IsActive(status.state)) {
+                            const types::Symbol sym =
+                                it->second.symbol.empty()
+                                    ? NormSymbol(status.symbol)
+                                    : it->second.symbol;
+                            it->second.symbol = sym;
+                            it->second.meta.symbol = sym;
+                            it->second.state = status.state;
+                            it->second.filled = status.filled_quantity;
+                            it->second.pending_initial = false;
+                        } else {
+                            ReleaseCloseHoldsToVecLocked(it->first, releases);
+                            on_release = mOnReleaseHold;
+                            mActive.erase(it);
+                        }
+                        notify = true;
+                    }
+                }
+            }
         }
-        if (it->second.from_overdue_fill &&
-            status.state == types::OrderState::kFilled) {
-            MergeStatusIntoMeta(it->second.meta, status);
-            return false;
+        if (on_order && to_record) {
+            on_order(*to_record);
         }
-        it->second.not_found_polls = 0;
-        MergeStatusIntoMeta(it->second.meta, status);
-        if (types::IsActive(status.state)) {
-            it->second.synthetic_id = 0;
-            it->second.from_overdue_fill = false;
+        if (on_release) {
+            for (const auto& [sym, pid] : releases) {
+                on_release(sym, pid);
+            }
         }
-        if (!Ahead(it->second, status)) {
-            return false;
-        }
-        if (types::IsActive(status.state)) {
-            const types::Symbol sym =
-                it->second.symbol.empty() ? NormSymbol(status.symbol)
-                                          : it->second.symbol;
-            it->second.symbol = sym;
-            it->second.meta.symbol = sym;
-            it->second.state = status.state;
-            it->second.filled = status.filled_quantity;
-            it->second.pending_initial = false;
-        } else {
-            mActive.erase(it);
-        }
-        return true;
+        return notify;
     }
     // Records a polled `status` on delivery, refreshing `filled_quantity` from
     // delivered fills when ending a lost or overdue order.
     std::optional<types::OrderStatus> TakePolled(types::OrderStatus status) {
-        std::lock_guard lock(mMutex);
-        std::uint64_t tag = 0;
-        if (auto q = FindOrder(mQueuedPolled, status.symbol, status.order_id);
-            q != mQueuedPolled.end() && !q->second.empty()) {
-            tag = q->second.front();
-            q->second.pop_front();
-            if (q->second.empty()) {
-                mQueuedPolled.erase(q);
+        std::vector<std::pair<types::Symbol, std::uint64_t>> releases;
+        ReleaseHoldCallback on_release;
+        std::optional<types::OrderStatus> delivered_out;
+        {
+            std::lock_guard lock(mMutex);
+            on_release = mOnReleaseHold;
+            if (status.order_id.empty()) {
+                if (mQueuedUnanswered.empty()) {
+                    return std::nullopt;
+                }
+                const QueuedUnanswered qu = mQueuedUnanswered.front();
+                mQueuedUnanswered.pop_front();
+                auto u_it = mUnanswered.find(qu.placement_id);
+                const auto claimed_legs =
+                    mOrders->FindClaimedByPlacement(qu.placement_id);
+                const bool leg_claimed = std::ranges::any_of(
+                    claimed_legs, [&](const auto& c) {
+                        return c.leg_index == qu.leg_index;
+                    });
+                if (u_it == mUnanswered.end() ||
+                    u_it->second.synthetic_id != qu.tag || leg_claimed) {
+                    if (u_it != mUnanswered.end() && qu.last_leg &&
+                        u_it->second.synthetic_id == qu.tag) {
+                        const types::Symbol sym = u_it->second.pending.symbol;
+                        mUnanswered.erase(u_it);
+                        ReleaseHoldLocked(sym, qu.placement_id);
+                        releases.emplace_back(sym, qu.placement_id);
+                    }
+                    delivered_out = std::nullopt;
+                } else {
+                    if (qu.last_leg) {
+                        const types::Symbol sym = u_it->second.pending.symbol;
+                        mUnanswered.erase(u_it);
+                        ReleaseHoldLocked(sym, qu.placement_id);
+                        releases.emplace_back(sym, qu.placement_id);
+                    }
+                    delivered_out = std::move(status);
+                }
+            } else {
+                const std::string key =
+                    OrderKey(status.symbol, status.order_id);
+                if (auto hr = mHoldReleaseOnDelivery.find(key);
+                    hr != mHoldReleaseOnDelivery.end()) {
+                    for (const auto& [sym, pid] : hr->second) {
+                        ReleaseHoldLocked(sym, pid);
+                        releases.emplace_back(sym, pid);
+                    }
+                    mHoldReleaseOnDelivery.erase(hr);
+                }
+                std::uint64_t tag = 0;
+                if (auto q = FindOrder(mQueuedPolled, status.symbol,
+                                       status.order_id);
+                    q != mQueuedPolled.end() && !q->second.empty()) {
+                    tag = q->second.front();
+                    q->second.pop_front();
+                    if (q->second.empty()) {
+                        mQueuedPolled.erase(q);
+                    }
+                }
+                auto it = FindOrder(mActive, status.symbol, status.order_id);
+                if (it != mActive.end()) {
+                    if (tag != 0) {
+                        if (it->second.synthetic_id == tag) {
+                            const Decimal deliv = DeliveredFilledLocked(
+                                it->second.symbol, it->second.order_id);
+                            const bool full_overdue =
+                                it->second.from_overdue_fill &&
+                                it->second.meta.quantity.Sign() > 0 &&
+                                deliv >= it->second.meta.quantity;
+                            ReleaseCloseHoldsToVecLocked(it->first, releases);
+                            mActive.erase(it);
+                            if (!full_overdue) {
+                                status.filled_quantity = deliv;
+                                delivered_out = std::move(status);
+                            }
+                        }
+                    } else if (Ahead(it->second, status)) {
+                        MergeStatusIntoMeta(it->second.meta, status);
+                        if (types::IsActive(status.state)) {
+                            const types::Symbol sym =
+                                it->second.symbol.empty()
+                                    ? NormSymbol(status.symbol)
+                                    : it->second.symbol;
+                            it->second.symbol = sym;
+                            it->second.meta.symbol = sym;
+                            it->second.state = status.state;
+                            it->second.filled = status.filled_quantity;
+                            it->second.pending_initial = false;
+                        } else {
+                            ReleaseCloseHoldsToVecLocked(it->first, releases);
+                            mActive.erase(it);
+                        }
+                        delivered_out = std::move(status);
+                    }
+                }
             }
         }
-        auto it = FindOrder(mActive, status.symbol, status.order_id);
-        if (it == mActive.end()) {
-            return std::nullopt;
-        }
-        if (tag != 0) {
-            if (it->second.synthetic_id != tag) {
-                return std::nullopt;
+        if (on_release) {
+            for (const auto& [sym, pid] : releases) {
+                on_release(sym, pid);
             }
-            const Decimal delivered =
-                DeliveredFilledLocked(it->second.symbol, it->second.order_id);
-            const bool full_overdue =
-                it->second.from_overdue_fill &&
-                it->second.meta.quantity.Sign() > 0 &&
-                delivered >= it->second.meta.quantity;
-            mActive.erase(it);
-            if (full_overdue) {
-                return std::nullopt;
-            }
-            status.filled_quantity = delivered;
-            return status;
         }
-        if (!Ahead(it->second, status)) {
-            return std::nullopt;
-        }
-        MergeStatusIntoMeta(it->second.meta, status);
-        if (types::IsActive(status.state)) {
-            const types::Symbol sym =
-                it->second.symbol.empty() ? NormSymbol(status.symbol)
-                                          : it->second.symbol;
-            it->second.symbol = sym;
-            it->second.meta.symbol = sym;
-            it->second.state = status.state;
-            it->second.filled = status.filled_quantity;
-            it->second.pending_initial = false;
-        } else {
-            mActive.erase(it);
-        }
-        return status;
+        return delivered_out;
     }
     void Track(const types::OrderStatus& status) {
         if (status.order_id.empty()) {
@@ -737,19 +1378,151 @@ class OrderTracker : public trading::TradingVenue {
             return std::nullopt;
         }
         const types::Symbol norm = NormSymbol(fill.symbol);
-        std::lock_guard lock(mMutex);
-        RememberFillLocked(norm, fill, nullptr);
-        auto it = FindOrder(mKnown, norm, fill.order_id);
-        if (it == mKnown.end() || fill.quantity.Sign() <= 0) {
-            return std::nullopt;
+        const std::string base = BaseAsset(norm);
+        std::optional<types::RecordedOrder> to_record;
+        OrderCallback on_order;
+        std::vector<std::pair<types::Symbol, std::uint64_t>> releases;
+        ReleaseHoldCallback on_release;
+        std::optional<std::pair<Decimal, Decimal>> overfill;
+        {
+            std::lock_guard lock(mMutex);
+            if (fill.quantity.Sign() > 0) {
+                const Decimal delta =
+                    fill.side == types::Side::kBuy
+                        ? ReceivedOnBuy(fill, base)
+                        : -(fill.quantity +
+                            (FeeInBase(fill, base) ? fill.fee : Decimal()));
+                mDeliveredHeld[norm] += delta;
+            }
+            RememberFillLocked(norm, fill, nullptr);
+            auto it = FindOrder(mKnown, norm, fill.order_id);
+            if (it == mKnown.end()) {
+                auto claimed = mOrders->FindClaimedByOrder(fill.order_id, norm);
+                std::optional<std::pair<std::uint64_t, std::size_t>> match;
+                if (claimed) {
+                    match.emplace(claimed->placement_id, claimed->leg_index);
+                } else {
+                    match = MatchUnansweredLocked(
+                        norm, fill.side, fill.client_order_id, fill.order_id);
+                    if (match) {
+                        mOrders->ClaimPending(match->first, match->second,
+                                              fill.order_id, norm);
+                        claimed =
+                            mOrders->FindClaimedByOrder(fill.order_id, norm);
+                    }
+                }
+                if (claimed) {
+                    const std::string key = OrderKey(norm, fill.order_id);
+                    RememberKnownLocked(key, norm, claimed->request.quantity);
+                    it = mKnown.find(key);
+                    if (mOnOrder) {
+                        types::RecordedOrder rec;
+                        rec.venue = std::string(mVenue->Name());
+                        rec.order_id = fill.order_id;
+                        rec.client_order_id = !fill.client_order_id.empty()
+                                                  ? fill.client_order_id
+                                                  : claimed->client_order_id;
+                        rec.symbol = norm;
+                        rec.side = claimed->request.side;
+                        rec.type = claimed->request.type;
+                        rec.placed_at =
+                            claimed->placed_at != types::Timestamp{}
+                                ? claimed->placed_at
+                                : mClock();
+                        to_record = std::move(rec);
+                        on_order = mOnOrder;
+                    }
+                    OrderMeta meta;
+                    meta.order_id = fill.order_id;
+                    meta.client_order_id = !fill.client_order_id.empty()
+                                               ? fill.client_order_id
+                                               : claimed->client_order_id;
+                    meta.symbol = norm;
+                    meta.side = claimed->request.side;
+                    meta.type = claimed->request.type;
+                    meta.time_in_force = claimed->request.time_in_force;
+                    meta.quantity = claimed->request.quantity;
+                    meta.limit_price = claimed->request.limit_price;
+                    meta.stop_price = claimed->request.stop_price;
+                    meta.created_time = claimed->placed_at;
+
+                    const Decimal after_fill = fill.quantity;
+                    const bool full =
+                        claimed->request.quantity.Sign() <= 0 ||
+                        after_fill >= claimed->request.quantity;
+                    if (auto u_it = mUnanswered.find(claimed->placement_id);
+                        u_it != mUnanswered.end()) {
+                        const types::Symbol hold_sym =
+                            u_it->second.pending.symbol;
+                        const std::uint64_t pid = claimed->placement_id;
+                        if (claimed->leg_index < u_it->second.legs.size()) {
+                            u_it->second.legs[claimed->leg_index].resolved =
+                                true;
+                            u_it->second.legs[claimed->leg_index]
+                                .meta.order_id = fill.order_id;
+                        }
+                        const bool all_resolved = std::ranges::all_of(
+                            u_it->second.legs,
+                            [](const UnansweredLeg& l) { return l.resolved; });
+                        if (all_resolved ||
+                            (u_it->second.pending.is_oco && full)) {
+                            mUnanswered.erase(u_it);
+                            if (full) {
+                                ReleaseHoldLocked(hold_sym, pid);
+                                releases.emplace_back(hold_sym, pid);
+                                on_release = mOnReleaseHold;
+                            } else {
+                                mHoldReleaseOnClose[key].emplace_back(hold_sym,
+                                                                      pid);
+                            }
+                        }
+                    }
+                    if (!full &&
+                        FindOrder(mActive, norm, fill.order_id) ==
+                            mActive.end()) {
+                        mActive[key] = Seen{
+                            fill.order_id,
+                            norm,
+                            types::OrderState::kPartiallyFilled,
+                            after_fill,
+                            false,
+                            0,
+                            0,
+                            false,
+                            std::move(meta)};
+                    }
+                }
+            } else if (fill.quantity.Sign() > 0) {
+                // Already known (e.g. partial fill arrived earlier): if its
+                // unanswered hold was still active waiting for full fill, check
+                // whether cumulative fills now cover it.
+                if (it->second.filled + fill.quantity >=
+                    it->second.requested) {
+                    ReleaseCloseHoldsToVecLocked(it->first, releases);
+                    if (!releases.empty()) {
+                        on_release = mOnReleaseHold;
+                    }
+                }
+            }
+            if (it != mKnown.end() && fill.quantity.Sign() > 0) {
+                it->second.filled += fill.quantity;
+                if (it->second.filled > it->second.requested &&
+                    !it->second.overfill_logged) {
+                    it->second.overfill_logged = true;
+                    overfill =
+                        std::make_pair(it->second.filled, it->second.requested);
+                }
+            }
         }
-        it->second.filled += fill.quantity;
-        if (it->second.filled > it->second.requested &&
-            !it->second.overfill_logged) {
-            it->second.overfill_logged = true;
-            return std::make_pair(it->second.filled, it->second.requested);
+        if (on_order && to_record) {
+            on_order(*to_record);
         }
-        return std::nullopt;
+        if (on_release) {
+            for (const auto& [sym, pid] : releases) {
+                on_release(sym, pid);
+            }
+        }
+        return overfill;
     }
 
    private:
@@ -765,9 +1538,101 @@ class OrderTracker : public trading::TradingVenue {
         bool complete = false;
     };
 
+    types::Result<trading::PendingLookupResult> LookupClaimedLegs(
+        const std::vector<trading::OwnedOrders::ClaimedPending>& claimed) {
+        trading::PendingLookupResult out;
+        for (const auto& leg : claimed) {
+            auto st = mVenue->GetOrder(leg.request.symbol, leg.order_id);
+            if (!st) {
+                if (st.error().category == ErrorCategory::kNotFound) {
+                    continue;
+                }
+                return std::unexpected(st.error());
+            }
+            if (st->order_id.empty()) {
+                st->order_id = leg.order_id;
+            }
+            if (st->symbol.empty()) {
+                st->symbol = leg.request.symbol;
+            }
+            if (st->client_order_id.empty() && !leg.client_order_id.empty()) {
+                st->client_order_id = leg.client_order_id;
+            }
+            out.found.push_back(std::move(*st));
+        }
+        return out;
+    }
+
+    void DrainPlacementHoldLocked(
+        std::uint64_t placement_id, const types::Symbol& hint_sym,
+        std::vector<std::pair<types::Symbol, std::uint64_t>>& releases) {
+        if (placement_id == 0) {
+            return;
+        }
+        const types::Symbol norm = NormSymbol(hint_sym);
+        if (!norm.empty()) {
+            if (auto it = mHeldEntries.find(norm);
+                it != mHeldEntries.end() &&
+                it->second.erase(placement_id) > 0) {
+                releases.emplace_back(norm, placement_id);
+                if (it->second.empty()) {
+                    mHeldEntries.erase(it);
+                }
+            }
+        }
+        for (auto it = mHeldEntries.begin(); it != mHeldEntries.end();) {
+            if (it->second.erase(placement_id) > 0) {
+                releases.emplace_back(it->first, placement_id);
+                if (it->second.empty()) {
+                    it = mHeldEntries.erase(it);
+                    continue;
+                }
+            }
+            ++it;
+        }
+        for (auto hr = mHoldReleaseOnDelivery.begin();
+             hr != mHoldReleaseOnDelivery.end();) {
+            std::erase_if(hr->second, [placement_id](const auto& item) {
+                return item.second == placement_id;
+            });
+            if (hr->second.empty()) {
+                hr = mHoldReleaseOnDelivery.erase(hr);
+            } else {
+                ++hr;
+            }
+        }
+        for (auto hc = mHoldReleaseOnClose.begin();
+             hc != mHoldReleaseOnClose.end();) {
+            std::erase_if(hc->second, [placement_id](const auto& item) {
+                return item.second == placement_id;
+            });
+            if (hc->second.empty()) {
+                hc = mHoldReleaseOnClose.erase(hc);
+            } else {
+                ++hc;
+            }
+        }
+    }
+
     void RollbackPolled(std::vector<RollbackEntry>& entries) {
         std::lock_guard lock(mMutex);
         for (auto r = entries.rbegin(); r != entries.rend(); ++r) {
+            if (r->unanswered_id != 0) {
+                if (!mQueuedUnanswered.empty() &&
+                    mQueuedUnanswered.back().placement_id == r->unanswered_id &&
+                    mQueuedUnanswered.back().tag == r->tag) {
+                    mQueuedUnanswered.pop_back();
+                }
+                if (auto u = mUnanswered.find(r->unanswered_id);
+                    u != mUnanswered.end() &&
+                    u->second.synthetic_id == r->tag) {
+                    u->second.synthetic_id = 0;
+                    if (u->second.polls > 0) {
+                        --u->second.polls;
+                    }
+                }
+                continue;
+            }
             if (auto q = mQueuedPolled.find(r->key);
                 q != mQueuedPolled.end() && !q->second.empty() &&
                 q->second.back() == r->tag) {
@@ -776,7 +1641,34 @@ class OrderTracker : public trading::TradingVenue {
                     mQueuedPolled.erase(q);
                 }
             }
+            if (r->attached_hold) {
+                if (auto hr = mHoldReleaseOnDelivery.find(r->key);
+                    hr != mHoldReleaseOnDelivery.end()) {
+                    if (!hr->second.empty() &&
+                        hr->second.back() == *r->attached_hold) {
+                        hr->second.pop_back();
+                    } else {
+                        std::erase_if(hr->second, [&](const auto& item) {
+                            return item == *r->attached_hold;
+                        });
+                    }
+                    if (hr->second.empty()) {
+                        mHoldReleaseOnDelivery.erase(hr);
+                    }
+                }
+            }
             if (r->tag == 0) {
+                if (r->added_active) {
+                    mActive.erase(r->key);
+                }
+                if (r->added_awaiting) {
+                    mAwaitingFill.erase(r->key);
+                }
+                if (r->saved_unanswered) {
+                    const std::uint64_t pid = r->saved_unanswered->pending.id;
+                    mUnanswered.insert_or_assign(
+                        pid, std::move(*r->saved_unanswered));
+                }
                 continue;
             }
             auto it = mActive.find(r->key);
@@ -793,6 +1685,202 @@ class OrderTracker : public trading::TradingVenue {
                 }
             }
         }
+    }
+
+    types::Result<void> CheckEntryHold(const types::Symbol& norm,
+                                       types::Side side,
+                                       const Decimal& quantity) {
+        Decimal delivered_net;
+        {
+            std::lock_guard lock(mMutex);
+            const auto it = mHeldEntries.find(norm);
+            if (it == mHeldEntries.end() || it->second.empty()) {
+                return {};
+            }
+            if (const auto d = mDeliveredHeld.find(norm);
+                d != mDeliveredHeld.end()) {
+                delivered_net = d->second;
+            }
+        }
+        Decimal long_held =
+            delivered_net.Sign() > 0 ? delivered_net : Decimal();
+        Decimal short_held =
+            delivered_net.Sign() < 0 ? -delivered_net : Decimal();
+        const bool already_reduces =
+            side == types::Side::kSell ? quantity <= long_held
+                                       : quantity <= short_held;
+        if (already_reduces) {
+            return {};
+        }
+
+        auto positions = mVenue->GetPositions();
+        if (positions) {
+            for (const auto& pos : *positions) {
+                if (NormSymbol(pos.symbol) == norm) {
+                    if (pos.quantity.Sign() > 0) {
+                        long_held = std::max(long_held, pos.quantity);
+                    } else if (pos.quantity.Sign() < 0) {
+                        short_held = std::max(short_held, -pos.quantity);
+                    }
+                }
+            }
+        }
+        if (side == types::Side::kSell && quantity > long_held &&
+            !mAllowShort && short_held.IsZero()) {
+            if (const auto parts = types::SplitSymbol(norm);
+                parts && parts->quote.has_value()) {
+                if (auto balances = mVenue->GetBalances()) {
+                    for (const auto& bal : *balances) {
+                        if (bal.asset == parts->base && bal.total.Sign() > 0) {
+                            long_held = std::max(long_held, bal.total);
+                        }
+                    }
+                } else {
+                    return MakeError(
+                        ErrorCategory::kRejected,
+                        "unanswered order on " + norm +
+                            " has not settled yet (could not read holdings: " +
+                            balances.error().ToString() + ")");
+                }
+            }
+        }
+        if (!positions &&
+            (side == types::Side::kSell ? quantity > long_held
+                                        : quantity > short_held)) {
+            return MakeError(
+                ErrorCategory::kRejected,
+                "unanswered order on " + norm +
+                    " has not settled yet (could not read positions: " +
+                    positions.error().ToString() + ")");
+        }
+        const bool reduces = side == types::Side::kSell
+                                 ? quantity <= long_held
+                                 : quantity <= short_held;
+        if (reduces) {
+            return {};
+        }
+        std::lock_guard lock(mMutex);
+        const auto it = mHeldEntries.find(norm);
+        if (it == mHeldEntries.end() || it->second.empty()) {
+            return {};
+        }
+        return MakeError(
+            ErrorCategory::kRejected,
+            "unanswered order on " + norm + " has not settled yet");
+    }
+
+    void RecordUnanswered(trading::PendingPlacement pending,
+                          const types::Error& err, bool is_oco) {
+        const types::Symbol norm = NormSymbol(pending.symbol);
+        pending.symbol = norm;
+        if (pending.placed_at == types::Timestamp{}) {
+            pending.placed_at = mClock();
+        }
+        if (pending.id == 0) {
+            mOrders->RememberPending(pending);
+        }
+        const std::uint64_t id = pending.id;
+        UnansweredEntry entry;
+        entry.pending = pending;
+        for (const auto& leg : pending.legs) {
+            OrderMeta meta;
+            meta.client_order_id = leg.client_order_id;
+            meta.symbol = norm;
+            meta.side = leg.request.side;
+            meta.type = leg.request.type;
+            meta.time_in_force = leg.request.time_in_force;
+            meta.quantity = leg.request.quantity;
+            meta.limit_price = leg.request.limit_price;
+            meta.stop_price = leg.request.stop_price;
+            meta.created_time = pending.placed_at;
+            entry.legs.push_back(UnansweredLeg{std::move(meta), false});
+        }
+        LogContext log_copy;
+        Decimal qty;
+        types::Side side = types::Side::kBuy;
+        if (!pending.legs.empty()) {
+            qty = pending.legs[0].request.quantity;
+            side = pending.legs[0].request.side;
+        }
+        {
+            std::lock_guard lock(mMutex);
+            mHeldEntries[norm].insert(id);
+            mUnanswered[id] = std::move(entry);
+            log_copy = mLog;
+        }
+        trading::SetLastPendingPlacement(this, std::move(pending));
+        if (is_oco) {
+            log_copy.Error(
+                "placing {} OCO {} {} ended without an answer ({}); holding "
+                "new entries on {} while checking the venue",
+                types::ToString(side), qty.ToString(), norm, err.ToString(),
+                norm);
+        } else {
+            log_copy.Error(
+                "placing {} {} {} ended without an answer ({}); holding new "
+                "entries on {} while checking the venue",
+                types::ToString(side), qty.ToString(), norm, err.ToString(),
+                norm);
+        }
+    }
+
+    void ReleaseHoldLocked(const types::Symbol& norm,
+                           std::uint64_t placement_id) {
+        auto it = mHeldEntries.find(norm);
+        if (it == mHeldEntries.end()) {
+            return;
+        }
+        if (placement_id == 0) {
+            mHeldEntries.erase(it);
+            return;
+        }
+        it->second.erase(placement_id);
+        if (it->second.empty()) {
+            mHeldEntries.erase(it);
+        }
+    }
+
+    void ReleaseCloseHoldsToVecLocked(
+        const std::string& key,
+        std::vector<std::pair<types::Symbol, std::uint64_t>>& releases) {
+        auto it = mHoldReleaseOnClose.find(key);
+        if (it == mHoldReleaseOnClose.end()) {
+            return;
+        }
+        for (const auto& [sym, pid] : it->second) {
+            ReleaseHoldLocked(sym, pid);
+            releases.emplace_back(sym, pid);
+        }
+        mHoldReleaseOnClose.erase(it);
+    }
+
+    std::optional<std::pair<std::uint64_t, std::size_t>> MatchUnansweredLocked(
+        const types::Symbol& norm, types::Side side,
+        std::string_view client_order_id, const std::string& order_id) const {
+        if (FindOrder(mKnown, norm, order_id) != mKnown.end()) {
+            return std::nullopt;
+        }
+        for (const auto& [id, entry] : mUnanswered) {
+            for (std::size_t i = 0; i < entry.legs.size(); ++i) {
+                const auto& leg = entry.legs[i];
+                if (leg.resolved) {
+                    continue;
+                }
+                if (!client_order_id.empty()) {
+                    if (!leg.meta.client_order_id.empty() &&
+                        leg.meta.client_order_id == client_order_id) {
+                        return std::make_pair(id, i);
+                    }
+                    continue;
+                }
+                if (!mVenue->HasSharedAccountFills() &&
+                    entry.pending.symbol == norm && leg.meta.side == side &&
+                    !entry.pending.known_before.contains(order_id)) {
+                    return std::make_pair(id, i);
+                }
+            }
+        }
+        return std::nullopt;
     }
 
     static void MergeStatusIntoMeta(OrderMeta& meta,
@@ -937,11 +2025,24 @@ class OrderTracker : public trading::TradingVenue {
     const std::shared_ptr<trading::TradingVenue> mVenue;
     const std::shared_ptr<trading::OwnedOrders> mOrders;
     const std::function<types::Timestamp()> mClock;
+    const bool mAllowShort = false;
     mutable std::mutex mMutex;
+    LogContext mLog;
     OrderCallback mOnOrder;
+    ReleaseHoldCallback mOnReleaseHold;
     std::map<std::string, Seen> mActive;
     std::uint64_t mNextSyntheticId = 0;
     std::map<std::string, std::deque<std::uint64_t>> mQueuedPolled;
+    std::deque<QueuedUnanswered> mQueuedUnanswered;
+    std::map<std::uint64_t, UnansweredEntry> mUnanswered;
+    std::map<types::Symbol, std::set<std::uint64_t>> mHeldEntries;
+    std::map<std::string,
+             std::vector<std::pair<types::Symbol, std::uint64_t>>>
+        mHoldReleaseOnDelivery;
+    std::map<std::string,
+             std::vector<std::pair<types::Symbol, std::uint64_t>>>
+        mHoldReleaseOnClose;
+    std::map<types::Symbol, Decimal> mDeliveredHeld;
     std::map<std::string, KnownOrder> mKnown;
     std::deque<std::string> mKnownOrder;
     std::map<std::string, AwaitingFill> mAwaitingFill;
@@ -985,13 +2086,27 @@ Runner::Runner(std::shared_ptr<data::DataSource> data_source,
             },
             fee_notices);
         mVenue = mGate;
+    } else {
+        mGate = std::dynamic_pointer_cast<trading::RiskGatedVenue>(mVenue);
     }
     if (!mHours->IsAlwaysOpen()) {
         mVenue = std::make_shared<trading::SessionGatedVenue>(mVenue, mHours,
                                                               mClock);
     }
+    const bool allow_short = (mOptions.risk && mOptions.risk->shorts) ||
+                             (mGate && mGate->AllowsShort()) ||
+                             (mPaper && mPaper->AllowsShort());
     mTracker = std::make_shared<OrderTracker>(
-        mVenue, mGate ? mGate->Orders() : nullptr, mClock);
+        mVenue, mGate ? mGate->Orders() : nullptr, mClock, allow_short, mLog);
+    if (mGate) {
+        const std::weak_ptr<trading::RiskGatedVenue> weak_gate = mGate;
+        mTracker->SetReleaseHoldCallback(
+            [weak_gate](const types::Symbol& sym, std::uint64_t id) {
+                if (auto gate = weak_gate.lock()) {
+                    gate->ReleaseEntryHold(sym, id);
+                }
+            });
+    }
     mVenue = mTracker;
     if (mOptions.trade_log) {
         mRecorder = std::make_shared<RunRecorder>(mOptions.trade_log,
@@ -1214,6 +2329,7 @@ types::Result<void> Runner::Begin() {
     if (mSymbols.size() == 1 && !mLog.Has("symbol")) {
         mLog = mLog.With("symbol", mSymbols.front());
     }
+    mTracker->SetLog(mLog);
     if (mRecorder) {
         mRecorder->SetLog(mLog);
     }
@@ -2848,12 +3964,15 @@ std::vector<types::OrderStatus> Runner::FetchOrders() {
     const auto tracked = mTracker->Active();
     const auto overdue =
         mTracker->TakeOverdueFilled(mOptions.overdue_fill_polls);
-    if (tracked.empty() && overdue.empty()) {
+    const auto unanswered = mTracker->PendingUnanswered();
+    if (tracked.empty() && overdue.empty() && unanswered.empty()) {
         return {};
     }
 
     const std::size_t max_missing =
         std::max<std::size_t>(mOptions.missing_order_polls, 1);
+    const std::size_t max_unanswered =
+        std::max<std::size_t>(mOptions.unanswered_order_polls, 1);
     OrderTracker::PollGuard poll_guard(*mTracker);
     std::vector<types::OrderStatus> changed;
     if (!tracked.empty()) {
@@ -3020,6 +4139,68 @@ std::vector<types::OrderStatus> Runner::FetchOrders() {
                 item.order_id, item.symbol,
                 looked->filled_quantity.ToString(),
                 item.seen_quantity.ToString(), item.polls);
+        }
+    }
+
+    for (const auto& item : unanswered) {
+        auto looked = mTracker->LookupUnansweredForPoll(item.pending);
+        if (!looked) {
+            if (trading::IsAckMismatch(looked.error())) {
+                mLog.Error(
+                    "unanswered order on {} failed acknowledgement check: {}",
+                    item.pending.symbol, looked.error().ToString());
+                if (mGate) {
+                    mGate->HaltSymbol(item.pending.symbol,
+                                      looked.error().message);
+                }
+                if (auto ended = mTracker->NoteUnansweredNotFound(
+                        item.pending.id, 1, poll_guard,
+                        types::OrderState::kRejected,
+                        looked.error().message)) {
+                    for (auto& st : ended->terminals) {
+                        changed.push_back(std::move(st));
+                    }
+                }
+            } else {
+                mLog.Warn("could not look up unanswered order on {}: {}",
+                          item.pending.symbol, looked.error().ToString());
+            }
+            continue;
+        }
+        if (!looked->found.empty()) {
+            std::string summary;
+            for (const auto& st : looked->found) {
+                if (!summary.empty()) {
+                    summary += ", ";
+                }
+                summary += st.order_id + " (" +
+                           std::string(types::ToString(st.state)) + ")";
+            }
+            if (mTracker->ResolveUnanswered(item.pending.id, looked->found,
+                                            poll_guard, changed)) {
+                mLog.Warn(
+                    "unanswered order on {} found on the venue: {}; "
+                    "releasing entry hold",
+                    item.pending.symbol, summary);
+                continue;
+            }
+        }
+        auto step = mTracker->NoteUnansweredNotFound(
+            item.pending.id, max_unanswered, poll_guard);
+        if (!step) {
+            continue;
+        }
+        if (!step->terminals.empty()) {
+            mLog.Error(
+                "unanswered order on {} was not found on the venue after {} "
+                "poll(s); releasing entry hold",
+                item.pending.symbol, step->polls);
+            for (auto& st : step->terminals) {
+                changed.push_back(std::move(st));
+            }
+        } else {
+            mLog.Warn("unanswered order on {} not found yet ({}/{})",
+                      item.pending.symbol, step->polls, max_unanswered);
         }
     }
     poll_guard.Commit();

@@ -2,6 +2,8 @@
 
 #include <algorithm>
 
+#include "kestrel/trading/order_recovery.hpp"
+
 namespace kestrel::strategy {
 
 using types::Decimal;
@@ -53,21 +55,58 @@ Decimal RoundDownToLot(Context& context, const types::Symbol& symbol,
     return quantity;
 }
 
-std::optional<types::OrderAcknowledgement> Submit(
-    Context& context, const types::OrderRequest& request,
-    std::string_view what) {
+bool MayHavePlaced(const trading::TradingVenue& venue,
+                   const types::Error& error) {
+    if (!error.MayHaveTakenEffect() || trading::IsAckMismatch(error)) {
+        return false;
+    }
+    if (venue.ReportsPendingPlacements()) {
+        return venue.LastPendingPlacement().has_value();
+    }
+    return true;
+}
+
+Submission SubmitOrder(Context& context, const types::OrderRequest& request,
+                       std::string_view what) {
     auto ack = context.Venue().PlaceOrder(request);
     if (!ack) {
         context.Log().Warn("{} {} failed: {}", what, request.symbol,
                            ack.error().ToString());
-        return std::nullopt;
+        if (MayHavePlaced(context.Venue(), ack.error())) {
+            Submission out;
+            out.outcome = SubmitOutcome::kUnanswered;
+            out.pending = context.Venue().LastPendingPlacement();
+            if (!out.pending) {
+                out.pending =
+                    trading::BuildPendingPlacement(request, context.Now());
+            }
+            if (!out.pending->legs.empty()) {
+                out.client_order_id = out.pending->legs[0].client_order_id;
+            } else {
+                out.client_order_id = request.client_order_id;
+            }
+            return out;
+        }
+        return Submission{};
     }
     if (ClosedUnfilled(ack->state)) {
         context.Log().Warn("{} {} closed without a fill: {}", what,
                            request.symbol, types::ToString(ack->state));
-        return std::nullopt;
+        return Submission{};
     }
-    return *std::move(ack);
+    Submission out;
+    out.outcome = SubmitOutcome::kAccepted;
+    out.client_order_id = !ack->client_order_id.empty()
+                              ? ack->client_order_id
+                              : request.client_order_id;
+    out.ack = *std::move(ack);
+    return out;
+}
+
+std::optional<types::OrderAcknowledgement> Submit(
+    Context& context, const types::OrderRequest& request,
+    std::string_view what) {
+    return SubmitOrder(context, request, what).ack;
 }
 
 }  // namespace kestrel::strategy

@@ -2145,6 +2145,7 @@ Result<std::optional<OrderStatus>> SchwabTradingVenue::RecoverPlacedOrder(
 
 Result<OrderAcknowledgement> SchwabTradingVenue::PlaceOrder(
     const types::OrderRequest& request) {
+    ClearLastPendingPlacement(this);
     auto prepared = PrepareOrder(request);
     if (!prepared) {
         return std::unexpected(prepared.error());
@@ -2156,6 +2157,16 @@ Result<OrderAcknowledgement> SchwabTradingVenue::PlaceOrder(
 
     const auto known_before = KnownOrdersSnapshot();
     const auto placed_at = mOptions.clock();
+    const auto record_pending = [&] {
+        PendingPlacement pending;
+        pending.symbol = prepared->conformed.symbol;
+        pending.legs.push_back(
+            PendingOrderLeg{prepared->conformed, request.client_order_id,
+                            !request.client_order_id.empty()});
+        pending.placed_at = placed_at;
+        pending.known_before = known_before;
+        SetLastPendingPlacement(this, std::move(pending));
+    };
     auto response =
         SendOrderRequest(net::HttpMethod::kPost, AccountUrl(*hash, "/orders"),
                          prepared->json_body);
@@ -2172,6 +2183,7 @@ Result<OrderAcknowledgement> SchwabTradingVenue::PlaceOrder(
                     err.ToString(), (*recovered)->order_id);
                 return AckFrom(**recovered, placed_at, request.client_order_id);
             }
+            record_pending();
             err.message += "; it may have been placed: check the open orders";
         }
         return std::unexpected(std::move(err));
@@ -2192,6 +2204,7 @@ Result<OrderAcknowledgement> SchwabTradingVenue::PlaceOrder(
             spdlog::error("schwab: order acknowledgement mismatch: {}", why);
             return std::unexpected(AckMismatchError("schwab", why));
         }
+        record_pending();
         return MakeError(
             ErrorCategory::kServer,
             "schwab place order " + prepared->conformed.symbol +
@@ -2484,6 +2497,7 @@ SchwabTradingVenue::RecoverPlacedOco(
 
 Result<types::OcoAcknowledgement> SchwabTradingVenue::PlaceOco(
     const types::OcoRequest& request) {
+    ClearLastPendingPlacement(this);
     if (request.limit_price.Sign() <= 0 || request.stop_price.Sign() <= 0) {
         return MakeError(ErrorCategory::kInvalidArgument,
                          "OCO limit and stop prices must be positive");
@@ -2555,6 +2569,17 @@ Result<types::OcoAcknowledgement> SchwabTradingVenue::PlaceOco(
 
     const auto known_before = KnownOrdersSnapshot();
     const auto placed_at = mOptions.clock();
+    const auto record_pending_oco = [&](std::string expected_parent) {
+        PendingPlacement pending;
+        pending.symbol = *symbol;
+        pending.is_oco = true;
+        pending.expected_parent_id = std::move(expected_parent);
+        pending.legs.push_back(PendingOrderLeg{*conformed_limit, {}, false});
+        pending.legs.push_back(PendingOrderLeg{*conformed_stop, {}, false});
+        pending.placed_at = placed_at;
+        pending.known_before = known_before;
+        SetLastPendingPlacement(this, std::move(pending));
+    };
     auto response = SendOrderRequest(
         net::HttpMethod::kPost, AccountUrl(*hash, "/orders"),
         R"({"orderStrategyType":"OCO","childOrderStrategies":[)" + *limit_json +
@@ -2567,7 +2592,14 @@ Result<types::OcoAcknowledgement> SchwabTradingVenue::PlaceOco(
                 RecoverPlacedOco(*hash, *conformed_limit, *conformed_stop,
                                  placed_at, known_before);
             if (!recovered) {
-                return std::unexpected(recovered.error());
+                if (IsAckMismatch(recovered.error()) ||
+                    recovered.error().category == ErrorCategory::kRejected) {
+                    return std::unexpected(recovered.error());
+                }
+                record_pending_oco({});
+                err.message += " (recovery lookup failed: " +
+                               recovered.error().ToString() + ")";
+                return std::unexpected(std::move(err));
             }
             if (*recovered) {
                 spdlog::warn(
@@ -2577,6 +2609,7 @@ Result<types::OcoAcknowledgement> SchwabTradingVenue::PlaceOco(
                     (*recovered)->stop.order_id);
                 return **recovered;
             }
+            record_pending_oco({});
             err.message += "; it may have been placed: check the open orders";
         }
         return std::unexpected(std::move(err));
@@ -2660,7 +2693,17 @@ Result<types::OcoAcknowledgement> SchwabTradingVenue::PlaceOco(
     auto recovered = RecoverPlacedOco(*hash, *conformed_limit, *conformed_stop,
                                       placed_at, known_before, parent_id);
     if (!recovered) {
-        return std::unexpected(recovered.error());
+        if (IsAckMismatch(recovered.error()) ||
+            recovered.error().category == ErrorCategory::kRejected) {
+            return std::unexpected(recovered.error());
+        }
+        record_pending_oco(parent_id);
+        return MakeError(
+            ErrorCategory::kServer,
+            "schwab place OCO: order accepted" +
+                (parent_id.empty() ? std::string{} : " (" + parent_id + ")") +
+                ", but recovery lookup failed: " +
+                recovered.error().ToString());
     }
     if (*recovered) {
         if (!parent_id.empty()) {
@@ -2679,6 +2722,7 @@ Result<types::OcoAcknowledgement> SchwabTradingVenue::PlaceOco(
 
     std::string msg =
         "schwab place OCO: could not read the two legs after placing it";
+    record_pending_oco(parent_id);
     if (!parent_id.empty()) {
         ClaimOrder(parent_id, "");
         CancelOnFailure(parent_id, msg);
@@ -2686,6 +2730,166 @@ Result<types::OcoAcknowledgement> SchwabTradingVenue::PlaceOco(
         msg += ": check the open orders";
     }
     return MakeError(ErrorCategory::kServer, std::move(msg));
+}
+
+std::optional<PendingPlacement> SchwabTradingVenue::LastPendingPlacement()
+    const {
+    return GetLastPendingPlacement(this);
+}
+
+void SchwabTradingVenue::ClaimPendingOrder(const std::string& order_id,
+                                           const std::string& client_order_id,
+                                           const std::string& oco_id) {
+    ClaimOrder(order_id, client_order_id, oco_id);
+}
+
+Result<PendingLookupResult> SchwabTradingVenue::LookupPendingPlacement(
+    const PendingPlacement& pending) {
+    if (pending.legs.empty()) {
+        return PendingLookupResult{};
+    }
+    auto hash = AccountHash();
+    if (!hash) {
+        return std::unexpected(hash.error());
+    }
+    auto parsed = RecentOrders(*hash, pending.placed_at, 0);
+    if (!parsed) {
+        return std::unexpected(parsed.error());
+    }
+    const auto earliest = pending.placed_at - kRecoveryClockSkew;
+    const auto claimed_now = ClaimedOrdersSnapshot();
+
+    if (!pending.is_oco) {
+        const auto& leg = pending.legs[0];
+        std::vector<OrderStatus> matches;
+        for (const auto& item : *parsed) {
+            if (!item.is_object()) {
+                return MakeError(ErrorCategory::kParse,
+                                 "schwab: order entry is not a JSON object");
+            }
+            const std::string strategy_type =
+                OptionalText(item, "orderStrategyType");
+            if (!strategy_type.empty() && strategy_type != "SINGLE") {
+                continue;
+            }
+            const auto legs_it = item.find("orderLegCollection");
+            if (legs_it == item.end() || !legs_it->is_array() ||
+                legs_it->empty()) {
+                continue;
+            }
+            auto equity = HasOnlyEquityLegs(*legs_it);
+            if (!equity) {
+                return std::unexpected(equity.error());
+            }
+            if (!*equity) {
+                continue;
+            }
+            auto id = IdMember(item, "orderId");
+            if (!id) {
+                return std::unexpected(id.error());
+            }
+            auto single = ParseSingleOrder(item, ClientOrderIdFor(*id));
+            if (!single) {
+                if (single.error().category == ErrorCategory::kUnsupported) {
+                    continue;
+                }
+                return std::unexpected(single.error());
+            }
+            if (MatchesPlacedOrder(*single, leg.request, earliest,
+                                   pending.known_before, claimed_now)) {
+                matches.push_back(std::move(*single));
+            }
+        }
+        if (matches.size() > 1) {
+            spdlog::warn(
+                "schwab: {} orders could be the timed-out placement on {}; "
+                "not guessing",
+                matches.size(), leg.request.symbol);
+            return PendingLookupResult{};
+        }
+        if (matches.size() == 1 &&
+            TryClaimRecoveredOrder(matches[0].order_id, leg.client_order_id)) {
+            if (matches[0].client_order_id.empty() &&
+                !leg.client_order_id.empty()) {
+                matches[0].client_order_id = leg.client_order_id;
+            }
+            return PendingLookupResult{{std::move(matches[0])}};
+        }
+        return PendingLookupResult{};
+    }
+
+    if (pending.legs.size() != 2) {
+        return PendingLookupResult{};
+    }
+    struct OcoCandidate {
+        std::string parent_id;
+        std::optional<OrderStatus> limit;
+        std::optional<OrderStatus> stop;
+    };
+    std::vector<OcoCandidate> complete_matches;
+    for (const auto& item : *parsed) {
+        if (!item.is_object()) {
+            return MakeError(ErrorCategory::kParse,
+                             "schwab: order entry is not a JSON object");
+        }
+        if (OptionalText(item, "orderStrategyType") != "OCO") {
+            continue;
+        }
+        auto parent_id = IdMember(item, "orderId");
+        if (!parent_id) {
+            return std::unexpected(parent_id.error());
+        }
+        if (!pending.expected_parent_id.empty() &&
+            *parent_id != pending.expected_parent_id) {
+            continue;
+        }
+        if (pending.known_before.contains(*parent_id) ||
+            (pending.expected_parent_id.empty() &&
+             claimed_now.contains(*parent_id))) {
+            continue;
+        }
+        std::vector<OrderStatus> children;
+        std::unordered_map<std::string, std::size_t> seen;
+        if (auto ok = CollectOrdersFromJson(item, ClientIds(), true, children,
+                                            seen);
+            !ok) {
+            return std::unexpected(ok.error());
+        }
+        OcoCandidate cand{*parent_id, std::nullopt, std::nullopt};
+        for (const auto& child : children) {
+            if (!cand.limit &&
+                MatchesPlacedOrder(child, pending.legs[0].request, earliest,
+                                   pending.known_before, claimed_now)) {
+                cand.limit = child;
+            } else if (!cand.stop &&
+                       MatchesPlacedOrder(child, pending.legs[1].request,
+                                          earliest, pending.known_before,
+                                          claimed_now)) {
+                cand.stop = child;
+            }
+        }
+        if (cand.limit && cand.stop) {
+            complete_matches.push_back(std::move(cand));
+        }
+    }
+    if (complete_matches.size() != 1) {
+        return PendingLookupResult{};
+    }
+    auto& match = complete_matches[0];
+    const std::string claim_parent =
+        pending.expected_parent_id.empty() ? match.parent_id : std::string{};
+    if (!TryClaimRecoveredOco(claim_parent, match.limit->order_id,
+                              match.stop->order_id)) {
+        return PendingLookupResult{};
+    }
+    if (!match.parent_id.empty()) {
+        ClaimOrder(match.limit->order_id, "", match.parent_id);
+        ClaimOrder(match.stop->order_id, "", match.parent_id);
+        match.limit->oco_id = match.parent_id;
+        match.stop->oco_id = match.parent_id;
+    }
+    return PendingLookupResult{
+        {std::move(*match.limit), std::move(*match.stop)}};
 }
 
 Result<CancelOutcome> SchwabTradingVenue::CancelOrder(

@@ -56,16 +56,26 @@ bool SingleOrderPosition::Place(Context& context, Side side,
     request.side = side;
     request.type = types::OrderType::kMarket;
     request.quantity = quantity;
-    const auto ack = Submit(context, request, types::ToString(side));
-    if (!ack) {
+    const auto sub = SubmitOrder(context, request, types::ToString(side));
+    if (sub.outcome == SubmitOutcome::kRefused) {
         return false;
     }
     if (side == Side::kBuy && !mLong) {
         mEntryCost = mEntryFilled = mEntryPrice = Decimal();
     }
-    mOrder = Order{ack->order_id, side, quantity, quantity, Decimal(), false};
+    if (sub.outcome == SubmitOutcome::kUnanswered) {
+        mOrder = Order{{},       sub.client_order_id, side,  quantity,
+                       quantity, Decimal(),           false, true};
+        Log(context).Warn(
+            "{} {} got no answer; waiting for the venue before sending another",
+            types::ToString(side), quantity.ToString());
+        return false;
+    }
+    mOrder = Order{sub.ack->order_id, sub.client_order_id, side,
+                   quantity,          quantity,            Decimal(),
+                   false,             false};
     Log(context).Info("{} {} (order {})", types::ToString(side),
-                      quantity.ToString(), ack->order_id);
+                      quantity.ToString(), sub.ack->order_id);
     return true;
 }
 
@@ -83,9 +93,23 @@ SingleOrderPosition::Change SingleOrderPosition::OnFill(
             fill.quantity.ToString(), fill.fee.ToString());
         return Change::kNone;
     }
-    const bool ours =
-        mOrder && (fill.order_id == mOrder->id ||
-                   (fill.order_id.empty() && fill.side == mOrder->side));
+    bool ours = false;
+    if (mOrder) {
+        if (mOrder->unanswered) {
+            if (fill.side == mOrder->side &&
+                (mOrder->client_id.empty() || fill.client_order_id.empty() ||
+                 fill.client_order_id == mOrder->client_id)) {
+                if (!fill.order_id.empty()) {
+                    mOrder->id = fill.order_id;
+                    mOrder->unanswered = false;
+                }
+                ours = true;
+            }
+        } else {
+            ours = fill.order_id == mOrder->id ||
+                   (fill.order_id.empty() && fill.side == mOrder->side);
+        }
+    }
     // A venue that reports no quantity: the rest of the order, or for
     // another order's fill, a whole entry or everything held.
     Decimal quantity = fill.quantity;
@@ -136,7 +160,30 @@ SingleOrderPosition::Change SingleOrderPosition::OnFill(
 
 SingleOrderPosition::Change SingleOrderPosition::OnOrderUpdate(
     Context& context, const types::OrderStatus& status) {
-    if (!mOrder || status.order_id != mOrder->id) {
+    if (!mOrder) {
+        return Change::kNone;
+    }
+    if (mOrder->unanswered) {
+        if ((!status.symbol.empty() && status.symbol != mSymbol) ||
+            status.side != mOrder->side ||
+            (!mOrder->client_id.empty() && !status.client_order_id.empty() &&
+             status.client_order_id != mOrder->client_id)) {
+            return Change::kNone;
+        }
+        if (!status.order_id.empty()) {
+            mOrder->id = status.order_id;
+            mOrder->unanswered = false;
+            Log(context).Info("adopted unanswered {} order {} ({})",
+                              types::ToString(mOrder->side), mOrder->id,
+                              types::ToString(status.state));
+            if (types::IsActive(status.state)) {
+                context.TrackOrder(status);
+                return Change::kNone;
+            }
+        } else if (!ClosedUnfilled(status.state)) {
+            return Change::kNone;
+        }
+    } else if (status.order_id != mOrder->id) {
         return Change::kNone;
     }
     // Filled: what it filled is final, and may be less than was asked if
@@ -156,7 +203,10 @@ SingleOrderPosition::Change SingleOrderPosition::OnOrderUpdate(
     // (some report nothing filled on a cancel) is behind: go by the fills.
     const Decimal filled = std::max(status.filled_quantity, mOrder->filled);
     if (filled.Sign() == 0) {
-        Log(context).Warn("order {} closed without a fill: {}", status.order_id,
+        Log(context).Warn("order {} closed without a fill: {}",
+                          status.order_id.empty()
+                              ? std::string_view("unanswered")
+                              : std::string_view(status.order_id),
                           types::ToString(status.state));
     }
     mOrder->closed = true;

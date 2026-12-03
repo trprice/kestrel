@@ -412,4 +412,78 @@ TEST(OrderHelpersTest, SplitFeesAndRound) {
               D("0.12"));
 }
 
+TEST(SingleOrderPositionTest,
+     UnansweredOrderStaysBusyAdoptsLateOrderOrFillAndClearsOnGraceExpiry) {
+    // 1. Unanswered Buy stays Busy(), adopts active order ID on OnOrderUpdate,
+    // and completes on OnFill.
+    {
+        FakeContext context;
+        auto pos = Position();
+        context.venue.reject_category = types::ErrorCategory::kTimeout;
+        EXPECT_FALSE(pos.Buy(context));
+        EXPECT_TRUE(pos.Busy());
+        EXPECT_FALSE(pos.Long());
+
+        // Duplicate Buy while unanswered is suppressed.
+        context.venue.reject_category.reset();
+        EXPECT_FALSE(pos.Buy(context));
+        EXPECT_TRUE(context.venue.orders.empty());
+
+        types::OrderStatus active;
+        active.order_id = "late-buy-1";
+        active.symbol = "BTC/USD";
+        active.side = Side::kBuy;
+        active.state = OrderState::kNew;
+        active.quantity = D("1");
+        EXPECT_EQ(pos.OnOrderUpdate(context, active), Change::kNone);
+        EXPECT_TRUE(pos.Busy());
+
+        EXPECT_EQ(pos.OnFill(context, Part(Side::kBuy, "1", "102",
+                                           "late-buy-1")),
+                  Change::kEntered);
+        EXPECT_FALSE(pos.Busy());
+        EXPECT_TRUE(pos.Long());
+        EXPECT_EQ(pos.Held(), D("1"));
+        EXPECT_EQ(pos.EntryPrice(), D("102"));
+
+        // 2. Unanswered Sell adopted directly via OnFill (fill arrives before
+        // status poll).
+        context.venue.reject_category = types::ErrorCategory::kNetwork;
+        EXPECT_FALSE(pos.Sell(context));
+        EXPECT_TRUE(pos.Busy());
+        context.venue.reject_category.reset();
+        EXPECT_EQ(pos.OnFill(context, Part(Side::kSell, "1", "105",
+                                           "late-sell-1")),
+                  Change::kExited);
+        EXPECT_FALSE(pos.Busy());
+        EXPECT_FALSE(pos.Long());
+    }
+
+    // 3. Grace-period expiry (synthesized kExpired with empty order_id) clears
+    // Busy(), while a very late fill arriving afterwards still enters Long()!
+    {
+        FakeContext context;
+        auto pos = Position();
+        context.venue.reject_category = types::ErrorCategory::kTimeout;
+        EXPECT_FALSE(pos.Buy(context));
+        EXPECT_TRUE(pos.Busy());
+
+        types::OrderStatus expired;
+        expired.symbol = "BTC/USD";
+        expired.side = Side::kBuy;
+        expired.state = OrderState::kExpired;
+        expired.reason = "unanswered order was not found on the venue";
+        EXPECT_EQ(pos.OnOrderUpdate(context, expired), Change::kNone);
+        EXPECT_FALSE(pos.Busy());
+        EXPECT_FALSE(pos.Long());
+
+        // Very late fill arrives after grace expiry -> still enters cleanly!
+        EXPECT_EQ(pos.OnFill(context, Part(Side::kBuy, "1", "101", "schwab-9")),
+                  Change::kEntered);
+        EXPECT_TRUE(pos.Long());
+        EXPECT_EQ(pos.Held(), D("1"));
+        EXPECT_EQ(pos.EntryPrice(), D("101"));
+    }
+}
+
 }  // namespace

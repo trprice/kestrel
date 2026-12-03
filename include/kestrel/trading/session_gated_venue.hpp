@@ -72,6 +72,21 @@ class SessionGatedVenue final : public TradingVenue {
     bool OwnsClientOrderId(std::string_view client_order_id) const override {
         return mVenue->OwnsClientOrderId(client_order_id);
     }
+    bool ReportsPendingPlacements() const override {
+        return mVenue->ReportsPendingPlacements();
+    }
+    std::optional<PendingPlacement> LastPendingPlacement() const override {
+        return mVenue->LastPendingPlacement();
+    }
+    types::Result<PendingLookupResult> LookupPendingPlacement(
+        const PendingPlacement& pending) override {
+        return mVenue->LookupPendingPlacement(pending);
+    }
+    void ClaimPendingOrder(const std::string& order_id,
+                           const std::string& client_order_id = {},
+                           const std::string& oco_id = {}) override {
+        mVenue->ClaimPendingOrder(order_id, client_order_id, oco_id);
+    }
 
    private:
     // The refusal for an order on `symbol` now, if the market is closed.

@@ -6,19 +6,24 @@
 #include <algorithm>
 #include <atomic>
 #include <condition_variable>
+#include <filesystem>
 #include <functional>
 #include <future>
 #include <mutex>
 #include <thread>
 #include <tuple>
 
+#include "binanceus_trading_test_support.hpp"
 #include "error_lines.hpp"
+#include "kestrel/data/schwab_auth.hpp"
 #include "kestrel/strategy/breakout.hpp"
 #include "kestrel/strategy/market_maker.hpp"
 #include "kestrel/strategy/momentum_rotation.hpp"
 #include "kestrel/strategy/single_order_position.hpp"
 #include "kestrel/strategy/spot_book.hpp"
+#include "kestrel/strategy/trend_ensemble.hpp"
 #include "kestrel/trading/paper_trading_venue.hpp"
+#include "kestrel/trading/schwab_trading_venue.hpp"
 #include "kestrel/util/notice.hpp"
 #include "strategy_fakes.hpp"
 #include "test_helpers.hpp"
@@ -5803,6 +5808,1167 @@ TEST_F(RunnerTest,
         EXPECT_EQ(strat->pos.Held(), D("1"));
         EXPECT_TRUE(strat->statuses.empty());
     }
+}
+
+TEST_F(RunnerTest,
+       UnansweredOrderHoldsEntriesAllowsClosersRecoversAndExpiresCleanly) {
+    using kestrel::testing::D;
+    using Level = strategy::LogContext::Level;
+
+    // 1. Without [risk] (OrderTracker alone): immediate error alert, entry hold
+    // blocks duplicate buy entries while allowing stops/exits/OCOs/cancels,
+    // clamps unanswered_order_polls = 0 -> 1, alerts again on grace expiry,
+    // releases hold, and delivers OnOrderUpdate(kExpired, order_id="").
+    {
+        class HoldProbeStrategy : public strategy::Strategy {
+           public:
+            std::string_view Name() const override { return "hold-probe"; }
+            Requirements Needs() const override {
+                Requirements r;
+                r.symbols = {kSymbol};
+                r.bar_timeframes = {Timeframe::kH1};
+                return r;
+            }
+            void OnStart(strategy::Context& ctx) override {
+                types::OrderRequest buy;
+                buy.symbol = kSymbol;
+                buy.side = types::Side::kBuy;
+                buy.type = types::OrderType::kMarket;
+                buy.quantity = D("1");
+                first_res = ctx.Venue().PlaceOrder(buy);
+            }
+            void OnBar(strategy::Context& ctx, const types::Symbol&,
+                       Timeframe, const types::Bar& bar) override {
+                types::OrderRequest buy;
+                buy.symbol = kSymbol;
+                buy.side = types::Side::kBuy;
+                buy.type = types::OrderType::kMarket;
+                buy.quantity = D("1");
+                if (bar.open_time == Hour(6)) {
+                    dup_buy_res = ctx.Venue().PlaceOrder(buy);
+                    types::OrderRequest stop_close = buy;
+                    stop_close.side = types::Side::kSell;
+                    stop_close.type = types::OrderType::kStop;
+                    stop_close.stop_price = D("90");
+                    stop_res = ctx.Venue().PlaceOrder(stop_close);
+                    types::OcoRequest oco{kSymbol, types::Side::kSell, D("1"),
+                                          D("120"), D("90")};
+                    oco_res = ctx.Venue().PlaceOco(oco);
+                    cancel_res = ctx.Venue().CancelOrder("order-1");
+                } else if (bar.open_time == Hour(7)) {
+                    after_expiry_res = ctx.Venue().PlaceOrder(buy);
+                }
+            }
+            void OnOrderUpdate(strategy::Context&,
+                               const types::OrderStatus& st) override {
+                statuses.push_back(st);
+            }
+            types::Result<types::OrderAcknowledgement> first_res =
+                types::OrderAcknowledgement{};
+            types::Result<types::OrderAcknowledgement> dup_buy_res =
+                types::OrderAcknowledgement{};
+            types::Result<types::OrderAcknowledgement> stop_res =
+                types::OrderAcknowledgement{};
+            types::Result<types::OcoAcknowledgement> oco_res =
+                types::OcoAcknowledgement{};
+            types::Result<trading::CancelOutcome> cancel_res =
+                trading::CancelOutcome::kCancelled;
+            types::Result<types::OrderAcknowledgement> after_expiry_res =
+                types::OrderAcknowledgement{};
+            std::vector<types::OrderStatus> statuses;
+        };
+
+        std::vector<std::string> errors;
+        options = strategy::RunnerOptions{};
+        options.unanswered_order_polls = 0;  // clamped to 1
+        options.log = strategy::LogContext(
+            "", [&](Level lvl, std::string_view line) {
+                if (lvl == Level::kError) {
+                    errors.emplace_back(line);
+                }
+            });
+
+        venue = std::make_shared<RecordingVenue>();
+        venue->oco = true;
+        venue->cancel_result = trading::CancelOutcome::kCancelled;
+        venue->balances = {{"BTC", D("2"), D("2"), D("0")}};
+        venue->reject_category = ErrorCategory::kTimeout;
+
+        auto strat_owner = std::make_unique<HoldProbeStrategy>();
+        auto* strat = strat_owner.get();
+        runner = std::make_unique<strategy::Runner>(
+            data, venue, std::move(strat_owner), options,
+            [] { return Hour(5); });
+        ASSERT_OK(runner->Begin());
+        ASSERT_FALSE(strat->first_res);
+        ASSERT_EQ(errors.size(), 1u);
+        EXPECT_NE(errors[0].find("ended without an answer"), std::string::npos);
+
+        // Before any poll runs, send Bar(6): duplicate buy is held, while
+        // protective stop, closing OCO, and cancel all succeed!
+        venue->reject_category.reset();
+        data->Close(6);
+        // Drain processes Bar(6) AND runs poll 1/1 -> grace-expires the hold!
+        EXPECT_TRUE(runner->Drain());
+
+        ASSERT_FALSE(strat->dup_buy_res);
+        EXPECT_EQ(strat->dup_buy_res.error().category,
+                  ErrorCategory::kRejected);
+        ASSERT_OK(strat->stop_res);
+        ASSERT_OK(strat->oco_res);
+        ASSERT_OK(strat->cancel_res);
+
+        // Poll 1/1 logged the grace-expiry error and delivered kExpired.
+        ASSERT_GE(errors.size(), 2u);
+        EXPECT_NE(errors.back().find("was not found on the venue after 1 poll"),
+                  std::string::npos);
+        ASSERT_EQ(strat->statuses.size(), 1u);
+        EXPECT_TRUE(strat->statuses[0].order_id.empty());
+        EXPECT_EQ(strat->statuses[0].state, types::OrderState::kExpired);
+
+        // After grace expiry released the hold, Bar(7)'s buy succeeds!
+        data->Close(7);
+        EXPECT_TRUE(runner->Drain());
+        ASSERT_OK(strat->after_expiry_res);
+        runner->End();
+    }
+
+    // 2. Poll recovery (open kNew and closed kFilled) + RunRecorder TradeLog
+    // + RiskGatedVenue shared hold release.
+    {
+        auto trade_log = std::make_shared<kestrel::testing::FakeTradeLog>();
+        options = strategy::RunnerOptions{};
+        options.unanswered_order_polls = 3;
+        options.trade_log = trade_log;
+
+        venue = std::make_shared<RecordingVenue>();
+        venue->reject_category = ErrorCategory::kTimeout;
+        trading::RiskLimits limits;
+        limits.max_daily_loss = D("1000");
+        auto gated = std::make_shared<trading::RiskGatedVenue>(
+            venue, limits, [] { return Hour(5); });
+        ASSERT_OK(gated->ResetDailyBaseline());
+
+        strategy::BreakoutParams bp;
+        bp.symbol = kSymbol;
+        bp.quantity = D("1");
+        bp.timeframe = Timeframe::kH1;
+        auto bo_owner = std::make_unique<strategy::Breakout>(bp);
+        auto* bo = bo_owner.get();
+
+        // Seed NR4 bars so Bar(4) arms an entry stop @ 13.01 (stop 10.98).
+        data->history.clear();
+        const std::array<std::array<const char*, 4>, 4> warmup = {{
+            {"12", "14", "10", "12"},
+            {"12", "13", "10", "12"},
+            {"12", "15", "10", "12"},
+            {"12", "14", "10", "12"},
+        }};
+        for (int i = 0; i < 4; ++i) {
+            types::Bar b;
+            b.open_time = Hour(i);
+            b.open = D(warmup[i][0]);
+            b.high = D(warmup[i][1]);
+            b.low = D(warmup[i][2]);
+            b.close = D(warmup[i][3]);
+            data->history.push_back(b);
+        }
+
+        runner = std::make_unique<strategy::Runner>(
+            data, gated, std::move(bo_owner), options, [] { return Hour(5); });
+        ASSERT_OK(runner->Begin());
+
+        types::Bar nr4;
+        nr4.open_time = Hour(4);
+        nr4.open = D("12");
+        nr4.high = D("13");
+        nr4.low = D("11");
+        nr4.close = D("12");
+        data->bar_callback(kSymbol, Timeframe::kH1, nr4);
+        EXPECT_TRUE(runner->Drain());  // poll 1/3: not found yet
+        EXPECT_TRUE(bo->BusyWithOrders());
+        EXPECT_TRUE(gated->IsEntryHeld(kSymbol));
+        venue->reject_category.reset();
+
+        // Poll 2/3: order appears open on the venue -> claimed, recorded,
+        // RiskGatedVenue hold released, Breakout adopts "rec-stop-1"!
+        types::OrderStatus open_st;
+        open_st.order_id = "rec-stop-1";
+        open_st.symbol = kSymbol;
+        open_st.side = types::Side::kBuy;
+        open_st.type = types::OrderType::kStop;
+        open_st.quantity = D("1");
+        open_st.stop_price = D("13.01");
+        open_st.state = types::OrderState::kNew;
+        open_st.created_time = Hour(5);
+        venue->open_orders = {open_st};
+        venue->order_states["rec-stop-1"] = open_st;
+
+        EXPECT_TRUE(runner->Drain());
+        EXPECT_FALSE(bo->BusyWithOrders());
+        EXPECT_FALSE(gated->IsEntryHeld(kSymbol));
+        ASSERT_EQ(trade_log->orders.size(), 1u);
+        EXPECT_EQ(trade_log->orders[0].order_id, "rec-stop-1");
+
+        // Now "rec-stop-1" fills -> Breakout places protective stop @ 10.98!
+        venue->open_orders.clear();
+        open_st.state = types::OrderState::kFilled;
+        open_st.filled_quantity = D("1");
+        venue->order_states["rec-stop-1"] = open_st;
+        types::Fill entry_fill = FillAt("f-rec-1", 5);
+        entry_fill.order_id = "rec-stop-1";
+        entry_fill.side = types::Side::kBuy;
+        entry_fill.quantity = D("1");
+        entry_fill.price = D("13.01");
+        venue->fills = {entry_fill};
+
+        EXPECT_TRUE(runner->Drain());
+        ASSERT_EQ(venue->orders.size(), 1u);
+        EXPECT_EQ(venue->orders[0].side, types::Side::kSell);
+        EXPECT_EQ(venue->orders[0].type, types::OrderType::kStop);
+        EXPECT_EQ(venue->orders[0].stop_price, D("10.98"));
+        runner->End();
+    }
+}
+
+TEST_F(RunnerTest,
+       SchwabUnansweredEntryClaimsVeryLateFillAfterGraceExpiryAndArmsStop) {
+    using kestrel::testing::D;
+    using kestrel::testing::RoutedHttp;
+
+    const auto dir = std::filesystem::temp_directory_path() /
+                     "kestrel-runner-schwab-late-fill";
+    std::filesystem::remove_all(dir);
+    std::filesystem::create_directories(dir);
+    const config::SchwabTokenStore store(dir / "tokens.json");
+    const auto t0 = *types::ParseIso8601("2026-11-05T15:00:00Z");
+    const auto wall_now = types::Now();
+    ASSERT_OK(store.Save({"acc", "ref", wall_now + std::chrono::hours(120),
+                          wall_now + std::chrono::hours(240)}));
+
+    class ScriptedSchwabHttp : public net::HttpClient {
+       public:
+        std::atomic<int> phase{0};
+        std::atomic<int> post_count{0};
+        std::mutex mu;
+        std::vector<std::string> post_bodies;
+        std::string filled_orders;
+        std::string ord_987654;
+        std::string ord_987655;
+        std::string stop_working;
+
+        types::Result<net::HttpResponse> Send(
+            const net::HttpRequest& r) override {
+            if (r.url.ends_with("/accounts/accountNumbers")) {
+                return net::HttpResponse{
+                    200, R"([{"accountNumber":"1","hashValue":"H1"}])", {}};
+            }
+            if (r.url.ends_with("/accounts/H1")) {
+                return net::HttpResponse{
+                    200, R"({"securitiesAccount":{"positions":[]}})", {}};
+            }
+            if (r.url.find("/transactions") != std::string::npos) {
+                return net::HttpResponse{200, "[]", {}};
+            }
+            if (r.url.find("/orders/987654") != std::string::npos) {
+                return net::HttpResponse{200, ord_987654, {}};
+            }
+            if (r.url.find("/orders/987655") != std::string::npos) {
+                return net::HttpResponse{200, ord_987655, {}};
+            }
+            if (r.method == net::HttpMethod::kPost &&
+                r.url.find("/accounts/H1/orders") != std::string::npos) {
+                {
+                    std::lock_guard lk(mu);
+                    post_bodies.push_back(r.body);
+                }
+                const int n = ++post_count;
+                if (n == 1) {
+                    return types::MakeError(ErrorCategory::kTimeout, "timeout");
+                }
+                return net::HttpResponse{
+                    201,
+                    "",
+                    {{"Location",
+                      "https://api.test/trader/v1/accounts/H1/orders/987700"}}};
+            }
+            if (r.url.find("/accounts/H1/orders") != std::string::npos) {
+                if (phase.load() == 0) {
+                    return net::HttpResponse{200, "[]", {}};
+                }
+                if (post_count.load() >= 2) {
+                    return net::HttpResponse{200, stop_working, {}};
+                }
+                return net::HttpResponse{200, filled_orders, {}};
+            }
+            return types::MakeError(ErrorCategory::kInternal,
+                                    "unexpected url " + r.url);
+        }
+    };
+
+    auto http = std::make_shared<ScriptedSchwabHttp>();
+    http->filled_orders = R"([
+      {
+        "orderId": 987654,
+        "status": "FILLED",
+        "orderType": "STOP",
+        "duration": "GOOD_TILL_CANCEL",
+        "quantity": 10,
+        "filledQuantity": 10,
+        "stopPrice": 13.01,
+        "enteredTime": "2026-11-05T15:00:01+0000",
+        "orderLegCollection": [{
+          "legId": 1,
+          "instruction": "BUY",
+          "quantity": 10,
+          "instrument": {"symbol": "AAPL", "assetType": "EQUITY"}
+        }],
+        "orderActivityCollection": [{
+          "activityId": 501,
+          "activityType": "EXECUTION",
+          "executionType": "FILL",
+          "executionLegs": [{
+            "legId": 1, "quantity": 10, "price": 13.01,
+            "time": "2026-11-05T15:00:05+0000"
+          }]
+        }]
+      },
+      {
+        "orderId": 987655,
+        "status": "FILLED",
+        "orderType": "STOP",
+        "duration": "GOOD_TILL_CANCEL",
+        "quantity": 10,
+        "filledQuantity": 10,
+        "stopPrice": 13.01,
+        "enteredTime": "2026-11-05T15:00:02+0000",
+        "orderLegCollection": [{
+          "legId": 1,
+          "instruction": "BUY",
+          "quantity": 10,
+          "instrument": {"symbol": "AAPL", "assetType": "EQUITY"}
+        }],
+        "orderActivityCollection": [{
+          "activityId": 502,
+          "activityType": "EXECUTION",
+          "executionType": "FILL",
+          "executionLegs": [{
+            "legId": 1, "quantity": 10, "price": 13.01,
+            "time": "2026-11-05T15:00:06+0000"
+          }]
+        }]
+      }
+    ])";
+    http->ord_987654 = R"({
+        "orderId": 987654,
+        "status": "FILLED",
+        "orderType": "STOP",
+        "duration": "GOOD_TILL_CANCEL",
+        "quantity": 10,
+        "filledQuantity": 10,
+        "stopPrice": 13.01,
+        "enteredTime": "2026-11-05T15:00:01+0000",
+        "orderLegCollection": [{
+          "legId": 1,
+          "instruction": "BUY",
+          "quantity": 10,
+          "instrument": {"symbol": "AAPL", "assetType": "EQUITY"}
+        }]
+    })";
+    http->ord_987655 = R"({
+        "orderId": 987655,
+        "status": "FILLED",
+        "orderType": "STOP",
+        "duration": "GOOD_TILL_CANCEL",
+        "quantity": 10,
+        "filledQuantity": 10,
+        "stopPrice": 13.01,
+        "enteredTime": "2026-11-05T15:00:02+0000",
+        "orderLegCollection": [{
+          "legId": 1,
+          "instruction": "BUY",
+          "quantity": 10,
+          "instrument": {"symbol": "AAPL", "assetType": "EQUITY"}
+        }]
+    })";
+    http->stop_working = R"([{
+        "orderId": 987700,
+        "status": "AWAITING_STOP_CONDITION",
+        "orderType": "STOP",
+        "duration": "GOOD_TILL_CANCEL",
+        "quantity": 10,
+        "filledQuantity": 0,
+        "stopPrice": 10.98,
+        "enteredTime": "2026-11-05T15:00:10+0000",
+        "orderLegCollection": [{
+          "legId": 1,
+          "instruction": "SELL",
+          "quantity": 10,
+          "instrument": {"symbol": "AAPL", "assetType": "EQUITY"}
+        }]
+    }])";
+
+    auto auth = std::make_shared<data::SchwabAuth>(
+        config::SchwabCredentials{"k", "s"}, store,
+        std::make_shared<RoutedHttp>(), "https://127.0.0.1:8182");
+    ASSERT_OK(auth->Load());
+
+    class EquityData : public FakeDataSource {
+       public:
+        types::Result<types::SymbolInfo> GetSymbolInfo(
+            const types::Symbol& sym) override {
+            return types::SymbolInfo{sym, D("0.01"), D("1"), D("1"), D("0")};
+        }
+    };
+    auto eq_data = std::make_shared<EquityData>();
+    const std::array<std::array<const char*, 4>, 4> warmup = {{
+        {"12", "14", "10", "12"},
+        {"12", "13", "10", "12"},
+        {"12", "15", "10", "12"},
+        {"12", "14", "10", "12"},
+    }};
+    for (int i = 0; i < 4; ++i) {
+        types::Bar b;
+        b.open_time = t0 - std::chrono::hours(5 - i);
+        b.open = D(warmup[i][0]);
+        b.high = D(warmup[i][1]);
+        b.low = D(warmup[i][2]);
+        b.close = D(warmup[i][3]);
+        eq_data->bars_by_symbol[{"AAPL", Timeframe::kH1}].push_back(b);
+    }
+
+    types::Timestamp sim_now = t0;
+    trading::SchwabTradingVenue::Options sopts;
+    sopts.base_url = "https://api.test/trader/v1";
+    sopts.symbols = {"AAPL"};
+    sopts.orders_per_second = 1000;
+    sopts.order_burst = 1000;
+    sopts.clock = [&sim_now] { return sim_now; };
+    sopts.sleeper = [](std::chrono::milliseconds) {};
+    auto schwab = std::make_shared<trading::SchwabTradingVenue>(
+        std::make_shared<data::SchwabApi>(
+            auth, http, data::SchwabApi::Options{1000, 1000}),
+        eq_data, sopts);
+
+    trading::RiskLimits limits;
+    limits.max_daily_loss = D("500");
+    auto gated = std::make_shared<trading::RiskGatedVenue>(
+        schwab, limits, [&sim_now] { return sim_now; });
+    ASSERT_OK(gated->ResetDailyBaseline());
+
+    std::vector<std::string> errors;
+    options = strategy::RunnerOptions{};
+    options.unanswered_order_polls = 2;
+    options.log = strategy::LogContext(
+        "", [&](strategy::LogContext::Level lvl, std::string_view line) {
+            if (lvl == strategy::LogContext::Level::kError) {
+                errors.emplace_back(line);
+            }
+        });
+
+    strategy::BreakoutParams bp;
+    bp.symbol = "AAPL";
+    bp.quantity = D("10");
+    bp.timeframe = Timeframe::kH1;
+    auto bo_owner = std::make_unique<strategy::Breakout>(bp);
+    auto* bo = bo_owner.get();
+
+    runner = std::make_unique<strategy::Runner>(
+        eq_data, gated, std::move(bo_owner), options,
+        [&sim_now] { return sim_now; });
+    ASSERT_OK(runner->Begin());
+
+    types::Bar nr4;
+    nr4.open_time = t0 - std::chrono::hours(1);
+    nr4.open = D("12");
+    nr4.high = D("13");
+    nr4.low = D("11");
+    nr4.close = D("12");
+    eq_data->bar_callback("AAPL", Timeframe::kH1, nr4);
+    EXPECT_TRUE(runner->Drain());  // poll 1/2
+    EXPECT_TRUE(bo->BusyWithOrders());
+    EXPECT_TRUE(gated->IsEntryHeld("AAPL"));
+
+    // Poll 2/2: still empty -> grace period expires, logs error, releases hold,
+    // and Breakout returns to flat while remembering mLateEntry!
+    EXPECT_TRUE(runner->Drain());
+    EXPECT_FALSE(bo->BusyWithOrders());
+    EXPECT_FALSE(gated->IsEntryHeld("AAPL"));
+    EXPECT_GE(errors.size(), 2u);
+
+    // Poll 3 (AFTER grace expiry!): Schwab finally shows order 987654 FILLED
+    // (plus an identical manual duplicate 987655). OwnedOrders claims 987654
+    // 1-for-1 (not 987655!), Runner delivers OnFill to Breakout, and Breakout
+    // adopts the trade + places protective sell-stop @ 10.98 (order 987700)!
+    sim_now += std::chrono::seconds(10);
+    http->phase.store(1);
+
+    const std::size_t errors_before_late_fill = errors.size();
+    EXPECT_TRUE(runner->Drain());
+    EXPECT_EQ(errors.size(), errors_before_late_fill);
+    const auto held = bo->HeldPositions();
+    ASSERT_TRUE(held.has_value());
+    EXPECT_EQ(held->at("AAPL"), D("10"));  // only 987654 counted, not 987655!
+    EXPECT_EQ(http->post_count.load(), 2);
+    {
+        std::lock_guard lk(http->mu);
+        ASSERT_EQ(http->post_bodies.size(), 2u);
+        EXPECT_NE(http->post_bodies[1].find("10.98"), std::string::npos);
+        EXPECT_NE(http->post_bodies[1].find("\"SELL\""), std::string::npos);
+    }
+
+    runner->End();
+    std::filesystem::remove_all(dir);
+}
+
+TEST_F(RunnerTest,
+       SpotBookStrategiesReserveCashAcrossUnansweredBuysAndRetryExpiredSignal) {
+    using kestrel::testing::D;
+
+    // TrendEnsemble across 2 symbols with $100 cash: when A/USD's buy fails
+    // with kTimeout, Enter() still deducts A/USD's notional from *cash so B/USD
+    // cannot spend the entire $100; and when A/USD's unanswered buy later
+    // grace-expires unfilled, traded_long was NOT committed so the next bar
+    // retries buying A/USD!
+    auto fdata = std::make_shared<FakeDataSource>();
+    for (const char* sym : {"A/USD", "B/USD"}) {
+        for (int d = 1; d <= 10; ++d) {
+            types::Bar b;
+            b.open_time = types::FromEpochSeconds(std::int64_t{d} * 86400);
+            const types::Decimal p =
+                types::Decimal::FromInt(10 + d);  // rising uptrend
+            b.open = b.high = b.low = b.close = p;
+            fdata->bars_by_symbol[{sym, Timeframe::kD1}].push_back(b);
+        }
+    }
+
+    strategy::TrendEnsembleParams tp;
+    tp.symbols = {"A/USD", "B/USD"};
+    tp.timeframe = Timeframe::kD1;
+    tp.lookbacks = {2};
+    tp.vol_bars = 3;
+    tp.target_vol = D("10");
+    tp.max_weight = D("1");
+    tp.invest_fraction = D("1");
+    auto te_owner = std::make_unique<strategy::TrendEnsemble>(tp);
+
+    options = strategy::RunnerOptions{};
+    options.unanswered_order_polls = 1;
+    venue = std::make_shared<RecordingVenue>();
+    venue->balances = {{"USD", D("100"), D("100"), D("0")}};
+
+    // Fail ONLY the first PlaceOrder (A/USD) with kTimeout, let B/USD succeed!
+    int call_no = 0;
+    class FirstTimeoutVenue : public RecordingVenue {
+       public:
+        int* counter = nullptr;
+        types::Result<types::OrderAcknowledgement> PlaceOrder(
+            const types::OrderRequest& req) override {
+            if (counter && ++(*counter) == 1) {
+                return types::MakeError(ErrorCategory::kTimeout, "timeout");
+            }
+            return RecordingVenue::PlaceOrder(req);
+        }
+    };
+    auto tvenue = std::make_shared<FirstTimeoutVenue>();
+    tvenue->counter = &call_no;
+    tvenue->balances = {{"USD", D("100"), D("100"), D("0")}};
+    tvenue->ack_state = types::OrderState::kFilled;
+
+    runner = std::make_unique<strategy::Runner>(
+        fdata, tvenue, std::move(te_owner), options,
+        [] { return types::FromEpochSeconds(std::int64_t{11} * 86400); });
+    ASSERT_OK(runner->Begin());
+
+    // Day 11 closes at 22 on both A/USD and B/USD (target = $50 each):
+    // A/USD tries to buy ~2.272 units (~$49.984) and times out -> cash drops to
+    // ~$50.016, so B/USD buys <= $50 (not > $50)!
+    for (const char* sym : {"A/USD", "B/USD"}) {
+        types::Bar b;
+        b.open_time = types::FromEpochSeconds(std::int64_t{11} * 86400);
+        b.open = b.high = b.low = b.close = D("22");
+        fdata->bars_by_symbol[{sym, Timeframe::kD1}].push_back(b);
+        fdata->bar_callback(sym, Timeframe::kD1, b);
+    }
+    // Deliver B/USD's fill so B/USD finishes while A/USD grace-expires on
+    // poll 1.
+    types::Fill b_fill;
+    b_fill.fill_id = "f-b-1";
+    b_fill.order_id = "order-1";
+    b_fill.symbol = "B/USD";
+    b_fill.side = types::Side::kBuy;
+    b_fill.quantity = D("2.249");
+    b_fill.price = D("22");
+    b_fill.time = types::FromEpochSeconds(std::int64_t{11} * 86400 + 1);
+    tvenue->fills = {b_fill};
+    EXPECT_TRUE(runner->Drain());
+
+    ASSERT_EQ(tvenue->orders.size(), 1u);
+    EXPECT_EQ(tvenue->orders[0].symbol, "B/USD");
+    EXPECT_LE(tvenue->orders[0].quantity * D("22"), D("50"));
+
+    // Day 12 closes at 22 (flat price -> within rebalance_threshold, so ONLY a
+    // symbol whose traded_long was NOT committed trades!): A/USD retries!
+    tvenue->balances = {{"USD", D("50"), D("50"), D("0")}};
+    for (const char* sym : {"A/USD", "B/USD"}) {
+        types::Bar b;
+        b.open_time = types::FromEpochSeconds(std::int64_t{12} * 86400);
+        b.open = b.high = b.low = b.close = D("22");
+        fdata->bars_by_symbol[{sym, Timeframe::kD1}].push_back(b);
+        fdata->bar_callback(sym, Timeframe::kD1, b);
+    }
+    EXPECT_TRUE(runner->Drain());
+    ASSERT_EQ(tvenue->orders.size(), 2u);
+    EXPECT_EQ(tvenue->orders[1].symbol, "A/USD");
+    runner->End();
+}
+
+TEST_F(RunnerTest,
+       SpotBookReconcileUnderRunnerAndRiskGateReleasesHoldWithoutFalseExpiry) {
+    using kestrel::testing::D;
+    using kestrel::testing::RoutedHttp;
+
+    const auto dir = std::filesystem::temp_directory_path() /
+                     "kestrel-runner-spotbook-schwab-reconcile";
+    std::filesystem::remove_all(dir);
+    std::filesystem::create_directories(dir);
+    const config::SchwabTokenStore store(dir / "tokens.json");
+    const auto t0 = *types::ParseIso8601("2026-11-05T15:00:00Z");
+    const auto wall_now = types::Now();
+    ASSERT_OK(store.Save({"acc", "ref", wall_now + std::chrono::hours(24),
+                          wall_now + std::chrono::hours(120)}));
+
+    class ReconcileSchwabHttp : public net::HttpClient {
+       public:
+        std::atomic<int> phase{0};
+        std::atomic<int> post_count{0};
+
+        types::Result<net::HttpResponse> Send(
+            const net::HttpRequest& r) override {
+            if (r.url.ends_with("/accounts/accountNumbers")) {
+                return net::HttpResponse{
+                    200, R"([{"accountNumber":"1","hashValue":"H1"}])", {}};
+            }
+            if (r.url.ends_with("/accounts/H1")) {
+                return net::HttpResponse{
+                    200,
+                    R"({"securitiesAccount":{"type":"CASH","positions":[],)"
+                    R"("currentBalances":{"cashBalance":5000}}})",
+                    {}};
+            }
+            if (r.url.find("/transactions") != std::string::npos) {
+                return net::HttpResponse{200, "[]", {}};
+            }
+            if (r.url.find("/orders/9102") != std::string::npos) {
+                return net::HttpResponse{200, R"({
+                    "orderId": 9102,
+                    "status": "WORKING",
+                    "orderType": "MARKET",
+                    "duration": "DAY",
+                    "quantity": 10,
+                    "filledQuantity": 0,
+                    "enteredTime": "2026-11-05T16:00:00+0000",
+                    "orderLegCollection": [{
+                      "legId": 1,
+                      "instruction": "BUY",
+                      "quantity": 10,
+                      "instrument": {"symbol": "AAPL", "assetType": "EQUITY"}
+                    }]
+                })", {}};
+            }
+            if (r.method == net::HttpMethod::kPost) {
+                const int n = ++post_count;
+                if (n == 1) {
+                    return types::MakeError(ErrorCategory::kTimeout,
+                                            "post timed out");
+                }
+                return net::HttpResponse{
+                    201,
+                    "",
+                    {{"Location",
+                      "https://api.test/trader/v1/accounts/H1/orders/9102"}}};
+            }
+            if (phase.load() == 0) {
+                return net::HttpResponse{200, "[]", {}};
+            }
+            return net::HttpResponse{200, R"([{
+                "orderId": 9101,
+                "status": "CANCELED",
+                "orderType": "MARKET",
+                "duration": "DAY",
+                "quantity": 10,
+                "filledQuantity": 0,
+                "enteredTime": "2026-11-05T15:00:01+0000",
+                "orderLegCollection": [{
+                  "legId": 1,
+                  "instruction": "BUY",
+                  "quantity": 10,
+                  "instrument": {"symbol": "AAPL", "assetType": "EQUITY"}
+                }]
+            }])", {}};
+        }
+    };
+    auto http = std::make_shared<ReconcileSchwabHttp>();
+    auto auth = std::make_shared<data::SchwabAuth>(
+        config::SchwabCredentials{"k", "s"}, store,
+        std::make_shared<RoutedHttp>(), "https://127.0.0.1:8182");
+    ASSERT_OK(auth->Load());
+
+    class EquityData : public FakeDataSource {
+       public:
+        types::Result<types::SymbolInfo> GetSymbolInfo(
+            const types::Symbol& sym) override {
+            return types::SymbolInfo{sym, D("0.01"), D("1"), D("1"), D("0")};
+        }
+    };
+    auto eq_data = std::make_shared<EquityData>();
+
+    types::Timestamp sim_now = t0;
+    trading::SchwabTradingVenue::Options sopts;
+    sopts.base_url = "https://api.test/trader/v1";
+    sopts.symbols = {"AAPL"};
+    sopts.orders_per_second = 1000;
+    sopts.order_burst = 1000;
+    sopts.clock = [&sim_now] { return sim_now; };
+    sopts.sleeper = [](std::chrono::milliseconds) {};
+    auto schwab = std::make_shared<trading::SchwabTradingVenue>(
+        std::make_shared<data::SchwabApi>(
+            auth, http, data::SchwabApi::Options{1000, 1000}),
+        eq_data, sopts);
+
+    trading::RiskLimits limits;
+    limits.max_daily_loss = D("500");
+    auto gated = std::make_shared<trading::RiskGatedVenue>(
+        schwab, limits, [&sim_now] { return sim_now; });
+    ASSERT_OK(gated->ResetDailyBaseline());
+
+    class SpotBookProbe : public strategy::Strategy {
+       public:
+        std::string_view Name() const override { return "spot_probe"; }
+        Requirements Needs() const override {
+            return {{"AAPL"}, {Timeframe::kH1}, false};
+        }
+        void OnBar(strategy::Context& ctx, const types::Symbol&,
+                   Timeframe, const types::Bar&) override {
+            book.Reconcile(ctx);
+            if (!book.OrdersOut()) {
+                last_entered = book.Place(ctx, "AAPL", types::Side::kBuy,
+                                          D("10"))
+                                   .has_value();
+            }
+        }
+        void OnFill(strategy::Context&, const types::Fill& fill) override {
+            book.OnFill(fill);
+        }
+        void OnOrderUpdate(strategy::Context&,
+                           const types::OrderStatus& st) override {
+            (void)book.OnOrderUpdate(st);
+        }
+
+        strategy::SpotBook book{{"AAPL"}, Timeframe::kH1, "USD"};
+        bool last_entered = false;
+    };
+
+    std::vector<std::string> errors;
+    options = strategy::RunnerOptions{};
+    options.unanswered_order_polls = 2;
+    options.log = strategy::LogContext(
+        "", [&](strategy::LogContext::Level lvl, std::string_view line) {
+            if (lvl == strategy::LogContext::Level::kError) {
+                errors.emplace_back(line);
+            }
+        });
+
+    auto probe_owner = std::make_unique<SpotBookProbe>();
+    auto* probe = probe_owner.get();
+    runner = std::make_unique<strategy::Runner>(
+        eq_data, gated, std::move(probe_owner), options,
+        [&sim_now] { return sim_now; });
+    ASSERT_OK(runner->Begin());
+
+    // Bar 1: Enter() times out -> unanswered order held on both OrderTracker
+    // and RiskGatedVenue, and SpotBook::OrdersOut() is true.
+    types::Bar b1;
+    b1.open_time = t0;
+    b1.open = b1.high = b1.low = b1.close = D("100");
+    eq_data->bar_callback("AAPL", Timeframe::kH1, b1);
+    EXPECT_TRUE(runner->Drain());
+    EXPECT_TRUE(probe->book.OrdersOut());
+    EXPECT_TRUE(gated->IsEntryHeld("AAPL"));
+    EXPECT_EQ(errors.size(), 1u);  // initial unanswered alert only
+
+    // Order 9101 is now CANCELED on Schwab. Bar 2 arrives and runs OnBar BEFORE
+    // FetchOrders(): SpotBook::Reconcile() calls LookupPendingPlacement, which
+    // must claim 9101 in OrderTracker/OwnedOrders and immediately release the
+    // hold in both OrderTracker and RiskGatedVenue so same-bar Enter() works!
+    http->phase.store(1);
+    sim_now += std::chrono::hours(1);
+    types::Bar b2;
+    b2.open_time = sim_now;
+    b2.open = b2.high = b2.low = b2.close = D("100");
+    eq_data->bar_callback("AAPL", Timeframe::kH1, b2);
+    EXPECT_TRUE(runner->Drain());
+    EXPECT_TRUE(probe->last_entered);
+    EXPECT_EQ(http->post_count.load(), 2);
+    EXPECT_FALSE(gated->IsEntryHeld("AAPL"));
+
+    // Subsequent polls must NOT emit a false "was not found after N polls"
+    // error because OrderTracker already reconciled placement 1!
+    for (int i = 0; i < 3; ++i) {
+        EXPECT_TRUE(runner->Drain());
+    }
+    EXPECT_EQ(errors.size(), 1u);
+
+    runner->End();
+    std::filesystem::remove_all(dir);
+}
+
+TEST_F(RunnerTest,
+       UnansweredPollRollbackAndMultipleHoldReleasesKeepGateInSync) {
+    using kestrel::testing::D;
+
+    class ThrowOnLookupVenue : public RecordingVenue {
+       public:
+        bool throw_on_b = false;
+        std::map<types::Symbol, types::OrderStatus> pending_found;
+
+        types::Result<trading::PendingLookupResult> LookupPendingPlacement(
+            const trading::PendingPlacement& pending) override {
+            if (throw_on_b && pending.symbol == "B/USD") {
+                throw std::runtime_error("transient poll failure");
+            }
+            trading::PendingLookupResult out;
+            if (auto it = pending_found.find(pending.symbol);
+                it != pending_found.end()) {
+                out.found.push_back(it->second);
+            }
+            return out;
+        }
+    };
+
+    auto fdata = std::make_shared<FakeDataSource>();
+    auto tvenue = std::make_shared<ThrowOnLookupVenue>();
+    tvenue->pushes = true;
+    tvenue->balances = {{"USD", D("10000"), D("10000"), D("0")}};
+
+    trading::RiskLimits limits;
+    limits.max_daily_loss = D("1000");
+    auto gated = std::make_shared<trading::RiskGatedVenue>(tvenue, limits);
+    gated->NoteReferencePrice("A/USD", D("100"));
+    gated->NoteReferencePrice("B/USD", D("100"));
+    ASSERT_OK(gated->ResetDailyBaseline());
+
+    strategy::Context* saved_ctx = nullptr;
+    class HoldProbe : public strategy::Strategy {
+       public:
+        explicit HoldProbe(strategy::Context*& out) : ctx_out(out) {}
+        std::string_view Name() const override { return "hold_probe"; }
+        Requirements Needs() const override {
+            return {{"A/USD", "B/USD"}, {Timeframe::kM1}, false};
+        }
+        void OnStart(strategy::Context& ctx) override { ctx_out = &ctx; }
+        strategy::Context*& ctx_out;
+    };
+
+    options = strategy::RunnerOptions{};
+    options.unanswered_order_polls = 3;
+    runner = std::make_unique<strategy::Runner>(
+        fdata, gated, std::make_unique<HoldProbe>(saved_ctx), options);
+    ASSERT_OK(runner->Begin());
+    ASSERT_NE(saved_ctx, nullptr);
+
+    // 1. Place unanswered buys on both A/USD and B/USD.
+    tvenue->reject_category = ErrorCategory::kTimeout;
+    types::OrderRequest req_a;
+    req_a.symbol = "A/USD";
+    req_a.side = types::Side::kBuy;
+    req_a.type = types::OrderType::kLimit;
+    req_a.quantity = D("1");
+    req_a.limit_price = D("100");
+    EXPECT_FALSE(saved_ctx->Venue().PlaceOrder(req_a));
+
+    types::OrderRequest req_b = req_a;
+    req_b.symbol = "B/USD";
+    EXPECT_FALSE(saved_ctx->Venue().PlaceOrder(req_b));
+    tvenue->reject_category.reset();
+    EXPECT_TRUE(gated->IsEntryHeld("A/USD"));
+    EXPECT_TRUE(gated->IsEntryHeld("B/USD"));
+
+    // Prepare active found statuses for both, but make B/USD throw during
+    // FetchOrders() AFTER A/USD's ResolveUnanswered already ran!
+    types::OrderStatus st_a;
+    st_a.order_id = "ord-a1";
+    st_a.symbol = "A/USD";
+    st_a.side = types::Side::kBuy;
+    st_a.type = types::OrderType::kLimit;
+    st_a.quantity = D("1");
+    st_a.limit_price = D("100");
+    st_a.state = types::OrderState::kNew;
+    tvenue->pending_found["A/USD"] = st_a;
+    tvenue->order_states["ord-a1"] = st_a;
+
+    types::OrderStatus st_b = st_a;
+    st_b.order_id = "ord-b1";
+    st_b.symbol = "B/USD";
+    tvenue->pending_found["B/USD"] = st_b;
+    tvenue->order_states["ord-b1"] = st_b;
+
+    tvenue->throw_on_b = true;
+    EXPECT_THROW((void)runner->Drain(), std::runtime_error);
+    // RollbackPolled restored A/USD's unanswered entry, so the next Drain()
+    // resolves BOTH A/USD and B/USD and releases both holds!
+    tvenue->throw_on_b = false;
+    EXPECT_TRUE(runner->Drain());
+    EXPECT_FALSE(gated->IsEntryHeld("A/USD"));
+    EXPECT_FALSE(gated->IsEntryHeld("B/USD"));
+
+    // 2. Coexisting holds on A/USD: unanswered buy partially fills via pushed
+    // execution (deferring hold #1 to mHoldReleaseOnClose), then an unanswered
+    // closing sell adds hold #2, and pushed updates resolve both!
+    tvenue->pending_found.clear();
+    tvenue->reject_category = ErrorCategory::kTimeout;
+    EXPECT_FALSE(saved_ctx->Venue().PlaceOrder(req_a));  // hold #1 on A/USD
+    tvenue->reject_category.reset();
+    EXPECT_TRUE(gated->IsEntryHeld("A/USD"));
+
+    types::Fill part_fill;
+    part_fill.fill_id = "f-part-1";
+    part_fill.order_id = "ord-a2";
+    part_fill.symbol = "A/USD";
+    part_fill.side = types::Side::kBuy;
+    part_fill.quantity = D("0.4");
+    part_fill.price = D("100");
+    part_fill.time = types::Now();
+    tvenue->pushed(trading::ExecutionUpdate{.fill = part_fill});
+    EXPECT_TRUE(runner->Drain());
+    EXPECT_TRUE(gated->IsEntryHeld("A/USD"));  // waiting for remainder/close
+
+    // Closing sell of the 0.4 held is allowed, and also times out -> hold #2!
+    tvenue->reject_category = ErrorCategory::kTimeout;
+    types::OrderRequest close_sell;
+    close_sell.symbol = "A/USD";
+    close_sell.side = types::Side::kSell;
+    close_sell.type = types::OrderType::kMarket;
+    close_sell.quantity = D("0.4");
+    EXPECT_FALSE(saved_ctx->Venue().PlaceOrder(close_sell));
+    tvenue->reject_category.reset();
+
+    // Push terminal updates for both ord-a2 (cancelled after 0.4) and ord-a3
+    // (the closing sell filled) -> both holds release cleanly!
+    types::OrderStatus a2_closed = st_a;
+    a2_closed.order_id = "ord-a2";
+    a2_closed.filled_quantity = D("0.4");
+    a2_closed.state = types::OrderState::kCancelled;
+    tvenue->pushed(trading::ExecutionUpdate{.order = a2_closed});
+
+    types::OrderStatus a3_filled;
+    a3_filled.order_id = "ord-a3";
+    a3_filled.symbol = "A/USD";
+    a3_filled.side = types::Side::kSell;
+    a3_filled.type = types::OrderType::kMarket;
+    a3_filled.quantity = D("0.4");
+    a3_filled.filled_quantity = D("0.4");
+    a3_filled.state = types::OrderState::kFilled;
+    tvenue->pushed(trading::ExecutionUpdate{.order = a3_filled});
+
+    EXPECT_TRUE(runner->Drain());
+    EXPECT_FALSE(gated->IsEntryHeld("A/USD"));
+    EXPECT_TRUE(saved_ctx->Venue().PlaceOrder(req_a).has_value());
+
+    runner->End();
+}
+
+TEST_F(RunnerTest,
+       DerivesShortAllowanceFromWrappedVenueAndSurfacesBalanceReadFailure) {
+    using kestrel::testing::D;
+
+    strategy::Context* saved_ctx = nullptr;
+    class CtxCapture : public strategy::Strategy {
+       public:
+        explicit CtxCapture(strategy::Context*& out) : ctx_out(out) {}
+        std::string_view Name() const override { return "ctx_capture"; }
+        Requirements Needs() const override {
+            return {{kSymbol}, {Timeframe::kM1}, false};
+        }
+        void OnStart(strategy::Context& ctx) override { ctx_out = &ctx; }
+        strategy::Context*& ctx_out;
+    };
+
+    // 1. Pre-wrapped RiskGatedVenue with shorts = true (and no options.risk):
+    // OrderTracker derives mAllowShort = true, so a base balance in
+    // GetBalances() with empty GetPositions() does NOT let a short-opening sell
+    // bypass OrderTracker::CheckEntryHold!
+    {
+        auto fdata = std::make_shared<FakeDataSource>();
+        auto rvenue = std::make_shared<RecordingVenue>();
+        rvenue->balances = {{"BTC", D("1"), D("1"), D("0")},
+                            {"USD", D("10000"), D("10000"), D("0")}};
+        trading::RiskLimits limits;
+        limits.shorts = true;
+        auto pre_gated = std::make_shared<trading::RiskGatedVenue>(rvenue,
+                                                                   limits);
+
+        options = strategy::RunnerOptions{};  // options.risk left unset!
+        runner = std::make_unique<strategy::Runner>(
+            fdata, pre_gated, std::make_unique<CtxCapture>(saved_ctx), options);
+        ASSERT_OK(runner->Begin());
+        ASSERT_NE(saved_ctx, nullptr);
+
+        rvenue->reject_category = ErrorCategory::kTimeout;
+        types::OrderRequest buy;
+        buy.symbol = kSymbol;
+        buy.side = types::Side::kBuy;
+        buy.type = types::OrderType::kLimit;
+        buy.quantity = D("1");
+        buy.limit_price = D("100");
+        EXPECT_FALSE(saved_ctx->Venue().PlaceOrder(buy));
+        rvenue->reject_category.reset();
+
+        types::OrderRequest sell_short;
+        sell_short.symbol = kSymbol;
+        sell_short.side = types::Side::kSell;
+        sell_short.type = types::OrderType::kLimit;
+        sell_short.quantity = D("1");
+        sell_short.limit_price = D("100");
+        const int before = rvenue->attempts;
+        auto blocked = saved_ctx->Venue().PlaceOrder(sell_short);
+        ASSERT_FALSE(blocked);
+        EXPECT_EQ(rvenue->attempts, before);  // blocked at OrderTracker!
+        runner->End();
+    }
+
+    // 2. Non-short spot venue (no options.risk) where GetPositions() returns
+    // {} and GetBalances() fails: CheckEntryHold surfaces "could not read
+    // holdings" instead of swallowing the balance error!
+    {
+        saved_ctx = nullptr;
+        auto fdata = std::make_shared<FakeDataSource>();
+        auto rvenue = std::make_shared<RecordingVenue>();
+        options = strategy::RunnerOptions{};
+        runner = std::make_unique<strategy::Runner>(
+            fdata, rvenue, std::make_unique<CtxCapture>(saved_ctx), options);
+        ASSERT_OK(runner->Begin());
+        ASSERT_NE(saved_ctx, nullptr);
+
+        rvenue->reject_category = ErrorCategory::kTimeout;
+        types::OrderRequest buy;
+        buy.symbol = kSymbol;
+        buy.side = types::Side::kBuy;
+        buy.type = types::OrderType::kLimit;
+        buy.quantity = D("1");
+        buy.limit_price = D("100");
+        EXPECT_FALSE(saved_ctx->Venue().PlaceOrder(buy));
+        rvenue->reject_category.reset();
+
+        rvenue->fail_balances = true;
+        types::OrderRequest sell_spot;
+        sell_spot.symbol = kSymbol;
+        sell_spot.side = types::Side::kSell;
+        sell_spot.type = types::OrderType::kMarket;
+        sell_spot.quantity = D("0.5");
+        auto err = saved_ctx->Venue().PlaceOrder(sell_spot);
+        ASSERT_FALSE(err);
+        EXPECT_NE(err.error().message.find("could not read holdings"),
+                  std::string::npos);
+        runner->End();
+    }
+}
+
+TEST_F(RunnerTest,
+       PartiallyClaimedOcoResolvesSecondLegOnPollWithoutDuplicatingFirstLeg) {
+    using kestrel::testing::D;
+
+    auto fdata = std::make_shared<FakeDataSource>();
+    auto rvenue = std::make_shared<RecordingVenue>();
+    rvenue->oco = true;
+    rvenue->pushes = true;
+    rvenue->positions = {{"AAPL", D("10"), D("100"), D("0")}};
+    rvenue->balances = {{"USD", D("10000"), D("10000"), D("0")}};
+
+    trading::RiskLimits limits;
+    limits.max_daily_loss = D("1000");
+    auto gated = std::make_shared<trading::RiskGatedVenue>(rvenue, limits);
+    gated->NoteReferencePrice("AAPL", D("100"));
+    ASSERT_OK(gated->ResetDailyBaseline());
+
+    class OcoProbe : public strategy::Strategy {
+       public:
+        std::string_view Name() const override { return "oco_probe"; }
+        Requirements Needs() const override {
+            return {{"AAPL"}, {Timeframe::kM1}, false};
+        }
+        void OnStart(strategy::Context& c) override { ctx = &c; }
+        void OnOrderUpdate(strategy::Context&,
+                           const types::OrderStatus& st) override {
+            updates.push_back(st);
+        }
+        strategy::Context* ctx = nullptr;
+        std::vector<types::OrderStatus> updates;
+    };
+
+    auto probe_owner = std::make_unique<OcoProbe>();
+    auto* probe = probe_owner.get();
+    options = strategy::RunnerOptions{};
+    options.unanswered_order_polls = 3;
+    runner = std::make_unique<strategy::Runner>(
+        fdata, gated, std::move(probe_owner), options);
+    ASSERT_OK(runner->Begin());
+    ASSERT_NE(probe->ctx, nullptr);
+
+    // 1. Closing 2-leg OCO times out -> recorded in mUnanswered and held on
+    // both OrderTracker and RiskGatedVenue.
+    rvenue->oco_error = ErrorCategory::kTimeout;
+    types::OcoRequest oco;
+    oco.symbol = "AAPL";
+    oco.side = types::Side::kSell;
+    oco.quantity = D("10");
+    oco.limit_price = D("120");
+    oco.stop_price = D("90");
+    EXPECT_FALSE(probe->ctx->Venue().PlaceOco(oco));
+    rvenue->oco_error.reset();
+    EXPECT_TRUE(gated->IsEntryHeld("AAPL"));
+
+    // 2. Leg 0 (limit) arrives via pushed ExecutionUpdate BEFORE leg 1 (stop):
+    // delivered once, while AAPL stays entry-held waiting for leg 1!
+    types::OrderStatus leg0;
+    leg0.order_id = "oco-lim-1";
+    leg0.symbol = "AAPL";
+    leg0.side = types::Side::kSell;
+    leg0.type = types::OrderType::kLimit;
+    leg0.time_in_force = types::TimeInForce::kGtc;
+    leg0.quantity = D("10");
+    leg0.limit_price = D("120");
+    leg0.state = types::OrderState::kNew;
+    rvenue->order_states["oco-lim-1"] = leg0;
+    rvenue->pushed(trading::ExecutionUpdate{.order = leg0});
+    EXPECT_TRUE(runner->Drain());
+
+    ASSERT_EQ(probe->updates.size(), 1u);
+    EXPECT_EQ(probe->updates[0].order_id, "oco-lim-1");
+    EXPECT_TRUE(gated->IsEntryHeld("AAPL"));
+
+    // 3. Next poll: venue now reports both oco-lim-1 and oco-stp-1 open.
+    // LookupUnansweredForPoll must NOT short-circuit on 1-of-2 claimed legs;
+    // ResolveUnanswered resolves ONLY leg 1 (no duplicate leg 0 update) and
+    // releases the entry hold!
+    types::OrderStatus leg1;
+    leg1.order_id = "oco-stp-1";
+    leg1.symbol = "AAPL";
+    leg1.side = types::Side::kSell;
+    leg1.type = types::OrderType::kStop;
+    leg1.time_in_force = types::TimeInForce::kGtc;
+    leg1.quantity = D("10");
+    leg1.stop_price = D("90");
+    leg1.state = types::OrderState::kNew;
+    rvenue->order_states["oco-stp-1"] = leg1;
+    rvenue->open_orders = {leg0, leg1};
+
+    EXPECT_TRUE(runner->Drain());
+    ASSERT_EQ(probe->updates.size(), 2u);
+    EXPECT_EQ(probe->updates[1].order_id, "oco-stp-1");
+    EXPECT_FALSE(gated->IsEntryHeld("AAPL"));
+
+    runner->End();
 }
 
 }  // namespace

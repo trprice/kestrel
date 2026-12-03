@@ -5,6 +5,7 @@
 #include <nlohmann/json.hpp>
 #include <stdexcept>
 
+#include "kestrel/strategy/orders.hpp"
 #include "kestrel/util/json.hpp"
 
 namespace kestrel::strategy {
@@ -56,6 +57,19 @@ const Decimal kBpsDivisor = Decimal::FromInt(10000);
 // The mid is sampled for the volatility at most this often, so the flicker
 // of the book between trades does not count as volatility.
 constexpr std::chrono::seconds kVolSampleInterval{1};
+constexpr std::size_t kMaxClosedOrders = 64;
+
+std::string PendingClientId(const trading::TradingVenue& venue,
+                            const types::OrderRequest& request) {
+    if (const auto& pending = venue.LastPendingPlacement();
+        pending && pending->symbol == request.symbol &&
+        !pending->legs.empty() &&
+        pending->legs.front().request.side == request.side &&
+        pending->legs.front().request.type == request.type) {
+        return pending->legs.front().client_order_id;
+    }
+    return request.client_order_id;
+}
 
 // Both sides present, positive, and uncrossed (neither locked nor inverted).
 bool QuotableBook(const types::Quote& quote) {
@@ -765,11 +779,39 @@ MarketMaker::Pause MarketMaker::Protect(Context& context,
             pause.bid = true;
         }
     }
-    if (mExit || now < mStandUntil || now < mCooldownUntil) {
+    if (mExit || HasUnansweredExit() || now < mStandUntil ||
+        now < mCooldownUntil) {
         pause.bid = pause.ask = true;
     }
     SaveState(context, mStateDirty);
     return pause;
+}
+
+bool MarketMaker::HasUnansweredQuote(Side side) const {
+    return std::ranges::any_of(mUnanswered, [side](const auto& u) {
+        return u.type == types::OrderType::kLimit && u.side == side;
+    });
+}
+
+bool MarketMaker::HasUnansweredExit() const {
+    return std::ranges::any_of(mUnanswered, [](const auto& u) {
+        return u.type == types::OrderType::kMarket;
+    });
+}
+
+void MarketMaker::RememberClosedOrder(const std::string& order_id) {
+    if (order_id.empty() || WasClosedOrder(order_id)) {
+        return;
+    }
+    if (mClosedOrders.size() >= kMaxClosedOrders) {
+        mClosedOrders.pop_front();
+    }
+    mClosedOrders.push_back(order_id);
+}
+
+bool MarketMaker::WasClosedOrder(const std::string& order_id) const {
+    return !order_id.empty() &&
+           std::ranges::find(mClosedOrders, order_id) != mClosedOrders.end();
 }
 
 void MarketMaker::Halt(Context& context, const char* why) {
@@ -780,7 +822,7 @@ void MarketMaker::Halt(Context& context, const char* why) {
 
 bool MarketMaker::ExitPosition(Context& context, const char* why,
                                const Decimal& reference_price) {
-    if (mExit) {
+    if (mExit || HasUnansweredExit()) {
         return false;
     }
     const Decimal pos = Position();
@@ -821,6 +863,11 @@ bool MarketMaker::ExitPosition(Context& context, const char* why,
     request.quantity = quantity;
     auto ack = context.Venue().PlaceOrder(request);
     if (!ack) {
+        if (MayHavePlaced(context.Venue(), ack.error())) {
+            mUnanswered.push_back(UnansweredOrder{
+                request.side, types::OrderType::kMarket, quantity,
+                reference_price, PendingClientId(context.Venue(), request)});
+        }
         context.Log().Warn("exit ({}) failed: {}", why, ack.error().ToString());
         return false;
     }
@@ -828,6 +875,7 @@ bool MarketMaker::ExitPosition(Context& context, const char* why,
                        types::ToString(request.side), quantity.ToString(), why);
     if (!types::IsActive(ack->state) &&
         ack->state != types::OrderState::kFilled) {
+        RememberClosedOrder(ack->order_id);
         return false;  // refused; nothing will fill
     }
     const auto now = context.Now();
@@ -863,6 +911,7 @@ bool MarketMaker::Pull(Context& context, Resting& quote) {
             quote.filled.ToString(), quote.quantity.ToString());
         ExpectFills(quote.order_id, quote.side, quote.quantity, quote.filled,
                     quote.raced_at, quote.price);
+        RememberClosedOrder(quote.order_id);
         quote = Resting();
         return true;
     }
@@ -881,6 +930,7 @@ bool MarketMaker::Pull(Context& context, Resting& quote) {
             return false;  // still resting as far as we know; try again
         }
     }
+    RememberClosedOrder(quote.order_id);
     quote = Resting();
     return true;
 }
@@ -933,7 +983,7 @@ void MarketMaker::Manage(Context& context, Resting& quote, Side side,
         }
         replaced = ", replaces " + old_id + " @ " + old_price + ", " + why;
     }
-    if (!wanted || context.Now() < quote.retry_at) {
+    if (!wanted || context.Now() < quote.retry_at || HasUnansweredQuote(side)) {
         return;
     }
 
@@ -964,6 +1014,11 @@ void MarketMaker::Manage(Context& context, Resting& quote, Side side,
         quote.retry_at = context.Now() + quote.retry_delay;
     };
     if (!ack) {
+        if (MayHavePlaced(context.Venue(), ack.error())) {
+            mUnanswered.push_back(UnansweredOrder{
+                side, types::OrderType::kLimit, size, *price,
+                PendingClientId(context.Venue(), request)});
+        }
         back_off();
         context.Log().Warn("{} {} @ {} failed: {}", types::ToString(side),
                            size.ToString(), price->ToString(),
@@ -973,6 +1028,7 @@ void MarketMaker::Manage(Context& context, Resting& quote, Side side,
     if (!types::IsActive(ack->state)) {
         // Filled or refused at once. A fill is on its way to OnFill; until it
         // arrives the inventory does not show it.
+        RememberClosedOrder(ack->order_id);
         context.Log().Info("{} {} @ {} (order {}{}) was {} at once",
                            types::ToString(side), size.ToString(),
                            price->ToString(), ack->order_id, replaced,
@@ -1094,9 +1150,12 @@ void MarketMaker::ApplyFill(Context& context, const types::Fill& fill) {
                             after.Abs(), kScale, Rounding::kNearest);
     }  // a reduction keeps its entry price
 
-    if (mExit && mExit->order_id == fill.order_id) {
+    bool matched_known = false;
+    if (mExit && !fill.order_id.empty() && mExit->order_id == fill.order_id) {
+        matched_known = true;
         mExit->filled += fill.quantity;
         if (mExit->filled >= mExit->quantity) {
+            RememberClosedOrder(mExit->order_id);
             mExit.reset();
         }
     }
@@ -1105,17 +1164,83 @@ void MarketMaker::ApplyFill(Context& context, const types::Fill& fill) {
             quote.retry_at = {};
             quote.retry_delay = std::chrono::milliseconds::zero();
             if (!quote.order_id.empty() && quote.order_id == fill.order_id) {
+                matched_known = true;
                 quote.filled += fill.quantity;
                 if (quote.filled >= quote.quantity) {
+                    RememberClosedOrder(quote.order_id);
                     quote = Resting();
                 }
             }
         }
     }
     if (auto it = mUnconfirmed.find(fill.order_id); it != mUnconfirmed.end()) {
+        matched_known = true;
         it->second.seen += fill.quantity;
         if (it->second.seen >= it->second.expected) {
             mUnconfirmed.erase(it);
+        }
+    }
+    if (!matched_known && !mUnanswered.empty() && !fill.order_id.empty() &&
+        !WasClosedOrder(fill.order_id)) {
+        const auto cid_ok = [&](const UnansweredOrder& u) {
+            return u.client_order_id.empty() || fill.client_order_id.empty() ||
+                   u.client_order_id == fill.client_order_id;
+        };
+        auto u_it = std::ranges::find_if(mUnanswered, [&](const auto& u) {
+            return u.side == fill.side && cid_ok(u) &&
+                   (u.type == types::OrderType::kMarket ||
+                    (fill.side == Side::kBuy ? fill.price <= u.price
+                                             : fill.price >= u.price));
+        });
+        if (u_it == mUnanswered.end()) {
+            u_it = std::ranges::find_if(mUnanswered, [&](const auto& u) {
+                return u.side == fill.side && cid_ok(u);
+            });
+        }
+        if (u_it != mUnanswered.end()) {
+            if (fill.quantity >= u_it->quantity) {
+                RememberClosedOrder(fill.order_id);
+                mUnanswered.erase(u_it);
+            } else if (u_it->type == types::OrderType::kMarket && !mExit) {
+                mExit = Exit{fill.order_id, u_it->side,     u_it->quantity,
+                             fill.quantity, u_it->price,    context.Now(),
+                             std::nullopt,  false,          false};
+                mUnanswered.erase(u_it);
+            } else if (u_it->type == types::OrderType::kLimit) {
+                auto& levels = u_it->side == Side::kBuy ? mBids : mAsks;
+                bool adopted = false;
+                std::size_t adopted_idx = 0;
+                for (std::size_t i = 0; i < levels.size(); ++i) {
+                    if (levels[i].order_id.empty()) {
+                        levels[i] = Resting{fill.order_id,  u_it->side,
+                                            u_it->price,    u_it->quantity,
+                                            fill.quantity,  context.Now(),
+                                            false,          {},
+                                            {},             {}};
+                        if (i == 0) {
+                            (u_it->side == Side::kBuy ? mLastBidPrice
+                                                      : mLastAskPrice) =
+                                u_it->price;
+                        }
+                        adopted = true;
+                        adopted_idx = i;
+                        break;
+                    }
+                }
+                if (adopted) {
+                    mUnanswered.erase(u_it);
+                    if (mHalted || mQuietPulled || mExit ||
+                        HasUnansweredExit() || context.Now() < mStandUntil ||
+                        context.Now() < mCooldownUntil) {
+                        if (!Pull(context, levels[adopted_idx]) &&
+                            mQuietPulled) {
+                            mQuietPulled = false;
+                        }
+                    }
+                } else {
+                    u_it->quantity -= fill.quantity;
+                }
+            }
         }
     }
     NoteHeld(context.Now());
@@ -1127,10 +1252,109 @@ void MarketMaker::ApplyFill(Context& context, const types::Fill& fill) {
 
 void MarketMaker::OnOrderUpdate(Context& context,
                                 const types::OrderStatus& status) {
+    const auto match_unanswered = [&] {
+        return std::ranges::find_if(mUnanswered, [&](const UnansweredOrder& u) {
+            if (u.side != status.side || u.type != status.type) {
+                return false;
+            }
+            if (!u.client_order_id.empty() && !status.client_order_id.empty()) {
+                return u.client_order_id == status.client_order_id;
+            }
+            if (u.type == types::OrderType::kLimit && status.limit_price) {
+                return u.price == *status.limit_price;
+            }
+            return true;
+        });
+    };
     if (types::IsActive(status.state)) {
+        if (status.order_id.empty() ||
+            (!status.symbol.empty() && status.symbol != mParams.symbol) ||
+            WasClosedOrder(status.order_id)) {
+            return;
+        }
+        if (mExit && mExit->order_id == status.order_id) {
+            return;
+        }
+        for (const auto* side : {&mBids, &mAsks}) {
+            for (const Resting& quote : *side) {
+                if (quote.order_id == status.order_id) {
+                    return;
+                }
+            }
+        }
+        auto u_it = match_unanswered();
+        if (u_it == mUnanswered.end()) {
+            return;
+        }
+        const Decimal pending_price = u_it->price;
+        const Decimal pending_qty = u_it->quantity;
+        mUnanswered.erase(u_it);
+        if (status.type == types::OrderType::kLimit) {
+            const Decimal limit = status.limit_price.value_or(pending_price);
+            const Decimal qty = status.quantity.Sign() > 0 ? status.quantity
+                                                           : pending_qty;
+            auto& levels = status.side == Side::kBuy ? mBids : mAsks;
+            for (std::size_t i = 0; i < levels.size(); ++i) {
+                if (levels[i].order_id.empty()) {
+                    levels[i] = Resting{status.order_id,
+                                        status.side,
+                                        limit,
+                                        qty,
+                                        status.filled_quantity,
+                                        context.Now(),
+                                        false,
+                                        {},
+                                        {},
+                                        {}};
+                    if (i == 0) {
+                        (status.side == Side::kBuy ? mLastBidPrice
+                                                   : mLastAskPrice) = limit;
+                    }
+                    context.TrackOrder(status);
+                    context.Log().Warn("adopted unanswered {} quote {} @ {}",
+                                       types::ToString(status.side),
+                                       status.order_id, limit.ToString());
+                    if (mHalted || mQuietPulled || mExit ||
+                        HasUnansweredExit() || context.Now() < mStandUntil ||
+                        context.Now() < mCooldownUntil) {
+                        if (!Pull(context, levels[i]) && mQuietPulled) {
+                            mQuietPulled = false;
+                        }
+                    }
+                    return;
+                }
+            }
+            // All quote slots are already occupied: pull the extra quote.
+            RememberClosedOrder(status.order_id);
+            if (auto cancelled = context.Venue().CancelOrder(status.order_id);
+                !cancelled) {
+                context.Log().Warn("cancel of extra quote {} failed: {}",
+                                   status.order_id,
+                                   cancelled.error().ToString());
+            }
+        } else if (status.type == types::OrderType::kMarket && !mExit) {
+            const Decimal qty = status.quantity.Sign() > 0 ? status.quantity
+                                                           : pending_qty;
+            const Decimal fallback =
+                pending_price.Sign() > 0
+                    ? pending_price
+                    : (mLastMark.Sign() > 0 ? mLastMark : mEntry);
+            const Decimal ref = status.average_fill_price.value_or(fallback);
+            mExit = Exit{status.order_id,       status.side,
+                         qty,                   status.filled_quantity,
+                         ref,                   context.Now(),
+                         std::nullopt,          false,
+                         false};
+            context.TrackOrder(status);
+            context.Log().Warn("adopted unanswered {} exit {}",
+                               types::ToString(status.side), status.order_id);
+        }
         return;
     }
-    if (mExit && mExit->order_id == status.order_id) {
+    bool matched_tracked = false;
+    if (mExit && !status.order_id.empty() &&
+        mExit->order_id == status.order_id) {
+        matched_tracked = true;
         const Decimal filled = ReportedFill(status, mExit->quantity);
         const Decimal price = status.average_fill_price.value_or(mExit->price);
         ExpectFills(status.order_id, mExit->side, filled, mExit->filled,
@@ -1147,6 +1371,7 @@ void MarketMaker::OnOrderUpdate(Context& context,
     for (auto* side : {&mBids, &mAsks}) {
         for (Resting& quote : *side) {
             if (!quote.order_id.empty() && quote.order_id == status.order_id) {
+                matched_tracked = true;
                 // Closed with fills OnFill has not delivered: keep counting
                 // them.
                 ExpectFills(status.order_id, quote.side, status.filled_quantity,
@@ -1156,6 +1381,22 @@ void MarketMaker::OnOrderUpdate(Context& context,
             }
         }
     }
+    if (!matched_tracked && !WasClosedOrder(status.order_id) &&
+        (status.symbol.empty() || status.symbol == mParams.symbol)) {
+        if (auto u_it = match_unanswered(); u_it != mUnanswered.end()) {
+            const Decimal filled =
+                status.type == types::OrderType::kMarket
+                    ? ReportedFill(status, u_it->quantity)
+                    : status.filled_quantity;
+            if (!status.order_id.empty() && filled.Sign() > 0) {
+                ExpectFills(status.order_id, u_it->side, filled, Decimal(),
+                            context.Now(),
+                            status.average_fill_price.value_or(u_it->price));
+            }
+            mUnanswered.erase(u_it);
+        }
+    }
+    RememberClosedOrder(status.order_id);
 }
 
 void MarketMaker::ExpectFills(const std::string& order_id, Side side,
@@ -1235,6 +1476,9 @@ std::optional<Decimal> MarketMaker::ConfirmedByBalance(
         !mUnconfirmed.contains(mExit->order_id)) {
         (mExit->side == Side::kBuy ? buys : sells) +=
             std::max(Decimal(), mExit->quantity - mExit->filled);
+    }
+    for (const auto& u : mUnanswered) {
+        (u.side == Side::kBuy ? buys : sells) += u.quantity;
     }
     const auto confirmed = [&](const Decimal& expected_inventory) {
         const Decimal delta = side == Side::kSell

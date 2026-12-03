@@ -103,7 +103,8 @@ class MarketMaker : public Strategy {
             {mParams.symbol, mInventory}};
     }
     bool BusyWithOrders() const override {
-        if (!mUnconfirmed.empty() || mExit.has_value()) {
+        if (!mUnconfirmed.empty() || mExit.has_value() ||
+            !mUnanswered.empty()) {
             return true;
         }
         for (const auto& q : mBids) {
@@ -300,6 +301,20 @@ class MarketMaker : public Strategy {
         bool ambiguous_warned = false;  // balance could not settle it, logged
     };
 
+    // A quote or market exit whose PlaceOrder failed with MayHavePlaced(),
+    // awaiting reconciliation or grace expiry.
+    struct UnansweredOrder {
+        types::Side side{};
+        types::OrderType type = types::OrderType::kLimit;
+        types::Decimal quantity;
+        types::Decimal price;  // limit price or exit reference price
+        std::string client_order_id;
+    };
+    bool HasUnansweredQuote(types::Side side) const;
+    bool HasUnansweredExit() const;
+    void RememberClosedOrder(const std::string& order_id);
+    bool WasClosedOrder(const std::string& order_id) const;
+
     MarketMakerParams mParams;
     types::SymbolInfo mInfo;
     bool mReady = false;
@@ -342,6 +357,8 @@ class MarketMaker : public Strategy {
     std::size_t mWouldTake = 0;  // post-only quotes refused, for the log
     std::deque<std::pair<types::Timestamp, types::Decimal>> mMids;
     std::map<std::string, Unconfirmed> mUnconfirmed;  // by order ID
+    std::vector<UnansweredOrder> mUnanswered;
+    std::deque<std::string> mClosedOrders;
 
     // Volatility. Each sample is a move of the mid: when it started, when
     // it ended, and its square in basis points squared.

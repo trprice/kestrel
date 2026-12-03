@@ -1,10 +1,12 @@
 #pragma once
 
+#include <cstdint>
 #include <functional>
 #include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <unordered_set>
 #include <vector>
 
 #include "kestrel/data/data_source.hpp"
@@ -18,6 +20,30 @@ enum class CancelOutcome {
     kAlreadyFilled,  // too late: it filled first (a normal outcome, not an
                      // error)
     kAlreadyClosed,  // already cancelled, expired or rejected
+};
+
+// One leg of a PlaceOrder or PlaceOco call whose outcome on the venue was not
+// settled synchronously (Error::MayHaveTakenEffect()).
+struct PendingOrderLeg {
+    types::OrderRequest request;  // post-rule when known, else as requested
+    std::string client_order_id;  // venue-minted or caller-supplied
+    bool caller_client_id = false;
+};
+
+struct PendingPlacement {
+    std::uint64_t id = 0;  // assigned by OwnedOrders
+    types::Symbol symbol;
+    bool is_oco = false;
+    std::string oco_list_client_id;
+    std::string expected_parent_id;
+    std::vector<PendingOrderLeg> legs;  // 1 for PlaceOrder, 2 for PlaceOco
+    types::Timestamp placed_at{};
+    std::unordered_set<std::string> known_before;
+};
+
+struct PendingLookupResult {
+    // Resolved status for each leg found (empty when not on the venue yet).
+    std::vector<types::OrderStatus> found;
 };
 
 // Something that happened to an order, as the venue pushes it: a new fill, the
@@ -148,6 +174,35 @@ class TradingVenue {
     virtual bool OwnsClientOrderId(std::string_view client_order_id) const {
         const std::string prefix = ClientOrderIdPrefix();
         return !prefix.empty() && client_order_id.starts_with(prefix);
+    }
+
+    // True on venues that distinguish pre-send failures (symbol rules, account
+    // resolution, risk/session gating) from sends whose outcome on the venue
+    // is unknown, publishing the latter via LastPendingPlacement().
+    virtual bool ReportsPendingPlacements() const { return false; }
+
+    // Details recorded on the calling thread by the last PlaceOrder or PlaceOco
+    // that reached the venue and ended with an unknown outcome; nullopt when
+    // the failure happened before sending.
+    virtual std::optional<PendingPlacement> LastPendingPlacement() const {
+        return std::nullopt;
+    }
+
+    // Single-pass lookup (without sleeping) for an unanswered placement.
+    // Returns empty `found` when the order is not on the venue yet. Default
+    // fallback checks GetOpenOrders() for simple test venues.
+    virtual types::Result<PendingLookupResult> LookupPendingPlacement(
+        const PendingPlacement& pending);
+
+    // Notifies venues without client order IDs (Schwab) that `order_id` was
+    // claimed for an unanswered placement via fill content matching, so later
+    // recovery scans do not claim it again for another order.
+    virtual void ClaimPendingOrder(const std::string& order_id,
+                                   const std::string& client_order_id = {},
+                                   const std::string& oco_id = {}) {
+        (void)order_id;
+        (void)client_order_id;
+        (void)oco_id;
     }
 };
 
