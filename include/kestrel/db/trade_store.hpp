@@ -29,6 +29,9 @@ struct RunInfo {
 //   venue_latency  per endpoint and window (normally a minute): calls, errors,
 //                  rate-limited calls and min/p50/p95/p99/max response time
 //                  in milliseconds
+//   order_latency  per order-side metric (order_ack, cancel_ack,
+//                  fill_visibility, clock_skew) and window: calls, errors and
+//                  min/p50/p95/p99/max milliseconds (signed for skew)
 //   pnl_totals     a view summing the snapshots over symbols (a total only
 //                  makes sense when the symbols share a quote asset)
 // e.g.  SELECT * FROM pnl_totals WHERE run_id = 3 ORDER BY snapshot_time DESC;
@@ -69,6 +72,9 @@ class TradeStore : public trading::TradeLog {
     types::Result<void> WriteLatency(
         types::Timestamp start, types::Timestamp end,
         std::span<const types::EndpointLatency> rows) override;
+    types::Result<void> WriteOrderLatency(
+        types::Timestamp start, types::Timestamp end,
+        std::span<const types::OrderLatency> rows) override;
     types::Result<void> Finish(types::Timestamp time) override;
 
     struct StoredLatency {
@@ -77,11 +83,18 @@ class TradeStore : public trading::TradeLog {
         types::EndpointLatency row;
     };
 
+    struct StoredOrderLatency {
+        types::Timestamp start;
+        types::Timestamp end;
+        types::OrderLatency row;
+    };
+
     // This run's rows, oldest first.
     types::Result<std::vector<types::Fill>> LoadFills() const;
     types::Result<std::vector<types::RecordedOrder>> LoadOrders() const;
     types::Result<std::vector<StoredPnl>> LoadPnl() const;
     types::Result<std::vector<StoredLatency>> LoadLatency() const;
+    types::Result<std::vector<StoredOrderLatency>> LoadOrderLatency() const;
 
    private:
     TradeStore(std::shared_ptr<Database> database, std::int64_t run_id)

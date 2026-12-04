@@ -96,6 +96,7 @@ add_library(kestrel
   src/db/market_trade_store.cpp
   src/db/strategy_state_store.cpp
   src/db/trade_store.cpp
+  src/trading/order_latency.cpp
   src/trading/order_rules.cpp
   src/trading/order_recovery.cpp
   src/trading/pnl_tracker.cpp
@@ -109,6 +110,7 @@ add_library(kestrel
   src/backtest/replay_data_source.cpp
   src/backtest/backtest.cpp
   src/backtest/summary.cpp
+  src/backtest/random_entries.cpp
   src/strategy/log_context.cpp
   src/strategy/runner.cpp
   src/strategy/run_recorder.cpp
@@ -212,6 +214,9 @@ if(KESTREL_BUILD_APP)
       "backtest_fill_timeframe_quotes|${_mm}|2|strategy that takes quotes|backtest,market_maker,--from,2026-01-01,--to,2026-02-01,--fill-timeframe,1m"
       "backtest_bars_from_database_needs_one|${_good}|1|--bars-from-database: no database|backtest,ma_crossover,--from,2026-01-01,--to,2026-02-01,--bars-from-database"
       "backtest_keep_flagged_bars_accepted|${_good}|1|--bars-from-database: no database|backtest,ma_crossover,--from,2026-01-01,--to,2026-02-01,--bars-from-database,--keep-flagged-bars"
+      "backtest_random_entries_unsupported|${_mm}|2|has no random-entry mode|backtest,market_maker,--from,2026-01-01,--to,2026-02-01,--random-entries,10"
+      "backtest_random_entries_zero|${_good}|105|not in range|backtest,ma_crossover,--from,2026-01-01,--to,2026-02-01,--random-entries,0"
+      "backtest_seed_needs_random_entries|${_good}|107|requires --random-entries|backtest,ma_crossover,--from,2026-01-01,--to,2026-02-01,--seed,3"
       "run_live_without_risk|${_live}|1|live mode needs a [risk]|run,ma_crossover"
       "alert_no_discord|${_good}|1|no Discord webhook|alert"
       "alert_heartbeat_no_slug|${_good}|1|set heartbeat_slug|alert,--heartbeat"
@@ -288,6 +293,7 @@ if(KESTREL_BUILD_TESTS)
     tests/backtest_test.cpp
     tests/backtest_db_test.cpp
     tests/backtest_summary_test.cpp
+    tests/random_entries_test.cpp
     tests/ma_crossover_test.cpp
     tests/mean_reversion_test.cpp
     tests/momentum_rotation_test.cpp

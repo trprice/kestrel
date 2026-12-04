@@ -63,6 +63,17 @@ class TradeLog {
         (void)rows;
         return {};
     }
+    // Order-side timings (order_ack, cancel_ack, fill_visibility, clock_skew)
+    // for the window [start, end). Optional: ignored by logs that do not keep
+    // them.
+    virtual types::Result<void> WriteOrderLatency(
+        types::Timestamp start, types::Timestamp end,
+        std::span<const types::OrderLatency> rows) {
+        (void)start;
+        (void)end;
+        (void)rows;
+        return {};
+    }
     // The run ended cleanly at `time`.
     virtual types::Result<void> Finish(types::Timestamp time) = 0;
 };

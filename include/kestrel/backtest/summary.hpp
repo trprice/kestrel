@@ -1,11 +1,14 @@
 #pragma once
 
+#include <array>
 #include <chrono>
 #include <cstddef>
+#include <deque>
 #include <map>
 #include <optional>
 #include <span>
 #include <string>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -111,8 +114,9 @@ struct BacktestSummary {
 };
 
 // Builds a BacktestSummary while a backtest replays. Call Observe after every
-// bar or quote with that event's price and the venue's balances, then Finish
-// with the run's fills. Not thread-safe.
+// bar or quote with that event's price and the venue's balances, NoteFill as
+// fills happen so marks older than the markout horizons can be dropped, then
+// Finish with the run's fills. Not thread-safe.
 class SummaryBuilder {
    public:
     static constexpr std::chrono::milliseconds kMarkoutHorizons[] = {
@@ -143,6 +147,15 @@ class SummaryBuilder {
         std::span<const std::pair<types::Symbol, types::Decimal>> marks,
         const std::vector<types::Balance>& balances);
 
+    // Records a fill as it happens so Observe() can discard marks older than
+    // the longest markout horizon. Finish() still takes the run's fills for
+    // P&L and counts, and marks out any fill not already passed here whose
+    // pre-fill mark is still in the retained window.
+    void NoteFill(const types::Fill& fill);
+
+    // Marks currently held across all symbols' markout tails.
+    std::size_t RetainedMarks() const;
+
     // kNotFound if no moment had a price for every balance held.
     types::Result<BacktestSummary> Finish(
         types::Timestamp end, const std::vector<types::Fill>& fills);
@@ -151,21 +164,57 @@ class SummaryBuilder {
     static std::optional<types::Decimal> MarkOf(const types::Quote& quote);
 
    private:
+    struct PendingFill {
+        std::size_t symbol_index = 0;
+        types::Side side = types::Side::kBuy;
+        types::Timestamp time;
+        types::Decimal price;
+        types::Decimal quantity;
+        types::Decimal notional;
+        bool pre_checked = false;
+        std::array<bool, std::size(kMarkoutHorizons)> done{};
+    };
+    struct EndFill {
+        std::size_t symbol_index = 0;
+        types::Side side = types::Side::kBuy;
+        types::Decimal price;
+        types::Decimal quantity;
+        types::Decimal notional;
+    };
+    struct AnonymousFillKey {
+        types::Symbol symbol;
+        types::Timestamp time;
+        types::Side side = types::Side::kBuy;
+        types::Decimal quantity;
+        types::Decimal price;
+        auto operator<=>(const AnonymousFillKey&) const = default;
+    };
+    using MarkHistory = std::deque<std::pair<types::Timestamp, types::Decimal>>;
+
     SummaryBuilder() = default;
 
     std::optional<types::Decimal> Value(
         const std::map<std::string, types::Decimal>& balances) const;
     EquityPoint Point(types::Timestamp time) const;
-    std::vector<Markout> Markouts(types::Timestamp end,
-                                  const std::vector<types::Fill>& fills) const;
+    void NoteFillImpl(const types::Fill& fill);
+    void AdvanceMarkouts(types::Timestamp current_time, bool final_pass);
+    void PruneMarkHistory(types::Timestamp current_time);
+    std::vector<Markout> FinalizeMarkouts(
+        types::Timestamp end, const std::vector<types::Fill>& fills);
 
     BacktestSummary mSummary;
     std::map<std::string, types::Decimal> mStartBalances;
     std::map<std::string, types::Decimal> mBalances;
     std::vector<std::optional<types::Decimal>> mMarks;  // by symbol index
-    // Every mark observed, in time order, by symbol index.
-    std::vector<std::vector<std::pair<types::Timestamp, types::Decimal>>>
-        mMarkHistory;
+    // Recent marks observed per symbol: the markout horizons' tail plus at
+    // least one resting anchor mark at or before the cutoff.
+    std::vector<MarkHistory> mMarkHistory;
+    std::optional<types::Timestamp> mLatestObservedTime;
+    std::vector<Markout> mMarkouts;
+    std::deque<PendingFill> mPendingFills;
+    std::vector<EndFill> mEndFills;
+    std::unordered_set<std::string> mNotedFillIds;
+    std::map<AnonymousFillKey, std::size_t> mNotedAnonymousFills;
     types::Timestamp mStart;
     std::chrono::milliseconds mInterval{0};
     types::Timestamp mNextSample;

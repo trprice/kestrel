@@ -86,7 +86,6 @@ Sections in priority order: safety first, then what is in use.
 - [#7](https://github.com/trprice/kestrel/issues/7) FIFO and specific-lot P&L options in `PnlTracker`
 
 ### Venues
-- [#8](https://github.com/trprice/kestrel/issues/8) Order-side latency: acks, cancels, fill visibility, clock skew
 - [#9](https://github.com/trprice/kestrel/issues/9) A stop-limit order type, if a venue needs one
 - [#10](https://github.com/trprice/kestrel/issues/10) `RateLimiter::Penalize` with a hold, to honour `Retry-After`
 
@@ -108,10 +107,9 @@ Sections in priority order: safety first, then what is in use.
 - [#25](https://github.com/trprice/kestrel/issues/25) Bad prints: finish the `bar_flags` rollout and check bars at import
 - [#26](https://github.com/trprice/kestrel/issues/26) Check the backtest against more live runs
 - [#27](https://github.com/trprice/kestrel/issues/27) Parameter sweeps and walk-forward testing
-- [#28](https://github.com/trprice/kestrel/issues/28) A random-entry baseline for backtests
+- [#28](https://github.com/trprice/kestrel/issues/28) Random-entry modes for `breakout`, `trend_ensemble` and `momentum_rotation` (`backtest --random-entries` covers `ma_crossover` and `mean_reversion`)
 - [#29](https://github.com/trprice/kestrel/issues/29) A pair scanner
 - [#30](https://github.com/trprice/kestrel/issues/30) Benchmark comparison against buy-and-hold
-- [#31](https://github.com/trprice/kestrel/issues/31) The backtest summary keeps every mark of the run
 
 ### Strategies
 - [#32](https://github.com/trprice/kestrel/issues/32) Agent access: decide what it should look like
@@ -563,7 +561,7 @@ the header of the code concerned.
 - Binance.US's test endpoint does not check the balance (a test sell of ZEC
   the account does not hold is accepted), so `order --test` proves the
   request, not that it can be paid for.
-- The latency rollups cover HTTP round trips only, and a window that fails to
+- A latency rollup window (`venue_latency` or `order_latency`) that fails to
   write is dropped, not retried.
 - `PaperTradingVenue` has no leverage, and its shorts (`allow_short`) pay no
   borrow fee and are never called.
@@ -891,6 +889,12 @@ the header of the code concerned.
       strategies) to every runner, recorder and strategy log line
 
 ### Venues
+- [x] Order-side latency (`trading::OrderLatencyStats`, migration 15
+      `order_latency`, `TradeLog::WriteOrderLatency`, `RunRecorder`, `Runner`):
+      records live `order_ack`, `cancel_ack`, `fill_visibility` (`GetFills`)
+      and signed `clock_skew` in `[recording] latency` windows and logs the
+      whole-run summary on stop
+      ([#8](https://github.com/trprice/kestrel/issues/8)).
 - [x] Kraken `StreamBars` over the public v2 `ohlc` WebSocket (`1m` to `15d`)
       and `[kraken] live_trading` defaulted on ([#57](https://github.com/trprice/kestrel/issues/57)).
 - [x] Binance.US WebSocket host (`BinanceUSWsHost`): shared socket, JSON, 60 s
@@ -1153,6 +1157,10 @@ the header of the code concerned.
       SMA's +2,301, 3 of 7 pairs up against 5.
 
 ### Backtest fills within a bar
+- [x] `backtest::SummaryBuilder` advances markouts online as fills arrive
+      (`NoteFill`) and prunes each symbol's mark deque past the 5-minute
+      markout horizon and oldest pending fill, keeping one anchor mark for
+      quiet symbols ([#31](https://github.com/trprice/kestrel/issues/31)).
 - [x] Bar-only backtests walk each bar of the finest series for the paper
       venue (open, nearer extreme, other extreme, close, and every resting
       order's price on the way), so a stop or limit inside a bar fills at its
@@ -1212,6 +1220,11 @@ the header of the code concerned.
 - [x] Import-time bad-bar checking in `BarStore::Save` (`db::ScanBars`,
       `db::ScanSubBarLeaks`, `db::ReconcileBarFlags`; part of
       [#25](https://github.com/trprice/kestrel/issues/25))
+- [x] `backtest --random-entries N [--seed N]`: a random-entry baseline for
+      `mean_reversion` and `ma_crossover` (`Strategy::SetEntryOverride`,
+      `backtest::RunRandomBaseline`), ranking the real run among N runs
+      entering at random at its own rate with its own filters and exits
+      ([#28](https://github.com/trprice/kestrel/issues/28))
 - [x] Pre-registered checks of `trend_ensemble` (docs/strategy-tests.md,
       "Trend ensemble: Kraken's bars, and its sensitivity"): imported
       11,993 Kraken daily bars (ADA, BNB, DOGE, LINK, NEAR and SOL) and

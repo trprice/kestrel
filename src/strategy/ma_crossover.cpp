@@ -56,9 +56,19 @@ void MaCrossover::OnBar(Context& context, const types::Symbol& symbol,
     const Decimal prev_fast = average(mParams.fast_period, 1);
     const Decimal prev_slow = average(mParams.slow_period, 1);
 
-    if (!mPosition.Long() && prev_fast <= prev_slow && fast > slow) {
-        mPosition.Buy(context);
-    } else if (mPosition.Long() && prev_fast >= prev_slow && fast < slow) {
+    if (!mPosition.Long()) {
+        const bool signal = prev_fast <= prev_slow && fast > slow;
+        const bool enter = mEntries ? mEntries->Enter(symbol, signal) : signal;
+        // Set on every flat bar, so a refused entry leaves nothing behind.
+        mOffSignalEntry = enter && !signal;
+        if (enter) {
+            mPosition.Buy(context);
+        }
+    } else if (fast < slow && (mOffSignalEntry || prev_fast >= prev_slow)) {
+        // The cross down. An entry made without a cross up (a random one)
+        // can start under the slow average, where no cross down would come
+        // before a cross up: it leaves on any bar under instead. An entry
+        // on the cross keeps the cross down, retries and all.
         mPosition.Sell(context);
     }
 }

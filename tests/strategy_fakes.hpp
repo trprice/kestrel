@@ -362,6 +362,18 @@ class FakeTradeLog : public trading::TradeLog {
              std::vector<types::EndpointLatency>(rows.begin(), rows.end())});
         return {};
     }
+    types::Result<void> WriteOrderLatency(
+        types::Timestamp start, types::Timestamp end,
+        std::span<const types::OrderLatency> rows) override {
+        std::lock_guard lock(mMutex);
+        if (fail_order_latency) {
+            return types::MakeError(types::ErrorCategory::kNetwork, "down");
+        }
+        order_latency.push_back(
+            {start, end,
+             std::vector<types::OrderLatency>(rows.begin(), rows.end())});
+        return {};
+    }
     types::Result<void> Finish(types::Timestamp time) override {
         std::lock_guard lock(mMutex);
         finished = time;
@@ -381,6 +393,7 @@ class FakeTradeLog : public trading::TradeLog {
     bool fail_orders = false;
     bool fail_pnl = false;
     bool fail_latency = false;
+    bool fail_order_latency = false;
     int fill_writes = 0;
     int order_writes = 0;
     std::vector<types::Fill> fills;
@@ -392,7 +405,13 @@ class FakeTradeLog : public trading::TradeLog {
         types::Timestamp end;
         std::vector<types::EndpointLatency> rows;
     };
+    struct OrderLatencyWindow {
+        types::Timestamp start;
+        types::Timestamp end;
+        std::vector<types::OrderLatency> rows;
+    };
     std::vector<LatencyWindow> latency;
+    std::vector<OrderLatencyWindow> order_latency;
     std::optional<types::Timestamp> finished;
 
    private:

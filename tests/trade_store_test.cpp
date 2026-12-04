@@ -40,7 +40,8 @@ class TradeStoreTest : public ::testing::Test {
     // Everything these tests wrote, children first.
     void Clean() {
         for (const char* table :
-             {"run_orders", "fills", "pnl_snapshots", "venue_latency"}) {
+             {"run_orders", "fills", "pnl_snapshots", "venue_latency",
+              "order_latency"}) {
             (void)mDatabase->Query(
                 std::string("DELETE FROM ") + table +
                     " WHERE run_id IN (SELECT run_id FROM runs WHERE "
@@ -201,6 +202,53 @@ TEST_F(TradeStoreTest, LatencyWindowsRoundTrip) {
     EXPECT_DOUBLE_EQ((*loaded)[0].row.max_ms, 900);
     EXPECT_EQ((*loaded)[1].row.endpoint, b.endpoint);
     EXPECT_EQ((*loaded)[1].row.count, 120u);
+    EXPECT_EQ((*loaded)[2].start, end);
+}
+
+TEST_F(TradeStoreTest, OrderLatencyWindowsRoundTripWithSignedValues) {
+    types::OrderLatency skew;
+    skew.metric = "clock_skew";
+    skew.count = 45;
+    skew.errors = 0;
+    skew.min_ms = -125.5;
+    skew.p50_ms = -18.25;
+    skew.p95_ms = 4.0;
+    skew.p99_ms = 12.75;
+    skew.max_ms = 30.0;
+
+    types::OrderLatency ack;
+    ack.metric = "order_ack";
+    ack.count = 8;
+    ack.errors = 1;
+    ack.min_ms = 90.0;
+    ack.p50_ms = 132.5;
+    ack.p95_ms = 280.0;
+    ack.p99_ms = 410.0;
+    ack.max_ms = 410.0;
+
+    const std::vector<types::OrderLatency> rows = {ack, skew};
+    const auto start = types::FromEpochSeconds(1'700'000'000);
+    const auto end = types::FromEpochSeconds(1'700'000'060);
+    ASSERT_OK(mStore->WriteOrderLatency(start, end, rows));
+    ASSERT_OK(mStore->WriteOrderLatency(end, end + std::chrono::seconds(60),
+                                        std::span(rows).first(1)));
+    // Idempotent ON CONFLICT DO NOTHING.
+    ASSERT_OK(mStore->WriteOrderLatency(start, end, rows));
+
+    auto loaded = mStore->LoadOrderLatency();
+    ASSERT_OK(loaded);
+    ASSERT_EQ(loaded->size(), 3u);
+    EXPECT_EQ((*loaded)[0].row.metric, "clock_skew");  // ordered by metric
+    EXPECT_EQ((*loaded)[0].start, start);
+    EXPECT_EQ((*loaded)[0].end, end);
+    EXPECT_EQ((*loaded)[0].row.count, 45u);
+    EXPECT_EQ((*loaded)[0].row.errors, 0u);
+    EXPECT_DOUBLE_EQ((*loaded)[0].row.min_ms, -125.5);
+    EXPECT_DOUBLE_EQ((*loaded)[0].row.p50_ms, -18.25);
+    EXPECT_DOUBLE_EQ((*loaded)[0].row.max_ms, 30.0);
+    EXPECT_EQ((*loaded)[1].row.metric, "order_ack");
+    EXPECT_EQ((*loaded)[1].row.count, 8u);
+    EXPECT_EQ((*loaded)[1].row.errors, 1u);
     EXPECT_EQ((*loaded)[2].start, end);
 }
 

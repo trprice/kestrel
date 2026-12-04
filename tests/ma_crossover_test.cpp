@@ -268,4 +268,83 @@ TEST(MaCrossoverTest, DeductsBaseAssetFeeFromSellQuantity) {
     EXPECT_EQ(context.venue.orders[1].quantity, D("0.495"));
 }
 
+class AlwaysEnter : public strategy::EntryOverride {
+   public:
+    bool Enter(const types::Symbol&, bool signal) override {
+        signals.push_back(signal);
+        return true;
+    }
+    std::vector<bool> signals;
+};
+
+TEST(MaCrossoverTest, AnEntryOverrideStandsInForTheCross) {
+    MaCrossover strategy(Params());
+    AlwaysEnter entries;
+    ASSERT_TRUE(strategy.SetEntryOverride(&entries));
+    FakeContext context;
+    for (const char* close : {"10", "10", "10"}) {
+        Feed(strategy, context, close);
+    }
+    EXPECT_TRUE(entries.signals.empty());  // the window is not full yet
+    Feed(strategy, context, "10");  // no cross, but the override enters
+    ASSERT_EQ(context.venue.orders.size(), 1u);
+    EXPECT_EQ(context.venue.orders[0].side, Side::kBuy);
+    EXPECT_EQ(entries.signals, std::vector<bool>{false});
+
+    // The exit is still the cross down, and the override is not asked while
+    // long.
+    strategy.OnFill(context, FillOf(Side::kBuy));
+    Feed(strategy, context, "10");  // no cross: held
+    EXPECT_EQ(context.venue.orders.size(), 1u);
+    Feed(strategy, context, "5");  // fast 7.5 under slow 8.33: sells
+    ASSERT_EQ(context.venue.orders.size(), 2u);
+    EXPECT_EQ(context.venue.orders[1].side, Side::kSell);
+    EXPECT_EQ(entries.signals.size(), 1u);
+}
+
+class PassThrough : public strategy::EntryOverride {
+   public:
+    bool Enter(const types::Symbol&, bool signal) override { return signal; }
+};
+
+TEST(MaCrossoverTest, AnEntryOnTheCrossKeepsTheCrossDownUnderAnOverride) {
+    // As the real run under backtest --random-entries, with its counter.
+    MaCrossover strategy(Params());
+    PassThrough entries;
+    ASSERT_TRUE(strategy.SetEntryOverride(&entries));
+    FakeContext context;
+    for (const char* close : {"10", "10", "10", "10", "20"}) {
+        Feed(strategy, context, close);
+    }
+    ASSERT_EQ(context.venue.orders.size(), 1u);  // the cross up
+    strategy.OnFill(context, FillOf(Side::kBuy));
+    Feed(strategy, context, "5");  // fast 12.5 over slow 11.67: held
+    Feed(strategy, context, "1");  // the cross down: sells
+    ASSERT_EQ(context.venue.orders.size(), 2u);
+    strategy.OnOrderUpdate(context,
+                           Update("order-2", types::OrderState::kRejected));
+    // Still long and still under, but no new cross down: held, as without
+    // an override.
+    Feed(strategy, context, "1");
+    EXPECT_EQ(context.venue.orders.size(), 2u);
+}
+
+TEST(MaCrossoverTest, ARandomEntryUnderTheSlowAverageLeavesOnTheNextBarUnder) {
+    MaCrossover strategy(Params());
+    AlwaysEnter entries;
+    ASSERT_TRUE(strategy.SetEntryOverride(&entries));
+    FakeContext context;
+    for (const char* close : {"10", "10", "10", "9"}) {
+        Feed(strategy, context, close);
+    }
+    // Entered with the fast average (9.5) already under the slow (9.67).
+    ASSERT_EQ(context.venue.orders.size(), 1u);
+    strategy.OnFill(context, FillOf(Side::kBuy));
+    // Still under, with no cross down: without the override this would be
+    // held until a cross up and back down.
+    Feed(strategy, context, "8");
+    ASSERT_EQ(context.venue.orders.size(), 2u);
+    EXPECT_EQ(context.venue.orders[1].side, Side::kSell);
+}
+
 }  // namespace

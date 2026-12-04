@@ -1771,6 +1771,46 @@ TEST(LoadReplayDataTest, ReportsWhatCannotBeLoaded) {
     EXPECT_EQ(missing.error().category, ErrorCategory::kNotFound);
 }
 
+TEST(BacktestTest, SummaryMarkoutsSurviveReportLatencyLongerThanFiveMinutes) {
+    auto data = std::make_shared<backtest::ReplayDataSource>();
+    data->SetSymbolInfo(
+        {"BTC/USD", D("0.01"), D("0.001"), D("0.001"), D("0")});
+    std::vector<types::Quote> quotes;
+    for (int sec = 0; sec <= 600; sec += 10) {
+        types::Quote q;
+        q.symbol = "BTC/USD";
+        q.venue = "replay";
+        q.seq = sec + 1;
+        q.exchange_time = Hour(0) + std::chrono::seconds(sec);
+        q.received_time = q.exchange_time.value();
+        const types::Decimal mid = D("100") + types::Decimal(sec / 10, 0);
+        q.bid = mid - D("0.5");
+        q.ask = mid + D("0.5");
+        q.last = mid;
+        quotes.push_back(std::move(q));
+    }
+    data->AddQuotes("BTC/USD", std::move(quotes));
+
+    std::vector<RecordingBuyer::Event> events;
+    auto buyer = std::make_unique<RecordingBuyer>(events);
+    auto options = Options();
+    options.start = Hour(0);
+    options.end = Hour(0) + std::chrono::minutes(11);
+    // 7 minutes > 5-minute max markout horizon: RunBacktest syncs delayed fills
+    // before pruning so the buy at t=10s still gets its 0s..5m markouts.
+    options.paper.report_latency = std::chrono::minutes(7);
+
+    auto result = RunBacktest(data, std::move(buyer), options);
+    ASSERT_OK(result);
+    ASSERT_OK(result->summary);
+    ASSERT_EQ(result->fills.size(), 1u);
+    ASSERT_EQ(result->summary->markouts.size(), 6u);
+    for (std::size_t i = 0; i < 6; ++i) {
+        SCOPED_TRACE(i);
+        EXPECT_EQ(result->summary->markouts[i].fills, 1u);
+    }
+}
+
 }  // namespace
 
 namespace {

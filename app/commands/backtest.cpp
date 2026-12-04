@@ -2,11 +2,16 @@
 
 #include <spdlog/spdlog.h>
 
+#include <algorithm>
+#include <cstdint>
 #include <fstream>
+#include <iomanip>
 #include <iostream>
+#include <sstream>
 
 #include "command.hpp"
 #include "common.hpp"
+#include "kestrel/backtest/random_entries.hpp"
 #include "kestrel/backtest/replay_data_source.hpp"
 #include "kestrel/factory.hpp"
 
@@ -23,7 +28,8 @@ class BacktestCommand : public Command {
                     std::optional<types::Timeframe> fill_timeframe,
                     std::chrono::milliseconds fill_delay,
                     std::string equity_csv,
-                    std::chrono::milliseconds equity_interval)
+                    std::chrono::milliseconds equity_interval,
+                    std::size_t random_runs, std::uint64_t seed)
         : mName(std::move(strategy_name)),
           mFrom(from),
           mTo(to),
@@ -34,7 +40,9 @@ class BacktestCommand : public Command {
           mFillTimeframe(fill_timeframe),
           mFillDelay(fill_delay),
           mEquityCsv(std::move(equity_csv)),
-          mEquityInterval(equity_interval) {}
+          mEquityInterval(equity_interval),
+          mRandomRuns(random_runs),
+          mSeed(seed) {}
 
     int Run(const config::Configuration& config) override {
         // Opened first, so a bad path is refused before any data is loaded.
@@ -51,10 +59,21 @@ class BacktestCommand : public Command {
             spdlog::error("risk: {}", limits.error().ToString());
             return 1;
         }
+        // Counts the real run's signals for the random runs' chance; it
+        // passes them through, so the run is the same as without it. It
+        // outlives the strategy, which keeps a pointer to it.
+        backtest::EntryCounter counter;
         auto strategy = CreateStrategy(mName, config);
         if (!strategy) {
             spdlog::error("strategy: {}", strategy.error().ToString());
             return 1;
+        }
+        if (mRandomRuns > 0 && !(*strategy)->SetEntryOverride(&counter)) {
+            spdlog::error(
+                "--random-entries: {} has no random-entry mode (ma_crossover "
+                "and mean_reversion have one)",
+                (*strategy)->Name());
+            return 2;
         }
         // Checked before opening the database or the provider, so bad fill
         // options fail at once without touching the network.
@@ -154,6 +173,44 @@ class BacktestCommand : public Command {
                              result->summary->curve.size(), mEquityCsv);
             }
         }
+        if (mRandomRuns == 0) {
+            return 0;
+        }
+        if (!result->summary) {
+            spdlog::error("--random-entries: no summary to compare with");
+            return 1;
+        }
+        if (counter.Signals() == 0) {
+            std::cout << "random entries: none run; the strategy signalled no "
+                         "entry in "
+                      << counter.Eligible()
+                      << " bars where it could have entered\n";
+            return 0;
+        }
+        options.equity_interval = std::chrono::milliseconds::zero();
+        const backtest::RunOutcome real = backtest::OutcomeOf(
+            *result->summary, backtest::CountEntries(result->fills));
+        spdlog::info("random entries: {} runs, the strategy's logs muted",
+                     mRandomRuns);
+        // The strategies log every trade; N runs of that would bury the
+        // report. Errors still show. Put back however the runs end.
+        auto baseline = [&] {
+            auto* logger = spdlog::default_logger_raw();
+            const auto level = logger->level();
+            logger->set_level(std::max(level, spdlog::level::err));
+            struct Restore {
+                spdlog::logger* logger;
+                spdlog::level::level_enum level;
+                ~Restore() { logger->set_level(level); }
+            } restore{logger, level};
+            return backtest::RunRandomBaseline(
+                *replay, [&] { return CreateStrategy(mName, config); },
+                options, real, counter.Rate(), mRandomRuns, mSeed);
+        }();
+        if (!baseline) {
+            return Fail("--random-entries", baseline.error());
+        }
+        PrintBaseline(real, counter, *baseline);
         return 0;
     }
 
@@ -262,6 +319,39 @@ class BacktestCommand : public Command {
         }
     }
 
+    void PrintBaseline(const backtest::RunOutcome& real,
+                       const backtest::EntryCounter& counter,
+                       const backtest::RandomBaseline& b) const {
+        std::ostringstream chance;
+        chance << std::fixed << std::setprecision(2)
+               << b.probability * 100.0;
+        std::ostringstream rank;
+        rank << std::fixed << std::setprecision(1) << b.real_rank * 100.0;
+        std::ostringstream entries;
+        entries << std::fixed << std::setprecision(1) << b.mean_entries;
+        std::cout << "random entries (" << b.runs.size() << " runs, seed "
+                  << mSeed << "): an entry on " << chance.str()
+                  << "% of the bars where the strategy could enter (its "
+                  << counter.Signals() << " signals in " << counter.Eligible()
+                  << " bars); filters, exits and sizing its own\n"
+                  << "  return         real " << Percent(real.return_fraction)
+                  << "; random median " << Percent(b.median_return)
+                  << ", 5th to 95th percentile " << Percent(b.low_return)
+                  << " to " << Percent(b.high_return) << '\n'
+                  << "  real beats     " << rank.str()
+                  << "% of the random runs (ties count half)\n"
+                  << "  max drawdown   real "
+                  << Percent(-real.max_drawdown_fraction)
+                  << "; random median " << Percent(-b.median_drawdown) << '\n'
+                  << "  entries        real " << real.entries
+                  << "; random mean " << entries.str();
+        if (b.runs_without_entries > 0) {
+            std::cout << " (" << b.runs_without_entries
+                      << " random runs without one)";
+        }
+        std::cout << '\n';
+    }
+
     static void WriteCurve(std::ostream& out,
                            const backtest::BacktestSummary& s) {
         out << "time,equity,hold_equity";
@@ -291,6 +381,8 @@ class BacktestCommand : public Command {
     std::chrono::milliseconds mFillDelay;
     std::string mEquityCsv;
     std::chrono::milliseconds mEquityInterval;
+    std::size_t mRandomRuns;
+    std::uint64_t mSeed;
 };
 
 struct Args {
@@ -305,6 +397,8 @@ struct Args {
     std::string fill_delay;
     std::string equity_csv;
     std::string equity_interval = "1m";
+    std::size_t random_runs = 0;
+    std::uint64_t seed = 1;
 };
 
 }  // namespace
@@ -369,6 +463,20 @@ void AddBacktestCommand(CLI::App& app, CommandSlot& slot) {
         ->check(TimeframeValidator(true))
         ->needs(csv)
         ->type_name("TIMEFRAME");
+    auto* random = sub->add_option(
+                           "--random-entries", args->random_runs,
+                           "Also run the strategy this many times (e.g. 100) "
+                           "entering at random, at its own rate of entries "
+                           "per bar it could enter on, with its own filters "
+                           "and exits, and rank the real run among them; "
+                           "ma_crossover and mean_reversion")
+                       ->check(CLI::Range(std::size_t{1}, std::size_t{100000}))
+                       ->type_name("N");
+    sub->add_option("--seed", args->seed,
+                    "Seed for --random-entries (default 1); the same seed "
+                    "gives the same runs")
+        ->needs(random)
+        ->type_name("N");
     sub->callback([&slot, args] {
         slot = std::make_unique<BacktestCommand>(
             args->strategy, *types::ParseTimestamp(args->from),
@@ -386,7 +494,8 @@ void AddBacktestCommand(CLI::App& app, CommandSlot& slot) {
             args->equity_csv,
             std::chrono::duration_cast<std::chrono::milliseconds>(
                 *types::FixedDuration(
-                    *types::ParseTimeframe(args->equity_interval))));
+                    *types::ParseTimeframe(args->equity_interval))),
+            args->random_runs, args->seed);
     });
 }
 

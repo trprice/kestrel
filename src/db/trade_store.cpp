@@ -24,6 +24,7 @@ constexpr std::size_t kFillColumns = 1 + sql::kFillColumns;  // run_id first
 constexpr std::size_t kOrderColumns = 8;
 constexpr std::size_t kPnlColumns = 8;
 constexpr std::size_t kLatencyColumns = 12;
+constexpr std::size_t kOrderLatencyColumns = 11;
 
 std::string RunOrderSelect() {
     return std::string(
@@ -338,6 +339,42 @@ Result<void> TradeStore::WriteLatency(
     return {};
 }
 
+Result<void> TradeStore::WriteOrderLatency(
+    types::Timestamp start, types::Timestamp end,
+    std::span<const types::OrderLatency> rows) {
+    for (std::size_t done = 0; done < rows.size();) {
+        const auto batch =
+            rows.subspan(done, std::min(kRowsPerInsert, rows.size() - done));
+        std::vector<std::optional<std::string>> params;
+        params.reserve(batch.size() * kOrderLatencyColumns);
+        for (const auto& r : batch) {
+            params.emplace_back(std::to_string(mRunId));
+            params.emplace_back(types::FormatIso8601(start));
+            params.emplace_back(types::FormatIso8601(end));
+            params.emplace_back(r.metric);
+            params.emplace_back(std::to_string(r.count));
+            params.emplace_back(std::to_string(r.errors));
+            params.emplace_back(std::to_string(r.min_ms));
+            params.emplace_back(std::to_string(r.p50_ms));
+            params.emplace_back(std::to_string(r.p95_ms));
+            params.emplace_back(std::to_string(r.p99_ms));
+            params.emplace_back(std::to_string(r.max_ms));
+        }
+        auto result = mDatabase->Query(
+            "INSERT INTO order_latency (run_id, window_start, window_end, "
+            "metric, calls, errors, min_ms, p50_ms, p95_ms, p99_ms, max_ms) "
+            "VALUES " +
+                Values(batch.size(), kOrderLatencyColumns) +
+                " ON CONFLICT (run_id, window_start, metric) DO NOTHING",
+            params);
+        if (!result) {
+            return std::unexpected(result.error());
+        }
+        done += batch.size();
+    }
+    return {};
+}
+
 Result<void> TradeStore::Finish(types::Timestamp time) {
     auto result =
         mDatabase->Query("UPDATE runs SET ended_at = $2 WHERE run_id = $1",
@@ -464,6 +501,58 @@ Result<std::vector<TradeStore::StoredLatency>> TradeStore::LoadLatency() const {
         for (std::size_t i = 0; i < 5; ++i) {
             auto ms =
                 sql::ParseNumber<double>(row[6 + i], "venue_latency: times");
+            if (!ms) {
+                return std::unexpected(ms.error());
+            }
+            *times[i] = *ms;
+        }
+        out.push_back(std::move(s));
+    }
+    return out;
+}
+
+Result<std::vector<TradeStore::StoredOrderLatency>>
+TradeStore::LoadOrderLatency() const {
+    auto rows = mDatabase->Query(
+        std::string("SELECT ") + kMillis + "window_start) * 1000)::bigint, " +
+            kMillis +
+            "window_end) * 1000)::bigint, metric, calls, errors, min_ms, "
+            "p50_ms, p95_ms, p99_ms, max_ms "
+            "FROM order_latency WHERE run_id = $1 "
+            "ORDER BY window_start, metric",
+        {std::to_string(mRunId)});
+    if (!rows) {
+        return std::unexpected(rows.error());
+    }
+    std::vector<StoredOrderLatency> out;
+    for (const auto& row : *rows) {
+        if (row.size() < 10 || !row[2]) {
+            return types::MakeError(types::ErrorCategory::kParse,
+                                    "order_latency: malformed row");
+        }
+        StoredOrderLatency s;
+        auto start = sql::ParseMillis(row[0], "order_latency: window_start");
+        auto end = sql::ParseMillis(row[1], "order_latency: window_end");
+        if (!start || !end) {
+            return std::unexpected(!start ? start.error() : end.error());
+        }
+        s.start = *start;
+        s.end = *end;
+        s.row.metric = *row[2];
+        std::uint64_t* const counts[] = {&s.row.count, &s.row.errors};
+        for (std::size_t i = 0; i < 2; ++i) {
+            auto n = sql::ParseNumber<std::uint64_t>(row[3 + i],
+                                                     "order_latency: counts");
+            if (!n) {
+                return std::unexpected(n.error());
+            }
+            *counts[i] = *n;
+        }
+        double* const times[] = {&s.row.min_ms, &s.row.p50_ms, &s.row.p95_ms,
+                                 &s.row.p99_ms, &s.row.max_ms};
+        for (std::size_t i = 0; i < 5; ++i) {
+            auto ms =
+                sql::ParseNumber<double>(row[5 + i], "order_latency: times");
             if (!ms) {
                 return std::unexpected(ms.error());
             }

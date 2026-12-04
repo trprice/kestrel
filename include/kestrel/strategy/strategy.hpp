@@ -88,6 +88,21 @@ class Context {
     }
 };
 
+// Stands in for a strategy's entry signal, for a random-entry baseline
+// (backtest --random-entries). A strategy that supports it asks at every bar
+// where it could enter (flat, its filters passing, nothing working) and enters
+// when the answer is true, keeping its own exits and sizing.
+class EntryOverride {
+   public:
+    virtual ~EntryOverride() = default;
+    EntryOverride() = default;
+    EntryOverride(const EntryOverride&) = delete;
+    EntryOverride& operator=(const EntryOverride&) = delete;
+
+    // `signal`: whether the strategy's own rule enters on this bar.
+    virtual bool Enter(const types::Symbol& symbol, bool signal) = 0;
+};
+
 // All hooks run on the runner's single strategy thread, one at a time, so a
 // strategy needs no locking of its own. A hook that throws is logged and the
 // runner carries on with the next event. Hooks should return quickly: events
@@ -156,6 +171,14 @@ class Strategy {
     // True while an immediate order or unconfirmed fill is actively settling,
     // so holdings reconciliation waits rather than comparing mid-settlement.
     virtual bool BusyWithOrders() const { return false; }
+
+    // Routes the strategy's entry decisions through `entries` (not owned; it
+    // must outlive the strategy's run), or back to its own signal when null.
+    // False, ignoring it, for a strategy without that mode.
+    virtual bool SetEntryOverride(EntryOverride* entries) {
+        (void)entries;
+        return false;
+    }
 };
 
 }  // namespace kestrel::strategy

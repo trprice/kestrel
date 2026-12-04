@@ -24,6 +24,7 @@
 #include "kestrel/trading/trading_venue.hpp"
 
 namespace kestrel::trading {
+class OrderLatencyStats;
 class PaperTradingVenue;
 }
 
@@ -67,6 +68,12 @@ struct RunnerOptions {
     std::chrono::milliseconds latency_interval{0};
     // Where the figures come from; null means the HTTP statistics.
     std::function<std::vector<types::EndpointLatency>()> latency_source;
+    // Where order-side figures come from; null uses this runner's own
+    // OrderLatencyStats.
+    std::function<std::vector<types::OrderLatency>()> order_latency_source;
+    // Monotonic clock for timing order_ack and cancel_ack; null uses
+    // std::chrono::steady_clock::now.
+    std::function<std::chrono::steady_clock::time_point()> steady_clock;
     // How long before a session closes Strategy::OnSessionClosing is called.
     // Must be positive: at the close itself orders are already refused, so a
     // lead under 1 ms is taken as 1 ms.
@@ -286,6 +293,10 @@ class Runner : private Context {
     // Stream reconnects across the run's subscriptions (shared connections
     // counted once). Thread-safe.
     std::uint64_t StreamReconnects() const;
+    // Whole-run order-side latency and clock-skew summary (empty on paper
+    // runs and backtests). Thread-safe.
+    std::vector<types::OrderLatency> OrderLatencySummary(
+        bool reset = false) const;
 
     // The risk gate the strategy trades through, if options.risk was set; use
     // it to halt trading from outside the strategy.
@@ -343,6 +354,9 @@ class Runner : private Context {
     struct ExecutionEvent {
         trading::ExecutionUpdate update;
         types::Timestamp received{};
+        bool stream_live = false;
+        types::Timestamp last_stream_live{};
+        types::Timestamp last_stream_down{};
     };
     // What one poll found: fills (oldest first) and changed order states.
     struct PolledEvent {
@@ -350,11 +364,13 @@ class Runner : private Context {
         std::vector<types::OrderStatus> orders;
         bool fill_poll_ok = false;
         std::uint64_t fill_poll_seq = 0;
+        types::Timestamp polled_at{};
     };
     struct FetchedFills {
         std::vector<types::Fill> fills;
         bool ok = false;
         std::uint64_t seq = 0;
+        types::Timestamp polled_at{};
     };
     struct StopEvent {};
     using Event = std::variant<BarEvent, QuoteEvent, ExecutionEvent,
@@ -426,8 +442,7 @@ class Runner : private Context {
         bool include_shorts);
     void CheckHoldings(types::Timestamp now);
     // Hands a pushed fill and order change to the strategy.
-    void HandleExecution(const trading::ExecutionUpdate& update,
-                         types::Timestamp received = {});
+    void HandleExecution(const ExecutionEvent& event);
     // Subscribes to the venue's executions, if it pushes them.
     void SubscribeExecutions();
     // PollFills, then the order changes, on the calling thread; returns how
@@ -531,6 +546,8 @@ class Runner : private Context {
     // feeds its book (OnQuote), so a paper run opens one quote stream rather
     // than two.
     std::shared_ptr<trading::PaperTradingVenue> mPaper;
+    std::shared_ptr<trading::OrderLatencyStats> mOrderLatency;
+    std::shared_ptr<std::atomic<bool>> mLiveSkewSampling;
     std::shared_ptr<trading::RiskGatedVenue> mGate;  // null without risk
     std::shared_ptr<OrderTracker> mTracker;
     std::shared_ptr<RunRecorder> mRecorder;  // null without options.trade_log
@@ -579,6 +596,8 @@ class Runner : private Context {
     bool mStoppingExecutions = false;     // guarded by mPollerMutex
     bool mSubscribingExecutions = false;  // guarded by mPollerMutex
     bool mStreamLive = false;             // guarded by mPollerMutex
+    types::Timestamp mLastStreamLive{};   // guarded by mPollerMutex
+    types::Timestamp mLastStreamDown{};   // guarded by mPollerMutex
     bool mLiveTransitionCatchUp = false;  // guarded by mPollerMutex
     bool mVenueCatchUp = false;           // guarded by mPollerMutex
     // mFillCursor in milliseconds since the epoch, for FetchFills to read on

@@ -1,4 +1,7 @@
 #include "kestrel/backtest/summary.hpp"
+
+#include <algorithm>
+
 #include "test_helpers.hpp"
 
 namespace {
@@ -217,10 +220,13 @@ TEST(BacktestSummaryTest, RefusesWhatItCannotValue) {
 
 TEST(BacktestSummaryTest, MarksOutEachFillAgainstTheMidAfterIt) {
     auto b = Builder();
+    b.NoteFill(FillOf(Side::kBuy, "1", "99", 5));  // no mid yet
     b.Observe(At(10), kZec, D("100"), Balances("1000", "1"));
+    b.NoteFill(FillOf(Side::kBuy, "1", "99", 20));
     b.Observe(At(20), kZec, D("98"), Balances("901", "2"));  // the buy's quote
     b.Observe(At(21), kZec, D("97"), Balances("901", "2"));
     b.Observe(At(80), kZec, D("102"), Balances("901", "2"));
+    b.NoteFill(FillOf(Side::kSell, "1", "101", 350));
     b.Observe(At(350), kZec, D("102"), Balances("1002", "1"));
     auto s = b.Finish(At(400), {FillOf(Side::kBuy, "1", "99", 5),  // no mid yet
                                 FillOf(Side::kBuy, "1", "99", 20),
@@ -251,6 +257,246 @@ TEST(BacktestSummaryTest, MarksOutEachFillAgainstTheMidAfterIt) {
         EXPECT_EQ(s->markouts[i].fills, want[i].fills);
         EXPECT_EQ(s->markouts[i].pnl, D(want[i].pnl));
         EXPECT_EQ(s->markouts[i].bps, D(want[i].bps));
+    }
+}
+
+TEST(BacktestSummaryTest, MarksOutFillsPassedOnlyAtFinishWithinWindow) {
+    auto b = Builder();
+    b.Observe(At(10), kZec, D("100"), Balances("1000", "1"));
+    b.Observe(At(20), kZec, D("98"), Balances("901", "2"));
+    b.Observe(At(21), kZec, D("97"), Balances("901", "2"));
+    b.Observe(At(80), kZec, D("103"), Balances("901", "2"));
+    auto s = b.Finish(At(100), {FillOf(Side::kBuy, "1", "99", 5),
+                                FillOf(Side::kBuy, "1", "99", 20)});
+    ASSERT_OK(s);
+    ASSERT_EQ(s->markouts.size(), 6u);
+    EXPECT_EQ(s->markouts[0].fills, 1u);
+    EXPECT_EQ(s->markouts[0].pnl, D("1"));   // 100 - 99
+    EXPECT_EQ(s->markouts[1].pnl, D("-2"));  // 97 - 99 at 1s
+    EXPECT_EQ(s->markouts[2].pnl, D("-2"));  // 97 - 99 at 10s
+    EXPECT_EQ(s->markouts[3].pnl, D("4"));   // 103 - 99 at 1m
+    EXPECT_EQ(s->markouts[4].fills, 0u);     // 5m is past end
+    EXPECT_EQ(s->markouts[5].pnl, D("4"));   // 103 - 99 at end
+}
+
+TEST(BacktestSummaryTest,
+     SameTimestampMarksWaitUntilTimeStrictlyAdvancesPastEachHorizon) {
+    auto created = SummaryBuilder::Create(
+        {kBtc, kZec}, "USD", {{"USDT", D("10000")}}, At(0),
+        std::chrono::milliseconds(0));
+    ASSERT_OK(created);
+    auto& b = *created;
+    const std::vector<types::Balance> bal = {
+        {"USDT", D("10000"), D("10000"), D("0")}};
+
+    // Two marks at t=10 before the fill at t=20: the second (101) is the last
+    // mark strictly before 20.
+    b.Observe(At(10), kBtc, D("50000"), bal);
+    b.Observe(At(10), kZec, D("100"), bal);
+    b.Observe(At(10), kZec, D("101"), bal);
+
+    types::Fill buy = FillOf(Side::kBuy, "2", "100", 20);
+    buy.fill_id = "fill-1";
+    b.NoteFill(buy);
+    b.NoteFill(buy);  // duplicate fill_id is ignored
+
+    // Marks at t=20 do not count as strictly before t=20.
+    b.Observe(At(20), kZec, D("95"), bal);
+    b.Observe(At(20), kZec, D("96"), bal);
+
+    // At t=21 (exact 1s horizon for fill at 20), BTC is observed first, then
+    // two ZEC marks arrive at the same millisecond: 1s must NOT finalize on
+    // BTC's t=21 or ZEC's first t=21 mark, so ZEC's last mark at t=21 (104)
+    // wins once time moves past 21.
+    b.Observe(At(21), kBtc, D("50010"), bal);
+    b.Observe(At(21), kZec, D("99"), bal);
+    b.Observe(At(21), kZec, D("104"), bal);
+
+    // At t=30 (exact 10s horizon), two marks arrive and no later Observe
+    // happens before Finish(At(30)): Finish finalizes 10s with the last mark
+    // at t=30 (106), leaves 1m/5m empty, and uses 106 for "end".
+    b.Observe(At(30), kZec, D("102"), bal);
+    b.Observe(At(30), kZec, D("106"), bal);
+
+    auto s = b.Finish(At(30), {buy});
+    ASSERT_OK(s);
+    ASSERT_EQ(s->markouts.size(), 6u);
+    EXPECT_EQ(s->markouts[0].fills, 1u);
+    EXPECT_EQ(s->markouts[0].pnl, D("2"));   // (101 - 100) * 2
+    EXPECT_EQ(s->markouts[1].pnl, D("8"));   // (104 - 100) * 2 at 1s
+    EXPECT_EQ(s->markouts[2].pnl, D("12"));  // (106 - 100) * 2 at 10s
+    EXPECT_EQ(s->markouts[3].fills, 0u);     // 1m > end
+    EXPECT_EQ(s->markouts[4].fills, 0u);     // 5m > end
+    EXPECT_EQ(s->markouts[5].pnl, D("12"));  // (106 - 100) * 2 at end
+}
+
+TEST(BacktestSummaryTest, QuietSymbolKeepsOneAnchorMarkAcrossLongSilence) {
+    auto created = SummaryBuilder::Create(
+        {kBtc, kZec}, "USD", {{"USDT", D("10000")}}, At(0),
+        std::chrono::milliseconds(0));
+    ASSERT_OK(created);
+    auto& b = *created;
+    const std::vector<types::Balance> bal = {
+        {"USDT", D("10000"), D("10000"), D("0")}};
+
+    // Fill on ZEC before ZEC has any mark is excluded from every horizon,
+    // including "end".
+    types::Fill early = FillOf(Side::kBuy, "1", "99", 5);
+    early.fill_id = "early";
+    b.NoteFill(early);
+
+    b.Observe(At(10), kBtc, D("50000"), bal);
+    b.Observe(At(10), kZec, D("100"), bal);
+
+    // BTC ticks every second for 30 minutes while ZEC stays completely quiet.
+    for (int t = 11; t <= 1810; ++t) {
+        b.Observe(At(t), kBtc, D("50000"), bal);
+    }
+    // 5m = 300s: BTC keeps 301 marks (cutoff anchor + 300s window) and ZEC
+    // keeps its 1 resting anchor mark from t=10.
+    EXPECT_LE(b.RetainedMarks(), 305u);
+
+    // Now ZEC fills at t=1810 against its 30-minute-old resting mark (100).
+    types::Fill rested = FillOf(Side::kBuy, "1", "99", 1810);
+    rested.fill_id = "rested";
+    b.NoteFill(rested);
+    b.Observe(At(1810), kZec, D("103"), bal);
+    b.Observe(At(2200), kZec, D("105"), bal);
+
+    auto s = b.Finish(At(2200), {early, rested});
+    ASSERT_OK(s);
+    ASSERT_EQ(s->markouts.size(), 6u);
+    EXPECT_EQ(s->markouts[0].fills, 1u);
+    EXPECT_EQ(s->markouts[0].pnl, D("1"));  // 100 - 99
+    EXPECT_EQ(s->markouts[1].pnl, D("4"));  // 103 - 99
+    EXPECT_EQ(s->markouts[4].pnl, D("4"));  // 103 - 99 at 5m (1810+300=2110)
+    EXPECT_EQ(s->markouts[5].fills, 1u);    // `early` excluded from "end" too
+    EXPECT_EQ(s->markouts[5].pnl, D("6"));  // 105 - 99 at end
+}
+
+TEST(BacktestSummaryTest,
+     BoundsHistoryOver100kMarksWithBitForBitReferenceParity) {
+    constexpr int kTotalMarks = 100'000;
+    auto created = SummaryBuilder::Create(
+        {kZec}, "USD", {{"USDT", D("10000")}}, At(0),
+        std::chrono::milliseconds(0));
+    ASSERT_OK(created);
+    auto& b = *created;
+    const std::vector<types::Balance> bal = {
+        {"USDT", D("10000"), D("10000"), D("0")}};
+
+    using Entry = std::pair<types::Timestamp, types::Decimal>;
+    std::vector<Entry> full_history;
+    full_history.reserve(kTotalMarks);
+    std::vector<types::Fill> all_fills;
+
+    // Deterministic timestamps (mostly 1s steps, with periodic same-timestamp
+    // bursts and multi-minute gaps) and prices.
+    std::int64_t ms = 10'000;
+    std::size_t max_retained = 0;
+    for (int i = 0; i < kTotalMarks; ++i) {
+        if (i % 97 == 0) {
+            // Same millisecond as previous mark.
+        } else if (i % 4'000 == 1'999) {
+            ms += 420'000;  // 7-minute quiet gap (> 5m horizon)
+        } else {
+            ms += 1'000;
+        }
+        const types::Timestamp t = types::FromEpochMillis(ms);
+        const types::Decimal price =
+            types::Decimal(10'000 + ((i * 37) % 500) - 250, 2);
+
+        if (i % 500 == 3) {
+            types::Fill f;
+            f.fill_id = "f-" + std::to_string(all_fills.size());
+            f.symbol = kZec;
+            f.side = (all_fills.size() % 2 == 0) ? Side::kBuy : Side::kSell;
+            f.quantity = types::Decimal(10 + (i % 7), 1);
+            f.price = price + (f.side == Side::kBuy ? D("0.05") : D("-0.05"));
+            f.fee = D("0.01");
+            f.fee_asset = "USDT";
+            f.time = t;
+            b.NoteFill(f);
+            all_fills.push_back(std::move(f));
+        }
+
+        b.Observe(t, kZec, price, bal);
+        full_history.emplace_back(
+            t, price.Rescale(8, types::Rounding::kNearest));
+        max_retained = std::max(max_retained, b.RetainedMarks());
+    }
+
+    // 5m = 300s at ~1 mark/s plus bursts stays near ~310 marks, well under 1%
+    // of the 100,000 marks replayed.
+    EXPECT_LT(max_retained, 400u);
+
+    const types::Timestamp end = types::FromEpochMillis(ms + 5'000);
+    auto summary = b.Finish(end, all_fills);
+    ASSERT_OK(summary);
+
+    // Unpruned reference calculation matching the original Markouts() loop.
+    const auto ref_mark_at = [&](types::Timestamp t,
+                                 bool before) -> std::optional<types::Decimal> {
+        const auto it = before ? std::ranges::lower_bound(full_history, t, {},
+                                                          &Entry::first)
+                               : std::ranges::upper_bound(full_history, t, {},
+                                                          &Entry::first);
+        if (it == full_history.begin()) {
+            return std::nullopt;
+        }
+        return std::prev(it)->second;
+    };
+    std::vector<backtest::Markout> want(
+        std::size(SummaryBuilder::kMarkoutHorizons) + 2);
+    want.front().horizon = std::chrono::milliseconds(0);
+    for (std::size_t i = 0; i < std::size(SummaryBuilder::kMarkoutHorizons);
+         ++i) {
+        want[i + 1].horizon = SummaryBuilder::kMarkoutHorizons[i];
+    }
+    for (const types::Fill& fill : all_fills) {
+        if (!ref_mark_at(fill.time, true)) {
+            continue;
+        }
+        const types::Decimal notional =
+            (fill.price * fill.quantity).Rescale(8, types::Rounding::kNearest);
+        for (backtest::Markout& m : want) {
+            std::optional<types::Decimal> mid;
+            if (!m.horizon) {
+                mid = ref_mark_at(end, false);
+            } else if (m.horizon->count() == 0) {
+                mid = ref_mark_at(fill.time, true);
+            } else if (fill.time + *m.horizon <= end) {
+                mid = ref_mark_at(fill.time + *m.horizon, false);
+            }
+            if (!mid) {
+                continue;
+            }
+            const types::Decimal edge = fill.side == Side::kBuy
+                                            ? *mid - fill.price
+                                            : fill.price - *mid;
+            ++m.fills;
+            m.pnl +=
+                (edge * fill.quantity).Rescale(8, types::Rounding::kNearest);
+            m.volume += notional;
+        }
+    }
+    for (backtest::Markout& m : want) {
+        m.bps = m.volume.Sign() > 0
+                    ? types::Decimal::Divide(
+                          m.pnl * types::Decimal::FromInt(10000), m.volume, 8,
+                          types::Rounding::kNearest)
+                          .Rescale(2, types::Rounding::kNearest)
+                    : types::Decimal();
+    }
+
+    ASSERT_EQ(summary->markouts.size(), want.size());
+    for (std::size_t i = 0; i < want.size(); ++i) {
+        SCOPED_TRACE(i);
+        EXPECT_EQ(summary->markouts[i].horizon, want[i].horizon);
+        EXPECT_EQ(summary->markouts[i].fills, want[i].fills);
+        EXPECT_EQ(summary->markouts[i].pnl, want[i].pnl);
+        EXPECT_EQ(summary->markouts[i].volume, want[i].volume);
+        EXPECT_EQ(summary->markouts[i].bps, want[i].bps);
     }
 }
 

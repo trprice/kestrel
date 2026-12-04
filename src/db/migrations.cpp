@@ -233,6 +233,25 @@ CREATE INDEX run_orders_run_id ON run_orders (run_id);
 ALTER TABLE account_fills
     ADD COLUMN order_checked BOOLEAN NOT NULL DEFAULT FALSE;
 )sql"},
+        // Order-side timings beside `venue_latency`: order_ack, cancel_ack,
+        // fill_visibility (until an owned fill appears in GetFills) and
+        // signed clock_skew (venue timestamp minus local receipt time).
+        {15, "create order latency table", R"sql(
+CREATE TABLE order_latency (
+    run_id       BIGINT           NOT NULL REFERENCES runs (run_id),
+    window_start TIMESTAMPTZ      NOT NULL,
+    window_end   TIMESTAMPTZ      NOT NULL,
+    metric       TEXT             NOT NULL,
+    calls        BIGINT           NOT NULL,
+    errors       BIGINT           NOT NULL,
+    min_ms       DOUBLE PRECISION NOT NULL,
+    p50_ms       DOUBLE PRECISION NOT NULL,
+    p95_ms       DOUBLE PRECISION NOT NULL,
+    p99_ms       DOUBLE PRECISION NOT NULL,
+    max_ms       DOUBLE PRECISION NOT NULL,
+    PRIMARY KEY (run_id, window_start, metric)
+);
+)sql"},
     };
     return kMigrations;
 }

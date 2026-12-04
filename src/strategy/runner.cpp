@@ -5,6 +5,7 @@
 #include "kestrel/data/recent_bars.hpp"
 #include "kestrel/strategy/orders.hpp"
 #include "kestrel/strategy/run_recorder.hpp"
+#include "kestrel/trading/order_latency.hpp"
 #include "kestrel/trading/order_recovery.hpp"
 #include "kestrel/trading/paper_trading_venue.hpp"
 #include "kestrel/trading/session_gated_venue.hpp"
@@ -98,6 +99,192 @@ class FeePriceCache {
     std::map<types::Symbol,
              std::pair<types::Timestamp, std::optional<Decimal>>>
         mCache;
+};
+
+bool VenueEchoesAckServerTime(std::string_view name) {
+    return name != "kraken" && name != "schwab" && name != "paper";
+}
+
+// Times order placements and cancels that reach the underlying venue, and
+// samples clock skew on venues whose direct order acknowledgements carry an
+// exchange timestamp. Placed below RiskGatedVenue and SessionGatedVenue so
+// local gate refusals and pre-order risk queries are not timed as order_ack.
+class TimedVenue final : public trading::TradingVenue {
+   public:
+    using SteadyClock =
+        std::function<std::chrono::steady_clock::time_point()>;
+
+    TimedVenue(std::shared_ptr<trading::TradingVenue> venue,
+               std::shared_ptr<trading::OrderLatencyStats> stats,
+               std::shared_ptr<std::atomic<bool>> live_skew,
+               SteadyClock steady_clock,
+               std::function<types::Timestamp()> wall_clock,
+               bool wraps_risk_gate)
+        : mVenue(std::move(venue)),
+          mStats(std::move(stats)),
+          mLiveSkew(std::move(live_skew)),
+          mSteadyClock(steady_clock ? std::move(steady_clock)
+                                    : std::chrono::steady_clock::now),
+          mWallClock(std::move(wall_clock)),
+          mWrapsRiskGate(wraps_risk_gate) {}
+
+    std::string_view Name() const override { return mVenue->Name(); }
+    types::Result<types::OrderAcknowledgement> PlaceOrder(
+        const types::OrderRequest& request) override {
+        const types::Timestamp wall_before = mWallClock();
+        const auto start = mSteadyClock();
+        auto ack = mVenue->PlaceOrder(request);
+        const auto elapsed =
+            std::chrono::duration_cast<std::chrono::microseconds>(
+                mSteadyClock() - start);
+        const types::Timestamp wall_after = mWallClock();
+        if (ack || ShouldRecordCall(ack.error())) {
+            mStats->Record(trading::kOrderAckMetric, elapsed, ack.has_value());
+        }
+        // Skip timeout-recovery lookups (> 2 s), where ack->time reflects the
+        // original placement rather than the recovery GET's response time.
+        if (ack && ack->time > types::Timestamp{} &&
+            elapsed <= kMaxAckSkewLatency &&
+            mLiveSkew->load(std::memory_order_relaxed) &&
+            VenueEchoesAckServerTime(mVenue->Name())) {
+            mStats->RecordOffset(trading::kClockSkewMetric,
+                                 ack->time - Midpoint(wall_before, wall_after));
+        }
+        return ack;
+    }
+    types::Result<types::OcoAcknowledgement> PlaceOco(
+        const types::OcoRequest& request) override {
+        const types::Timestamp wall_before = mWallClock();
+        const auto start = mSteadyClock();
+        auto ack = mVenue->PlaceOco(request);
+        const auto elapsed =
+            std::chrono::duration_cast<std::chrono::microseconds>(
+                mSteadyClock() - start);
+        const types::Timestamp wall_after = mWallClock();
+        if (ack || ShouldRecordCall(ack.error())) {
+            mStats->Record(trading::kOrderAckMetric, elapsed, ack.has_value());
+        }
+        if (ack && elapsed <= kMaxAckSkewLatency &&
+            mLiveSkew->load(std::memory_order_relaxed) &&
+            VenueEchoesAckServerTime(mVenue->Name())) {
+            const types::Timestamp ack_time =
+                ack->limit.time > types::Timestamp{} ? ack->limit.time
+                                                     : ack->stop.time;
+            if (ack_time > types::Timestamp{}) {
+                mStats->RecordOffset(
+                    trading::kClockSkewMetric,
+                    ack_time - Midpoint(wall_before, wall_after));
+            }
+        }
+        return ack;
+    }
+    types::Result<trading::CancelOutcome> CancelOrder(
+        const std::string& order_id) override {
+        const auto start = mSteadyClock();
+        auto res = mVenue->CancelOrder(order_id);
+        const auto elapsed =
+            std::chrono::duration_cast<std::chrono::microseconds>(
+                mSteadyClock() - start);
+        if (res || ShouldRecordCall(res.error())) {
+            mStats->Record(trading::kCancelAckMetric, elapsed, res.has_value());
+        }
+        return res;
+    }
+    types::Result<std::vector<std::string>> CancelAll() override {
+        const auto start = mSteadyClock();
+        auto res = mVenue->CancelAll();
+        const auto elapsed =
+            std::chrono::duration_cast<std::chrono::microseconds>(
+                mSteadyClock() - start);
+        if (res || ShouldRecordCall(res.error())) {
+            mStats->Record(trading::kCancelAckMetric, elapsed, res.has_value());
+        }
+        return res;
+    }
+    types::Result<std::vector<types::OrderStatus>> GetOpenOrders() override {
+        return mVenue->GetOpenOrders();
+    }
+    types::Result<types::OrderStatus> GetOrder(
+        const std::string& order_id) override {
+        return mVenue->GetOrder(order_id);
+    }
+    types::Result<types::OrderStatus> GetOrder(
+        std::string_view symbol, std::string_view order_id) override {
+        return mVenue->GetOrder(symbol, order_id);
+    }
+    types::Result<std::vector<types::Fill>> GetFills(
+        types::Timestamp since) override {
+        return mVenue->GetFills(since);
+    }
+    types::Result<std::vector<types::Position>> GetPositions() override {
+        return mVenue->GetPositions();
+    }
+    types::Result<std::vector<types::Balance>> GetBalances() override {
+        return mVenue->GetBalances();
+    }
+    types::Result<std::unique_ptr<data::Subscription>> StreamExecutions(
+        trading::ExecutionCallback callback) override {
+        return mVenue->StreamExecutions(std::move(callback));
+    }
+    bool HasSharedAccountFills() const override {
+        return mVenue->HasSharedAccountFills();
+    }
+    std::string ClientOrderIdPrefix() const override {
+        return mVenue->ClientOrderIdPrefix();
+    }
+    bool OwnsClientOrderId(std::string_view client_order_id) const override {
+        return mVenue->OwnsClientOrderId(client_order_id);
+    }
+    bool ReportsPendingPlacements() const override {
+        return mVenue->ReportsPendingPlacements();
+    }
+    std::optional<trading::PendingPlacement> LastPendingPlacement()
+        const override {
+        return mVenue->LastPendingPlacement();
+    }
+    types::Result<trading::PendingLookupResult> LookupPendingPlacement(
+        const trading::PendingPlacement& pending) override {
+        return mVenue->LookupPendingPlacement(pending);
+    }
+    void ClaimPendingOrder(const std::string& order_id,
+                           const std::string& client_order_id = {},
+                           const std::string& oco_id = {}) override {
+        mVenue->ClaimPendingOrder(order_id, client_order_id, oco_id);
+    }
+
+   private:
+    static constexpr auto kMaxAckSkewLatency = std::chrono::seconds(2);
+
+    static types::Timestamp Midpoint(types::Timestamp before,
+                                     types::Timestamp after) {
+        if (after <= before) {
+            return after;
+        }
+        return before +
+               std::chrono::duration_cast<types::Timestamp::duration>(
+                   (after - before) / 2);
+    }
+
+    static bool IsLocalGateRefusal(const types::Error& err) {
+        return err.category == ErrorCategory::kRejected &&
+               err.message.starts_with("risk:");
+    }
+
+    bool ShouldRecordCall(const types::Error& err) const {
+        if (err.category == ErrorCategory::kInvalidArgument ||
+            err.category == ErrorCategory::kNotImplemented ||
+            err.category == ErrorCategory::kUnsupported) {
+            return false;
+        }
+        return !mWrapsRiskGate || !IsLocalGateRefusal(err);
+    }
+
+    const std::shared_ptr<trading::TradingVenue> mVenue;
+    const std::shared_ptr<trading::OrderLatencyStats> mStats;
+    const std::shared_ptr<std::atomic<bool>> mLiveSkew;
+    const SteadyClock mSteadyClock;
+    const std::function<types::Timestamp()> mWallClock;
+    const bool mWrapsRiskGate;
 };
 
 }  // namespace
@@ -293,8 +480,9 @@ class OrderTracker : public trading::TradingVenue {
         }
         mOrders->RememberOrder(ack->order_id, norm);
         const std::string key = OrderKey(norm, ack->order_id);
+        const types::Timestamp local_now = mClock();
         const types::Timestamp placed_at =
-            ack->time != types::Timestamp{} ? ack->time : mClock();
+            ack->time != types::Timestamp{} ? ack->time : local_now;
         OrderMeta meta;
         meta.order_id = ack->order_id;
         meta.client_order_id = !ack->client_order_id.empty()
@@ -311,7 +499,7 @@ class OrderTracker : public trading::TradingVenue {
         OrderCallback on_order;
         {
             std::lock_guard lock(mMutex);
-            RememberKnownLocked(key, norm, request.quantity);
+            RememberKnownLocked(key, norm, request.quantity, local_now);
             if (types::IsActive(ack->state)) {
                 mActive[key] =
                     Seen{ack->order_id, norm, ack->state, Decimal(), false,
@@ -391,7 +579,7 @@ class OrderTracker : public trading::TradingVenue {
                     continue;
                 }
                 const std::string key = OrderKey(norm, leg->order_id);
-                RememberKnownLocked(key, norm, request.quantity);
+                RememberKnownLocked(key, norm, request.quantity, now);
                 OrderMeta meta;
                 meta.order_id = leg->order_id;
                 meta.client_order_id = leg->client_order_id;
@@ -594,7 +782,8 @@ class OrderTracker : public trading::TradingVenue {
                                           norm);
                     MergeStatusIntoMeta(leg.meta, status);
                     const std::string key = OrderKey(norm, status.order_id);
-                    RememberKnownLocked(key, norm, leg.meta.quantity);
+                    RememberKnownLocked(key, norm, leg.meta.quantity,
+                                        u_it->second.pending.placed_at);
                     if (mOnOrder) {
                         types::RecordedOrder rec;
                         rec.venue = venue_name;
@@ -817,7 +1006,8 @@ class OrderTracker : public trading::TradingVenue {
                 const std::string key = OrderKey(norm, status.order_id);
                 const bool had_active = mActive.contains(key);
                 const bool had_awaiting = mAwaitingFill.contains(key);
-                RememberKnownLocked(key, norm, leg.meta.quantity);
+                RememberKnownLocked(key, norm, leg.meta.quantity,
+                                    u_it->second.pending.placed_at);
                 if (mOnOrder) {
                     types::RecordedOrder rec;
                     rec.venue = venue_name;
@@ -1009,7 +1199,8 @@ class OrderTracker : public trading::TradingVenue {
                             MergeStatusIntoMeta(leg.meta, status);
                             const std::string key =
                                 OrderKey(norm, status.order_id);
-                            RememberKnownLocked(key, norm, leg.meta.quantity);
+                            RememberKnownLocked(key, norm, leg.meta.quantity,
+                                                u_it->second.pending.placed_at);
                             if (mOnOrder) {
                                 types::RecordedOrder rec;
                                 rec.venue = std::string(mVenue->Name());
@@ -1236,7 +1427,7 @@ class OrderTracker : public trading::TradingVenue {
                                                       : mClock();
         std::lock_guard lock(mMutex);
         if (status.quantity.Sign() > 0) {
-            RememberKnownLocked(key, norm, status.quantity);
+            RememberKnownLocked(key, norm, status.quantity, types::Timestamp{});
         }
         if (types::IsActive(status.state)) {
             OrderMeta meta;
@@ -1413,7 +1604,12 @@ class OrderTracker : public trading::TradingVenue {
                 }
                 if (claimed) {
                     const std::string key = OrderKey(norm, fill.order_id);
-                    RememberKnownLocked(key, norm, claimed->request.quantity);
+                    const types::Timestamp local_placed =
+                        claimed->placed_at != types::Timestamp{}
+                            ? claimed->placed_at
+                            : mClock();
+                    RememberKnownLocked(key, norm, claimed->request.quantity,
+                                        local_placed);
                     it = mKnown.find(key);
                     if (mOnOrder) {
                         types::RecordedOrder rec;
@@ -1525,12 +1721,24 @@ class OrderTracker : public trading::TradingVenue {
         return overfill;
     }
 
+    std::optional<types::Timestamp> LocalPlacedAt(
+        std::string_view symbol, const std::string& order_id) const {
+        std::lock_guard lock(mMutex);
+        const auto it = FindOrder(mKnown, symbol, order_id);
+        if (it == mKnown.end() ||
+            it->second.local_placed_at <= types::Timestamp{}) {
+            return std::nullopt;
+        }
+        return it->second.local_placed_at;
+    }
+
    private:
     struct KnownOrder {
         types::Symbol symbol;
         Decimal requested;
         Decimal filled;
         bool overfill_logged = false;
+        types::Timestamp local_placed_at{};
     };
     struct RecentFills {
         Decimal quantity;
@@ -1955,19 +2163,25 @@ class OrderTracker : public trading::TradingVenue {
 
     void RememberKnownLocked(const std::string& key,
                              const types::Symbol& symbol,
-                             const Decimal& requested) {
+                             const Decimal& requested,
+                             types::Timestamp local_placed_at) {
         if (key.empty() || requested.Sign() <= 0) {
             return;
         }
-        if (mKnown
-                .try_emplace(key,
-                             KnownOrder{symbol, requested, Decimal(), false})
-                .second) {
-            mKnownOrder.push_back(key);
-            while (mKnown.size() > kMaxKnownOrders && !mKnownOrder.empty()) {
-                mKnown.erase(mKnownOrder.front());
-                mKnownOrder.pop_front();
+        auto [it, inserted] = mKnown.try_emplace(
+            key, KnownOrder{symbol, requested, Decimal(), false,
+                            local_placed_at});
+        if (!inserted) {
+            if (it->second.local_placed_at == types::Timestamp{} &&
+                local_placed_at > types::Timestamp{}) {
+                it->second.local_placed_at = local_placed_at;
             }
+            return;
+        }
+        mKnownOrder.push_back(key);
+        while (mKnown.size() > kMaxKnownOrders && !mKnownOrder.empty()) {
+            mKnown.erase(mKnownOrder.front());
+            mKnownOrder.pop_front();
         }
     }
 
@@ -2066,6 +2280,11 @@ Runner::Runner(std::shared_ptr<data::DataSource> data_source,
                ? mOptions.log.WithStrategy(mStrategy->Name())
                : mOptions.log) {
     mPaper = std::dynamic_pointer_cast<trading::PaperTradingVenue>(mVenue);
+    const bool is_paper = mPaper != nullptr || mVenue->Name() == "paper";
+    if (!is_paper) {
+        mOrderLatency = std::make_shared<trading::OrderLatencyStats>();
+        mLiveSkewSampling = std::make_shared<std::atomic<bool>>(false);
+    }
     const auto fee_prices =
         (mOptions.risk || mOptions.trade_log)
             ? std::make_shared<FeePriceCache>(mData, mClock)
@@ -2075,6 +2294,11 @@ Runner::Runner(std::shared_ptr<data::DataSource> data_source,
             ? std::make_shared<trading::PnlTracker::UnpricedFeeNotices>()
             : nullptr;
     if (mOptions.risk) {
+        if (mOrderLatency) {
+            mVenue = std::make_shared<TimedVenue>(
+                mVenue, mOrderLatency, mLiveSkewSampling, mOptions.steady_clock,
+                mClock, /*wraps_risk_gate=*/false);
+        }
         mGate = std::make_shared<trading::RiskGatedVenue>(
             mVenue, *mOptions.risk, mClock, mHours);
         mGate->SetSymbolInfo([data = mData](const types::Symbol& symbol) {
@@ -2088,6 +2312,11 @@ Runner::Runner(std::shared_ptr<data::DataSource> data_source,
         mVenue = mGate;
     } else {
         mGate = std::dynamic_pointer_cast<trading::RiskGatedVenue>(mVenue);
+        if (mOrderLatency) {
+            mVenue = std::make_shared<TimedVenue>(
+                mVenue, mOrderLatency, mLiveSkewSampling, mOptions.steady_clock,
+                mClock, /*wraps_risk_gate=*/mGate != nullptr);
+        }
     }
     if (!mHours->IsAlwaysOpen()) {
         mVenue = std::make_shared<trading::SessionGatedVenue>(mVenue, mHours,
@@ -2121,6 +2350,14 @@ Runner::Runner(std::shared_ptr<data::DataSource> data_source,
             fee_notices);
         mRecorder->RecordLatency(mOptions.latency_interval,
                                  mOptions.latency_source);
+        if (mOrderLatency || mOptions.order_latency_source) {
+            const auto stats = mOrderLatency;
+            mRecorder->RecordOrderLatency(
+                mOptions.latency_interval,
+                mOptions.order_latency_source
+                    ? mOptions.order_latency_source
+                    : [stats] { return stats->TakeWindow(); });
+        }
         const std::weak_ptr<RunRecorder> weak_recorder = mRecorder;
         auto note_order = [weak_recorder](const types::RecordedOrder& order) {
             if (auto recorder = weak_recorder.lock()) {
@@ -2256,6 +2493,11 @@ std::uint64_t Runner::StreamReconnects() const {
         return CountActiveReconnectsLocked();
     }
     return mFinishedStreamReconnects;
+}
+
+std::vector<types::OrderLatency> Runner::OrderLatencySummary(bool reset) const {
+    return mOrderLatency ? mOrderLatency->Summarize(reset)
+                         : std::vector<types::OrderLatency>{};
 }
 
 Runner::Event Runner::TakeFront() {
@@ -2464,7 +2706,7 @@ types::Result<void> Runner::Begin() {
                 if (mPaper) {
                     mPaper->OnQuote(quote);
                 }
-                if (mStrategyQuotes || mGate || mRecorder ||
+                if (mStrategyQuotes || mGate || mRecorder || mOrderLatency ||
                     mOptions.clock_skew_warning >
                         std::chrono::milliseconds::zero()) {
                     PushQuote(quote);
@@ -2594,6 +2836,10 @@ types::Result<void> Runner::Begin() {
         }
     }
     SubscribeExecutions();
+    if (mOrderLatency) {
+        // Pre-run startup calls (CancelAll) belong to no window or summary.
+        mOrderLatency->Reset();
+    }
     if (mRecorder) {
         mRecorder->Start(basis->positions, mClock());
     }
@@ -2721,9 +2967,7 @@ void Runner::NoteQuote(const types::Symbol& symbol, types::Timestamp now) {
 }
 
 void Runner::NoteQuoteClockSkew(const QuoteEvent& event) {
-    if (!mWatchingStreams ||
-        mOptions.clock_skew_warning <= std::chrono::milliseconds::zero() ||
-        !event.skew_exchange_time ||
+    if (!mWatchingStreams || !event.skew_exchange_time ||
         *event.skew_exchange_time <= types::Timestamp{}) {
         return;
     }
@@ -2731,6 +2975,8 @@ void Runner::NoteQuoteClockSkew(const QuoteEvent& event) {
         event.skew_received > types::Timestamp{} ? event.skew_received
                                                  : mClock();
     const types::Timestamp exch = *event.skew_exchange_time;
+    const bool warn =
+        mOptions.clock_skew_warning > std::chrono::milliseconds::zero();
     const auto [it, inserted] = mLastQuoteExchangeTime.try_emplace(
         event.symbol, QuoteSkewBaseline{exch, event.reconnects});
     if (!inserted && event.reconnects < it->second.reconnects) {
@@ -2742,11 +2988,19 @@ void Runner::NoteQuoteClockSkew(const QuoteEvent& event) {
         // on a quiet symbol unless exchange_time already advanced across
         // conflated frames on the same connection, whereas a venue timestamp in
         // our future is always clock skew.
-        if (!event.skew_advanced && rx > exch &&
-            rx - exch > mOptions.clock_skew_warning) {
+        if (event.skew_advanced || exch > rx) {
+            if (mOrderLatency) {
+                mOrderLatency->RecordOffset(trading::kClockSkewMetric,
+                                            exch - rx);
+            }
+            if (warn) {
+                RecordClockSkewSample(event.symbol, exch, rx, true);
+            }
             return;
         }
-        RecordClockSkewSample(event.symbol, exch, rx, true);
+        if (warn && rx - exch <= mOptions.clock_skew_warning) {
+            RecordClockSkewSample(event.symbol, exch, rx, true);
+        }
         return;
     }
     if (exch <= it->second.exchange_time) {
@@ -2755,13 +3009,17 @@ void Runner::NoteQuoteClockSkew(const QuoteEvent& event) {
         return;
     }
     it->second.exchange_time = exch;
-    RecordClockSkewSample(event.symbol, exch, rx, true);
+    if (mOrderLatency) {
+        mOrderLatency->RecordOffset(trading::kClockSkewMetric, exch - rx);
+    }
+    if (warn) {
+        RecordClockSkewSample(event.symbol, exch, rx, true);
+    }
 }
 
 void Runner::NoteExecutionClockSkew(const types::Fill& fill,
                                     types::Timestamp received) {
-    if (!mWatchingStreams || mPaper ||
-        mOptions.clock_skew_warning <= std::chrono::milliseconds::zero()) {
+    if (!mWatchingStreams || mPaper || mVenue->Name() == "paper") {
         return;
     }
     if (fill.time <= types::Timestamp{} || fill.price.Sign() <= 0 ||
@@ -2770,6 +3028,12 @@ void Runner::NoteExecutionClockSkew(const types::Fill& fill,
     }
     const types::Timestamp rx =
         received > types::Timestamp{} ? received : mClock();
+    if (mOrderLatency) {
+        mOrderLatency->RecordOffset(trading::kClockSkewMetric, fill.time - rx);
+    }
+    if (mOptions.clock_skew_warning <= std::chrono::milliseconds::zero()) {
+        return;
+    }
     const std::string_view source =
         fill.symbol.empty() ? std::string_view("executions")
                             : std::string_view(fill.symbol);
@@ -2870,7 +3134,9 @@ void Runner::RecordClockSkewSample(std::string_view source,
 void Runner::CheckQuoteFeeds(types::Timestamp now) {
     const bool warn =
         mOptions.stale_quote_warning > std::chrono::milliseconds::zero();
-    const auto pause = mGate ? mOptions.risk->max_quote_age : std::nullopt;
+    // The gate's limits: a venue passed in already gated has no
+    // mOptions.risk.
+    const auto pause = mGate ? mGate->MaxQuoteAge() : std::nullopt;
     if (mLastQuote.empty() || (!warn && !pause) || !mHours->IsOpen(now)) {
         return;
     }
@@ -3266,10 +3532,15 @@ void Runner::End() {
         std::lock_guard lock(mPollerMutex);
         mSubscribingExecutions = false;
         mStreamLive = false;
+        mLastStreamLive = {};
+        mLastStreamDown = {};
         mLiveTransitionCatchUp = false;
         mVenueCatchUp = false;
     }
     Guarded("OnStop", [this] { mStrategy->OnStop(*this); });
+    if (mLiveSkewSampling) {
+        mLiveSkewSampling->store(false, std::memory_order_relaxed);
+    }
     if (mRecorder) {
         mRecorder->Finish(mClock());
     }
@@ -3284,7 +3555,13 @@ void Runner::SetLoopCallback(std::function<void()> callback,
 types::Result<void> Runner::Run() {
     mReconcileHoldings =
         mOptions.holdings_check_interval > std::chrono::milliseconds::zero();
+    if (mLiveSkewSampling) {
+        mLiveSkewSampling->store(true, std::memory_order_relaxed);
+    }
     if (auto begun = Begin(); !begun) {
+        if (mLiveSkewSampling) {
+            mLiveSkewSampling->store(false, std::memory_order_relaxed);
+        }
         mReconcileHoldings = false;
         return begun;
     }
@@ -3321,7 +3598,7 @@ types::Result<void> Runner::Run() {
             (!mLastQuote.empty() &&
              (mOptions.stale_quote_warning >
                   std::chrono::milliseconds::zero() ||
-              (mGate && mOptions.risk->max_quote_age)))) {
+              (mGate && mGate->MaxQuoteAge())))) {
             // Often enough to notice a feed gone quiet with nothing else
             // arriving.
             const SteadyTime check = steady + std::chrono::seconds(10);
@@ -3411,6 +3688,8 @@ void Runner::SubscribeExecutions() {
         mStoppingExecutions = false;
         mSubscribingExecutions = true;
         mStreamLive = false;
+        mLastStreamLive = {};
+        mLastStreamDown = {};
         mLiveTransitionCatchUp = false;
         mVenueCatchUp = false;
     }
@@ -3420,7 +3699,18 @@ void Runner::SubscribeExecutions() {
                 NoteStreamExecution(update);
             }
             if (update.fill || update.order) {
-                Push(ExecutionEvent{update, mClock()});
+                const types::Timestamp rx = mClock();
+                bool stream_live = false;
+                types::Timestamp last_live{};
+                types::Timestamp last_down{};
+                {
+                    std::lock_guard lock(mPollerMutex);
+                    stream_live = mStreamLive;
+                    last_live = mLastStreamLive;
+                    last_down = mLastStreamDown;
+                }
+                Push(ExecutionEvent{update, rx, stream_live, last_live,
+                                    last_down});
             }
         });
     {
@@ -3429,6 +3719,8 @@ void Runner::SubscribeExecutions() {
         if (!sub) {
             mStoppingExecutions = true;
             mStreamLive = false;
+            mLastStreamLive = {};
+            mLastStreamDown = {};
             mLiveTransitionCatchUp = false;
             mVenueCatchUp = false;
         }
@@ -3451,6 +3743,7 @@ void Runner::SubscribeExecutions() {
 void Runner::NoteStreamExecution(const trading::ExecutionUpdate& update) {
     bool log_down = false;
     bool wake = false;
+    const types::Timestamp now = mClock();
     {
         std::lock_guard lock(mPollerMutex);
         if (mStoppingExecutions) {
@@ -3458,7 +3751,11 @@ void Runner::NoteStreamExecution(const trading::ExecutionUpdate& update) {
         }
         if (update.live) {
             if (*update.live) {
+                if (mStreamLive && !mSubscribingExecutions) {
+                    mLastStreamDown = now;
+                }
                 mStreamLive = true;
+                mLastStreamLive = now;
                 // A synchronous `live = true` inside StreamExecutions
                 // (PaperTradingVenue) precedes OnStart, so no order is out yet;
                 // every later `live = true` (even without an intervening
@@ -3469,6 +3766,7 @@ void Runner::NoteStreamExecution(const trading::ExecutionUpdate& update) {
                 }
             } else if (mStreamLive) {
                 mStreamLive = false;
+                mLastStreamDown = now;
                 log_down = true;
                 wake = true;
             }
@@ -3495,8 +3793,9 @@ std::chrono::milliseconds Runner::CurrentPollInterval() {
                        : mOptions.fill_poll_interval;
 }
 
-void Runner::HandleExecution(const trading::ExecutionUpdate& update,
-                             types::Timestamp received) {
+void Runner::HandleExecution(const ExecutionEvent& event) {
+    const trading::ExecutionUpdate& update = event.update;
+    const types::Timestamp received = event.received;
     if (update.fill) {
         const types::Fill& fill = *update.fill;
         const bool was_seen =
@@ -3525,6 +3824,47 @@ void Runner::HandleExecution(const trading::ExecutionUpdate& update,
         }
     }
     if (update.order && mTracker->Note(*update.order)) {
+        if (!update.fill && mWatchingStreams && mOrderLatency &&
+            event.stream_live) {
+            const types::Timestamp rx =
+                received > types::Timestamp{} ? received : mClock();
+            const auto local_placed_at = mTracker->LocalPlacedAt(
+                update.order->symbol, update.order->order_id);
+            const bool unbroken_session =
+                local_placed_at &&
+                event.last_stream_live <= *local_placed_at &&
+                event.last_stream_down < *local_placed_at;
+            const bool just_placed =
+                unbroken_session && rx >= *local_placed_at &&
+                rx - *local_placed_at <= std::chrono::seconds(1) &&
+                (update.order->state != types::OrderState::kPartiallyFilled ||
+                 update.order->updated_time > update.order->created_time);
+            const bool after_any_outage =
+                event.last_stream_down > types::Timestamp{}
+                    ? (update.order->updated_time > event.last_stream_down &&
+                       update.order->updated_time > event.last_stream_live)
+                    : (update.order->updated_time + std::chrono::minutes(1) >=
+                       mRunStart);
+            const bool fresh_terminal =
+                !types::IsActive(update.order->state) &&
+                update.order->updated_time > types::Timestamp{} &&
+                after_any_outage &&
+                (update.order->created_time == types::Timestamp{} ||
+                 update.order->updated_time > update.order->created_time ||
+                 just_placed);
+            const types::Timestamp venue_ts =
+                update.order->updated_time > types::Timestamp{}
+                    ? update.order->updated_time
+                : update.order->state == types::OrderState::kNew
+                    ? update.order->created_time
+                    : types::Timestamp{};
+            if ((fresh_terminal ||
+                 (types::IsActive(update.order->state) && just_placed)) &&
+                venue_ts > types::Timestamp{}) {
+                mOrderLatency->RecordOffset(trading::kClockSkewMetric,
+                                            venue_ts - rx);
+            }
+        }
         Guarded("OnOrderUpdate",
                 [&] { mStrategy->OnOrderUpdate(*this, *update.order); });
     }
@@ -3534,7 +3874,7 @@ bool Runner::Handle(const Event& event) {
     if (const auto* bar = std::get_if<BarEvent>(&event)) {
         HandleBar(*bar);
     } else if (const auto* execution = std::get_if<ExecutionEvent>(&event)) {
-        HandleExecution(execution->update, execution->received);
+        HandleExecution(*execution);
     } else if (const auto* polled = std::get_if<PolledEvent>(&event)) {
         DeliverPolled(*polled);
     } else if (const auto* quote = std::get_if<QuoteEvent>(&event)) {
@@ -3863,8 +4203,11 @@ std::size_t Runner::Poll() {
 
 std::size_t Runner::PollFills() {
     auto fetched = FetchFills();
-    return DeliverPolled(
-        PolledEvent{std::move(fetched.fills), {}, fetched.ok, fetched.seq});
+    return DeliverPolled(PolledEvent{std::move(fetched.fills),
+                                     {},
+                                     fetched.ok,
+                                     fetched.seq,
+                                     fetched.polled_at});
 }
 
 void Runner::StartPoller() {
@@ -3932,7 +4275,7 @@ void Runner::StartPoller() {
                 }
                 auto fetched = FetchFills();
                 PolledEvent polled{std::move(fetched.fills), FetchOrders(),
-                                   fetched.ok, fetched.seq};
+                                   fetched.ok, fetched.seq, fetched.polled_at};
                 if (!polled.fills.empty() || !polled.orders.empty() ||
                     (polled.fill_poll_ok && mHasPendingUnverified.load())) {
                     Push(std::move(polled));
@@ -4222,8 +4565,9 @@ Runner::FetchedFills Runner::FetchFills() {
     auto fills = mVenue->GetFills(since);
     if (!fills) {
         mLog.Warn("could not read fills: {}", fills.error().ToString());
-        return {{}, false, seq};
+        return {{}, false, seq, {}};
     }
+    const types::Timestamp polled_at = mClock();
     const auto by_time = [](const types::Fill& a, const types::Fill& b) {
         return a.time < b.time;
     };
@@ -4233,7 +4577,7 @@ Runner::FetchedFills Runner::FetchFills() {
         std::stable_sort(fills->begin(), fills->end(), by_time);
     }
     mTracker->NoteFillPoll(*fills);
-    return {std::move(*fills), true, seq};
+    return {std::move(*fills), true, seq, polled_at};
 }
 
 std::size_t Runner::DeliverPolled(const PolledEvent& polled) {
@@ -4243,6 +4587,20 @@ std::size_t Runner::DeliverPolled(const PolledEvent& polled) {
         // GetFills includes fills at exactly the cursor, so the last poll's
         // newest fills come back every time; pushed ones come back too.
         if (DeliverFill(fill, &earliest_unverified)) {
+            if (mOrderLatency && polled.polled_at > types::Timestamp{} &&
+                fill.time > types::Timestamp{}) {
+                const bool placed_this_run =
+                    mTracker->LocalPlacedAt(fill.symbol, fill.order_id)
+                        .has_value() ||
+                    (!fill.client_order_id.empty() &&
+                     mVenue->OwnsClientOrderId(fill.client_order_id));
+                if (fill.time >= mRunStart ||
+                    (placed_this_run &&
+                     fill.time + std::chrono::minutes(1) >= mRunStart)) {
+                    mOrderLatency->RecordOffset(trading::kFillVisibilityMetric,
+                                                polled.polled_at - fill.time);
+                }
+            }
             ++delivered;
         }
     }
@@ -4559,8 +4917,9 @@ void Runner::CheckHoldings(types::Timestamp now) {
     // fill arrived (or if the fill check itself could not complete).
     if (any_drift) {
         auto fetched = FetchFills();
-        const std::size_t delivered = DeliverPolled(
-            PolledEvent{std::move(fetched.fills), {}, fetched.ok, fetched.seq});
+        const std::size_t delivered = DeliverPolled(PolledEvent{
+            std::move(fetched.fills), {}, fetched.ok, fetched.seq,
+            fetched.polled_at});
         if (!fetched.ok || delivered > 0 || mPendingUnverified.has_value() ||
             HasQueuedExecutions()) {
             schedule_retry();

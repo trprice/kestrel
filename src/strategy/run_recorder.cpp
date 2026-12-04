@@ -23,15 +23,25 @@ void RunRecorder::RecordLatency(std::chrono::milliseconds interval,
                             : [] { return net::HttpLatency().TakeWindow(); };
 }
 
+void RunRecorder::RecordOrderLatency(std::chrono::milliseconds interval,
+                                     OrderLatencySource source) {
+    mOrderLatencyInterval = interval;
+    mOrderLatencySource = std::move(source);
+}
+
 void RunRecorder::Start(const std::vector<types::Position>& positions,
                         types::Timestamp now) {
     mPnl.Reset(positions);
     mLastOrderFlush = now;
     mLastSnapshot = now;
     mLatencyStart = now;
+    mOrderLatencyStart = now;
     if (mLatencySource) {
         // What came before the run started belongs to no window.
         (void)mLatencySource();
+    }
+    if (mOrderLatencySource) {
+        (void)mOrderLatencySource();
     }
 }
 
@@ -164,6 +174,11 @@ void RunRecorder::Tick(types::Timestamp now) {
         now - mLatencyStart >= mLatencyInterval) {
         WriteLatencyWindow(now);
     }
+    if (mOrderLatencySource &&
+        mOrderLatencyInterval > std::chrono::milliseconds::zero() &&
+        now - mOrderLatencyStart >= mOrderLatencyInterval) {
+        WriteOrderLatencyWindow(now);
+    }
 }
 
 void RunRecorder::WriteLatencyWindow(types::Timestamp now) {
@@ -183,6 +198,25 @@ void RunRecorder::WriteLatencyWindow(types::Timestamp now) {
         return;
     }
     mLatencyFailing = false;
+}
+
+void RunRecorder::WriteOrderLatencyWindow(types::Timestamp now) {
+    const auto start = mOrderLatencyStart;
+    mOrderLatencyStart = now;
+    const auto rows = mOrderLatencySource();
+    if (rows.empty()) {
+        return;
+    }
+    auto written = mLog->WriteOrderLatency(start, now, rows);
+    if (!written) {
+        if (!mOrderLatencyFailing) {
+            mLogContext.Error("cannot write order latency figures: {}",
+                              written.error().ToString());
+        }
+        mOrderLatencyFailing = true;
+        return;
+    }
+    mOrderLatencyFailing = false;
 }
 
 void RunRecorder::Snapshot(types::Timestamp now) {
@@ -233,6 +267,10 @@ void RunRecorder::Finish(types::Timestamp now) {
     if (mLatencySource &&
         mLatencyInterval > std::chrono::milliseconds::zero()) {
         WriteLatencyWindow(now);
+    }
+    if (mOrderLatencySource &&
+        mOrderLatencyInterval > std::chrono::milliseconds::zero()) {
+        WriteOrderLatencyWindow(now);
     }
     if (auto done = mLog->Finish(now); !done) {
         mLogContext.Error("cannot mark the run finished: {}",

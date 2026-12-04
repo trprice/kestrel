@@ -265,6 +265,10 @@ class RiskGatedVenue : public TradingVenue {
     void ReleaseEntryHold(const types::Symbol& symbol,
                           std::uint64_t placement_id = 0);
     bool AllowsShort() const { return mLimits.shorts; }
+    // The gate's own limit, for a gate the Runner did not build.
+    std::optional<std::chrono::milliseconds> MaxQuoteAge() const {
+        return mLimits.max_quote_age;
+    }
 
     // Shared owned-order registry so Runner and RiskGatedVenue share one set
     // of placed/adopted order IDs and GetOrder ownership lookups.

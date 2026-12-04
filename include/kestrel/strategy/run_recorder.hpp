@@ -41,6 +41,8 @@ class RunRecorder {
     static constexpr std::size_t kMaxQueued = 100'000;
 
     using LatencySource = std::function<std::vector<types::EndpointLatency>()>;
+    using OrderLatencySource =
+        std::function<std::vector<types::OrderLatency>()>;
 
     RunRecorder(std::shared_ptr<trading::TradeLog> log,
                 std::chrono::milliseconds interval,
@@ -54,6 +56,10 @@ class RunRecorder {
     // `source` means the process-wide HTTP statistics.
     void RecordLatency(std::chrono::milliseconds interval,
                        LatencySource source = nullptr);
+    // Turns on order-side latency windows (`order_latency`) of `interval`
+    // (zero keeps them off).
+    void RecordOrderLatency(std::chrono::milliseconds interval,
+                            OrderLatencySource source);
 
     // Takes `positions` as the cost basis and zeroes the realized P&L.
     void Start(const std::vector<types::Position>& positions,
@@ -86,6 +92,7 @@ class RunRecorder {
     void FlushOrders();
     void Snapshot(types::Timestamp now);
     void WriteLatencyWindow(types::Timestamp now);
+    void WriteOrderLatencyWindow(types::Timestamp now);
 
     std::shared_ptr<trading::TradeLog> mLog;
     std::chrono::milliseconds mInterval;
@@ -105,6 +112,10 @@ class RunRecorder {
     LatencySource mLatencySource;
     types::Timestamp mLatencyStart;
     bool mLatencyFailing = false;
+    std::chrono::milliseconds mOrderLatencyInterval{0};
+    OrderLatencySource mOrderLatencySource;
+    types::Timestamp mOrderLatencyStart;
+    bool mOrderLatencyFailing = false;
 };
 
 }  // namespace kestrel::strategy

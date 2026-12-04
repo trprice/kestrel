@@ -429,4 +429,95 @@ TEST(MeanReversionTest, AStopFromAnEarlierSignalIsNotUsedForAnotherBuy) {
     EXPECT_TRUE(context.venue.orders.empty());
 }
 
+// Answers every question with `answer`, recording the signals it was given.
+class FixedEntries : public strategy::EntryOverride {
+   public:
+    explicit FixedEntries(bool answer) : mAnswer(answer) {}
+    bool Enter(const types::Symbol&, bool signal) override {
+        signals.push_back(signal);
+        return mAnswer;
+    }
+    std::vector<bool> signals;
+
+   private:
+    bool mAnswer;
+};
+
+TEST(MeanReversionTest, AnEntryOverrideStandsInForTheSignal) {
+    MeanReversion strategy(Params());
+    FixedEntries always(true);
+    ASSERT_TRUE(strategy.SetEntryOverride(&always));
+    FakeContext context;
+
+    // Rising closes: RSI(2) is 100, no signal, but the override enters.
+    Feed(strategy, context, "100");
+    Feed(strategy, context, "101");
+    Feed(strategy, context, "102");
+    ASSERT_EQ(context.venue.orders.size(), 1u);
+    EXPECT_EQ(context.venue.orders[0].side, Side::kBuy);
+    EXPECT_EQ(always.signals, std::vector<bool>{false});
+
+    // The exit is still the strategy's own: overbought sells.
+    strategy.OnFill(context, FillOf(Side::kBuy, "102"));
+    Feed(strategy, context, "103");
+    ASSERT_EQ(context.venue.orders.size(), 2u);
+    EXPECT_EQ(context.venue.orders[1].side, Side::kSell);
+    EXPECT_EQ(always.signals.size(), 1u);  // not asked while long
+}
+
+TEST(MeanReversionTest, AnEntryOverrideCanRefuseTheSignal) {
+    MeanReversion strategy(Params());
+    FixedEntries never(false);
+    ASSERT_TRUE(strategy.SetEntryOverride(&never));
+    FakeContext context;
+    Feed(strategy, context, "100");
+    Feed(strategy, context, "95");
+    Feed(strategy, context, "90");  // RSI(2) = 0: the signal
+    EXPECT_EQ(context.venue.orders.size(), 0u);
+    EXPECT_EQ(never.signals, std::vector<bool>{true});
+
+    // Back to its own signal.
+    ASSERT_TRUE(strategy.SetEntryOverride(nullptr));
+    Feed(strategy, context, "85");
+    ASSERT_EQ(context.venue.orders.size(), 1u);
+}
+
+TEST(MeanReversionTest, AnEntryOverrideIsNotAskedWhenTheFiltersFail) {
+    auto p = Params();
+    p.trend_sma = 7;
+    MeanReversion strategy(p);
+    FixedEntries always(true);
+    ASSERT_TRUE(strategy.SetEntryOverride(&always));
+    FakeContext context;
+    // Under the 7-bar average throughout: the trend filter blocks every bar.
+    for (const char* close : {"100", "100", "100", "100", "98", "95", "90"}) {
+        Feed(strategy, context, close);
+    }
+    EXPECT_EQ(context.venue.orders.size(), 0u);
+    EXPECT_TRUE(always.signals.empty());
+}
+
+TEST(MeanReversionTest, ARandomEntryTakesTheAtrStop) {
+    auto p = Params();
+    p.atr_stop = D("2");
+    p.atr_bars = 2;
+    MeanReversion strategy(p);
+    FixedEntries always(true);
+    ASSERT_TRUE(strategy.SetEntryOverride(&always));
+    FakeContext context;
+    context.Add("100", "101", "99");
+    strategy.OnBar(context, "BTC/USD", Timeframe::kH1, context.bars.back());
+    context.Add("101", "102", "100");
+    strategy.OnBar(context, "BTC/USD", Timeframe::kH1, context.bars.back());
+    context.Add("102", "103", "101");  // ATR(2) = 2: the stop at 98
+    strategy.OnBar(context, "BTC/USD", Timeframe::kH1, context.bars.back());
+    ASSERT_EQ(context.venue.orders.size(), 1u);
+    strategy.OnFill(context, FillOf(Side::kBuy, "102"));
+    // A close at the stop sells (RSI(2) is low too, but not overbought).
+    context.Add("97", "102", "97");
+    strategy.OnBar(context, "BTC/USD", Timeframe::kH1, context.bars.back());
+    ASSERT_EQ(context.venue.orders.size(), 2u);
+    EXPECT_EQ(context.venue.orders[1].side, Side::kSell);
+}
+
 }  // namespace

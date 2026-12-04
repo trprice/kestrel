@@ -56,6 +56,13 @@ class MeanReversion : public Strategy {
             {mParams.symbol, mPosition.Held()}};
     }
     bool BusyWithOrders() const override { return mPosition.Busy(); }
+    // Asked on every flat bar where the filters pass (trend_sma, and with
+    // atr_stop an ATR giving a stop above zero) in place of the RSI and
+    // Bollinger signal; the exits and the stop stay the strategy's own.
+    bool SetEntryOverride(EntryOverride* entries) override {
+        mEntries = entries;
+        return true;
+    }
 
    private:
     // context.Log() with symbol=<symbol>, which the runner's has already;
@@ -71,6 +78,7 @@ class MeanReversion : public Strategy {
     types::Decimal mStopPrice;  // zero: none
     std::size_t mBarsHeld = 0;
     std::optional<types::Side> mDueSide;  // to send at the next open
+    EntryOverride* mEntries = nullptr;
 };
 
 }  // namespace kestrel::strategy

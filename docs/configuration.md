@@ -225,8 +225,8 @@ Whether `run` stores what it does in the `[database]`; see
 |---|---|
 | `enabled` | default `false`; needs `[database]` |
 | `pnl_interval_ms` | P&L snapshot period (default 60000; 0: only the last one) |
-| `latency` | also store venue response times (default `true`) |
-| `latency_interval_ms` | one row per endpoint per window (default 60000) |
+| `latency` | also store venue HTTP and order-side latency (`venue_latency`, `order_latency`; default `true`) |
+| `latency_interval_ms` | one row per endpoint or metric per window (default 60000) |
 
 ## `[http]`
 

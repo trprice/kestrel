@@ -43,10 +43,20 @@ class MaCrossover : public Strategy {
             {mParams.symbol, mPosition.Held()}};
     }
     bool BusyWithOrders() const override { return mPosition.Busy(); }
+    // Asked on every flat bar with both averages known. The exit stays the
+    // cross back down, except that an entry the override made without a
+    // cross up leaves on any bar with the fast average under the slow.
+    bool SetEntryOverride(EntryOverride* entries) override {
+        mEntries = entries;
+        return true;
+    }
 
    private:
     MaCrossoverParams mParams;
     SingleOrderPosition mPosition;
+    EntryOverride* mEntries = nullptr;
+    // The position was entered with no cross up (see OnBar's exit).
+    bool mOffSignalEntry = false;
 };
 
 }  // namespace kestrel::strategy

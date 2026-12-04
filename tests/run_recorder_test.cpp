@@ -1,5 +1,6 @@
 #include "kestrel/strategy/run_recorder.hpp"
 
+#include "kestrel/trading/order_latency.hpp"
 #include "strategy_fakes.hpp"
 #include "test_helpers.hpp"
 
@@ -333,6 +334,112 @@ TEST(RunRecorderTest, RetriesFailedOrderWritesWithoutBlockingFills) {
     ASSERT_EQ(f.log->orders.size(), 2u);
     EXPECT_EQ(f.log->orders[0].order_id, "1");
     EXPECT_EQ(f.log->orders[1].order_id, "2");
+}
+
+types::OrderLatency OrderMetric(const char* metric, std::uint64_t count,
+                                double p50 = 10.0) {
+    types::OrderLatency row;
+    row.metric = metric;
+    row.count = count;
+    row.min_ms = p50;
+    row.p50_ms = p50;
+    row.p95_ms = p50;
+    row.p99_ms = p50;
+    row.max_ms = p50;
+    return row;
+}
+
+TEST(OrderLatencyStatsTest,
+     PreservesSignedOffsetsCountsErrorsAndBoundsPercentileWindow) {
+    trading::OrderLatencyStats stats(/*max_samples=*/4);
+    stats.Record(trading::kOrderAckMetric, std::chrono::microseconds(120'500),
+                 /*ok=*/true);
+    stats.Record(trading::kOrderAckMetric, std::chrono::microseconds(350'000),
+                 /*ok=*/false);
+
+    // Signed clock_skew and slightly negative fill_visibility are never clamped
+    // to zero; min/max/count cover all 5 samples while percentiles use the 4
+    // newest samples (-40, -10, +5, +20).
+    stats.RecordOffset(trading::kClockSkewMetric,
+                       std::chrono::milliseconds(-500));
+    stats.RecordOffset(trading::kClockSkewMetric,
+                       std::chrono::milliseconds(-40));
+    stats.RecordOffset(trading::kClockSkewMetric,
+                       std::chrono::milliseconds(-10));
+    stats.RecordOffset(trading::kClockSkewMetric, std::chrono::milliseconds(5));
+    stats.RecordOffset(trading::kClockSkewMetric,
+                       std::chrono::milliseconds(20));
+    stats.RecordOffset(trading::kFillVisibilityMetric,
+                       std::chrono::milliseconds(-12));
+
+    const auto window = stats.TakeWindow();
+    ASSERT_EQ(window.size(), 3u);
+    EXPECT_EQ(window[0].metric, "clock_skew");
+    EXPECT_EQ(window[0].count, 5u);
+    EXPECT_EQ(window[0].errors, 0u);
+    EXPECT_DOUBLE_EQ(window[0].min_ms, -500.0);
+    EXPECT_DOUBLE_EQ(window[0].p50_ms, -10.0);
+    EXPECT_DOUBLE_EQ(window[0].max_ms, 20.0);
+
+    EXPECT_EQ(window[1].metric, "fill_visibility");
+    EXPECT_EQ(window[1].count, 1u);
+    EXPECT_DOUBLE_EQ(window[1].min_ms, -12.0);
+    EXPECT_DOUBLE_EQ(window[1].p50_ms, -12.0);
+
+    EXPECT_EQ(window[2].metric, "order_ack");
+    EXPECT_EQ(window[2].count, 2u);
+    EXPECT_EQ(window[2].errors, 1u);
+    EXPECT_DOUBLE_EQ(window[2].min_ms, 120.5);
+    EXPECT_DOUBLE_EQ(window[2].max_ms, 350.0);
+
+    // TakeWindow() cleared the window but left whole-run Summarize() intact.
+    EXPECT_TRUE(stats.TakeWindow().empty());
+    EXPECT_EQ(stats.Summarize(false).size(), 3u);
+    stats.Reset();
+    EXPECT_TRUE(stats.Summarize(false).empty());
+}
+
+TEST(RunRecorderOrderLatency,
+     WritesWindowsIndependentlyOfHttpLatencyAndFlushesOnFinish) {
+    auto log = std::make_shared<FakeTradeLog>();
+    RunRecorder recorder(log, std::chrono::seconds(0));
+    int order_calls = 0;
+    std::vector<std::vector<types::OrderLatency>> windows = {
+        {OrderMetric("cancel_ack", 9)},          // discarded at Start()
+        {OrderMetric("order_ack", 2, 85.0)},     // At(60): fails independently
+        {OrderMetric("clock_skew", 4, -120.5)},  // At(120): succeeds
+        {OrderMetric("fill_visibility", 1, 35)}  // Finish(At(140))
+    };
+    recorder.RecordLatency(std::chrono::seconds(60), [] {
+        return std::vector<types::EndpointLatency>{Latency("POST /order", 2)};
+    });
+    recorder.RecordOrderLatency(std::chrono::seconds(60), [&] {
+        const std::size_t idx = static_cast<std::size_t>(order_calls++);
+        return idx < windows.size() ? windows[idx]
+                                    : std::vector<types::OrderLatency>{};
+    });
+    recorder.Start({}, At(0));
+    EXPECT_EQ(order_calls, 1);
+
+    log->fail_order_latency = true;
+    recorder.Tick(At(60));
+    // HTTP latency still wrote while order_latency failed once.
+    ASSERT_EQ(log->latency.size(), 1u);
+    EXPECT_TRUE(log->order_latency.empty());
+
+    log->fail_order_latency = false;
+    recorder.Tick(At(120));
+    ASSERT_EQ(log->order_latency.size(), 1u);
+    EXPECT_EQ(log->order_latency[0].start, At(60));
+    EXPECT_EQ(log->order_latency[0].end, At(120));
+    EXPECT_EQ(log->order_latency[0].rows[0].metric, "clock_skew");
+    EXPECT_DOUBLE_EQ(log->order_latency[0].rows[0].p50_ms, -120.5);
+
+    recorder.Finish(At(140));
+    ASSERT_EQ(log->order_latency.size(), 2u);
+    EXPECT_EQ(log->order_latency[1].start, At(120));
+    EXPECT_EQ(log->order_latency[1].end, At(140));
+    EXPECT_EQ(log->order_latency[1].rows[0].metric, "fill_visibility");
 }
 
 }  // namespace

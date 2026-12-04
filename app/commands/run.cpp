@@ -8,6 +8,7 @@
 #include "kestrel/factory.hpp"
 #include "kestrel/net/timed_http_client.hpp"
 #include "kestrel/strategy/runner.hpp"
+#include "kestrel/trading/order_latency.hpp"
 
 namespace kestrel::app {
 
@@ -115,6 +116,7 @@ class RunCommand : public Command {
         spdlog::info("stopped");
         alerts.Stopped("stopped");
         net::LogLatency(net::HttpLatency().Summarize(false));
+        trading::LogOrderLatency((*runner)->OrderLatencySummary());
         return 0;
     }
 

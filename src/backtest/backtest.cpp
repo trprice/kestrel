@@ -683,6 +683,36 @@ types::Result<BacktestResult> RunBacktest(
     auto summary = SummaryBuilder::Create(
         needs.symbols, options.paper.default_quote_asset,
         options.paper.initial_balances, options.start, options.equity_interval);
+    std::unique_ptr<data::Subscription> summary_fills;
+    if (summary) {
+        if (auto sub = venue->StreamExecutions(
+                [&summary](const trading::ExecutionUpdate& update) {
+                    if (update.fill) {
+                        summary->NoteFill(*update.fill);
+                    }
+                })) {
+            summary_fills = std::move(*sub);
+        }
+    }
+    types::Timestamp summary_fill_cursor = options.start;
+    types::Timestamp next_summary_fill_sync =
+        options.start + std::chrono::minutes(1);
+    const auto sync_delayed_fills = [&] {
+        if (!summary ||
+            options.paper.report_latency <= std::chrono::milliseconds::zero() ||
+            now < next_summary_fill_sync) {
+            return;
+        }
+        if (auto fills = venue->GetFills(summary_fill_cursor)) {
+            for (const types::Fill& fill : *fills) {
+                summary->NoteFill(fill);
+                if (fill.time > summary_fill_cursor) {
+                    summary_fill_cursor = fill.time;
+                }
+            }
+        }
+        next_summary_fill_sync = now + std::chrono::minutes(1);
+    };
     struct Fed {
         std::optional<Decimal> price;
         bool fresh = false;
@@ -704,6 +734,7 @@ types::Result<BacktestResult> RunBacktest(
         if (!summary) {
             return;
         }
+        sync_delayed_fills();
         if (auto balances = venue->GetBalances()) {
             summary->Observe(now, symbol, mark, *balances);
         }
@@ -729,6 +760,7 @@ types::Result<BacktestResult> RunBacktest(
                     }
                 }
             }
+            sync_delayed_fills();
             if (auto balances = venue->GetBalances()) {
                 summary->Observe(now, marks, *balances);
             }
@@ -1032,6 +1064,9 @@ types::Result<BacktestResult> RunBacktest(
     // And those after the last event, up to the end.
     run_sessions(options.end);
     runner.End();
+    if (summary_fills) {
+        summary_fills->Stop();
+    }
 
     BacktestResult result;
     result.bars_replayed = bar_count;

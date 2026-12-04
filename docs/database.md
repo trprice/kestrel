@@ -86,7 +86,7 @@ FROM show_chunks('quotes', older_than => INTERVAL '2 days') c;
 | `bars` | `bars --store`, `stream-bars --store`, `databento --store` (OHLCV schemas and rollups), and `backtest` (the bars it had to fetch) | hypertable keyed by venue, symbol, timeframe, open_time |
 | `bar_flags` | `scripts/bar_flags.sql`, by hand (checked by `scripts/scan_bad_bars.sh`) | known bad bars, wick spikes and gaps in `bars`, kept beside them: one row per range of one series (venue, symbol, timeframe, start and end), `bad`, `wick` or `missing`, with the reason; see [Bad bars](#bad-bars) |
 | `quotes` | `stream --store`, `databento --store` (`bbo-1s`, `bbo-1m`, `tbbo`, `mbp-1`) | hypertable chunked per day: one row per delivered quote |
-| `runs`, `run_orders`, `fills`, `pnl_snapshots`, `pnl_totals`, `venue_latency` | `run` with `[recording]` (and `order --confirm`, `account --backfill-orders` for `run_orders`) | one run's record, and every order Kestrel placed; see below |
+| `runs`, `run_orders`, `fills`, `pnl_snapshots`, `pnl_totals`, `venue_latency`, `order_latency` | `run` with `[recording]` (and `order --confirm`, `account --backfill-orders` for `run_orders`) | one run's record, and every order Kestrel placed; see below |
 | `account_fills` | `account --store`, `account --backfill-orders`, and live spot `run` with `[recording]` (synced, then read, at startup) | the account's whole trade history; see below |
 | `strategy_state` | `run`, for a strategy that keeps state | one row per key (provider, mode, strategy and symbol, e.g. `binanceus/live/market_maker/ZEC/USDT`): the strategy's saved state as JSON, and when it was saved. `DELETE` a row, or set the strategy's `reset_state`, to start it afresh |
 | `market_trades` | `trades --store`, `databento --store` (`trades`) | hypertable chunked per week: every public trade on the venue, keyed by venue, symbol, trade ID; see below |
@@ -244,6 +244,7 @@ studied afterwards:
 | `pnl_snapshots` | every `pnl_interval_ms` (default 60 s) and at the end: per symbol, the position, average price, mark price, realized and unrealized P&L |
 | `pnl_totals` | view summing the snapshots over symbols (only meaningful when they share a quote asset) |
 | `venue_latency` | every `latency_interval_ms` (default 60 s) and at the end: per endpoint, the calls, errors, rate-limited calls (HTTP 429/418) and min / p50 / p95 / p99 / max response time in ms |
+| `order_latency` | every `latency_interval_ms` and at the end (live venue only): per metric (`order_ack`, `cancel_ack`, `fill_visibility`, `clock_skew`), the samples, errors and min / p50 / p95 / p99 / max in ms |
 
 ```sql
 SELECT * FROM pnl_totals WHERE run_id = (SELECT max(run_id) FROM runs)
@@ -281,9 +282,25 @@ WHERE run_id = 4 AND endpoint = 'GET https://api.binance.us/api/v3/exchangeInfo'
 ORDER BY window_start;
 ```
 
-This times the HTTP round trip only. Order-side figures (acknowledgement,
-cancel, time until a fill is visible) are not measured yet; see
-[#8](https://github.com/trprice/kestrel/issues/8).
+`venue_latency` times the HTTP round trip only. On a live venue, `Runner` also
+records order-side figures into `order_latency` on the same schedule (and logs
+the whole-run summary when `run` stops):
+
+- `order_ack`: wall-clock ms of `PlaceOrder` and `PlaceOco` (both successes and
+  venue errors; local risk and session refusals are excluded)
+- `cancel_ack`: wall-clock ms of `CancelOrder` and `CancelAll` (including any
+  pending-cancel or unknown-order confirmation)
+- `fill_visibility`: ms from an owned fill's venue timestamp until `GetFills`
+  first returns it (`poll_time - fill.time`, signed so small clock differences
+  are not clamped)
+- `clock_skew`: signed ms (`venue_time - local_time`, negative when the venue's
+  clock is behind ours), sampled from live venue server timestamps on order
+  acknowledgements, execution updates and advancing quote timestamps
+
+```sql
+SELECT window_start, metric, calls, errors, min_ms, p50_ms, p99_ms, max_ms
+FROM order_latency WHERE run_id = 4 ORDER BY window_start, metric;
+```
 
 ## The account's trade history
 

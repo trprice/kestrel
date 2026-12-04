@@ -43,7 +43,7 @@ live trading, and a factory picks the right one from the config.
                   |                                      |
                   v                                      |
               TradeLog = TradeStore ---------------------+
-              (runs, fills, pnl_snapshots, venue_latency)
+              (runs, fills, pnl_snapshots, venue_latency, order_latency)
 ```
 
 In words:
@@ -98,7 +98,7 @@ order, on one thread and a simulated clock.
 | `FeedWatch` (`data/`) | Tracks open-market silence across a whole quote stream so `Runner` and `stream` log one error when the stream is down and one info line when quotes return. |
 | `RunRecorder` | Inside the runner. Tracks P&L from the fills the runner sees and the latest marks, and writes fills, periodic snapshots and response-time windows to a `TradeLog`. Failures are logged and retried, never fatal. |
 | `StateStore` / `StrategyStateStore` | A key-value store a strategy keeps state in across restarts (`Context::State`, when `Requirements::state` asks); `StrategyStateStore` implements it on the `strategy_state` table, scoped by provider and mode. |
-| `TradeLog` / `TradeStore` | `TradeLog` is the recorder's output interface; `TradeStore` implements it on PostgreSQL (`runs`, `fills`, `pnl_snapshots`, `venue_latency`). |
+| `TradeLog` / `TradeStore` | `TradeLog` is the recorder's output interface; `TradeStore` implements it on PostgreSQL (`runs`, `fills`, `pnl_snapshots`, `venue_latency`, `order_latency`). |
 | `Database`, `BarStore`, `QuoteStore`/`QuoteWriter`, `AccountFillStore`, `MarketTradeStore` (`db/`) | The connection, schema migrations, and the bar, quote, account-fill and public-trade tables. `QuoteWriter` buffers on the WebSocket thread and inserts from a background thread. |
 | `app/commands/*` | One class per subcommand. Each parses its arguments, calls the factory and drives the result; `run` also owns the signal-watching thread that calls `Runner::Stop()`. |
 

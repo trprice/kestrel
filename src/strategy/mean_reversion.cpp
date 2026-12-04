@@ -82,16 +82,20 @@ void MeanReversion::OnBar(Context& context, const types::Symbol& symbol,
         mDueSide.reset();
         mEntryAtr = Decimal();
         mStopPrice = Decimal();
-        if (*rsi > mParams.oversold) {
-            return;
+        // The signal: oversold, and under the lower band if one is set.
+        bool signal = *rsi <= mParams.oversold;
+        if (!signal && !mEntries) {
+            return;  // nothing to ask about
         }
         if (mParams.bollinger_period > 0) {
             const auto bands = Bollinger(bars, mParams.bollinger_period,
                                          mParams.bollinger_width);
-            if (!bands || bar.close > bands->lower) {
+            if (!bands) {
                 return;
             }
+            signal = signal && bar.close <= bands->lower;
         }
+        // The filters, which a random entry (mEntries) must pass too.
         if (mParams.trend_sma > 0) {
             const auto trend = Sma(bars, mParams.trend_sma);
             if (!trend || bar.close <= *trend) {
@@ -105,14 +109,22 @@ void MeanReversion::OnBar(Context& context, const types::Symbol& symbol,
             }
             const Decimal stop = bar.close - mParams.atr_stop * *atr;
             if (stop.Sign() <= 0) {
-                Log(context).Warn(
-                    "{} ATRs of {} under {} is no price for a stop; no entry",
-                    mParams.atr_stop.ToString(), atr->ToString(),
-                    bar.close.ToString());
+                if (signal) {
+                    Log(context).Warn(
+                        "{} ATRs of {} under {} is no price for a stop; no "
+                        "entry",
+                        mParams.atr_stop.ToString(), atr->ToString(),
+                        bar.close.ToString());
+                }
                 return;
             }
             mEntryAtr = *atr;
             mStopPrice = stop;
+        }
+        if (!(mEntries ? mEntries->Enter(symbol, signal) : signal)) {
+            mEntryAtr = Decimal();
+            mStopPrice = Decimal();
+            return;
         }
         if (!context.MarketOpen()) {
             mDueSide = Side::kBuy;

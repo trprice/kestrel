@@ -50,7 +50,7 @@ for the config file.
 | `stream <seconds> [--store]` | live quotes for that many seconds; Ctrl-C or SIGTERM stops it early, with the quotes stored; with `--store`, posts its error lines and start/stop notices to a configured Discord webhook and pings a configured heartbeat |
 | `stream-bars <timeframe> <seconds> [--store]` | completed bars as they close, for that many seconds (providers that offer it) |
 | `init-db` | creates or updates the database schema |
-| `backtest <strategy> --from <date> --to <date> [--quotes-from-trades] [--bars-from-database] [--keep-flagged-bars] [--fill-at-close] [--fill-timeframe TF [--fill-delay TF]] [--equity-csv FILE [--equity-interval TF]]` | replays a strategy over stored bars and quotes (or quotes rebuilt from stored trades) and prints a P&L summary; `--bars-from-database` never fetches bars from the provider; `--keep-flagged-bars` leaves bars marked `bad` or `wick` in `bar_flags` untouched instead of dropping or clamping them; `--fill-at-close` fills orders placed on a bar's close at that close; `--fill-timeframe` fills on finer bars (e.g. `1m`) than the strategy's; `--fill-delay` holds the orders placed on a close for that fixed timeframe (e.g. `4h`, a whole number of `--fill-timeframe` bars and shorter than the strategy's; not with `--fill-at-close` or daily bars on a closing market) before they fill; `--equity-csv` also writes the equity curve, sampled every `--equity-interval` (default `1m`; use `1h` or `1d` for a backtest of years); without it only the curve's ends are kept |
+| `backtest <strategy> --from <date> --to <date> [--quotes-from-trades] [--bars-from-database] [--keep-flagged-bars] [--fill-at-close] [--fill-timeframe TF [--fill-delay TF]] [--equity-csv FILE [--equity-interval TF]] [--random-entries N [--seed N]]` | replays a strategy over stored bars and quotes (or quotes rebuilt from stored trades) and prints a P&L summary; `--bars-from-database` never fetches bars from the provider; `--keep-flagged-bars` leaves bars marked `bad` or `wick` in `bar_flags` untouched instead of dropping or clamping them; `--fill-at-close` fills orders placed on a bar's close at that close; `--fill-timeframe` fills on finer bars (e.g. `1m`) than the strategy's; `--fill-delay` holds the orders placed on a close for that fixed timeframe (e.g. `4h`, a whole number of `--fill-timeframe` bars and shorter than the strategy's; not with `--fill-at-close` or daily bars on a closing market) before they fill; `--equity-csv` also writes the equity curve, sampled every `--equity-interval` (default `1m`; use `1h` or `1d` for a backtest of years); without it only the curve's ends are kept; `--random-entries` also runs the strategy N times entering at random and ranks the real run among them |
 | `trades --from <date> --to <date> [--store]` | the venue's public trades per symbol, a day at a time (Binance.US); `--store` saves them for `backtest --quotes-from-trades` |
 | `run <strategy>` | trades a strategy on live data, through the paper or live venue; with `[alerts]` configured, posts error lines, notices and start/stop messages to Discord and pings a dead-man's-switch heartbeat while the runner's loop turns (see [configuration.md](configuration.md#alerts)) |
 | `alert [message] [--heartbeat]` | sends a test message to the Discord webhook, a test ping to the configured heartbeat (`--heartbeat`), or both, to check `[alerts]` before a run |
@@ -230,6 +230,48 @@ refresh token had expired or been refused); there is no need to restart them.
     and a last one at `--to`: `time`, `equity`, `hold_equity`, and
     each symbol's mark and base asset held. A path that cannot be written is
     refused before anything is loaded.
+- **`--random-entries N`** is a random-entry baseline: after the backtest,
+  the strategy runs N more times over the same data with its entry signal
+  replaced by a coin flip, and the real run is ranked among them. It asks
+  whether the entry adds anything beyond the exits, the filters and the
+  market's drift.
+  - Only the entry is random. The strategy is asked at every bar where it
+    could enter (flat, nothing working, its filters passing), and its own
+    exits, stop and sizing stay. `mean_reversion`'s filters are
+    `trend_sma` and, with `atr_stop`, an ATR giving a stop above zero; the
+    RSI and Bollinger conditions are the signal replaced. `ma_crossover` has
+    no filter: every flat bar with both averages known. A random entry made
+    without a cross up leaves on any bar with the fast average under the
+    slow one, not only on the cross down: it can start under, where a cross
+    down would wait for a cross up first. An entry on a cross up keeps the
+    cross down, so the real run is unchanged. Other
+    strategies (`breakout`, `trend_ensemble`, `momentum_rotation`) are
+    refused for now.
+  - The coin's chance is the real run's rate: its signals over the bars
+    where it could have entered. A random run enters about as often per
+    bar it is flat, but, holding for different lengths, not exactly as many
+    times; the report gives the positions each opened (the real count and
+    the random runs' mean, and how many random runs opened none). A signal
+    can open none, such as an order the risk gate refuses.
+    An entry due at the next open (a bar closing while the market is shut)
+    is asked again on each flat bar before the open, as the real signal
+    must still stand then.
+  - `--seed N` (default 1) seeds the coin; the same seed gives the same
+    runs. The strategy's logs are muted during the random runs (errors
+    still show).
+
+  The report, after the summary (the numbers are illustrative):
+
+  ```
+  random entries (100 runs, seed 1): an entry on 4.12% of the bars where the strategy could enter (its 31 signals in 752 bars); filters, exits and sizing its own
+    return         real +12.34%; random median +3.21%, 5th to 95th percentile -8.10% to +14.20%
+    real beats     83.5% of the random runs (ties count half)
+    max drawdown   real -10.20%; random median -12.30%
+    entries        real 31; random mean 30.4
+  ```
+
+  Percentiles interpolate between the nearest runs. A run that cannot be
+  summarized fails the command.
 - `run <strategy>` trades on live data through the paper or live venue until
   Ctrl-C or SIGTERM (a second signal exits immediately), and logs each HTTP
   endpoint's response times when it stops. If `[risk]` sets any limit, orders
