@@ -1209,6 +1209,9 @@ the header of the code concerned.
       load; the shipped examples are loaded by a test
 
 ### Backtesting and research
+- [x] Import-time bad-bar checking in `BarStore::Save` (`db::ScanBars`,
+      `db::ScanSubBarLeaks`, `db::ReconcileBarFlags`; part of
+      [#25](https://github.com/trprice/kestrel/issues/25))
 - [x] Pre-registered checks of `trend_ensemble` (docs/strategy-tests.md,
       "Trend ensemble: Kraken's bars, and its sensitivity"): imported
       11,993 Kraken daily bars (ADA, BNB, DOGE, LINK, NEAR and SOL) and

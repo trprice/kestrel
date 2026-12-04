@@ -176,8 +176,25 @@ changed flags in place without churning `flagged_at`. It is additive:
 removing a flag from the file or changing its `start_time` needs an
 explicit `DELETE` in SQL. Neither migrations 12–13 nor `bar_flags.sql`
 locks `bars`, `quotes` or `runs`, so both can be applied on a host (such as
-`cpp-dev`) while `kestrel_app run` processes are live. Kestrel does not yet
-check new bars as they are imported (see [#25](https://github.com/trprice/kestrel/issues/25)).
+`cpp-dev`) while `kestrel_app run` processes are live.
+
+New imports (`BarStore::Save`, used by `bars --store`, `stream-bars --store`,
+`databento --store`, and `backtest` bar caching) run the same two-pass check
+(`db::ScanBars` and `db::ScanSubBarLeaks`) across the saved bars and their
+clean stored neighbors, recording single-bar `bad` and `wick` flags beside the
+raw `bars`. A single-bar flag in the scanner's words is cleared only when
+the check no longer raises it and the save changed a bar near it: a stored
+bar whose values differ, or a new bar with stored bars after it (a backfill
+or a filled gap). Near is within two bars along the stored series, not
+counting bars flagged bad, so a weekend or a night between them does not
+matter. A sub-bar leak on a finer timeframe is cleared only when the coarser
+bar it names changed. Saving bars identical to those stored, or adding the
+next bar of a stream, never clears a flag, and `missing` and hand-curated
+ranges are never touched. If the comparison fails, `Save` logs a warning and
+clears nothing; if the check fails after the bars are written, it logs a
+warning and still reports the bars saved, though the flags may be left
+partly updated (`scripts/scan_bad_bars.sh` lists what the check would
+flag).
 
 ### Trade history, for backtests without recorded quotes
 
