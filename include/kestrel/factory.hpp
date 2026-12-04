@@ -45,12 +45,16 @@ types::Result<std::shared_ptr<data::DataSource>> CreateDataSource(
 // Names accepted by CreateStrategy.
 std::vector<std::string> StrategyNames();
 
-// Builds the named strategy from the configuration's [strategy] parameters.
-// kNotFound for an unknown name; kInvalidArgument for a missing, malformed or
-// unknown parameter, or a symbol that is not in [general] symbols. Each
-// strategy's parameters are listed in docs/strategies/.
+// Builds the named strategy from the configuration's [strategy] parameters, or
+// from `params` when given (backtest --sweep). kNotFound for an unknown name;
+// kInvalidArgument for a missing, malformed or unknown parameter, or a symbol
+// that is not in [general] symbols. Each strategy's parameters are listed in
+// docs/strategies/.
 types::Result<std::unique_ptr<strategy::Strategy>> CreateStrategy(
     const std::string& name, const config::Configuration& configuration);
+types::Result<std::unique_ptr<strategy::Strategy>> CreateStrategy(
+    const std::string& name, const config::Configuration& configuration,
+    const config::StrategyParams& params);
 
 // The risk limits for the named strategy: [risk] with [risk.<strategy>]
 // overrides laid over it (see Configuration::GetRiskLimits). Absent when no

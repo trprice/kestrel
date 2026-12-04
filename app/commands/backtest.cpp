@@ -5,19 +5,39 @@
 #include <algorithm>
 #include <cstdint>
 #include <fstream>
+#include <functional>
 #include <iomanip>
 #include <iostream>
+#include <memory>
+#include <optional>
+#include <span>
 #include <sstream>
+#include <utility>
+#include <vector>
 
 #include "command.hpp"
 #include "common.hpp"
 #include "kestrel/backtest/random_entries.hpp"
 #include "kestrel/backtest/replay_data_source.hpp"
+#include "kestrel/backtest/sweep.hpp"
 #include "kestrel/factory.hpp"
 
 namespace kestrel::app {
 
 namespace {
+
+template <typename Fn>
+auto WithMutedStrategyLogs(Fn&& fn) {
+    auto* logger = spdlog::default_logger_raw();
+    const auto level = logger->level();
+    logger->set_level(std::max(level, spdlog::level::err));
+    struct Restore {
+        spdlog::logger* logger;
+        spdlog::level::level_enum level;
+        ~Restore() { logger->set_level(level); }
+    } restore{logger, level};
+    return std::forward<Fn>(fn)();
+}
 
 class BacktestCommand : public Command {
    public:
@@ -29,7 +49,9 @@ class BacktestCommand : public Command {
                     std::chrono::milliseconds fill_delay,
                     std::string equity_csv,
                     std::chrono::milliseconds equity_interval,
-                    std::size_t random_runs, std::uint64_t seed)
+                    std::size_t random_runs, std::uint64_t seed,
+                    std::vector<std::string> sweeps,
+                    std::string walk_forward)
         : mName(std::move(strategy_name)),
           mFrom(from),
           mTo(to),
@@ -42,9 +64,27 @@ class BacktestCommand : public Command {
           mEquityCsv(std::move(equity_csv)),
           mEquityInterval(equity_interval),
           mRandomRuns(random_runs),
-          mSeed(seed) {}
+          mSeed(seed),
+          mSweeps(std::move(sweeps)),
+          mWalkForward(std::move(walk_forward)) {}
 
     int Run(const config::Configuration& config) override {
+        if (!mSweeps.empty()) {
+            if (!mEquityCsv.empty()) {
+                spdlog::error("--sweep cannot be combined with --equity-csv");
+                return 2;
+            }
+            if (mRandomRuns > 0) {
+                spdlog::error(
+                    "--sweep cannot be combined with --random-entries");
+                return 2;
+            }
+            return RunSweepOrWalkForward(config);
+        }
+        if (!mWalkForward.empty()) {
+            spdlog::error("--walk-forward requires --sweep");
+            return 2;
+        }
         // Opened first, so a bad path is refused before any data is loaded.
         std::ofstream csv;
         if (!mEquityCsv.empty()) {
@@ -77,7 +117,7 @@ class BacktestCommand : public Command {
         }
         // Checked before opening the database or the provider, so bad fill
         // options fail at once without touching the network.
-        strategy::Requirements needs = (*strategy)->Needs();
+        const strategy::Requirements needs = (*strategy)->Needs();
         if (auto checked = backtest::CheckFillTimeframe(needs, mFillTimeframe);
             !checked) {
             return Fail("--fill-timeframe", checked.error());
@@ -87,72 +127,30 @@ class BacktestCommand : public Command {
             !checked) {
             return Fail("--fill-delay", checked.error());
         }
-        // The database is optional: without a [database] section, or if it
-        // cannot be reached, everything comes from the venue.
-        std::unique_ptr<db::BarStore> bar_store;
-        std::unique_ptr<db::QuoteStore> quote_store;
-        std::unique_ptr<db::MarketTradeStore> trade_store;
-        backtest::StoredData stored;
-        stored.quotes_from_trades = mQuotesFromTrades;
-        stored.bars_only = mBarsFromDatabase;
-        stored.keep_flagged_bars = mKeepFlaggedBars;
-        auto database = OpenDatabase(config);
-        if (database) {
-            bar_store = std::make_unique<db::BarStore>(*database);
-            quote_store = std::make_unique<db::QuoteStore>(*database);
-            trade_store = std::make_unique<db::MarketTradeStore>(*database);
-            stored.bars = bar_store.get();
-            stored.quotes = quote_store.get();
-            stored.trades = trade_store.get();
-        } else if (mBarsFromDatabase) {
-            spdlog::error("--bars-from-database: no database: {}",
-                          database.error().ToString());
-            return 1;
-        } else if (database.error().category !=
-                   types::ErrorCategory::kNotFound) {
-            spdlog::warn("database unavailable, using the venue: {}",
-                         database.error().ToString());
-        }
-        // After the database, so a missing one is reported before a provider
-        // that wants credentials fails on them.
-        auto source = CreateDataSource(config);
-        if (!source) {
-            spdlog::error("startup: {}", source.error().ToString());
-            return 1;
-        }
-        if (auto checked = backtest::CheckFillOptions(
-                needs, mFillTimeframe, mFillDelay, mFillAtClose,
-                (*source)->Hours().get());
-            !checked) {
-            return Fail("--fill-delay", checked.error());
-        }
         // The fill timeframe's bars are loaded with the strategy's own.
-        if (mFillTimeframe &&
-            std::ranges::find(needs.bar_timeframes, *mFillTimeframe) ==
-                needs.bar_timeframes.end()) {
-            needs.bar_timeframes.push_back(*mFillTimeframe);
+        std::shared_ptr<backtest::ReplayDataSource> replay;
+        if (const int code = LoadData(
+                config,
+                backtest::MergeRequirements(std::span(&needs, 1),
+                                            mFillTimeframe),
+                mTo,
+                [&](const types::MarketHours* hours) {
+                    return backtest::CheckFillOptions(needs, mFillTimeframe,
+                                                      mFillDelay, mFillAtClose,
+                                                      hours);
+                },
+                replay);
+            code != 0) {
+            return code;
         }
-        auto replay =
-            backtest::LoadReplayData(**source, needs, mFrom, mTo, stored);
-        if (!replay) {
-            return Fail("data", replay.error());
-        }
-
-        backtest::BacktestOptions options;
-        options.paper = config.GetPaperOptions();
-        options.risk = *limits;
-        options.start = mFrom;
-        options.end = mTo;
-        options.fill_at_close = mFillAtClose;
-        options.fill_timeframe = mFillTimeframe;
-        options.fill_delay = mFillDelay;
+        backtest::BacktestOptions options = Options(config, *limits);
         // The curve is only written out: without a CSV, keep its first and
         // last points, not one a minute (millions over a few years).
         options.equity_interval = mEquityCsv.empty()
                                       ? std::chrono::milliseconds::zero()
                                       : mEquityInterval;
         auto result =
-            backtest::RunBacktest(*replay, std::move(*strategy), options);
+            backtest::RunBacktest(replay, std::move(*strategy), options);
         if (!result) {
             return Fail("backtest", result.error());
         }
@@ -194,19 +192,11 @@ class BacktestCommand : public Command {
                      mRandomRuns);
         // The strategies log every trade; N runs of that would bury the
         // report. Errors still show. Put back however the runs end.
-        auto baseline = [&] {
-            auto* logger = spdlog::default_logger_raw();
-            const auto level = logger->level();
-            logger->set_level(std::max(level, spdlog::level::err));
-            struct Restore {
-                spdlog::logger* logger;
-                spdlog::level::level_enum level;
-                ~Restore() { logger->set_level(level); }
-            } restore{logger, level};
+        auto baseline = WithMutedStrategyLogs([&] {
             return backtest::RunRandomBaseline(
-                *replay, [&] { return CreateStrategy(mName, config); },
+                replay, [&] { return CreateStrategy(mName, config); },
                 options, real, counter.Rate(), mRandomRuns, mSeed);
-        }();
+        });
         if (!baseline) {
             return Fail("--random-entries", baseline.error());
         }
@@ -215,6 +205,163 @@ class BacktestCommand : public Command {
     }
 
    private:
+    // Loads `needs` (with the fill timeframe's bars) from mFrom to `to`,
+    // after `check_fill` passes against the provider's market hours. The
+    // database is optional: without a [database] section, or if it cannot be
+    // reached, everything comes from the venue. Returns 0, or the exit code
+    // once the reason has been logged.
+    int LoadData(
+        const config::Configuration& config,
+        const strategy::Requirements& needs, types::Timestamp to,
+        const std::function<types::Result<void>(const types::MarketHours*)>&
+            check_fill,
+        std::shared_ptr<backtest::ReplayDataSource>& out) const {
+        std::unique_ptr<db::BarStore> bar_store;
+        std::unique_ptr<db::QuoteStore> quote_store;
+        std::unique_ptr<db::MarketTradeStore> trade_store;
+        backtest::StoredData stored;
+        stored.quotes_from_trades = mQuotesFromTrades;
+        stored.bars_only = mBarsFromDatabase;
+        stored.keep_flagged_bars = mKeepFlaggedBars;
+        auto database = OpenDatabase(config);
+        if (database) {
+            bar_store = std::make_unique<db::BarStore>(*database);
+            quote_store = std::make_unique<db::QuoteStore>(*database);
+            trade_store = std::make_unique<db::MarketTradeStore>(*database);
+            stored.bars = bar_store.get();
+            stored.quotes = quote_store.get();
+            stored.trades = trade_store.get();
+        } else if (mBarsFromDatabase) {
+            spdlog::error("--bars-from-database: no database: {}",
+                          database.error().ToString());
+            return 1;
+        } else if (database.error().category !=
+                   types::ErrorCategory::kNotFound) {
+            spdlog::warn("database unavailable, using the venue: {}",
+                         database.error().ToString());
+        }
+        // After the database, so a missing one is reported before a provider
+        // that wants credentials fails on them.
+        auto source = CreateDataSource(config);
+        if (!source) {
+            spdlog::error("startup: {}", source.error().ToString());
+            return 1;
+        }
+        if (auto checked = check_fill((*source)->Hours().get()); !checked) {
+            return Fail("--fill-delay", checked.error());
+        }
+        auto replay =
+            backtest::LoadReplayData(**source, needs, mFrom, to, stored);
+        if (!replay) {
+            return Fail("data", replay.error());
+        }
+        out = std::move(*replay);
+        return 0;
+    }
+
+    // The options for a run over mFrom..mTo.
+    backtest::BacktestOptions Options(
+        const config::Configuration& config,
+        const std::optional<trading::RiskLimits>& limits) const {
+        backtest::BacktestOptions options;
+        options.paper = config.GetPaperOptions();
+        options.risk = limits;
+        options.start = mFrom;
+        options.end = mTo;
+        options.fill_at_close = mFillAtClose;
+        options.fill_timeframe = mFillTimeframe;
+        options.fill_delay = mFillDelay;
+        return options;
+    }
+
+    int RunSweepOrWalkForward(const config::Configuration& config) {
+        if (mTo <= mFrom) {
+            spdlog::error(
+                "data: the end of a backtest must be after its start");
+            return 2;
+        }
+        std::optional<backtest::WalkForwardSpec> wf_spec;
+        types::Timestamp load_to = mTo;
+        std::size_t fold_count = 0;
+        if (!mWalkForward.empty()) {
+            auto parsed = backtest::ParseWalkForwardSpec(mWalkForward);
+            if (!parsed) {
+                return Fail("--walk-forward", parsed.error());
+            }
+            auto folds =
+                backtest::BuildWalkForwardFolds(mFrom, mTo, *parsed);
+            if (!folds) {
+                return Fail("--walk-forward", folds.error());
+            }
+            fold_count = folds->size();
+            load_to = folds->back().test_end;
+            wf_spec = std::move(*parsed);
+        }
+        auto grid = backtest::BuildSweepGrid(mSweeps,
+                                             config.GetStrategyParams());
+        if (!grid) {
+            return Fail("--sweep", grid.error());
+        }
+        auto limits = ResolveRiskLimits(mName, config);
+        if (!limits) {
+            spdlog::error("risk: {}", limits.error().ToString());
+            return 1;
+        }
+        const backtest::StrategyParamsMaker make_strategy =
+            [&](const config::StrategyParams& params) {
+                return CreateStrategy(mName, config, params);
+            };
+        auto validated = backtest::ValidateSweepGrid(
+            *grid, make_strategy, mFillTimeframe, mFillDelay, mFillAtClose);
+        if (!validated) {
+            if (validated.error().category == types::ErrorCategory::kNotFound) {
+                spdlog::error("strategy: {}", validated.error().ToString());
+                return 1;
+            }
+            return Fail("--sweep", validated.error());
+        }
+        std::shared_ptr<backtest::ReplayDataSource> replay;
+        if (const int code = LoadData(
+                config, validated->merged_needs, load_to,
+                [&](const types::MarketHours* hours) {
+                    return backtest::CheckSweepFillOptions(
+                        *grid, validated->candidate_needs, mFillTimeframe,
+                        mFillDelay, mFillAtClose, hours);
+                },
+                replay);
+            code != 0) {
+            return code;
+        }
+        backtest::BacktestOptions options = Options(config, *limits);
+        options.equity_interval = std::chrono::milliseconds::zero();
+
+        if (!wf_spec) {
+            spdlog::info("sweep: {} combinations, the strategy's logs muted",
+                         grid->candidates.size());
+            auto sweep = WithMutedStrategyLogs([&] {
+                return backtest::RunSweep(replay, std::move(*grid),
+                                          make_strategy, options);
+            });
+            if (!sweep) {
+                return Fail("--sweep", sweep.error());
+            }
+            backtest::FormatSweepReport(std::cout, mName, *sweep);
+            return 0;
+        }
+        spdlog::info(
+            "walk-forward: {} folds, {} combinations each, the strategy's "
+            "logs muted",
+            fold_count, grid->candidates.size());
+        auto wf = WithMutedStrategyLogs([&] {
+            return backtest::RunWalkForward(replay, std::move(*grid), *wf_spec,
+                                            make_strategy, options);
+        });
+        if (!wf) {
+            return Fail("--walk-forward", wf.error());
+        }
+        backtest::FormatWalkForwardReport(std::cout, mName, *wf);
+        return 0;
+    }
     // A bad range is a usage error; anything else a failure.
     static int Fail(const char* what, const types::Error& error) {
         spdlog::error("{}: {}", what, error.ToString());
@@ -383,6 +530,8 @@ class BacktestCommand : public Command {
     std::chrono::milliseconds mEquityInterval;
     std::size_t mRandomRuns;
     std::uint64_t mSeed;
+    std::vector<std::string> mSweeps;
+    std::string mWalkForward;
 };
 
 struct Args {
@@ -399,6 +548,8 @@ struct Args {
     std::string equity_interval = "1m";
     std::size_t random_runs = 0;
     std::uint64_t seed = 1;
+    std::vector<std::string> sweeps;
+    std::string walk_forward;
 };
 
 }  // namespace
@@ -477,6 +628,23 @@ void AddBacktestCommand(CLI::App& app, CommandSlot& slot) {
                     "gives the same runs")
         ->needs(random)
         ->type_name("N");
+    sub->add_option(
+           "--sweep",
+           [args](const CLI::results_t& res) {
+               args->sweeps = res;
+               return true;
+           },
+           "Sweep [strategy] parameter values, key=v1,v2,... (repeatable for "
+           "a grid; bracket array values as [5,10,20],[20,55])")
+        ->type_size(1)
+        ->take_all()
+        ->expected(1)
+        ->type_name("KEY=V1,V2...");
+    sub->add_option("--walk-forward", args->walk_forward,
+                    "With --sweep: tune on <train> and test out-of-sample on "
+                    "the next <test> across --from..--to (e.g. 1d:1d or "
+                    "7d:1d; units s, m, h, d, w)")
+        ->type_name("TRAIN:TEST");
     sub->callback([&slot, args] {
         slot = std::make_unique<BacktestCommand>(
             args->strategy, *types::ParseTimestamp(args->from),
@@ -495,7 +663,7 @@ void AddBacktestCommand(CLI::App& app, CommandSlot& slot) {
             std::chrono::duration_cast<std::chrono::milliseconds>(
                 *types::FixedDuration(
                     *types::ParseTimeframe(args->equity_interval))),
-            args->random_runs, args->seed);
+            args->random_runs, args->seed, args->sweeps, args->walk_forward);
     });
 }
 

@@ -111,6 +111,7 @@ add_library(kestrel
   src/backtest/backtest.cpp
   src/backtest/summary.cpp
   src/backtest/random_entries.cpp
+  src/backtest/sweep.cpp
   src/strategy/log_context.cpp
   src/strategy/runner.cpp
   src/strategy/run_recorder.cpp
@@ -217,6 +218,18 @@ if(KESTREL_BUILD_APP)
       "backtest_random_entries_unsupported|${_mm}|2|has no random-entry mode|backtest,market_maker,--from,2026-01-01,--to,2026-02-01,--random-entries,10"
       "backtest_random_entries_zero|${_good}|105|not in range|backtest,ma_crossover,--from,2026-01-01,--to,2026-02-01,--random-entries,0"
       "backtest_seed_needs_random_entries|${_good}|107|requires --random-entries|backtest,ma_crossover,--from,2026-01-01,--to,2026-02-01,--seed,3"
+      "backtest_sweep_with_random_entries|${_good}|2|cannot be combined with --random-entries|backtest,ma_crossover,--from,2026-01-01,--to,2026-02-01,--sweep,fast_period=5%2C10,--random-entries,10"
+      "backtest_sweep_with_equity_csv|${_good}|2|cannot be combined with --equity-csv|backtest,ma_crossover,--from,2026-01-01,--to,2026-02-01,--sweep,fast_period=5%2C10,--equity-csv,/tmp/kestrel_unused.csv"
+      "backtest_walk_forward_needs_sweep|${_good}|2|requires --sweep|backtest,ma_crossover,--from,2026-01-01,--to,2026-02-01,--walk-forward,1d:1d"
+      "backtest_walk_forward_bad_spec|${_good}|2|must be <train>:<test>|backtest,ma_crossover,--from,2026-01-01,--to,2026-02-01,--sweep,fast_period=5%2C10,--walk-forward,1d"
+      "backtest_walk_forward_calendar|${_good}|2|no fixed length|backtest,ma_crossover,--from,2026-01-01,--to,2026-06-01,--sweep,fast_period=5%2C10,--walk-forward,1M:7d"
+      "backtest_walk_forward_too_short|${_good}|2|shorter than one train + test|backtest,ma_crossover,--from,2026-01-01,--to,2026-01-05,--sweep,fast_period=5%2C10,--walk-forward,3d:3d"
+      "backtest_sweep_bad_syntax|${_good}|2|must be key=v1,v2|backtest,ma_crossover,--from,2026-01-01,--to,2026-02-01,--sweep,fast_period"
+      "backtest_sweep_duplicate_key|${_good}|2|duplicate --sweep parameter|backtest,ma_crossover,--from,2026-01-01,--to,2026-02-01,--sweep,fast_period=5%2C10,--sweep,fast_period=8%2C12"
+      "backtest_sweep_unknown_param|${_good}|2|unknown parameter 'nope'|backtest,ma_crossover,--from,2026-01-01,--to,2026-02-01,--sweep,nope=1%2C2"
+      "backtest_sweep_invalid_combo|${_good}|2|fast_period=15, slow_period=10|backtest,ma_crossover,--from,2026-01-01,--to,2026-02-01,--sweep,fast_period=5%2C15,--sweep,slow_period=10%2C20"
+      "backtest_sweep_before_strategy|${_good}|2|must be after its start|backtest,--sweep,fast_period=5%2C10,ma_crossover,--from,2026-02-01,--to,2026-01-01"
+      "backtest_sweep_unknown_strategy|${_good}|1|unknown strategy|backtest,nope,--from,2026-01-01,--to,2026-02-01,--sweep,fast_period=5%2C10"
       "run_live_without_risk|${_live}|1|live mode needs a [risk]|run,ma_crossover"
       "alert_no_discord|${_good}|1|no Discord webhook|alert"
       "alert_heartbeat_no_slug|${_good}|1|set heartbeat_slug|alert,--heartbeat"
@@ -236,6 +249,7 @@ if(KESTREL_BUILD_APP)
       list(GET _fields 3 _msg)
       list(GET _fields 4 _args)
       string(REPLACE "," ";" _args "${_args}")
+      string(REPLACE "%2C" "," _args "${_args}")
       add_test(NAME cli_${_name}
         COMMAND ${CMAKE_COMMAND}
           -DAPP=$<TARGET_FILE:kestrel_app>
@@ -294,6 +308,7 @@ if(KESTREL_BUILD_TESTS)
     tests/backtest_db_test.cpp
     tests/backtest_summary_test.cpp
     tests/random_entries_test.cpp
+    tests/sweep_test.cpp
     tests/ma_crossover_test.cpp
     tests/mean_reversion_test.cpp
     tests/momentum_rotation_test.cpp

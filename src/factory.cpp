@@ -937,15 +937,21 @@ std::vector<std::string> StrategyNames() {
 }
 
 Result<StrategyPtr> CreateStrategy(const std::string& name,
-                                   const config::Configuration& cfg) {
+                                   const config::Configuration& cfg,
+                                   const config::StrategyParams& params) {
     for (const auto& entry : kStrategies) {
         if (name == entry.name) {
-            ParamReader reader(cfg.GetStrategyParams(), cfg);
+            ParamReader reader(params, cfg);
             return entry.build(reader);
         }
     }
     return MakeError(ErrorCategory::kNotFound,
                      "unknown strategy '" + name + "'");
+}
+
+Result<StrategyPtr> CreateStrategy(const std::string& name,
+                                   const config::Configuration& cfg) {
+    return CreateStrategy(name, cfg, cfg.GetStrategyParams());
 }
 
 Result<std::optional<trading::RiskLimits>> ResolveRiskLimits(

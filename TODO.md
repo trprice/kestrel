@@ -26,14 +26,13 @@ were done (see Done). Each step's details are in its issues, labelled
 2. The `Migrate()` failure tests (Engineering; [#51]), then quote retention by
    venue (Operations; [#13]).
 3. Continuous crypto recording (Operations; [#12]), once retention is in.
-4. Research: backtest-against-live checks, `backtest --sweep`, the pair
-   scanner (Backtesting and research; [#26], [#27], [#29]).
+4. Research: backtest-against-live checks, the pair scanner (Backtesting and
+   research; [#26], [#29]).
 
 [#2]: https://github.com/trprice/kestrel/issues/2
 [#12]: https://github.com/trprice/kestrel/issues/12
 [#13]: https://github.com/trprice/kestrel/issues/13
 [#26]: https://github.com/trprice/kestrel/issues/26
-[#27]: https://github.com/trprice/kestrel/issues/27
 [#29]: https://github.com/trprice/kestrel/issues/29
 [#51]: https://github.com/trprice/kestrel/issues/51
 
@@ -106,7 +105,6 @@ Sections in priority order: safety first, then what is in use.
 - [#23](https://github.com/trprice/kestrel/issues/23) Review the paper runs once each has a few weeks of trades
 - [#25](https://github.com/trprice/kestrel/issues/25) Bad prints: finish the `bar_flags` rollout and check bars at import
 - [#26](https://github.com/trprice/kestrel/issues/26) Check the backtest against more live runs
-- [#27](https://github.com/trprice/kestrel/issues/27) Parameter sweeps and walk-forward testing
 - [#28](https://github.com/trprice/kestrel/issues/28) Random-entry modes for `breakout`, `trend_ensemble` and `momentum_rotation` (`backtest --random-entries` covers `ma_crossover` and `mean_reversion`)
 - [#29](https://github.com/trprice/kestrel/issues/29) A pair scanner
 - [#30](https://github.com/trprice/kestrel/issues/30) Benchmark comparison against buy-and-hold
@@ -1217,6 +1215,14 @@ the header of the code concerned.
       load; the shipped examples are loaded by a test
 
 ### Backtesting and research
+- [x] `backtest --sweep KEY=V1,V2...` (repeatable Cartesian grid, including
+      bracketed array values) and `--walk-forward TRAIN:TEST` (`CreateStrategy`
+      params overload, `backtest::RunSweep`, `backtest::RunWalkForward`):
+      validates all combinations up front, loads market data once over the
+      merged `Requirements`, prints one summary and markout table ranked by
+      `vs hold`, and runs rolling train/test walk-forward folds with
+      aggregated out-of-sample metrics and markouts
+      ([#27](https://github.com/trprice/kestrel/issues/27))
 - [x] Import-time bad-bar checking in `BarStore::Save` (`db::ScanBars`,
       `db::ScanSubBarLeaks`, `db::ReconcileBarFlags`; part of
       [#25](https://github.com/trprice/kestrel/issues/25))

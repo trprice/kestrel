@@ -50,7 +50,7 @@ for the config file.
 | `stream <seconds> [--store]` | live quotes for that many seconds; Ctrl-C or SIGTERM stops it early, with the quotes stored; with `--store`, posts its error lines and start/stop notices to a configured Discord webhook and pings a configured heartbeat |
 | `stream-bars <timeframe> <seconds> [--store]` | completed bars as they close, for that many seconds (providers that offer it) |
 | `init-db` | creates or updates the database schema |
-| `backtest <strategy> --from <date> --to <date> [--quotes-from-trades] [--bars-from-database] [--keep-flagged-bars] [--fill-at-close] [--fill-timeframe TF [--fill-delay TF]] [--equity-csv FILE [--equity-interval TF]] [--random-entries N [--seed N]]` | replays a strategy over stored bars and quotes (or quotes rebuilt from stored trades) and prints a P&L summary; `--bars-from-database` never fetches bars from the provider; `--keep-flagged-bars` leaves bars marked `bad` or `wick` in `bar_flags` untouched instead of dropping or clamping them; `--fill-at-close` fills orders placed on a bar's close at that close; `--fill-timeframe` fills on finer bars (e.g. `1m`) than the strategy's; `--fill-delay` holds the orders placed on a close for that fixed timeframe (e.g. `4h`, a whole number of `--fill-timeframe` bars and shorter than the strategy's; not with `--fill-at-close` or daily bars on a closing market) before they fill; `--equity-csv` also writes the equity curve, sampled every `--equity-interval` (default `1m`; use `1h` or `1d` for a backtest of years); without it only the curve's ends are kept; `--random-entries` also runs the strategy N times entering at random and ranks the real run among them |
+| `backtest <strategy> --from <date> --to <date> [--quotes-from-trades] [--bars-from-database] [--keep-flagged-bars] [--fill-at-close] [--fill-timeframe TF [--fill-delay TF]] [--equity-csv FILE [--equity-interval TF]] [--random-entries N [--seed N]] [--sweep KEY=V1,V2... [--walk-forward TRAIN:TEST]]` | replays a strategy over stored bars and quotes (or quotes rebuilt from stored trades) and prints a P&L summary; `--bars-from-database` never fetches bars from the provider; `--keep-flagged-bars` leaves bars marked `bad` or `wick` in `bar_flags` untouched instead of dropping or clamping them; `--fill-at-close` fills orders placed on a bar's close at that close; `--fill-timeframe` fills on finer bars (e.g. `1m`) than the strategy's; `--fill-delay` holds the orders placed on a close for that fixed timeframe (e.g. `4h`, a whole number of `--fill-timeframe` bars and shorter than the strategy's; not with `--fill-at-close` or daily bars on a closing market) before they fill; `--equity-csv` also writes the equity curve, sampled every `--equity-interval` (default `1m`; use `1h` or `1d` for a backtest of years); without it only the curve's ends are kept; `--random-entries` also runs the strategy N times entering at random and ranks the real run among them; `--sweep` (repeatable) loads the market data once and replays each `[strategy]` parameter combination into one summary and markout table, or with `--walk-forward` tunes on `<train>` and evaluates out-of-sample on `<test>` across the range |
 | `trades --from <date> --to <date> [--store]` | the venue's public trades per symbol, a day at a time (Binance.US); `--store` saves them for `backtest --quotes-from-trades` |
 | `run <strategy>` | trades a strategy on live data, through the paper or live venue; with `[alerts]` configured, posts error lines, notices and start/stop messages to Discord and pings a dead-man's-switch heartbeat while the runner's loop turns (see [configuration.md](configuration.md#alerts)) |
 | `alert [message] [--heartbeat]` | sends a test message to the Discord webhook, a test ping to the configured heartbeat (`--heartbeat`), or both, to check `[alerts]` before a run |
@@ -272,6 +272,46 @@ refresh token had expired or been refused); there is no need to restart them.
 
   Percentiles interpolate between the nearest runs. A run that cannot be
   summarized fails the command.
+- **`--sweep KEY=V1,V2...` and `--walk-forward TRAIN:TEST`.** `--sweep`
+  replaces `[strategy]` keys with each candidate value and replays the
+  loaded bars and quotes once per combination, printing one table of
+  summary figures and markouts (`0s`, `1s`, `10s`, `1m`, `5m` and `end`,
+  in bps against the mid when fills have markouts; `-` when a horizon has
+  none). Repeat `--sweep` for a multi-parameter Cartesian grid in row-major
+  order; bracket array-valued parameters such as `trend_ensemble`'s
+  `lookbacks` (`--sweep "lookbacks=[5,10,20],[20,55]"`).
+  - Every combination is built and checked up front (unknown keys, invalid
+    values, calendar timeframes and incompatible fill options fail before
+    opening the database or provider), and `LoadReplayData` runs once over
+    the union of all combinations' symbols, timeframes (plus
+    `--fill-timeframe`), quotes and warmup lengths. Strategy logs are muted
+    to errors during the replays, equity curve sampling is off, and
+    `--sweep` cannot be combined with `--equity-csv` or `--random-entries`.
+  - Candidates are ranked on `vs hold` (`end_equity - hold_equity`, equal
+    to net P&L on all-cash runs and stripping inventory drift on
+    `market_maker`; excess return over hold when a symbol sweep mixes quote
+    assets); ties prefer runs with fills over 0-fill runs, then lower
+    `max_drawdown_fraction` (and `max_drawdown` when the quote asset is
+    shared), then earlier grid order.
+  - `--walk-forward TRAIN:TEST` (with `--sweep`; positive fixed durations
+    in `s`, `m`, `h`, `d` or `w`, such as `1d:1d` or `7d:1d`) steps by
+    `TEST` across `--from..--to`: each fold tunes the grid on `[t, t +
+    TRAIN)`, picks the top-ranked candidate, and evaluates it out-of-sample
+    on `[t + TRAIN, t + TRAIN + TEST)`, reusing the single loaded replay
+    source so earlier bars warm up each window. Each window is a backtest of
+    its own: it starts flat with the `[paper]` balances, and what a test
+    window still holds at its end is valued there, not carried into the
+    next, so a strategy that holds for longer than `TEST` is measured on
+    pieces of its trades. A fold whose train or test window replays nothing
+    (a weekend or holiday on a market that closes) for any combination is
+    skipped and listed under the table; the command fails only if every
+    fold is. A plain `--sweep` fails if any combination replays nothing. Ranges
+    shorter than one `TRAIN + TEST` fold are refused; a trailing remainder
+    shorter than `TEST` is noted and left out. The report prints one row per fold (chosen
+    parameters, in-sample `vs hold`, and out-of-sample summary and
+    markouts) followed by the aggregated out-of-sample `vs hold`,
+    compounded return, worst fold drawdown, fill counts and volume-weighted
+    markouts.
 - `run <strategy>` trades on live data through the paper or live venue until
   Ctrl-C or SIGTERM (a second signal exits immediately), and logs each HTTP
   endpoint's response times when it stops. If `[risk]` sets any limit, orders
