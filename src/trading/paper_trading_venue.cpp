@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <stdexcept>
 #include <utility>
 
 #include "kestrel/data/guarded_callback.hpp"
@@ -37,6 +38,62 @@ std::optional<Decimal> ReferencePrice(const types::Quote& q, Side side) {
         return q.ask ? q.ask : q.last;
     }
     return q.bid ? q.bid : q.last;
+}
+
+std::optional<Decimal> QuoteMark(const types::Quote& q) {
+    if (q.bid && q.ask && q.bid->Sign() > 0 && q.ask->Sign() > 0) {
+        return (*q.bid + *q.ask) * Decimal(5, 1);
+    }
+    if (q.last && q.last->Sign() > 0) {
+        return q.last;
+    }
+    if (q.ask && q.ask->Sign() > 0) {
+        return q.ask;
+    }
+    if (q.bid && q.bid->Sign() > 0) {
+        return q.bid;
+    }
+    return std::nullopt;
+}
+
+constexpr std::int64_t kMsPerYear = 365LL * 24 * 60 * 60 * 1000;
+
+// The borrow fee on a short of `short_qty` at `mark` held for `elapsed`, at
+// `annual_rate` a 365-day year. The rate is turned into the year's fraction
+// first, so the product stays near the short's value, and that fraction is
+// rounded up, as fees are: rounded down, the many short accruals of a quote
+// stream would book less than the whole.
+Decimal BorrowFee(const Decimal& short_qty, const Decimal& mark,
+                  const Decimal& annual_rate,
+                  types::Timestamp::duration elapsed) {
+    const std::int64_t ms =
+        std::chrono::duration_cast<std::chrono::milliseconds>(elapsed).count();
+    if (ms <= 0 || annual_rate.Sign() <= 0 || short_qty.Sign() <= 0 ||
+        mark.Sign() <= 0) {
+        return Decimal();
+    }
+    const Decimal rate_for_elapsed = Decimal::Divide(
+        annual_rate * Decimal::FromInt(ms), Decimal::FromInt(kMsPerYear),
+        Decimal::kMaxScale, Rounding::kUp);
+    return short_qty * mark * rate_for_elapsed;
+}
+
+// The highest price, in whole ticks (8 places without one), at which
+// `collateral` still covers a short of `short_qty` at `maintenance` times its
+// value; nullopt past any price a Decimal holds. A margin call is due at any
+// price above it, so the check and the price it is probed at agree.
+std::optional<Decimal> CoveredPrice(const Decimal& collateral,
+                                    const Decimal& short_qty,
+                                    const Decimal& maintenance,
+                                    const Decimal& tick) {
+    const Decimal step = tick.Sign() > 0 ? tick : Decimal(1, kBookScale);
+    try {
+        return Decimal::Divide(collateral, short_qty * maintenance,
+                               step.Scale(), Rounding::kDown)
+            .RoundToIncrement(step, Rounding::kDown);
+    } catch (const std::overflow_error&) {
+        return std::nullopt;
+    }
 }
 
 // Whether a trade whose taker was `taker` took liquidity from resting orders on
@@ -148,6 +205,21 @@ PaperTradingVenue::PaperTradingVenue(
       mOptions(std::move(options)),
       mClock(std::move(clock)),
       mPnl(mOptions.allow_short) {
+    if (mOptions.short_margin < Decimal::FromInt(1)) {
+        throw std::invalid_argument("paper: short_margin must be at least 1");
+    }
+    if (mOptions.short_maintenance_margin < Decimal::FromInt(1)) {
+        throw std::invalid_argument(
+            "paper: short_maintenance_margin must be at least 1");
+    }
+    if (mOptions.short_maintenance_margin > mOptions.short_margin) {
+        throw std::invalid_argument(
+            "paper: short_maintenance_margin cannot exceed short_margin");
+    }
+    if (mOptions.short_borrow_rate.IsNegative()) {
+        throw std::invalid_argument(
+            "paper: short_borrow_rate cannot be negative");
+    }
     for (const auto& [asset, amount] : mOptions.initial_balances) {
         mTotal[asset] = ToBookScale(amount, Rounding::kNearest);
     }
@@ -586,6 +658,8 @@ std::optional<PaperTradingVenue::Candidate> PaperTradingVenue::EvaluateQueued(
 
 bool PaperTradingVenue::Execute(Order& order, const Candidate& candidate,
                                 Liquidity liquidity) {
+    const auto now = mClock();
+    AccrueShorts(now);
     Candidate c = candidate;
     bool gap_partial = false;
     const Side side = order.status.side;
@@ -597,9 +671,11 @@ bool PaperTradingVenue::Execute(Order& order, const Candidate& candidate,
     // deepens one), and what a buy releases (if it covers one), pro rata.
     const Decimal held = mTotal[order.base_asset];
     const Decimal short_before = std::max(-held, Decimal());
-    Decimal& collateral = mCollateral[order.base_asset];
+    const auto short_it = mShorts.find(order.base_asset);
+    const Decimal collateral =
+        short_it == mShorts.end() ? Decimal() : short_it->second.collateral;
     const auto release_for = [&](const Decimal& qty) -> Decimal {
-        if (short_before.Sign() <= 0) {
+        if (short_before.Sign() <= 0 || collateral.Sign() <= 0) {
             return Decimal();
         }
         const Decimal covered = std::min(qty, short_before);
@@ -773,10 +849,23 @@ bool PaperTradingVenue::Execute(Order& order, const Candidate& candidate,
               "insufficient margin at fill time");
         return false;
     }
-    // A buy covering the short is paid from the collateral, which normally
-    // covers it: a margin call is not modelled, so a short whose price has
-    // risen past the collateral leaves the quote asset below zero.
-    collateral += margin_added - margin_released;
+    // Settled borrow fee was already deducted from mTotal and eroded from
+    // collateral as time advanced; attribute the covered share to Fill::fee
+    // without debiting mTotal a second time.
+    Decimal borrow_settled;
+    if (side == Side::kBuy && short_before.Sign() > 0 &&
+        short_it != mShorts.end() &&
+        short_it->second.unsettled_borrow.Sign() > 0) {
+        const Decimal covered = std::min(c.quantity, short_before);
+        borrow_settled =
+            covered == short_before
+                ? short_it->second.unsettled_borrow
+                : ToBookScale(
+                      Decimal::Divide(
+                          short_it->second.unsettled_borrow * covered,
+                          short_before, kBookScale, Rounding::kDown),
+                      Rounding::kDown);
+    }
     Adjust(mLocked, order.quote_asset, margin_added - margin_released);
 
     // Release the reserve for the quantity being filled (telescoping, so the
@@ -796,11 +885,37 @@ bool PaperTradingVenue::Execute(Order& order, const Candidate& candidate,
                ToBookScale(notional, Rounding::kDown) - fee);
     }
 
+    const Decimal short_after = std::max(-mTotal[order.base_asset], Decimal());
+    if (short_after.Sign() <= 0) {
+        mShorts.erase(order.base_asset);
+    } else {
+        ShortPosition& sp = mShorts[order.base_asset];
+        const bool newly_opened = short_before.Sign() <= 0;
+        sp.symbol = order.status.symbol;
+        sp.info = order.info;
+        sp.quote_asset = order.quote_asset;
+        sp.collateral = collateral + margin_added - margin_released;
+        sp.unsettled_borrow -= borrow_settled;
+        if (side == Side::kBuy && short_before.Sign() > 0 &&
+            sp.borrow_carry.Sign() > 0) {
+            sp.borrow_carry =
+                Decimal::Divide(sp.borrow_carry * short_after, short_before,
+                                Decimal::kMaxScale, Rounding::kDown);
+        }
+        sp.last_accrual = now;
+        if (newly_opened || sp.last_mark.Sign() <= 0) {
+            const auto q_it = mQuotes.find(order.status.symbol);
+            const auto q_mark =
+                q_it != mQuotes.end() ? QuoteMark(q_it->second) : std::nullopt;
+            sp.last_mark = q_mark && q_mark->Sign() > 0 ? *q_mark : c.price;
+        }
+    }
+
     order.notional_filled += notional;
     order.status.average_fill_price =
         Decimal::Divide(order.notional_filled, order.status.filled_quantity,
                         kBookScale, Rounding::kNearest);
-    order.status.updated_time = mClock();
+    order.status.updated_time = now;
     order.status.state = order.Remaining().IsZero()
                              ? OrderState::kFilled
                              : OrderState::kPartiallyFilled;
@@ -816,7 +931,7 @@ bool PaperTradingVenue::Execute(Order& order, const Candidate& candidate,
     fill.side = side;
     fill.quantity = c.quantity;
     fill.price = c.price;
-    fill.fee = fee;
+    fill.fee = fee + borrow_settled;
     fill.fee_asset = order.quote_asset;
     fill.liquidity = liquidity;
     fill.time = order.status.updated_time;
@@ -894,6 +1009,219 @@ void PaperTradingVenue::ExpireDayOrders() {
            mClosed.size() > mOptions.max_closed_orders) {
         mOrders.erase(mClosed.front());
         mClosed.pop_front();
+    }
+}
+
+void PaperTradingVenue::AccrueShorts(types::Timestamp now) {
+    if (mShorts.empty()) {
+        return;
+    }
+    for (auto it = mShorts.begin(); it != mShorts.end();) {
+        const auto held_it = mTotal.find(it->first);
+        if (held_it == mTotal.end() || !held_it->second.IsNegative()) {
+            it = mShorts.erase(it);
+            continue;
+        }
+        ShortPosition& pos = it->second;
+        if (now > pos.last_accrual) {
+            // Booked to the book's 8 places; the rest is carried to the next
+            // accrual rather than lost.
+            const Decimal owed =
+                pos.borrow_carry + BorrowFee(-held_it->second, pos.last_mark,
+                                             mOptions.short_borrow_rate,
+                                             now - pos.last_accrual);
+            const Decimal booked = ToBookScale(owed, Rounding::kDown);
+            pos.borrow_carry = owed - booked;
+            pos.last_accrual = now;
+            if (booked.Sign() > 0) {
+                // Paid from the quote asset, out of the collateral first.
+                Adjust(mTotal, pos.quote_asset, -booked);
+                const Decimal eroded = std::min(booked, pos.collateral);
+                if (eroded.Sign() > 0) {
+                    pos.collateral -= eroded;
+                    Adjust(mLocked, pos.quote_asset, -eroded);
+                }
+                pos.unsettled_borrow += booked;
+            }
+        }
+        ++it;
+    }
+}
+
+void PaperTradingVenue::UpdateShortMark(const types::Symbol& symbol,
+                                        const types::Quote& quote) {
+    if (mShorts.empty()) {
+        return;
+    }
+    const auto mark = QuoteMark(quote);
+    if (!mark || mark->Sign() <= 0) {
+        return;
+    }
+    for (auto& [base, pos] : mShorts) {
+        if (pos.symbol == symbol) {
+            pos.last_mark = *mark;
+        }
+    }
+}
+
+std::optional<Decimal> PaperTradingVenue::MarginCallTrigger(
+    const std::string& base, const ShortPosition& pos,
+    types::Timestamp now) const {
+    const auto held_it = mTotal.find(base);
+    if (held_it == mTotal.end() || !held_it->second.IsNegative()) {
+        return std::nullopt;
+    }
+    const Decimal short_qty = -held_it->second;
+    // The collateral as the fee due by `now` will leave it.
+    const Decimal pending = ToBookScale(
+        pos.borrow_carry + BorrowFee(short_qty, pos.last_mark,
+                                     mOptions.short_borrow_rate,
+                                     now - pos.last_accrual),
+        Rounding::kDown);
+    const auto covered = CoveredPrice(
+        std::max(pos.collateral - pending, Decimal()), short_qty,
+        mOptions.short_maintenance_margin, pos.info.tick_size);
+    if (!covered) {
+        return std::nullopt;
+    }
+    return *covered + (pos.info.tick_size.Sign() > 0 ? pos.info.tick_size
+                                                     : Decimal(1, kBookScale));
+}
+
+void PaperTradingVenue::CheckMarginCall(const types::Symbol& symbol,
+                                        const types::Quote& quote) {
+    if (!mOptions.allow_short || mShorts.empty()) {
+        return;
+    }
+    const auto now = mClock();
+    if (!mHours->IsOpen(now)) {
+        return;
+    }
+    AccrueShorts(now);
+    const auto ref = ReferencePrice(quote, Side::kBuy);
+    if (!ref || ref->Sign() <= 0) {
+        return;
+    }
+    std::string target_base;
+    for (const auto& [base, pos] : mShorts) {
+        if (pos.symbol != symbol) {
+            continue;
+        }
+        const auto held_it = mTotal.find(base);
+        if (held_it == mTotal.end() || !held_it->second.IsNegative()) {
+            continue;
+        }
+        const auto covered =
+            CoveredPrice(pos.collateral, -held_it->second,
+                         mOptions.short_maintenance_margin, pos.info.tick_size);
+        if (covered && *ref > *covered) {
+            target_base = base;
+            break;
+        }
+    }
+    if (target_base.empty()) {
+        return;
+    }
+
+    // Cancel active orders on the symbol (and any covering buys sharing the
+    // base asset) from a snapshot before executing the forced cover.
+    std::vector<Order*> to_cancel;
+    for (Order* order : mActive) {
+        if (types::IsActive(order->status.state) &&
+            (order->status.symbol == symbol ||
+             (order->cover && order->base_asset == target_base))) {
+            to_cancel.push_back(order);
+        }
+    }
+    for (Order* order : to_cancel) {
+        if (types::IsActive(order->status.state)) {
+            Close(*order, OrderState::kCancelled, "margin call");
+        }
+    }
+
+    const auto fill_time = mClock();
+    AccrueShorts(fill_time);
+    const auto pos_it = mShorts.find(target_base);
+    const auto held_it = mTotal.find(target_base);
+    if (pos_it == mShorts.end() || held_it == mTotal.end() ||
+        !held_it->second.IsNegative()) {
+        return;
+    }
+    const ShortPosition pos = pos_it->second;
+    const Decimal quantity = -held_it->second;
+    Decimal fill_price = *ref * (Decimal(1, 0) + mOptions.slippage);
+    if (pos.info.tick_size.Sign() > 0) {
+        fill_price =
+            fill_price.RoundToIncrement(pos.info.tick_size, Rounding::kUp);
+    }
+    const Decimal notional = fill_price * quantity;
+    const Decimal trade_fee =
+        ToBookScale(notional * mOptions.taker_fee_rate, Rounding::kUp);
+    const Decimal borrow_settled = pos.unsettled_borrow;
+    spdlog::warn(
+        "paper: margin call on {}: covering a short of {} at {}, its {} {} of "
+        "collateral under {}x its value",
+        pos.symbol, quantity.ToString(), fill_price.ToString(),
+        pos.collateral.ToString(), pos.quote_asset,
+        mOptions.short_maintenance_margin.ToString());
+
+    if (pos.collateral.Sign() > 0) {
+        Adjust(mLocked, pos.quote_asset, -pos.collateral);
+    }
+    mShorts.erase(pos_it);
+
+    Adjust(mTotal, pos.quote_asset,
+           -(ToBookScale(notional, Rounding::kUp) + trade_fee));
+    Adjust(mTotal, target_base, quantity);
+
+    Order forced;
+    forced.info = pos.info;
+    forced.base_asset = target_base;
+    forced.quote_asset = pos.quote_asset;
+    forced.cover = true;
+    forced.notional_filled = notional;
+    forced.status.order_id = NextOrderId();
+    forced.status.symbol = pos.symbol;
+    forced.status.side = Side::kBuy;
+    forced.status.type = OrderType::kMarket;
+    forced.status.time_in_force = types::TimeInForce::kGtc;
+    forced.status.quantity = quantity;
+    forced.status.filled_quantity = quantity;
+    forced.status.average_fill_price =
+        Decimal::Divide(notional, quantity, kBookScale, Rounding::kNearest);
+    forced.status.state = OrderState::kFilled;
+    forced.status.reason = "margin call";
+    forced.status.created_time = forced.status.updated_time = fill_time;
+
+    std::string forced_id = forced.status.order_id;
+    const auto [order_it, _] = mOrders.emplace(forced_id, std::move(forced));
+
+    types::Fill fill;
+    char id[32];
+    std::snprintf(id, sizeof id, "PAPER-F%06llu",
+                  static_cast<unsigned long long>(mNextFill++));
+    fill.fill_id = id;
+    fill.order_id = order_it->first;
+    fill.symbol = pos.symbol;
+    fill.side = Side::kBuy;
+    fill.quantity = quantity;
+    fill.price = fill_price;
+    fill.fee = trade_fee + borrow_settled;
+    fill.fee_asset = pos.quote_asset;
+    fill.liquidity = Liquidity::kTaker;
+    fill.time = fill_time;
+    mPnl.Apply(fill);
+    Notice(order_it->second, fill);
+    mFills.push_back(std::move(fill));
+    if (mOptions.max_fills > 0 && mFills.size() > mOptions.max_fills) {
+        mFills.pop_front();
+    }
+    if (mOptions.max_closed_orders > 0) {
+        mClosed.push_back(std::move(forced_id));
+        while (mClosed.size() > mOptions.max_closed_orders) {
+            mOrders.erase(mClosed.front());
+            mClosed.pop_front();
+        }
     }
 }
 
@@ -976,6 +1304,7 @@ void PaperTradingVenue::Enter(Order& order, types::Quote* book) {
 void PaperTradingVenue::OnQuote(const types::Quote& quote) {
     DeliverOnExit deliver{*this};
     std::lock_guard lock(mMutex);
+    AccrueShorts(mClock());
     // What arrived before this quote met the book as it was.
     ProcessPending();
     const bool seen_before = mQuotes.contains(quote.symbol);
@@ -987,6 +1316,7 @@ void PaperTradingVenue::OnQuote(const types::Quote& quote) {
     const auto before_taker_side = latest.last_taker_side;
     const auto before_time = latest.exchange_time;
     latest.MergeFrom(quote);
+    UpdateShortMark(quote.symbol, latest);
 
     // Streams repeat the last trade on every book update, so a trade is new
     // only if its price, size, side or time changed. The first quote for a
@@ -1045,6 +1375,9 @@ void PaperTradingVenue::OnQuote(const types::Quote& quote) {
         }
         TryMatch(*order, book, /*placing=*/false, trade);
     }
+    if (market_open) {
+        CheckMarginCall(quote.symbol, latest);
+    }
 }
 
 void PaperTradingVenue::SetDeferMatching(bool defer) {
@@ -1056,9 +1389,10 @@ std::vector<Decimal> PaperTradingVenue::RestingPrices(
     const types::Symbol& symbol) const {
     std::lock_guard lock(mMutex);
     const auto now = mClock();
+    const types::Symbol norm = types::NormalizeSymbol(symbol).value_or(symbol);
     std::vector<Decimal> prices;
     for (const Order* order : mActive) {
-        if (order->status.symbol != symbol ||
+        if (order->status.symbol != norm ||
             !types::IsActive(order->status.state)) {
             continue;
         }
@@ -1087,6 +1421,15 @@ std::vector<Decimal> PaperTradingVenue::RestingPrices(
         } else if (order->status.type == OrderType::kStop &&
                    !order->triggered) {
             prices.push_back(*order->status.stop_price);
+        }
+    }
+    if (mOptions.allow_short && !mShorts.empty() && mHours->IsOpen(now)) {
+        for (const auto& [base, pos] : mShorts) {
+            if (pos.symbol == norm) {
+                if (const auto trigger = MarginCallTrigger(base, pos, now)) {
+                    prices.push_back(*trigger);
+                }
+            }
         }
     }
     return prices;
@@ -1334,12 +1677,13 @@ void PaperTradingVenue::Schedule(InFlight action) {
     mInFlight.insert(at, std::move(action));
 }
 
-// Acquires mMutex, settles due in-flight actions and expired day orders, and
-// delivers queued execution notices once mMutex is released.
+// Acquires mMutex, settles due borrow, in-flight actions and expired day
+// orders, and delivers queued execution notices once mMutex is released.
 class PaperTradingVenue::Prologue {
    public:
     explicit Prologue(PaperTradingVenue& venue)
         : mDeliver{venue}, mLock(venue.mMutex) {
+        venue.AccrueShorts(venue.mClock());
         venue.ProcessPending();
         venue.ExpireDayOrders();
     }

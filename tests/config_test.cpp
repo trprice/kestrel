@@ -88,16 +88,55 @@ TEST(Config, PaperShortingIsOffByDefaultAndTakesAMargin) {
     ASSERT_OK(def);
     EXPECT_FALSE(def->GetPaperOptions().allow_short);
     EXPECT_EQ(def->GetPaperOptions().short_margin, D("1.5"));
+    EXPECT_EQ(def->GetPaperOptions().short_maintenance_margin, D("1"));
+    EXPECT_EQ(def->GetPaperOptions().short_borrow_rate, D("0"));
 
     const std::string base = kKrakenToml;
     auto set = config::KrakenConfiguration::Parse(
-        base + "allow_short = true\nshort_margin = 2\n", NoEnv());
+        base +
+            "allow_short = true\n"
+            "short_margin = 2\n"
+            "short_maintenance_margin = 1.25\n"
+            "short_borrow_bps = 300\n",
+        NoEnv());
     ASSERT_OK(set);
     EXPECT_TRUE(set->GetPaperOptions().allow_short);
     EXPECT_EQ(set->GetPaperOptions().short_margin, D("2"));
+    EXPECT_EQ(set->GetPaperOptions().short_maintenance_margin, D("1.25"));
+    EXPECT_EQ(set->GetPaperOptions().short_borrow_rate, D("0.03"));
+
+    // Tight short_margin >= 1 still works with the default maintenance (1).
+    auto tight = config::KrakenConfiguration::Parse(
+        base + "allow_short = true\nshort_margin = 1.1\n", NoEnv());
+    ASSERT_OK(tight);
+    EXPECT_EQ(tight->GetPaperOptions().short_margin, D("1.1"));
+    EXPECT_EQ(tight->GetPaperOptions().short_maintenance_margin, D("1"));
 
     EXPECT_FALSE(config::KrakenConfiguration::Parse(
                      base + "short_margin = 0.9\n", NoEnv())
+                     .has_value());
+    EXPECT_FALSE(config::KrakenConfiguration::Parse(
+                     base + "short_maintenance_margin = 0.9\n", NoEnv())
+                     .has_value());
+    EXPECT_FALSE(config::KrakenConfiguration::Parse(
+                     base + "short_maintenance_margin = 0\n", NoEnv())
+                     .has_value());
+    EXPECT_FALSE(config::KrakenConfiguration::Parse(
+                     base + "short_maintenance_margin = 1.6\n", NoEnv())
+                     .has_value());
+    EXPECT_FALSE(config::KrakenConfiguration::Parse(
+                     base + "short_margin = 1.2\n"
+                            "short_maintenance_margin = 1.25\n",
+                     NoEnv())
+                     .has_value());
+    EXPECT_FALSE(config::KrakenConfiguration::Parse(
+                     base + "short_borrow_bps = -1\n", NoEnv())
+                     .has_value());
+    EXPECT_FALSE(config::KrakenConfiguration::Parse(
+                     base + "short_borrow_bps = \"nope\"\n", NoEnv())
+                     .has_value());
+    EXPECT_FALSE(config::KrakenConfiguration::Parse(
+                     base + "short_maintenance_margin = true\n", NoEnv())
                      .has_value());
     EXPECT_FALSE(config::KrakenConfiguration::Parse(
                      base + "allow_short = \"yes\"\n", NoEnv())

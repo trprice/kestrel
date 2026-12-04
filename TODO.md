@@ -138,7 +138,6 @@ Other engineering:
 - [#52](https://github.com/trprice/kestrel/issues/52) Exercise the cpr FetchContent fallback
 - [#53](https://github.com/trprice/kestrel/issues/53) Sanitize the Docker image's build and run TSan on a long paper run
 - [#54](https://github.com/trprice/kestrel/issues/54) Integration tests against venue sandboxes or recorded responses
-- [#55](https://github.com/trprice/kestrel/issues/55) Paper shorting: a borrow fee and a margin call
 - [#56](https://github.com/trprice/kestrel/issues/56) MSVC: a fallback for `Decimal`'s `__int128`
 
 ## Known limitations
@@ -557,8 +556,7 @@ the header of the code concerned.
   request, not that it can be paid for.
 - A latency rollup window (`venue_latency` or `order_latency`) that fails to
   write is dropped, not retried.
-- `PaperTradingVenue` has no leverage, and its shorts (`allow_short`) pay no
-  borrow fee and are never called.
+- `PaperTradingVenue` has no leverage (its shorts lock quote-asset collateral).
 - `run` refuses live mode on Schwab unless `live_trading = true` is set in
   `[schwab]`, and on Kraken if `live_trading = false` is set in `[kraken]`
   (`ValidateForRun` / `NoLiveVenue` in `factory.cpp`).
@@ -1291,6 +1289,9 @@ the header of the code concerned.
       (`sql::ParseNumber`, `sql::ParseDecimal`).
 
 ### Engineering
+- [x] Paper shorting borrow fees (`short_borrow_bps`) and margin calls
+      (`short_maintenance_margin`) in `PaperTradingVenue`
+      ([#55](https://github.com/trprice/kestrel/issues/55)).
 - [x] `SchwabDailyBarsTest` runs on a stepped clock (`daily_bar_park`) instead
       of real time ([#61](https://github.com/trprice/kestrel/issues/61)).
 - [x] Third-asset fees (e.g. BNB) valued at market price in `PnlTracker`,

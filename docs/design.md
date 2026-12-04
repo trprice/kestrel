@@ -163,9 +163,11 @@ provider; the providers know nothing about strategies.
   interval, so older ranges return `kUnsupported` rather than truncated data.
   The v2 ticker has no last-trade size, so `Quote::last_size` is empty.
 - **Paper venue**: spot, or with `allow_short` short sales against quote-asset
-  collateral (no borrow fee, no margin call). Market orders fill at ask/bid ±
-  slippage (taker fee); marketable limits take the touch; resting limits fill
-  at their price (maker fee); stops become market orders when triggered.
+  collateral (`short_margin`, `short_maintenance_margin` margin calls while
+  open, and `short_borrow_bps` annualized borrow fees). Market orders fill at
+  ask/bid ± slippage (taker fee); marketable limits take the touch; resting
+  limits fill at their price (maker fee); stops become market orders when
+  triggered.
   Buys reserve funds including worst-case fees (`Balance::locked`). Supports
   GTC/IOC/FOK/Day and optional partial fills from quote size. Positions only
   track quantity bought through the venue (initial holdings have no cost basis).

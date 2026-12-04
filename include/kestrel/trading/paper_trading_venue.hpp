@@ -113,11 +113,22 @@ struct PaperOptions {
     // and at its fill the order is cancelled if that is no longer free. A buy
     // of no more than the short not yet covered by other buys reserves
     // nothing in the quote asset: it is paid from the collateral, released in
-    // proportion to what it covers. There is no borrow fee and no margin
-    // call: a short that rises past its collateral leaves the quote balance
-    // short of what is locked, or below zero once covered.
+    // proportion to what it covers.
+    //
+    // Open shorts accrue borrow interest at short_borrow_rate per 365-day year
+    // on |short_qty| * mark, deducted from the quote balance and collateral as
+    // time advances and attributed to the covering Fill::fee pro rata when
+    // covered. When an open short's buy-to-cover mark times
+    // short_maintenance_margin rises past its remaining collateral while the
+    // market is open, the venue cancels active orders on the symbol and buys
+    // to cover the short at market ("margin call"), allowing the quote balance
+    // to go negative if a gap exceeds total equity. Each short is checked
+    // against its own collateral: free cash elsewhere does not hold off the
+    // call, as it would at a broker, which counts the account's equity.
     bool allow_short = false;
     types::Decimal short_margin{15, 1};
+    types::Decimal short_maintenance_margin{1, 0};
+    types::Decimal short_borrow_rate{0, 0};
 };
 
 // Simulated venue that works with any DataSource. Nothing fills while the
@@ -174,11 +185,12 @@ class PaperTradingVenue : public TradingVenue {
     // Feed a quote. Thread-safe; this is also the stream callback.
     void OnQuote(const types::Quote& quote);
 
-    // The prices at which `symbol`'s resting orders would trade: each active
-    // limit order's limit and each untriggered stop's stop price, in no order,
-    // once the order has entered the book. For a backtest walking a bar's
-    // path: a quote at each of them on the way fills an order inside the bar
-    // at its own price. Thread-safe.
+    // The prices at which `symbol`'s resting orders or open short would trade:
+    // each active limit order's limit, each untriggered stop's stop price (once
+    // the order has entered the book), and while the market is open an open
+    // short's margin-call trigger price, in no order. For a backtest walking a
+    // bar's path: a quote at each of them on the way fills an order or calls a
+    // short inside the bar at its own price. Thread-safe.
     std::vector<types::Decimal> RestingPrices(
         const types::Symbol& symbol) const;
 
@@ -322,9 +334,28 @@ class PaperTradingVenue : public TradingVenue {
                                             std::optional<Trade>& trade) const;
     // Learns the size queued ahead of `order` from the book in `quote`.
     void UpdateQueue(Order& order, const types::Quote& quote) const;
+    struct ShortPosition {
+        types::Symbol symbol;
+        types::SymbolInfo info;
+        std::string quote_asset;
+        types::Decimal collateral;
+        types::Decimal unsettled_borrow;
+        types::Decimal borrow_carry;
+        types::Timestamp last_accrual{};
+        types::Decimal last_mark;
+    };
+
     void TryMatch(Order& order, types::Quote& quote, bool placing,
                   std::optional<Trade>& trade);
     void ExpireDayOrders();
+    void AccrueShorts(types::Timestamp now);
+    void UpdateShortMark(const types::Symbol& symbol,
+                         const types::Quote& quote);
+    void CheckMarginCall(const types::Symbol& symbol,
+                         const types::Quote& quote);
+    std::optional<types::Decimal> MarginCallTrigger(
+        const std::string& base, const ShortPosition& pos,
+        types::Timestamp now) const;
     types::Decimal Reserve(const Order& order,
                            const types::Decimal& remaining) const;
     void Adjust(std::map<std::string, types::Decimal>& book,
@@ -353,9 +384,9 @@ class PaperTradingVenue : public TradingVenue {
     std::map<std::string, types::Decimal> mTotal;
     std::map<std::string, types::Decimal> mLocked;
     // allow_short, by base asset: the short reserved by open covering buys,
-    // and the collateral (in the quote asset, in mLocked) its short holds.
+    // and the open short's collateral and borrow state.
     std::map<std::string, types::Decimal> mCovering;
-    std::map<std::string, types::Decimal> mCollateral;
+    std::map<std::string, ShortPosition> mShorts;
     PnlTracker mPnl;  // positions and realized P&L, from the fills
     std::map<types::Symbol, types::Quote> mQuotes;
     std::int64_t mRunId = 0;

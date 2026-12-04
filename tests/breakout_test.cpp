@@ -3341,6 +3341,30 @@ TEST(BreakoutShort, SellsTheBreakDownAndCoversAtTheTarget) {
     EXPECT_EQ(trades[1].price, D("10"));
 }
 
+TEST(BreakoutShort, AMarginCallLeavesItFlatWithNothingResting) {
+    // Sold short at 11.99 with 1.15 times that locked (13.7885): the paper
+    // venue calls it at the first tick past, 13.79, under the stop (14.02),
+    // cancelling the stop and covering with an order the strategy never
+    // placed. Hour 7 then rises through 14.02: a stop put back for the short
+    // would buy there and leave it long.
+    auto options = Options(9);
+    options.paper.allow_short = true;
+    options.paper.short_margin = D("1.15");
+    auto result = backtest::RunBacktest(
+        MirroredNr4Then({{"12.5", "14", "12.4", "13.8"},
+                         {"13.5", "13.6", "11.1", "11.5"},
+                         {"11.5", "11.6", "10", "10.2"},
+                         {"10", "10", "10", "10"}}),
+        std::make_unique<Breakout>(ShortParams()), options);
+    ASSERT_OK(result);
+    ASSERT_EQ(result->fills.size(), 2u);
+    EXPECT_EQ(result->fills[0].side, Side::kSell);
+    EXPECT_EQ(result->fills[0].price, D("11.99"));
+    EXPECT_EQ(result->fills[1].side, Side::kBuy);
+    EXPECT_EQ(result->fills[1].price, D("13.79"));
+    EXPECT_TRUE(result->positions.empty());
+}
+
 TEST(BreakoutShort, TheProtectiveStopBuysAboveTheSetup) {
     AllowShort shorts;
     const auto trades =

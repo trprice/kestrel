@@ -4,9 +4,12 @@
 #include <condition_variable>
 #include <mutex>
 #include <set>
+#include <stdexcept>
 #include <thread>
 
+#include "kestrel/backtest/backtest.hpp"
 #include "kestrel/trading/order_rules.hpp"
+#include "kestrel/types/market_hours.hpp"
 #include "test_helpers.hpp"
 
 namespace {
@@ -2011,16 +2014,20 @@ TEST(PaperShort, ACoverFillingPastTheShortIsCheckedLikeABuy) {
     venue->OnQuote(Q("50000.0", "50010.0"));
     ASSERT_TRUE(
         venue->PlaceOrder(Order(Side::kSell, OrderType::kMarket, "0.1")));
-    // A covers the whole short; B, an ordinary buy, covers some first.
+    // A covers the whole short; B, an ordinary buy, covers some first, and a
+    // resting buy locks 600 USD so A's 7,400 exceeds the 7,399.80 spendable
+    // while staying below the 75,000 margin-call threshold.
     auto a = venue->PlaceOrder(
-        Order(Side::kBuy, OrderType::kStop, "0.1", nullptr, "80000"));
+        Order(Side::kBuy, OrderType::kStop, "0.1", nullptr, "74000"));
     ASSERT_TRUE(a.has_value()) << a.error().ToString();
     ASSERT_TRUE(
         venue->PlaceOrder(Order(Side::kBuy, OrderType::kMarket, "0.02")));
-    // A would now buy 0.02 past the short. Checked as a buy, its 8,000 is
-    // more than the 7,999.80 of cash and released collateral: cancelled.
-    venue->OnQuote(Q("79990.0", "80000.0"));
-    EXPECT_EQ(venue->GetOrder(a->order_id)->state, OrderState::kCancelled);
+    ASSERT_TRUE(venue->PlaceOrder(
+        Order(Side::kBuy, OrderType::kLimit, "0.06", "10000")));
+    venue->OnQuote(Q("73990.0", "74000.0"));
+    auto a_ord = venue->GetOrder(a->order_id);
+    ASSERT_OK(a_ord);
+    EXPECT_EQ(a_ord->state, OrderState::kCancelled);
     EXPECT_EQ(Bal(*venue, "BTC").total, D("-0.08"));
 }
 
@@ -2515,6 +2522,689 @@ TEST(PaperStop, BuyStopGapAgainstOpenShortAndTinyLotConvergesWithoutOverflow) {
         EXPECT_EQ(status->state, OrderState::kCancelled);
         EXPECT_EQ(status->filled_quantity, D("200"));
         EXPECT_EQ(status->reason, "insufficient funds at fill time");
+    }
+}
+
+TEST(PaperShort, InvalidShortOptionsThrowInvalidArgument) {
+    auto data = std::make_shared<FakeDataSource>();
+    {
+        trading::PaperOptions bad;
+        bad.short_margin = D("0.9");
+        EXPECT_THROW(trading::PaperTradingVenue(data, bad),
+                     std::invalid_argument);
+    }
+    {
+        trading::PaperOptions bad;
+        bad.short_maintenance_margin = D("0.9");
+        EXPECT_THROW(trading::PaperTradingVenue(data, bad),
+                     std::invalid_argument);
+    }
+    {
+        trading::PaperOptions bad;
+        bad.short_margin = D("1.5");
+        bad.short_maintenance_margin = D("1.6");
+        EXPECT_THROW(trading::PaperTradingVenue(data, bad),
+                     std::invalid_argument);
+    }
+    {
+        trading::PaperOptions bad;
+        bad.short_borrow_rate = D("-0.01");
+        EXPECT_THROW(trading::PaperTradingVenue(data, bad),
+                     std::invalid_argument);
+    }
+}
+
+TEST(PaperShort, BorrowFeeAccruesAcrossDaysAndSettlesAcrossPartialAndFlip) {
+    constexpr std::int64_t kDay = std::int64_t{24} * 3600;
+    Fixture f;
+    f.options.allow_short = true;
+    f.options.short_margin = D("1.5");
+    f.options.short_maintenance_margin = D("1");
+    // 365 bps/yr = 3.65%/yr = exactly 1 bps/day on a 365-day year.
+    f.options.short_borrow_rate = D("0.0365");
+    f.options.maker_fee_rate = D("0");
+    f.options.taker_fee_rate = D("0.004");  // 40 bps taker fee
+    f.options.slippage = D("0");
+    f.options.initial_balances = {{"USD", D("15000")}};
+    auto venue = f.Make();
+
+    // Open -0.2 BTC short at 50,000 (notional 10,000, taker fee 40, collateral
+    // 15,000): USD total = 24,960, locked = 15,000, available = 9,960.
+    venue->OnQuote(Q("50000.0", "50000.0"));
+    ASSERT_OK(venue->PlaceOrder(Order(Side::kSell, OrderType::kMarket, "0.2")));
+    EXPECT_EQ(Bal(*venue, "BTC").total, D("-0.2"));
+    EXPECT_EQ(Bal(*venue, "USD").total, D("24960"));
+    EXPECT_EQ(Bal(*venue, "USD").locked, D("15000"));
+    EXPECT_EQ(Bal(*venue, "USD").available, D("9960"));
+
+    // Advance 2 days in 10-second steps to exercise sub-satoshi borrow_carry:
+    // 0.2 * 50,000 * 0.0001/day * 2 days = 2.00 USD accrued.
+    for (int step = 0; step < 2 * 8640; ++step) {
+        f.clock_seconds.fetch_add(10);
+        venue->OnQuote(Q("50000.0", "50000.0"));
+    }
+    EXPECT_EQ(Bal(*venue, "USD").total, D("24958"));
+    EXPECT_EQ(Bal(*venue, "USD").locked, D("14998"));
+    EXPECT_EQ(Bal(*venue, "USD").available, D("9960"));
+    // No synthetic zero-quantity fills are emitted while accruing.
+    auto fills_mid = venue->GetFills(types::FromEpochSeconds(0));
+    ASSERT_OK(fills_mid);
+    ASSERT_EQ(fills_mid->size(), 1u);
+
+    // Day 2 -> Day 4: mark rises to 60,000 at Day 2, then holds for 2 days:
+    // 0.2 * 60,000 * 0.0001/day * 2 days = 2.40 USD more (4.40 USD total).
+    venue->OnQuote(Q("60000.0", "60000.0"));
+    f.clock_seconds.fetch_add(kDay);
+    EXPECT_EQ(Bal(*venue, "USD").total, D("24956.8"));  // mid-interval query
+    f.clock_seconds.fetch_add(kDay);
+    venue->OnQuote(Q("48000.0", "48000.0"));
+    EXPECT_EQ(Bal(*venue, "USD").total, D("24955.6"));
+    EXPECT_EQ(Bal(*venue, "USD").locked, D("14995.6"));
+
+    // Partial cover of half (0.1 BTC at 48,000): trading fee = 19.20, settled
+    // borrow = 2.20 (half of 4.40) -> Fill::fee = 21.40, without double-debit.
+    ASSERT_OK(venue->PlaceOrder(Order(Side::kBuy, OrderType::kMarket, "0.1")));
+    EXPECT_EQ(Bal(*venue, "BTC").total, D("-0.1"));
+    EXPECT_EQ(Bal(*venue, "USD").total, D("20136.4"));  // 24955.6 - 4800 - 19.2
+    EXPECT_EQ(Bal(*venue, "USD").locked, D("7497.8"));
+
+    // Hold remaining -0.1 BTC for 1 more day at 48,000: accrues 0.48 USD
+    // (unsettled_borrow = 2.20 + 0.48 = 2.68 USD).
+    f.clock_seconds.fetch_add(kDay);
+    venue->OnQuote(Q("48000.0", "48000.0"));
+    EXPECT_EQ(Bal(*venue, "USD").total, D("20135.92"));
+
+    // Flip short -> long: buy 0.25 BTC at 48,000 (notional 12,000, trade fee
+    // 48, settles all 2.68 USD remaining borrow -> Fill::fee = 50.68).
+    ASSERT_OK(venue->PlaceOrder(Order(Side::kBuy, OrderType::kMarket, "0.25")));
+    EXPECT_EQ(Bal(*venue, "BTC").total, D("0.15"));
+    EXPECT_EQ(Bal(*venue, "USD").total, D("8087.92"));  // 20135.92 - 12048
+    EXPECT_EQ(Bal(*venue, "USD").locked, D("0"));
+
+    // Holding long +0.15 BTC across another day accrues zero borrow.
+    f.clock_seconds.fetch_add(kDay);
+    venue->OnQuote(Q("50000.0", "50000.0"));
+    EXPECT_EQ(Bal(*venue, "USD").total, D("8087.92"));
+
+    // Close the +0.15 BTC long at 50,000 (notional 7,500, trade fee 30).
+    ASSERT_OK(
+        venue->PlaceOrder(Order(Side::kSell, OrderType::kMarket, "0.15")));
+    EXPECT_EQ(Bal(*venue, "BTC").total, D("0"));
+    EXPECT_EQ(Bal(*venue, "USD").total, D("15557.92"));
+
+    auto fills = venue->GetFills(types::FromEpochSeconds(0));
+    ASSERT_OK(fills);
+    ASSERT_EQ(fills->size(), 4u);
+    EXPECT_EQ((*fills)[0].fee, D("40"));
+    EXPECT_EQ((*fills)[1].fee, D("21.4"));
+    EXPECT_EQ((*fills)[2].fee, D("50.68"));
+    EXPECT_EQ((*fills)[3].fee, D("30"));
+
+    trading::PnlTracker pnl(/*shorts=*/true);
+    for (const auto& fill : *fills) {
+        pnl.Apply(fill);
+    }
+    EXPECT_EQ(pnl.Realized(), Bal(*venue, "USD").total - D("15000"));
+}
+
+TEST(PaperShort, MarginCallCancelsRestingOrdersAndCoversWithSlippageAndFees) {
+    Fixture f;
+    f.options.allow_short = true;
+    f.options.short_margin = D("1.5");
+    f.options.short_maintenance_margin = D("1.25");
+    f.options.maker_fee_rate = D("0.0025");
+    f.options.taker_fee_rate = D("0.004");
+    f.options.slippage = D("0.0005");
+    f.options.initial_balances = {{"USD", D("10000")}};
+    auto venue = f.Make();
+    venue->SetRunId(42);
+
+    std::vector<trading::ExecutionUpdate> updates;
+    auto sub = venue->StreamExecutions([&](const trading::ExecutionUpdate& u) {
+        if (u.fill || u.order) {
+            updates.push_back(u);
+        }
+    });
+    ASSERT_OK(sub);
+
+    // Short 0.1 BTC at 50,000 (slippage 5 bps -> 49,975.0; collateral =
+    // 49,975 * 0.1 * 1.5 = 7,496.25; max safe price at 1.25x =
+    // floor(7496.25 / 0.125, tick 0.1) = 59,970.0; trigger = 59,970.1).
+    venue->OnQuote(Q("50000.0", "50010.0"));
+    auto short_ack =
+        venue->PlaceOrder(Order(Side::kSell, OrderType::kMarket, "0.1"));
+    ASSERT_OK(short_ack);
+    updates.clear();
+
+    // Rest a covering buy OCO (limit 45,000, stop 62,000) AND an ordinary
+    // cash-reserved limit buy at 40,000.
+    types::OcoRequest oco = SellOco("0.1", "45000.0", "62000.0");
+    oco.side = Side::kBuy;
+    auto oco_ack = venue->PlaceOco(oco);
+    ASSERT_OK(oco_ack);
+    auto cash_buy = venue->PlaceOrder(
+        Order(Side::kBuy, OrderType::kLimit, "0.05", "40000.0"));
+    ASSERT_OK(cash_buy);
+
+    // RestingPrices includes the OCO legs, cash buy, and margin-call trigger.
+    const auto resting = venue->RestingPrices("BTC/USD");
+    EXPECT_NE(std::ranges::find(resting, D("59970.1")), resting.end());
+
+    // At 59,970.0 (collateral == 1.25 * value), the short is not called yet.
+    venue->OnQuote(Q("59960.0", "59970.0"));
+    EXPECT_EQ(Bal(*venue, "BTC").total, D("-0.1"));
+    auto open_before = venue->GetOpenOrders();
+    ASSERT_OK(open_before);
+    EXPECT_EQ(open_before->size(), 3u);
+
+    // One tick higher (59,970.1) triggers the margin call: cancels all 3
+    // resting orders first, then covers 0.1 BTC at 59,970.1 * 1.0005 rounded up
+    // to tick 0.1 -> 60,000.1, with 40 bps taker fee (24.00004).
+    venue->OnQuote(Q("59960.0", "59970.1"));
+    EXPECT_EQ(Bal(*venue, "BTC").total, D("0"));
+    EXPECT_EQ(Bal(*venue, "USD").locked, D("0"));
+    auto open_after = venue->GetOpenOrders();
+    ASSERT_OK(open_after);
+    EXPECT_TRUE(open_after->empty());
+    auto pos_after = venue->GetPositions();
+    ASSERT_OK(pos_after);
+    EXPECT_TRUE(pos_after->empty());
+
+    auto oco_lim = venue->GetOrder(oco_ack->limit.order_id);
+    auto oco_stp = venue->GetOrder(oco_ack->stop.order_id);
+    auto cash_ord = venue->GetOrder(cash_buy->order_id);
+    ASSERT_OK(oco_lim);
+    ASSERT_OK(oco_stp);
+    ASSERT_OK(cash_ord);
+    EXPECT_EQ(oco_lim->state, OrderState::kCancelled);
+    EXPECT_EQ(oco_stp->state, OrderState::kCancelled);
+    EXPECT_EQ(cash_ord->state, OrderState::kCancelled);
+    EXPECT_EQ(cash_ord->reason, "margin call");
+
+    // 3 cancel updates followed by 1 forced-cover fill update.
+    ASSERT_EQ(updates.size(), 4u);
+    for (std::size_t i = 0; i < 3; ++i) {
+        EXPECT_FALSE(updates[i].fill.has_value());
+        ASSERT_TRUE(updates[i].order.has_value());
+        EXPECT_EQ(updates[i].order->state, OrderState::kCancelled);
+    }
+    ASSERT_TRUE(updates[3].fill.has_value());
+    ASSERT_TRUE(updates[3].order.has_value());
+    EXPECT_TRUE(updates[3].order->order_id.starts_with("PAPER-42-O"));
+    EXPECT_EQ(updates[3].order->state, OrderState::kFilled);
+    EXPECT_EQ(updates[3].order->reason, "margin call");
+    EXPECT_EQ(updates[3].fill->price, D("60000.1"));
+    EXPECT_EQ(updates[3].fill->quantity, D("0.1"));
+    EXPECT_EQ(updates[3].fill->fee, D("24.00004"));
+
+    // Cancelled OCO limit leg never fills as an unbacked buy if price drops.
+    venue->OnQuote(Q("39000.0", "39000.0"));
+    EXPECT_EQ(Bal(*venue, "BTC").total, D("0"));
+    EXPECT_EQ(Bal(*venue, "USD").locked, D("0"));
+}
+
+TEST(PaperShort, OverCoverCancelsThenMarginCallCoversRemainingShort) {
+    Fixture f;
+    AllowShort(f);
+    f.options.short_margin = D("1.5");  // collateral covers up to 75,000
+    f.options.initial_balances = {{"USD", D("4000")}};
+    auto venue = f.Make();
+    venue->OnQuote(Q("50000.0", "50010.0"));
+    ASSERT_OK(venue->PlaceOrder(Order(Side::kSell, OrderType::kMarket, "0.1")));
+    auto a = venue->PlaceOrder(
+        Order(Side::kBuy, OrderType::kStop, "0.1", nullptr, "80000"));
+    ASSERT_OK(a);
+    ASSERT_OK(venue->PlaceOrder(Order(Side::kBuy, OrderType::kMarket, "0.02")));
+
+    // At 80,000 (> 75,000), over-sized stop `a` cancels for insufficient funds,
+    // and the venue's margin call covers the remaining -0.08 BTC short.
+    venue->OnQuote(Q("79990.0", "80000.0"));
+    auto a_status = venue->GetOrder(a->order_id);
+    ASSERT_OK(a_status);
+    EXPECT_EQ(a_status->state, OrderState::kCancelled);
+    EXPECT_EQ(Bal(*venue, "BTC").total, D("0"));
+    EXPECT_EQ(Bal(*venue, "USD").locked, D("0"));
+    EXPECT_EQ(Bal(*venue, "USD").total, D("1599.8"));
+}
+
+TEST(PaperShort, MarginCallWaitsWhileClosedAndCoversGapBeyondTotalEquity) {
+    Fixture f;
+    AllowShort(f);
+    f.data->hours = std::make_shared<types::MarketHours>(
+        std::make_shared<types::UsEquityCalendar>(), /*extended=*/false);
+    f.options.short_margin = D("1.5");
+    f.options.short_maintenance_margin = D("1");
+    f.options.short_borrow_rate = D("0.0365");  // 1 bps/day
+    f.options.order_latency = std::chrono::milliseconds(500);
+    f.options.initial_balances = {{"USD", D("2500")}};
+
+    // Wed 2026-11-04 15:00 UTC (10:00 EST: regular session open).
+    const auto open_t = types::ParseIso8601("2026-11-04T15:00:00Z");
+    const auto close_t = types::ParseIso8601("2026-11-04T21:00:00Z");
+    const auto pre_t = types::ParseIso8601("2026-11-05T13:00:00Z");
+    const auto next_open_t = types::ParseIso8601("2026-11-05T14:30:00Z");
+    ASSERT_OK(open_t);
+    ASSERT_OK(close_t);
+    ASSERT_OK(pre_t);
+    ASSERT_OK(next_open_t);
+    types::Timestamp now = *open_t;
+    auto venue = std::make_unique<trading::PaperTradingVenue>(
+        f.data, f.options, [&] { return now; });
+
+    venue->OnQuote(Q("50000.0", "50000.0"));
+    auto sell_ack =
+        venue->PlaceOrder(Order(Side::kSell, OrderType::kMarket, "0.1"));
+    ASSERT_OK(sell_ack);
+    now += std::chrono::milliseconds(500);
+    venue->OnQuote(Q("50000.0", "50000.0"));
+    EXPECT_EQ(Bal(*venue, "BTC").total, D("-0.1"));
+    EXPECT_EQ(Bal(*venue, "USD").total, D("7500"));
+    EXPECT_EQ(Bal(*venue, "USD").locked, D("7500"));
+    EXPECT_FALSE(venue->RestingPrices("BTC/USD").empty());
+
+    // While the session is closed, RestingPrices omits the margin-call trigger.
+    now = *close_t;  // 16:00 EST: closed
+    EXPECT_TRUE(venue->RestingPrices("BTC/USD").empty());
+
+    // Overnight closed quote at 120,000 (past 75,000 collateral and 7,500 total
+    // USD): accrues borrow, does NOT liquidate while closed.
+    now = *pre_t;  // 08:00 EST: closed
+    venue->OnQuote(Q("120000.0", "120000.0"));
+    EXPECT_EQ(Bal(*venue, "BTC").total, D("-0.1"));
+    auto closed_fills = venue->GetFills(types::FromEpochSeconds(0));
+    ASSERT_OK(closed_fills);
+    EXPECT_EQ(closed_fills->size(), 1u);
+
+    // Thu 2026-11-05 14:30 UTC (09:30 EST: regular session opens). Place an
+    // in-flight cover stop (due in 500ms), then immediately receive the opening
+    // gap quote at 120,000 (0.1 * 120,000 = 12,000 > 7,500 total USD).
+    now = *next_open_t;
+    auto inflight_stop = venue->PlaceOrder(
+        Order(Side::kBuy, OrderType::kStop, "0.1", nullptr, "130000.0"));
+    ASSERT_OK(inflight_stop);
+    venue->OnQuote(Q("120000.0", "120000.0"));
+
+    // In-flight cover stop is cancelled cleanly and the short is covered in
+    // full, leaving USD negative (-4,500 - accrued borrow) rather than stuck.
+    auto stop_status = venue->GetOrder(inflight_stop->order_id);
+    ASSERT_OK(stop_status);
+    EXPECT_EQ(stop_status->state, OrderState::kCancelled);
+    EXPECT_EQ(Bal(*venue, "BTC").total, D("0"));
+    EXPECT_EQ(Bal(*venue, "USD").locked, D("0"));
+    EXPECT_LT(Bal(*venue, "USD").total, D("-4500"));
+    EXPECT_EQ(Bal(*venue, "USD").available, Bal(*venue, "USD").total);
+
+    // Advancing past the in-flight arrival time leaves locks and balances
+    // intact.
+    now += std::chrono::seconds(1);
+    auto final_open = venue->GetOpenOrders();
+    ASSERT_OK(final_open);
+    EXPECT_TRUE(final_open->empty());
+    EXPECT_EQ(Bal(*venue, "USD").locked, D("0"));
+}
+
+TEST(PaperShort, BacktestWalkLiquidatesAtThresholdAndConservesSummaryPnl) {
+    class ScriptedShortStrategy final : public strategy::Strategy {
+       public:
+        explicit ScriptedShortStrategy(std::optional<int> cover_bar_index)
+            : mCoverBar(cover_bar_index) {}
+        std::string_view Name() const override { return "scripted_short"; }
+        strategy::Requirements Needs() const override {
+            return {{"BTC/USD"}, {types::Timeframe::kD1}};
+        }
+        void OnBar(strategy::Context& ctx, const types::Symbol&,
+                   types::Timeframe, const types::Bar&) override {
+            ++mBar;
+            if (mBar == 1) {
+                OrderRequest sell =
+                    Order(Side::kSell, OrderType::kMarket, "0.1");
+                EXPECT_TRUE(ctx.Venue().PlaceOrder(sell).has_value());
+            } else if (mCoverBar && mBar == *mCoverBar) {
+                OrderRequest buy = Order(Side::kBuy, OrderType::kMarket, "0.1");
+                EXPECT_TRUE(ctx.Venue().PlaceOrder(buy).has_value());
+            }
+        }
+
+       private:
+        std::optional<int> mCoverBar;
+        int mBar = 0;
+    };
+
+    const auto day = [](int d) {
+        return types::FromEpochSeconds(std::int64_t{d} * 86400);
+    };
+    const auto bar = [&](int d, const char* o, const char* h, const char* l,
+                         const char* c) {
+        types::Bar b;
+        b.open_time = day(d);
+        b.open = D(o);
+        b.high = D(h);
+        b.low = D(l);
+        b.close = D(c);
+        return b;
+    };
+
+    // (a) Short held open across days without covering: end_equity drops by the
+    // accrued borrow fee, and no fake quantity == 0 fills are emitted.
+    {
+        auto data = std::make_shared<backtest::ReplayDataSource>();
+        data->SetSymbolInfo(
+            {"BTC/USD", D("0.01"), D("0.0001"), D("0.0001"), {}});
+        data->AddBars("BTC/USD", types::Timeframe::kD1,
+                      {bar(0, "50000", "50000", "50000", "50000"),
+                       bar(1, "50000", "50000", "50000", "50000"),
+                       bar(2, "50000", "50000", "50000", "50000"),
+                       bar(3, "50000", "50000", "50000", "50000")});
+        backtest::BacktestOptions opts;
+        opts.start = day(0);
+        opts.end = day(4);
+        opts.paper.allow_short = true;
+        opts.paper.short_margin = D("1.5");
+        opts.paper.short_borrow_rate = D("0.0365");  // 0.50 USD/day on 5,000
+        opts.paper.maker_fee_rate = D("0");
+        opts.paper.taker_fee_rate = D("0");
+        opts.paper.slippage = D("0");
+        opts.paper.initial_balances = {{"USD", D("10000")}};
+
+        auto res = backtest::RunBacktest(
+            data, std::make_unique<ScriptedShortStrategy>(std::nullopt), opts);
+        ASSERT_OK(res);
+        ASSERT_OK(res->summary);
+        // Short fills at day(1) open (Bar 1's open = day(1)) -> held to day(4)
+        // = 3 days -> 1.50 USD accrued borrow.
+        EXPECT_EQ(res->fills.size(), 1u);
+        EXPECT_EQ(res->summary->fills, 1u);
+        EXPECT_EQ(res->summary->start_equity, D("10000"));
+        EXPECT_EQ(res->summary->end_equity, D("9998.5"));
+    }
+
+    // (b) Normal cover after multi-day borrow accrual (with taker fees &
+    // slippage): s.fees includes borrow, realized == end - start, unrealized
+    // == 0.
+    {
+        auto data = std::make_shared<backtest::ReplayDataSource>();
+        data->SetSymbolInfo(
+            {"BTC/USD", D("0.01"), D("0.0001"), D("0.0001"), {}});
+        data->AddBars("BTC/USD", types::Timeframe::kD1,
+                      {bar(0, "50000", "50000", "50000", "50000"),
+                       bar(1, "50000", "50000", "50000", "50000"),
+                       bar(2, "50000", "50000", "50000", "50000"),
+                       bar(3, "48000", "48000", "48000", "48000"),
+                       bar(4, "48000", "48000", "48000", "48000")});
+        backtest::BacktestOptions opts;
+        opts.start = day(0);
+        opts.end = day(5);
+        opts.paper.allow_short = true;
+        opts.paper.short_margin = D("1.5");
+        opts.paper.short_borrow_rate = D("0.0365");
+        opts.paper.maker_fee_rate = D("0.0025");
+        opts.paper.taker_fee_rate = D("0.004");
+        opts.paper.slippage = D("0.0005");
+        opts.paper.initial_balances = {{"USD", D("10000")}};
+
+        auto res = backtest::RunBacktest(
+            data, std::make_unique<ScriptedShortStrategy>(3), opts);
+        ASSERT_OK(res);
+        ASSERT_OK(res->summary);
+        const auto& s = *res->summary;
+        ASSERT_EQ(res->fills.size(), 2u);
+        // Trade fees are 19.99 + 19.2096 = 39.1996; 2 days of borrow adds 1.00.
+        EXPECT_EQ(s.fees, D("40.1996"));
+        EXPECT_EQ(s.realized, s.end_equity - s.start_equity);
+        EXPECT_EQ(s.unrealized, types::Decimal::FromInt(0));
+    }
+
+    // (c) Intra-bar margin call via RestingPrices (including accrued borrow
+    // eroding collateral): bar 3 spikes from 50,000 to 80,000 on leg 1
+    // (day(3) + 8h), and RunBacktest liquidates at the exact borrow-adjusted
+    // threshold (59,066.67) rather than bar.high (80,000), conserving
+    // s.unrealized == 0 when flat!
+    {
+        auto data = std::make_shared<backtest::ReplayDataSource>();
+        data->SetSymbolInfo(
+            {"BTC/USD", D("0.01"), D("0.0001"), D("0.0001"), {}});
+        data->AddBars("BTC/USD", types::Timeframe::kD1,
+                      {bar(0, "50000", "50000", "50000", "50000"),
+                       bar(1, "50000", "50000", "50000", "50000"),
+                       bar(2, "50000", "50000", "50000", "50000"),
+                       bar(3, "50000", "80000", "50000", "80000")});
+        backtest::BacktestOptions opts;
+        opts.start = day(0);
+        opts.end = day(4);
+        opts.paper.allow_short = true;
+        opts.paper.short_margin = D("1.5");
+        opts.paper.short_maintenance_margin = D("1.25");
+        // 36,500 bps = 365%/yr = 1%/day -> on 5,000 USD notional, 50 USD/day.
+        // Short enters at day(1) open (collateral 7,500); by bar 3 leg 1
+        // (day(3) + 8h = 7/3 days = 116.66666666 USD borrow), collateral is
+        // 7,383.33333334 and triggers at floor(7383.33333334 / 0.125, 0.01) +
+        // 0.01 = 59,066.67 (well below un-eroded 60,000.01 and high 80,000).
+        opts.paper.short_borrow_rate = D("3.65");
+        opts.paper.maker_fee_rate = D("0");
+        opts.paper.taker_fee_rate = D("0.004");
+        opts.paper.slippage = D("0");
+        opts.paper.initial_balances = {{"USD", D("10000")}};
+
+        auto res = backtest::RunBacktest(
+            data, std::make_unique<ScriptedShortStrategy>(std::nullopt), opts);
+        ASSERT_OK(res);
+        ASSERT_OK(res->summary);
+        const auto& s = *res->summary;
+        ASSERT_EQ(res->fills.size(), 2u);
+        EXPECT_EQ(res->fills[1].side, Side::kBuy);
+        EXPECT_EQ(res->fills[1].price, D("59066.67"));
+        EXPECT_TRUE(res->positions.empty());
+        // Fee = 20 (open) + 116.66666666 (borrow) + 23.626668 (cover).
+        EXPECT_EQ(s.fees, D("160.29333466"));
+        EXPECT_EQ(s.realized, s.end_equity - s.start_equity);
+        EXPECT_EQ(s.unrealized, types::Decimal::FromInt(0));
+    }
+}
+
+TEST(PaperShort, LargeAnnualBorrowAccruesWithoutOverflow) {
+    Fixture f;
+    AllowShort(f);
+    f.options.initial_balances = {{"USD", D("100000000")}};
+    // 1,000 * 100,000 * 3,000 = 3e11 USD/yr (> INT64_MAX / 10^18 * year_ms).
+    f.options.short_borrow_rate = D("3000");
+    auto venue = f.Make();
+
+    venue->OnQuote(Q("100000.0", "100000.0"));
+    ASSERT_OK(
+        venue->PlaceOrder(Order(Side::kSell, OrderType::kMarket, "1000")));
+    EXPECT_EQ(Bal(*venue, "USD").total, D("200000000"));
+    EXPECT_EQ(Bal(*venue, "USD").locked, D("150000000"));
+
+    // 1 hour = 1 / 8,760 yr -> 3e11 / 8,760 = 34,246,575.34246575...
+    f.clock_seconds.fetch_add(3600);
+    EXPECT_EQ(Bal(*venue, "USD").total, D("165753424.65753425"));
+    EXPECT_EQ(Bal(*venue, "USD").locked, D("115753424.65753425"));
+}
+
+TEST(PaperShort, HighScalePriceAndLargeCollateralTriggerMarginCallCleanly) {
+    Fixture f;
+    AllowShort(f);
+    f.data->info = {"BTC/USD", D("0.0000000000000001"), D("0.01"), D("0.01"),
+                    {}};
+    f.options.short_margin = D("1.5");
+    f.options.short_maintenance_margin = D("1.000000001");
+    f.options.initial_balances = {{"USD", D("10000000000")}};
+    auto venue = f.Make();
+
+    venue->OnQuote(Q("15.0", "15.0"));
+    ASSERT_OK(venue->PlaceOrder(
+        Order(Side::kSell, OrderType::kMarket, "1000000000.01")));
+    EXPECT_EQ(Bal(*venue, "BTC").total, D("-1000000000.01"));
+
+    const auto resting = venue->RestingPrices("BTC/USD");
+    ASSERT_EQ(resting.size(), 1u);
+    const types::Decimal trigger = resting[0];
+    const types::Decimal one_tick_below = trigger - D("0.0000000000000001");
+
+    // One 10^-16 tick below trigger stays open; at trigger (and at a high-scale
+    // quote above it) the margin call fires without shift overflow.
+    types::Quote safe_q;
+    safe_q.symbol = "BTC/USD";
+    safe_q.venue = "fake";
+    safe_q.received_time = types::FromEpochSeconds(1);
+    safe_q.bid = safe_q.ask = one_tick_below;
+    venue->OnQuote(safe_q);
+    EXPECT_EQ(Bal(*venue, "BTC").total, D("-1000000000.01"));
+
+    types::Quote breach_q = safe_q;
+    breach_q.bid = breach_q.ask = trigger;
+    venue->OnQuote(breach_q);
+    EXPECT_EQ(Bal(*venue, "BTC").total, D("0"));
+    EXPECT_EQ(Bal(*venue, "USD").locked, D("0"));
+}
+
+TEST(PaperShort, BorrowExceedingCollateralClampsLockedAtZeroAndConserves) {
+    constexpr std::int64_t kDay = std::int64_t{24} * 3600;
+    Fixture f;
+    AllowShort(f);
+    f.options.short_margin = D("1.5");
+    // 73 = 7,300%/yr = 20%/day -> on 5,000 USD notional, 1,000 USD/day.
+    f.options.short_borrow_rate = D("73");
+    f.options.initial_balances = {{"USD", D("10000")}};
+    auto venue = f.Make();
+
+    venue->OnQuote(Q("50000.0", "50000.0"));
+    ASSERT_OK(venue->PlaceOrder(Order(Side::kSell, OrderType::kMarket, "0.1")));
+    EXPECT_EQ(Bal(*venue, "USD").total, D("15000"));
+    EXPECT_EQ(Bal(*venue, "USD").locked, D("7500"));
+
+    // 10 days accrues 10,000 USD (> 7,500 collateral): locked clamps at 0.
+    f.clock_seconds.fetch_add(10 * kDay);
+    EXPECT_EQ(Bal(*venue, "USD").total, D("5000"));
+    EXPECT_EQ(Bal(*venue, "USD").locked, D("0"));
+    EXPECT_EQ(Bal(*venue, "USD").available, D("5000"));
+    EXPECT_EQ(venue->RestingPrices("BTC/USD"),
+              std::vector<types::Decimal>{D("0.1")});
+
+    // Next open quote triggers margin call, settling all 10,000 USD borrow
+    // without driving locked negative or double-debiting total.
+    venue->OnQuote(Q("50000.0", "50000.0"));
+    EXPECT_EQ(Bal(*venue, "BTC").total, D("0"));
+    EXPECT_EQ(Bal(*venue, "USD").locked, D("0"));
+    EXPECT_EQ(Bal(*venue, "USD").total, D("0"));
+
+    auto fills = venue->GetFills(types::FromEpochSeconds(0));
+    ASSERT_OK(fills);
+    ASSERT_EQ(fills->size(), 2u);
+    EXPECT_EQ((*fills)[1].fee, D("10000"));
+
+    trading::PnlTracker pnl(/*shorts=*/true);
+    for (const auto& fill : *fills) {
+        pnl.Apply(fill);
+    }
+    EXPECT_EQ(pnl.Realized(), D("-10000"));
+    EXPECT_EQ(pnl.Realized(), Bal(*venue, "USD").total - D("10000"));
+}
+
+TEST(PaperShort, DeepeningShortAndAdvancingClockDuringMarginCallConservePnl) {
+    constexpr std::int64_t kDay = std::int64_t{24} * 3600;
+    // Part 1: Deepening an open short (-0.1 -> -0.2) after borrow accrual,
+    // accruing further on the combined short, then covering flat.
+    {
+        Fixture f;
+        f.options.allow_short = true;
+        f.options.short_margin = D("1.5");
+        f.options.short_borrow_rate = D("0.0365");  // 1 bps/day
+        f.options.maker_fee_rate = D("0");
+        f.options.taker_fee_rate = D("0.004");
+        f.options.slippage = D("0");
+        f.options.initial_balances = {{"USD", D("10000")}};
+        auto venue = f.Make();
+
+        venue->OnQuote(Q("50000.0", "50000.0"));
+        ASSERT_OK(
+            venue->PlaceOrder(Order(Side::kSell, OrderType::kMarket, "0.1")));
+        // 2 days on 0.1 @ 50,000 = 1.00 USD borrow.
+        f.clock_seconds.fetch_add(2 * kDay);
+        venue->OnQuote(Q("52000.0", "52000.0"));
+        EXPECT_EQ(Bal(*venue, "USD").total, D("14979"));
+        EXPECT_EQ(Bal(*venue, "USD").locked, D("7499"));
+
+        // Deepen short to -0.2 at 52,000 (fee 20.80, collateral +7,800).
+        ASSERT_OK(
+            venue->PlaceOrder(Order(Side::kSell, OrderType::kMarket, "0.1")));
+        EXPECT_EQ(Bal(*venue, "BTC").total, D("-0.2"));
+        EXPECT_EQ(Bal(*venue, "USD").total, D("20158.2"));
+        EXPECT_EQ(Bal(*venue, "USD").locked, D("15299"));
+
+        // 2 days on 0.2 @ 52,000 = 2.08 USD borrow (total borrow = 3.08 USD).
+        f.clock_seconds.fetch_add(2 * kDay);
+        venue->OnQuote(Q("49000.0", "49000.0"));
+        EXPECT_EQ(Bal(*venue, "USD").total, D("20156.12"));
+        EXPECT_EQ(Bal(*venue, "USD").locked, D("15296.92"));
+
+        // Cover all 0.2 at 49,000 (fee 39.20 + settled borrow 3.08 = 42.28).
+        ASSERT_OK(
+            venue->PlaceOrder(Order(Side::kBuy, OrderType::kMarket, "0.2")));
+        EXPECT_EQ(Bal(*venue, "BTC").total, D("0"));
+        EXPECT_EQ(Bal(*venue, "USD").locked, D("0"));
+        EXPECT_EQ(Bal(*venue, "USD").total, D("10316.92"));
+
+        auto fills = venue->GetFills(types::FromEpochSeconds(0));
+        ASSERT_OK(fills);
+        ASSERT_EQ(fills->size(), 3u);
+        EXPECT_EQ((*fills)[2].fee, D("42.28"));
+
+        trading::PnlTracker pnl(/*shorts=*/true);
+        for (const auto& fill : *fills) {
+            pnl.Apply(fill);
+        }
+        EXPECT_EQ(pnl.Realized(), D("316.92"));
+        EXPECT_EQ(pnl.Realized(), Bal(*venue, "USD").total - D("10000"));
+    }
+
+    // Part 2: Under a live advancing clock, CheckMarginCall stamps the forced
+    // cover >= cancelled order's updated_time and accrues borrow up to fill.
+    {
+        auto data = std::make_shared<FakeDataSource>();
+        trading::PaperOptions opts;
+        opts.allow_short = true;
+        opts.short_margin = D("1.5");
+        opts.short_borrow_rate = D("0.365");  // 10 bps/day
+        opts.maker_fee_rate = D("0");
+        opts.taker_fee_rate = D("0");
+        opts.slippage = D("0");
+        opts.initial_balances = {{"USD", D("10000")}};
+        std::int64_t sec = 1'700'000'000;
+        bool ticking = false;
+        trading::PaperTradingVenue venue(data, opts, [&] {
+            if (ticking) {
+                sec += 60;
+            }
+            return types::FromEpochSeconds(sec);
+        });
+
+        venue.OnQuote(Q("50000.0", "50000.0"));
+        ASSERT_OK(
+            venue.PlaceOrder(Order(Side::kSell, OrderType::kMarket, "0.1")));
+        auto rest = venue.PlaceOrder(
+            Order(Side::kBuy, OrderType::kLimit, "0.1", "45000.0"));
+        ASSERT_OK(rest);
+
+        ticking = true;
+        venue.OnQuote(Q("80000.0", "80000.0"));
+        ticking = false;
+
+        auto cancelled = venue.GetOrder(rest->order_id);
+        auto fills = venue.GetFills(types::FromEpochSeconds(0));
+        ASSERT_OK(cancelled);
+        ASSERT_OK(fills);
+        ASSERT_EQ(fills->size(), 2u);
+        auto forced = venue.GetOrder((*fills)[1].order_id);
+        ASSERT_OK(forced);
+        EXPECT_GE(forced->created_time, cancelled->updated_time);
+        EXPECT_EQ((*fills)[1].time, forced->created_time);
+
+        trading::PnlTracker pnl(/*shorts=*/true);
+        for (const auto& fill : *fills) {
+            pnl.Apply(fill);
+        }
+        EXPECT_EQ(pnl.Realized(), Bal(venue, "USD").total - D("10000"));
     }
 }
 

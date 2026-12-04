@@ -299,7 +299,8 @@ class ConfigParser {
                      "slippage_bps", "default_quote_asset",
                      "cap_limit_fills_at_quote_size", "order_latency_ms",
                      "report_latency_ms", "limit_fill_model", "allow_short",
-                     "short_margin"});
+                     "short_margin", "short_maintenance_margin",
+                     "short_borrow_bps"});
                 !ok) {
                 return std::unexpected(ok.error());
             }
@@ -371,6 +372,30 @@ class ConfigParser {
                 }
                 p.short_margin = *margin;
             }
+            if (const auto* node = paper->get("short_maintenance_margin")) {
+                auto maint = NumberNode(*node, "short_maintenance_margin");
+                if (!maint) {
+                    return std::unexpected(maint.error());
+                }
+                if (*maint < Decimal::FromInt(1)) {
+                    return MakeError(
+                        ErrorCategory::kInvalidArgument,
+                        "[paper] short_maintenance_margin must be at least 1 "
+                        "(the short's own value)");
+                }
+                p.short_maintenance_margin = *maint;
+            }
+            if (p.short_maintenance_margin > p.short_margin) {
+                return MakeError(
+                    ErrorCategory::kInvalidArgument,
+                    "[paper] short_maintenance_margin cannot exceed "
+                    "short_margin");
+            }
+            auto borrow = Bps(*paper, "short_borrow_bps", p.short_borrow_rate);
+            if (!borrow) {
+                return std::unexpected(borrow.error());
+            }
+            p.short_borrow_rate = *borrow;
             for (const auto& [key, latency] :
                  {std::pair{"order_latency_ms", &p.order_latency},
                   std::pair{"report_latency_ms", &p.report_latency}}) {

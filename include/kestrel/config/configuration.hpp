@@ -138,6 +138,8 @@ struct CommonSettings {
 //   limit_fill_model = "cross"   # or "conservative"
 //   allow_short = false          # sells past the holding go short
 //   short_margin = 1.5           # collateral, times the short's value
+//   short_maintenance_margin = 1 # margin call below this multiple
+//   short_borrow_bps = 0         # annualized borrow fee on open shorts
 //   order_latency_ms  = 0        # orders and cancels reach the book later
 //   report_latency_ms = 0        # fills and order states are pushed later
 //
