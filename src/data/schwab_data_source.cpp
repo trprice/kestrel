@@ -3,10 +3,12 @@
 #include <spdlog/spdlog.h>
 
 #include <algorithm>
+#include <cctype>
 #include <condition_variable>
 #include <cstdint>
 #include <map>
 #include <mutex>
+#include <string_view>
 #include <thread>
 
 #include "kestrel/data/guarded_callback.hpp"
@@ -330,6 +332,23 @@ SchwabDataSource::SchwabDataSource(std::shared_ptr<SchwabApi> api,
 
 namespace {
 
+// Schwab rejects a /pricehistory startDate before a symbol's listing (or
+// before 1970) with HTTP 400 ("StartDate must be miliseconds from epoch").
+// Both words must appear, so another 400 that names startDate still fails.
+bool IsStartDateError(const types::Error& error) {
+    if (error.http_status != 400) {
+        return false;
+    }
+    const auto contains = [&](std::string_view needle) {
+        return !std::ranges::search(error.message, needle,
+                                    [](unsigned char a, unsigned char b) {
+                                        return std::tolower(a) == b;
+                                    })
+                    .empty();
+    };
+    return contains("startdate") && contains("epoch");
+}
+
 // GetBars, apart from the data source, for the daily bar poller, which may
 // run on after a call returns.
 types::Result<std::vector<types::Bar>> FetchBars(
@@ -348,14 +367,17 @@ types::Result<std::vector<types::Bar>> FetchBars(
         return MakeError(ErrorCategory::kInvalidArgument,
                          "GetBars: end precedes start");
     }
+    constexpr types::Timestamp kEpoch{};
+    if (end <= kEpoch) {
+        return std::vector<types::Bar>{};
+    }
     const bool intraday = frequency->frequency_type == "minute";
     const auto window = intraday ? kMinuteWindow : kLongWindow;
     const types::Timestamp now = options.clock();
+    const types::Timestamp clamped_start = std::max(start, kEpoch);
 
-    std::vector<types::Bar> bars;
-    for (types::Timestamp since = start; since < end;) {
-        const types::Timestamp until = std::min<types::Timestamp>(
-            end, since + duration_cast<milliseconds>(window));
+    const auto send_range = [&](types::Timestamp req_start,
+                                types::Timestamp req_end) {
         net::HttpRequest request;
         request.url = options.base_url + "/pricehistory";
         request.query = {
@@ -365,21 +387,117 @@ types::Result<std::vector<types::Bar>> FetchBars(
             {"periodType", intraday ? "day" : "year"},
             {"frequencyType", std::string(frequency->frequency_type)},
             {"frequency", std::to_string(frequency->frequency)},
-            {"startDate", std::to_string(types::ToEpochMillis(since - kPad))},
-            {"endDate", std::to_string(types::ToEpochMillis(until + kPad))}};
+            {"startDate", std::to_string(types::ToEpochMillis(req_start))},
+            {"endDate", std::to_string(types::ToEpochMillis(req_end))}};
         if (intraday) {
             // Schwab's default is true.
             request.query["needExtendedHoursData"] =
                 options.extended_hours ? "true" : "false";
         }
-        auto response = util::Retry(
+        return util::Retry(
             options.retry, [&] { return api.Send(request); }, options.sleeper);
-        if (!response) {
-            auto error = response.error();
-            error.message =
-                "schwab pricehistory " + *native + ": " + error.message;
-            return std::unexpected(std::move(error));
+    };
+    const auto wrap_error = [&](types::Error error) {
+        error.message = "schwab pricehistory " + *native + ": " + error.message;
+        return std::unexpected(std::move(error));
+    };
+
+    types::Timestamp min_start = kEpoch;
+    bool any_accepted = false;  // a request answered, candles or none
+    std::vector<types::Bar> bars;
+    for (types::Timestamp since = clamped_start; since < end;) {
+        const types::Timestamp until = std::min<types::Timestamp>(
+            end, since + duration_cast<milliseconds>(window));
+        // Daily and longer candles are stamped midnight US Central (05:00 or
+        // 06:00 UTC) and floored to 00:00 UTC, so an `until` early in a UTC day
+        // (e.g. 01:00Z) still covers that day's candle and must probe to 23:59.
+        const types::Timestamp high =
+            intraday ? until - milliseconds(1)
+                     : floor<days>(until - milliseconds(1)) + days(1) -
+                           milliseconds(1);
+        if (high < min_start) {
+            since = until;
+            continue;
         }
+        const types::Timestamp req_start = std::max(min_start, since - kPad);
+        const types::Timestamp req_end = until + kPad;
+        auto response = send_range(req_start, req_end);
+        if (!response) {
+            if (!IsStartDateError(response.error())) {
+                return wrap_error(std::move(response.error()));
+            }
+            if (high <= req_start) {
+                min_start = std::max(min_start, high + milliseconds(1));
+                since = until;
+                continue;
+            }
+            auto probe = send_range(high, req_end);
+            if (!probe) {
+                if (IsStartDateError(probe.error())) {
+                    min_start = std::max(min_start, high + milliseconds(1));
+                    since = until;
+                    continue;
+                }
+                return wrap_error(std::move(probe.error()));
+            }
+            types::Timestamp bad_ts = req_start;
+            types::Timestamp good_ts = high;
+            net::HttpResponse best = std::move(*probe);
+            // Coarse-to-fine search (days -> hours -> minutes -> ms) finds the
+            // listing day in O(log days) requests while keeping `best` from the
+            // earliest accepted startDate.
+            for (const milliseconds step :
+                 {duration_cast<milliseconds>(days(1)),
+                  duration_cast<milliseconds>(hours(1)),
+                  duration_cast<milliseconds>(minutes(1)), milliseconds(1)}) {
+                const types::Timestamp first(
+                    ((bad_ts.time_since_epoch() / step) + 1) * step);
+                const types::Timestamp last(
+                    ((good_ts.time_since_epoch() - milliseconds(1)) / step) *
+                    step);
+                if (first <= last) {
+                    std::int64_t lo = -1;
+                    std::int64_t hi = (last - first) / step + 1;
+                    while (hi - lo > 1) {
+                        const std::int64_t mid = lo + (hi - lo) / 2;
+                        const types::Timestamp candidate = first + mid * step;
+                        auto res = send_range(candidate, req_end);
+                        if (res) {
+                            hi = mid;
+                            good_ts = candidate;
+                            best = std::move(*res);
+                        } else if (IsStartDateError(res.error())) {
+                            lo = mid;
+                            bad_ts = candidate;
+                        } else {
+                            return wrap_error(std::move(res.error()));
+                        }
+                    }
+                }
+                if (good_ts - bad_ts <= milliseconds(1)) {
+                    break;
+                }
+                // When `good_ts` lands on a `step` boundary, probe 1 ms earlier
+                // to stop at once if exact (e.g. 00:00Z) or descend into the
+                // prior step for intra-step cutoffs (e.g. 05:00Z or 13:30Z).
+                if (good_ts.time_since_epoch() % step == milliseconds(0)) {
+                    const types::Timestamp check = good_ts - milliseconds(1);
+                    auto res = send_range(check, req_end);
+                    if (res) {
+                        good_ts = check;
+                        best = std::move(*res);
+                    } else if (IsStartDateError(res.error())) {
+                        bad_ts = check;
+                        break;
+                    } else {
+                        return wrap_error(std::move(res.error()));
+                    }
+                }
+            }
+            min_start = std::max(min_start, good_ts);
+            response = std::move(best);
+        }
+        any_accepted = true;
         auto json = util::ParseJson(response->body);
         if (!json) {
             return std::unexpected(json.error());
@@ -421,7 +539,7 @@ types::Result<std::vector<types::Bar>> FetchBars(
                 }
                 *out = *decimal;
             }
-            if (bar.open_time >= start && bar.open_time < end &&
+            if (bar.open_time >= clamped_start && bar.open_time < end &&
                 BarEnd(bar.open_time, tf) <= now) {
                 bars.push_back(bar);
             }
@@ -433,8 +551,30 @@ types::Result<std::vector<types::Bar>> FetchBars(
     const auto dupes = std::ranges::unique(bars, {}, &types::Bar::open_time);
     bars.erase(dupes.begin(), dupes.end());
 
-    if (intraday && start + kHistoryGap < std::min(end, now) &&
-        (bars.empty() || bars.front().open_time > start + kHistoryGap)) {
+    const types::Timestamp effective_start = std::max(clamped_start, min_start);
+    if (min_start > clamped_start) {
+        // Schwab refused a start as before the listing. Say so: should it
+        // refuse every start (a changed API, say), the empty answer would
+        // otherwise pass for a symbol listed after `end`. An accepted start
+        // with no candles (a weekend, or before the intraday history) is
+        // not that.
+        if (!any_accepted) {
+            spdlog::warn(
+                "schwab: {} {} refused every start from {} to {} as before "
+                "the listing; no bars",
+                *native, types::ToString(tf), types::FormatIso8601(start),
+                types::FormatIso8601(end));
+        } else {
+            spdlog::info(
+                "schwab: {} {} refused starts before {} as before the "
+                "listing ({} asked for)",
+                *native, types::ToString(tf), types::FormatIso8601(min_start),
+                types::FormatIso8601(start));
+        }
+    }
+    if (intraday && effective_start + kHistoryGap < std::min(end, now) &&
+        (bars.empty() ||
+         bars.front().open_time > effective_start + kHistoryGap)) {
         spdlog::warn(
             "schwab: {} {} bars start {} although {} was asked for; Schwab "
             "keeps a limited intraday history (about 48 days of 1-minute "

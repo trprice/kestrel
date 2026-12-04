@@ -16,12 +16,15 @@
 namespace kestrel::testing {
 
 // Captures error-level lines logged to spdlog's default logger while it lives
-// (the lines Discord alerts send). Construct before starting threads that log,
-// and destroy after joining them, since spdlog's sink vector is unsynchronised.
+// (the lines Discord alerts send), or those at `level` and above. Construct
+// before starting threads that log, and destroy after joining them, since
+// spdlog's sink vector is unsynchronised. The logger's own level still
+// applies.
 class ErrorLines {
    public:
-    ErrorLines() : mSink(std::make_shared<Sink>()) {
-        mSink->set_level(spdlog::level::err);
+    explicit ErrorLines(spdlog::level::level_enum level = spdlog::level::err)
+        : mSink(std::make_shared<Sink>()) {
+        mSink->set_level(level);
         spdlog::default_logger()->sinks().push_back(mSink);
     }
     ~ErrorLines() { std::erase(spdlog::default_logger()->sinks(), mSink); }

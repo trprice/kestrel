@@ -105,7 +105,6 @@ Sections in priority order: safety first, then what is in use.
 
 ### Backtesting and research
 - [#23](https://github.com/trprice/kestrel/issues/23) Review the paper runs once each has a few weeks of trades
-- [#24](https://github.com/trprice/kestrel/issues/24) Schwab `pricehistory` refuses a start before a symbol's listing
 - [#25](https://github.com/trprice/kestrel/issues/25) Bad prints: finish the `bar_flags` rollout and check bars at import
 - [#26](https://github.com/trprice/kestrel/issues/26) Check the backtest against more live runs
 - [#27](https://github.com/trprice/kestrel/issues/27) Parameter sweeps and walk-forward testing
@@ -1162,6 +1161,9 @@ the header of the code concerned.
       each close: a stop filled only on a close beyond it, at that close.
 
 ### Schwab data, polish
+- [x] Schwab `GetBars` clamps pre-1970 starts to the Unix epoch and searches
+      forward when `/pricehistory` refuses a `startDate` before a symbol's
+      listing ([#24](https://github.com/trprice/kestrel/issues/24)).
 - [x] `config/schwab.example.toml`: a commented paper setup with the
       authorization steps; `config/schwab.toml` and the token file's
       temporary files are git- and docker-ignored.

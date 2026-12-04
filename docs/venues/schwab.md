@@ -128,8 +128,14 @@ than an error.
   fetched in pages, each retried on a timeout, 429 or server error.
 - **History**: Schwab keeps a limited intraday history. In Nov 2026, for SPY:
   1-minute bars went back about 48 days, 5-minute about 200, 30-minute about
-  260, and daily bars to 1993. Days before that come back empty, not as an
-  error, and Kestrel logs a range that starts before the history.
+  260, and daily bars to 1993. Days before the intraday history come back
+  empty, not as an error, and Kestrel logs a range that starts before it. A
+  `startDate` before a symbol's listing (or before 1970) is refused with HTTP
+  400 (`"StartDate must be miliseconds from epoch"`); `GetBars` clamps
+  pre-1970 starts to the Unix epoch and searches forward to the listing
+  (returning no bars when the whole range precedes it). When a start
+  is refused, it logs the earliest one Schwab took, or warns that Schwab
+  took none.
 - **Unknown symbols** also come back empty, not as an error.
 - **Sessions**: intraday bars are the regular session's unless `[schwab]
   extended_hours` is set; then they include the pre-market, after hours and
@@ -465,7 +471,9 @@ Seen on the live API in Nov 2026:
 Not in the documents, and found live:
 
 - `/pricehistory` answers in whole days and keeps a limited intraday history;
-  unknown symbols and days before the history come back empty.
+  unknown symbols and days before the intraday history come back empty, while a
+  `startDate` before a symbol's listing is refused with HTTP 400 (`"StartDate
+  must be miliseconds from epoch"`).
 - `needExtendedHoursData` defaults to true, and extended hours include the
   overnight session.
 - `userPreference` works for an app with only the market data product.

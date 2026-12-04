@@ -102,8 +102,11 @@ types::Result<SchwabFrequency> SchwabFrequencyFor(types::Timeframe timeframe);
 // request, daily and longer twenty years. Schwab keeps a limited intraday
 // history (in Nov 2026 about 48 days of 1-minute bars, 200 of 5-minute and
 // 260 of 30-minute; daily back to 1993 for SPY): older days come back empty,
-// and a range that starts before the history is logged. An unknown symbol
-// also comes back empty, not as an error. Intraday bars are the regular
+// and a range that starts before the history is logged. Schwab refuses a
+// startDate before 1970 or before a symbol's listing (HTTP 400, "StartDate
+// must be miliseconds from epoch"); pre-1970 starts are clamped to the epoch
+// and pre-listing ones searched forward to the listing. An unknown symbol
+// comes back empty, not as an error. Intraday bars are the regular
 // session's unless extended_hours is set (then also pre-market, after hours
 // and the overnight session). Daily, weekly and monthly bars are stamped
 // midnight US Central at Schwab; here they open at 00:00 UTC of their date.

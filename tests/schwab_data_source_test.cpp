@@ -11,9 +11,13 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <set>
+#include <string>
 #include <utility>
 #include <vector>
 
+#include "error_lines.hpp"
+#include "kestrel/data/recent_bars.hpp"
 #include "kestrel/types/market_hours.hpp"
 #include "test_helpers.hpp"
 
@@ -328,6 +332,320 @@ TEST_F(SchwabDataSourceTest,
                                   At("2026-11-03T14:30:00Z"),
                                   At("2026-11-03T15:00:00Z")));
     EXPECT_EQ(calls, 1);
+}
+
+// As Schwab answers /pricehistory when startDate precedes a symbol's listing
+// (or the Unix epoch), typo included.
+constexpr const char* kStartDateRefused =
+    R"({"errors":[{"status":"400","title":"Bad Request",)"
+    R"("detail":"StartDate must be miliseconds from epoch"}]})";
+
+// Serves `candles` (each at an exact timestamp) for requests whose startDate
+// is at or after `listing`, and refuses earlier or negative starts with
+// Schwab's StartDate 400.
+auto ServeFromListing(types::Timestamp listing,
+                      std::vector<std::pair<const char*, const char*>> series) {
+    const std::int64_t cutoff = types::ToEpochMillis(listing);
+    return [cutoff, series = std::move(series)](const net::HttpRequest& r)
+               -> types::Result<net::HttpResponse> {
+        const std::int64_t start_ms = std::stoll(r.query.at("startDate"));
+        const std::int64_t end_ms = std::stoll(r.query.at("endDate"));
+        EXPECT_GE(start_ms, 0);
+        EXPECT_LT(start_ms, end_ms);
+        if (start_ms < 0 || start_ms < cutoff) {
+            return Status(400, kStartDateRefused);
+        }
+        std::vector<std::string> out;
+        for (const auto& [iso, close] : series) {
+            const std::int64_t ts = types::ToEpochMillis(At(iso));
+            if (ts >= start_ms && ts <= end_ms) {
+                out.push_back(Candle(iso, close));
+            }
+        }
+        return net::HttpResponse{200, Candles(out), {}};
+    };
+}
+
+TEST_F(SchwabDataSourceTest,
+       SearchesForwardWhenDailyRequestStartsBeforeListing) {
+    // Twenty years asked for on a symbol listed in June 2024: binary-searches
+    // to the listing without re-fetching any (startDate, endDate) pair.
+    mHttp->reply = ServeFromListing(At("2024-06-17T00:00:00Z"),
+                                    {{"2024-06-17T05:00:00Z", "101"},
+                                     {"2024-06-18T05:00:00Z", "102"},
+                                     {"2026-11-02T06:00:00Z", "150"}});
+    auto bars =
+        Source().GetBars("IPO", Timeframe::kD1, At("2006-11-10T00:00:00Z"),
+                         At("2026-11-04T00:00:00Z"));
+    ASSERT_OK(bars);
+    ASSERT_EQ(bars->size(), 3u);
+    EXPECT_EQ((*bars)[0].open_time, At("2024-06-17T00:00:00Z"));
+    EXPECT_EQ((*bars)[0].close, types::Decimal::FromInt(101));
+    EXPECT_EQ((*bars)[1].open_time, At("2024-06-18T00:00:00Z"));
+    EXPECT_EQ((*bars)[2].open_time, At("2026-11-02T00:00:00Z"));
+    EXPECT_LE(mHttp->requests.size(), 16u);
+
+    std::set<std::pair<std::string, std::string>> seen;
+    for (const auto& r : mHttp->requests) {
+        EXPECT_TRUE(
+            seen.emplace(r.query.at("startDate"), r.query.at("endDate")).second)
+            << "duplicate fetch for startDate=" << r.query.at("startDate");
+    }
+
+    // Also recovers when Schwab's listing cutoff is midnight US Central
+    // (05:00 UTC) rather than midnight UTC, keeping the listing day's candle,
+    // even when `end` is early on that UTC day (01:00Z < 05:00Z).
+    mHttp->requests.clear();
+    mHttp->reply = ServeFromListing(At("2024-06-17T05:00:00Z"),
+                                    {{"2024-06-17T05:00:00Z", "101"},
+                                     {"2024-06-18T05:00:00Z", "102"}});
+    auto central =
+        Source().GetBars("IPO", Timeframe::kD1, At("2024-01-01T00:00:00Z"),
+                         At("2024-07-01T00:00:00Z"));
+    ASSERT_OK(central);
+    ASSERT_EQ(central->size(), 2u);
+    EXPECT_EQ((*central)[0].open_time, At("2024-06-17T00:00:00Z"));
+
+    mHttp->requests.clear();
+    auto early_end =
+        Source().GetBars("IPO", Timeframe::kD1, At("2024-06-01T00:00:00Z"),
+                         At("2024-06-17T01:00:00Z"));
+    ASSERT_OK(early_end);
+    ASSERT_EQ(early_end->size(), 1u);
+    EXPECT_EQ((*early_end)[0].open_time, At("2024-06-17T00:00:00Z"));
+}
+
+TEST_F(SchwabDataSourceTest,
+       SearchesForwardAcrossIntradayPagesStartingBeforeListing) {
+    // Four 10-day pages: the first precedes the listing (skipped in one end
+    // probe), the second holds the market-open listing, and the later pages
+    // clamp their padded starts to the discovered listing so they succeed at
+    // once.
+    mHttp->reply = ServeFromListing(At("2026-10-20T13:30:00Z"),
+                                    {{"2026-10-20T13:30:00Z", "50"},
+                                     {"2026-10-20T13:35:00Z", "51"},
+                                     {"2026-10-26T14:00:00Z", "52"},
+                                     {"2026-11-02T15:00:00Z", "53"}});
+    auto bars =
+        Source().GetBars("IPO", Timeframe::kM5, At("2026-10-01T00:00:00Z"),
+                         At("2026-11-04T00:00:00Z"));
+    ASSERT_OK(bars);
+    ASSERT_EQ(bars->size(), 4u);
+    EXPECT_EQ((*bars)[0].open_time, At("2026-10-20T13:30:00Z"));
+    EXPECT_EQ((*bars)[3].open_time, At("2026-11-02T15:00:00Z"));
+
+    // Page 1 ([Oct 1, Oct 11)): initial + end probe = 2 requests.
+    ASSERT_GE(mHttp->requests.size(), 4u);
+    EXPECT_EQ(mHttp->requests[0].query.at("startDate"),
+              Ms("2026-09-30T00:00:00Z"));
+    EXPECT_EQ(mHttp->requests[1].query.at("startDate"),
+              Ms("2026-10-10T23:59:59.999Z"));
+    // The last two pages ([Oct 21, Oct 31) and [Oct 31, Nov 4)) each take one
+    // request; page 3's 1-day pad is clamped at the listing (Oct 20 13:30Z).
+    const auto n = mHttp->requests.size();
+    EXPECT_EQ(mHttp->requests[n - 2].query.at("startDate"),
+              Ms("2026-10-20T13:30:00Z"));
+    EXPECT_EQ(mHttp->requests[n - 1].query.at("startDate"),
+              Ms("2026-10-30T00:00:00Z"));
+}
+
+TEST_F(SchwabDataSourceTest, ClampsStartsBeforeUnixEpoch) {
+    // A range wholly at or before 1970-01-01T00:00:00Z returns empty without
+    // calling Schwab; inverted pre-1970 bounds are still invalid.
+    auto pre_epoch =
+        Source().GetBars("SPY", Timeframe::kD1, At("1960-01-01T00:00:00Z"),
+                         At("1970-01-01T00:00:00Z"));
+    ASSERT_OK(pre_epoch);
+    EXPECT_TRUE(pre_epoch->empty());
+    EXPECT_FALSE(Source().GetBars("SPY", Timeframe::kD1,
+                                  At("1965-01-01T00:00:00Z"),
+                                  At("1960-01-01T00:00:00Z")));
+    EXPECT_TRUE(mHttp->requests.empty());
+
+    // A start on 1970-01-01 whose 1-day pad would cross below 0 clamps
+    // startDate to 0.
+    Reply(Candles({Candle("1970-01-02T06:00:00Z", "10")}));
+    auto jan_1970 =
+        Source().GetBars("SPY", Timeframe::kD1, At("1970-01-01T12:00:00Z"),
+                         At("1970-01-05T00:00:00Z"));
+    ASSERT_OK(jan_1970);
+    ASSERT_EQ(jan_1970->size(), 1u);
+    ASSERT_EQ(mHttp->requests.size(), 1u);
+    EXPECT_EQ(mHttp->requests[0].query.at("startDate"), "0");
+
+    // A 1961 start (as RecentBars asks for `bars 1d 3000` at max_span) clamps
+    // to 0, never sends a negative startDate, and still recovers to a 2024
+    // listing.
+    mHttp->requests.clear();
+    mHttp->reply = ServeFromListing(At("2024-06-15T00:00:00Z"),
+                                    {{"2024-06-17T05:00:00Z", "200"},
+                                     {"2026-11-02T06:00:00Z", "250"}});
+    auto from_1961 =
+        Source().GetBars("IPO", Timeframe::kD1, At("1961-02-15T00:00:00Z"),
+                         At("2026-11-04T00:00:00Z"));
+    ASSERT_OK(from_1961);
+    ASSERT_EQ(from_1961->size(), 2u);
+    EXPECT_EQ((*from_1961)[0].open_time, At("2024-06-17T00:00:00Z"));
+    EXPECT_EQ((*from_1961)[1].open_time, At("2026-11-02T00:00:00Z"));
+    ASSERT_FALSE(mHttp->requests.empty());
+    EXPECT_EQ(mHttp->requests[0].query.at("startDate"), "0");
+    for (const auto& r : mHttp->requests) {
+        EXPECT_FALSE(r.query.at("startDate").starts_with('-'))
+            << r.query.at("startDate");
+    }
+}
+
+TEST_F(SchwabDataSourceTest, ReturnsEmptyWhenWholeRangePrecedesListing) {
+    mHttp->reply = ServeFromListing(At("2025-06-16T00:00:00Z"),
+                                    {{"2025-06-16T05:00:00Z", "100"}});
+    testing::ErrorLines warnings(spdlog::level::warn);
+    auto before =
+        Source().GetBars("IPO", Timeframe::kD1, At("2020-01-01T00:00:00Z"),
+                         At("2025-06-16T00:00:00Z"));
+    ASSERT_OK(before);
+    EXPECT_TRUE(before->empty());
+    // Initial request + one end-of-range probe.
+    EXPECT_EQ(mHttp->requests.size(), 2u);
+    // Not silent: were Schwab to refuse every start, this is the trace.
+    EXPECT_EQ(warnings.Count("IPO 1d refused every start from "
+                             "2020-01-01T00:00:00"),
+              1u);
+}
+
+TEST_F(SchwabDataSourceTest, LogsWhereAYoungSymbolsHistoryStarts) {
+    mHttp->reply = ServeFromListing(At("2024-06-17T00:00:00Z"),
+                                    {{"2024-06-17T05:00:00Z", "101"}});
+    testing::ErrorLines lines(spdlog::level::info);
+    auto bars =
+        Source().GetBars("IPO", Timeframe::kD1, At("2024-01-01T00:00:00Z"),
+                         At("2024-07-01T00:00:00Z"));
+    ASSERT_OK(bars);
+    ASSERT_EQ(bars->size(), 1u);
+    EXPECT_EQ(lines.Count("IPO 1d refused starts before "
+                          "2024-06-17T00:00:00.000Z as before the listing"),
+              1u);
+    EXPECT_EQ(lines.Count("refused every start"), 0u);
+
+    // A start accepted with no candles in the range (here the listing's
+    // first days have none) is no refusal of every start.
+    testing::ErrorLines empty(spdlog::level::info);
+    mHttp->reply = ServeFromListing(At("2024-06-17T00:00:00Z"), {});
+    auto none =
+        Source().GetBars("IPO", Timeframe::kD1, At("2024-01-01T00:00:00Z"),
+                         At("2024-07-01T00:00:00Z"));
+    ASSERT_OK(none);
+    EXPECT_TRUE(none->empty());
+    EXPECT_EQ(empty.Count("refused every start"), 0u);
+    EXPECT_EQ(empty.Count("IPO 1d refused starts before 2024-06-17"), 1u);
+
+    // A symbol with all its history logs neither.
+    testing::ErrorLines quiet(spdlog::level::info);
+    Reply(Candles({Candle("2024-06-17T05:00:00Z", "10")}));
+    ASSERT_OK(Source().GetBars("SPY", Timeframe::kD1,
+                               At("2024-06-01T00:00:00Z"),
+                               At("2024-07-01T00:00:00Z")));
+    EXPECT_EQ(quiet.Count("refused"), 0u);
+}
+
+TEST_F(SchwabDataSourceTest, RecentBarsReturnsAvailableBarsForYoungSymbol) {
+    // End-to-end `bars 1d 3000` on a symbol listed a year ago.
+    mHttp->reply = ServeFromListing(At("2025-11-03T00:00:00Z"),
+                                    {{"2025-11-03T06:00:00Z", "100"},
+                                     {"2025-11-04T06:00:00Z", "101"},
+                                     {"2026-11-02T06:00:00Z", "140"}});
+    auto source = Source();
+    auto bars = RecentBars(source, "IPO", Timeframe::kD1, 3000, mNow);
+    ASSERT_OK(bars);
+    ASSERT_EQ(bars->size(), 3u);
+    EXPECT_EQ((*bars)[0].open_time, At("2025-11-03T00:00:00Z"));
+    EXPECT_EQ((*bars)[1].open_time, At("2025-11-04T00:00:00Z"));
+    EXPECT_EQ((*bars)[2].open_time, At("2026-11-02T00:00:00Z"));
+}
+
+TEST_F(SchwabDataSourceTest, NonStartDateBadRequestsStillFailImmediately) {
+    mHttp->reply = [](const net::HttpRequest&) {
+        return Status(400,
+                      R"({"errors":[{"status":"400","title":"Bad Request",)"
+                      R"("detail":"Invalid symbol parameter"}]})");
+    };
+    auto bad =
+        Source().GetBars("SPY", Timeframe::kD1, At("2020-01-01T00:00:00Z"),
+                         At("2026-11-04T00:00:00Z"));
+    ASSERT_FALSE(bad.has_value());
+    EXPECT_EQ(bad.error().category, types::ErrorCategory::kRejected);
+    EXPECT_EQ(bad.error().http_status, 400);
+    EXPECT_EQ(mHttp->requests.size(), 1u);
+
+    // Nor does a 400 that names startDate for another reason.
+    mHttp->requests.clear();
+    mHttp->reply = [](const net::HttpRequest&) {
+        return Status(400,
+                      R"({"errors":[{"status":"400","title":"Bad Request",)"
+                      R"("detail":"startDate must precede endDate"}]})");
+    };
+    auto other =
+        Source().GetBars("SPY", Timeframe::kD1, At("2020-01-01T00:00:00Z"),
+                         At("2026-11-04T00:00:00Z"));
+    ASSERT_FALSE(other.has_value());
+    EXPECT_EQ(other.error().http_status, 400);
+    EXPECT_EQ(mHttp->requests.size(), 1u);
+
+    // A non-StartDate failure on the end-of-chunk probe or mid-search stops
+    // immediately with the pricehistory prefix instead of masking the error.
+    int probe_calls = 0;
+    mHttp->requests.clear();
+    mHttp->reply = [&probe_calls](const net::HttpRequest&) {
+        return ++probe_calls == 1 ? Status(400, kStartDateRefused)
+                                  : Status(403, "Forbidden");
+    };
+    auto probe_err =
+        Source().GetBars("IPO", Timeframe::kD1, At("2020-01-01T00:00:00Z"),
+                         At("2026-11-04T00:00:00Z"));
+    ASSERT_FALSE(probe_err.has_value());
+    EXPECT_EQ(probe_err.error().category, types::ErrorCategory::kAuth);
+    EXPECT_NE(probe_err.error().message.find("schwab pricehistory IPO: "),
+              std::string::npos);
+    EXPECT_EQ(probe_calls, 2);
+
+    int search_calls = 0;
+    mHttp->requests.clear();
+    mHttp->reply = [&search_calls](const net::HttpRequest&) {
+        ++search_calls;
+        if (search_calls == 1) {
+            return Status(400, kStartDateRefused);
+        }
+        if (search_calls == 2) {
+            return types::Result<net::HttpResponse>(
+                net::HttpResponse{200, Candles({}), {}});
+        }
+        return Status(400, "Bad frequencyType");
+    };
+    auto search_err =
+        Source().GetBars("IPO", Timeframe::kD1, At("2020-01-01T00:00:00Z"),
+                         At("2026-11-04T00:00:00Z"));
+    ASSERT_FALSE(search_err.has_value());
+    EXPECT_EQ(search_err.error().category, types::ErrorCategory::kRejected);
+    EXPECT_NE(search_err.error().message.find("schwab pricehistory IPO: "),
+              std::string::npos);
+    EXPECT_EQ(search_calls, 3);
+}
+
+TEST_F(SchwabDataSourceTest, RefinesSubMinuteListingCutoffWithoutDuplicates) {
+    mHttp->reply = ServeFromListing(At("2026-11-03T14:30:12.345Z"),
+                                    {{"2026-11-03T14:31:00Z", "75"}});
+    auto bars =
+        Source().GetBars("IPO", Timeframe::kM1, At("2026-11-03T14:00:00Z"),
+                         At("2026-11-03T15:00:00Z"));
+    ASSERT_OK(bars);
+    ASSERT_EQ(bars->size(), 1u);
+    EXPECT_EQ((*bars)[0].open_time, At("2026-11-03T14:31:00Z"));
+
+    std::set<std::pair<std::string, std::string>> seen;
+    for (const auto& r : mHttp->requests) {
+        EXPECT_TRUE(
+            seen.emplace(r.query.at("startDate"), r.query.at("endDate")).second)
+            << "duplicate fetch for startDate=" << r.query.at("startDate");
+    }
 }
 
 // As /markets answered on Nov 5 2026.
