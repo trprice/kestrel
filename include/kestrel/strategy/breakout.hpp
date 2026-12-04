@@ -230,8 +230,8 @@ class Breakout : public Strategy {
     // volume_ratio: whether `bar`, the newest, traded enough.
     bool VolumeConfirms(Context& context, const types::Bar& bar) const;
     void Exit(Context& context, const char* why);
-    // Cancels the entry: flat, or long if it had partly filled; still armed
-    // if the cancel failed or the venue says it filled.
+    // Cancels the entry: flat, or long if it had partly filled; still armed or
+    // entering if the cancel failed or the venue says it filled.
     void Disarm(Context& context);
     // On the entry's (whole or partial) fill: long mHeld, the stop placed.
     void GoLong(Context& context);
@@ -324,19 +324,28 @@ class Breakout : public Strategy {
         bool is_reversal = false;
         std::string client_order_id;
         std::size_t trade = 0;
+        bool flatten = false;
     };
     std::optional<UnansweredEntry> mUnansweredEntry;
     std::optional<UnansweredEntry> mLateEntry;
     bool mDisarmOnAdopt = false;
+    // flatten_at_close: from OnSessionClosing until OnSessionOpen, so no new
+    // intraday trade or reversal starts after the hook and any late fill
+    // flattens.
+    bool mClosingSession = false;
+    // flatten_at_close: this trade reached OnSessionClosing (or filled after
+    // it) and must flatten rather than rest overnight.
+    bool mFlattenTrade = false;
     UnansweredCloser mUnansweredCloser = UnansweredCloser::kNone;
     bool mUnansweredExit = false;
     std::size_t mReconcileFailures = 0;
-    // kLong: an exit due at the next open (daily bars), or deferred because an
-    // unanswered closer or stop cancel has not settled yet.
+    // kLong: an exit due at the next open, or deferred until an unanswered
+    // closer or stop cancel settles.
     const char* mExitDue = nullptr;
     std::string mEntryId;
     std::string mStopId;
     std::string mExitId;
+    types::Decimal mExitRemaining;  // shares still to fill on mExitId
     // resting_target: the target's limit, paired with mStopId.
     std::string mTargetId;
     // Every order placed to close this trade, by id, with what it was ("the

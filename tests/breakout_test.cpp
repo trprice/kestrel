@@ -9,6 +9,7 @@
 
 #include "kestrel/backtest/backtest.hpp"
 #include "kestrel/backtest/replay_data_source.hpp"
+#include "kestrel/trading/session_gated_venue.hpp"
 #include "strategy_fakes.hpp"
 #include "test_helpers.hpp"
 
@@ -389,14 +390,14 @@ class DailySession : public types::TradingCalendar {
 };
 
 // Hour 6's bar reaches the target but closes at 07:00, after the market:
-// the exit waits (the stop resting overnight), is called for at the close of
-// the next session's first bar, hour 28's (04:00 to 05:00 the next day), and
-// sells at hour 29's open.
+// the due exit is remembered (the stop resting overnight) and sells at the
+// next session's open (04:30 the next day), even when that bar closes below
+// the target.
 TEST(Breakout, ATargetReachedAfterTheCloseExitsInTheNextSession) {
     std::vector<std::array<const char*, 4>> after = {
         {"12.5", "14", "12.4", "13.8"}, {"13.8", "15.5", "13.5", "15.2"}};
     for (int h = 7; h <= 29; ++h) {
-        after.push_back({"15.3", "15.3", "15.3", "15.3"});
+        after.push_back({"14.5", "14.6", "14.4", "14.5"});
     }
     auto data = Nr4Then(after);
     data->SetHours(std::make_shared<types::MarketHours>(
@@ -407,8 +408,8 @@ TEST(Breakout, ATargetReachedAfterTheCloseExitsInTheNextSession) {
     ASSERT_EQ(result->fills.size(), 2u);
     EXPECT_EQ(result->fills[0].price, D("13.01"));
     EXPECT_EQ(result->fills[1].side, Side::kSell);
-    EXPECT_EQ(result->fills[1].time, Hour(29));
-    EXPECT_EQ(result->fills[1].price, D("15.3"));
+    EXPECT_EQ(result->fills[1].time, Hour(28) + std::chrono::minutes(30));
+    EXPECT_EQ(result->fills[1].price, D("14.5"));
 }
 
 BreakoutParams Throwback() {
@@ -1702,6 +1703,8 @@ TEST(Breakout, AnUnansweredSpotExitAlreadySoldIsNotSentAgain) {
               "breakout symbol=BTC/USD: long closed by order exit-unseen at "
               "12; entered at 13.01");
 
+    // In the new session, the next setup can arm.
+    strategy.OnSessionOpen(context);
     Feed(strategy, context, {"12", "14", "10", "12"});
     Feed(strategy, context, {"12", "13", "10", "12"});
     Feed(strategy, context, {"12", "15", "10", "12"});
@@ -2242,14 +2245,19 @@ TEST(Breakout, ARejectedPutBackStopKeepsTheUnansweredExitTracked) {
 }
 
 TEST(Breakout, ARefusedRetryOfAnUnansweredExitIsNotRepeated) {
-    Breakout strategy(FlattenAtClose());
+    Breakout strategy(Params());
     FakeContext context;
     HoldsBtc(context, "1");
-    FlattenUnanswered(strategy, context);
-    ASSERT_EQ(context.venue.orders.size(), 3u);  // the stop placed again
-    // The retry is refused outright: the long is protected again, and the
-    // one-off flatten is not tried a third time.
+    Feed(strategy, context);
+    strategy.OnFill(context, FillOf("order-1", Side::kBuy, "1", "13.01"));
+    context.venue.cancel_result = trading::CancelOutcome::kCancelled;
     context.venue.reject_type = types::OrderType::kMarket;
+    context.venue.reject_type_category = types::ErrorCategory::kTimeout;
+    Feed(strategy, context, {"13", "15.5", "13", "15.2"});  // target: timeout
+    context.venue.reject_type_category.reset();
+    ASSERT_EQ(context.venue.orders.size(), 3u);  // the stop placed again
+    // The retry on a bar below the target is refused outright: the long is
+    // protected again, and the target exit is not tried on a quiet bar.
     Feed(strategy, context, kQuietBar);
     ASSERT_EQ(context.venue.orders.size(), 4u);
     EXPECT_EQ(context.venue.orders[3].type, types::OrderType::kStop);
@@ -3856,12 +3864,12 @@ TEST(Breakout,
             EXPECT_EQ(ctx.venue.orders[0].quantity, D("0.4"));
             EXPECT_EQ(ctx.venue.orders[0].stop_price, D("10.98"));
         } else {
-            ASSERT_EQ(ctx.venue.cancels,
-                      (std::vector<std::string>{"entry-44", "order-1"}));
-            ASSERT_GE(ctx.venue.orders.size(), 2u);
-            EXPECT_EQ(ctx.venue.orders.back().type, types::OrderType::kMarket);
-            EXPECT_EQ(ctx.venue.orders.back().side, Side::kSell);
-            EXPECT_EQ(ctx.venue.orders.back().quantity, D("0.4"));
+            // Direct market flatten without placing and cancelling a stop.
+            ASSERT_EQ(ctx.venue.cancels, std::vector<std::string>{"entry-44"});
+            ASSERT_EQ(ctx.venue.orders.size(), 1u);
+            EXPECT_EQ(ctx.venue.orders[0].type, types::OrderType::kMarket);
+            EXPECT_EQ(ctx.venue.orders[0].side, Side::kSell);
+            EXPECT_EQ(ctx.venue.orders[0].quantity, D("0.4"));
         }
     }
     {
@@ -3894,6 +3902,944 @@ TEST(Breakout,
         EXPECT_EQ(ctx.venue.orders[0].type, types::OrderType::kStop);
         EXPECT_EQ(ctx.venue.orders[0].quantity, D("0.4"));
     }
+}
+
+namespace {
+
+// A regular 09:30 to 16:00 UTC session every day, for 30-minute intraday
+// close-bar tests (15:30..16:00 closes right as the market closes).
+class EquitySession : public types::TradingCalendar {
+   public:
+    std::optional<types::TradingDay> On(
+        std::chrono::year_month_day date) const override {
+        const types::Timestamp day{std::chrono::sys_days{date}};
+        const auto open = day + std::chrono::minutes(9 * 60 + 30);
+        const auto close = day + std::chrono::minutes(16 * 60);
+        return types::TradingDay{open, open, close, close};
+    }
+    std::chrono::year_month_day DateAt(types::Timestamp t) const override {
+        return std::chrono::year_month_day{
+            std::chrono::floor<std::chrono::days>(t)};
+    }
+};
+
+types::Timestamp HalfHour(int day, int hour, int minute) {
+    return Day(day) + std::chrono::minutes(hour * 60 + minute);
+}
+
+// Builds a 30m ReplayDataSource on EquitySession: day 0 has 13 bars
+// (09:30..15:30). Slots 0..5 (09:30..12:00) are wide quiet bars, slots 6..10
+// (12:30..14:30) form the NR4 setup (mirrored when `mirrored` is true) arming
+// at 15:00, slot 11 (15:00..15:30) is `entry_bar`, slot 12 (15:30..16:00) is
+// `close_bar` (closing at 16:00 with !MarketOpen()), and day 1's 09:30 and
+// 10:00 bars are `next_open_bar`.
+std::shared_ptr<ReplayDataSource> HalfHourCloseBars(
+    std::array<const char*, 4> entry_bar, std::array<const char*, 4> close_bar,
+    std::array<const char*, 4> next_open_bar, bool mirrored = false) {
+    auto data = std::make_shared<ReplayDataSource>();
+    std::vector<types::Bar> series;
+    const types::Decimal about = D("25");
+    const auto push = [&](types::Timestamp t, std::array<const char*, 4> b) {
+        types::Bar bar;
+        bar.open_time = t;
+        if (!mirrored) {
+            bar.open = D(b[0]);
+            bar.high = D(b[1]);
+            bar.low = D(b[2]);
+            bar.close = D(b[3]);
+        } else {
+            bar.open = about - D(b[0]);
+            bar.high = about - D(b[2]);
+            bar.low = about - D(b[1]);
+            bar.close = about - D(b[3]);
+        }
+        series.push_back(bar);
+    };
+    // 09:30..12:00 (slots 0..5): wide quiet bars.
+    for (int s = 0; s < 6; ++s) {
+        push(HalfHour(0, 9, 30) + std::chrono::minutes(30 * s),
+             {"12", "16", "8", "12"});
+    }
+    // 12:30..14:30 (slots 6..10): Nr4Then's 5 bars (slot 10 at 14:30..15:00
+    // closes at 15:00 and arms trigger 13.01, stop 10.98, height 2; mirrored:
+    // trigger 11.99, stop 14.02, height 2).
+    const std::array<std::array<const char*, 4>, 5> setup = {{
+        {"12", "14", "10", "12"},
+        {"12", "13", "10", "12"},
+        {"12", "15", "10", "12"},
+        {"12", "14", "10", "12"},
+        {"12", "13", "11", "12"},
+    }};
+    for (int k = 0; k < 5; ++k) {
+        push(HalfHour(0, 12, 30) + std::chrono::minutes(30 * k), setup[k]);
+    }
+    // 15:00..15:30: entry_bar; 15:30..16:00: close_bar.
+    push(HalfHour(0, 15, 0), entry_bar);
+    push(HalfHour(0, 15, 30), close_bar);
+    // Day 1 09:30..10:00 and 10:00..10:30.
+    push(HalfHour(1, 9, 30), next_open_bar);
+    push(HalfHour(1, 10, 0), next_open_bar);
+    data->AddBars(kSymbol, Timeframe::kM30, std::move(series));
+    data->SetSymbolInfo({kSymbol, D("0.01"), D("0.0001"), D("0.0001"), {}});
+    data->SetHours(std::make_shared<types::MarketHours>(
+        std::make_shared<EquitySession>(), false));
+    return data;
+}
+
+}  // namespace
+
+TEST(Breakout, ACloseBarTargetSellsAtTheNextOpen) {
+    // Long 30m target hit on 15:30..16:00 bar (closing at 16:00): day 1
+    // opens at 14.2 (below target 15.01, above stop 10.98) and sells at 09:30
+    // OnSessionOpen rather than forgetting the due exit.
+    auto p = Params();
+    p.timeframe = Timeframe::kM30;
+    auto opts = Options(0);
+    opts.start = HalfHour(0, 14, 30);
+    opts.end = HalfHour(1, 11, 0);
+    auto data = HalfHourCloseBars({"12.5", "14", "12.4", "13.8"},
+                                  {"13.8", "15.5", "13.5", "15.2"},
+                                  {"14.2", "14.3", "14", "14.1"});
+    auto res = backtest::RunBacktest(
+        data, std::make_unique<Breakout>(p), opts);
+    ASSERT_OK(res);
+    ASSERT_EQ(res->fills.size(), 2u);
+    EXPECT_EQ(res->fills[0].side, Side::kBuy);
+    EXPECT_EQ(res->fills[0].price, D("13.01"));
+    EXPECT_EQ(res->fills[1].side, Side::kSell);
+    EXPECT_EQ(res->fills[1].time, HalfHour(1, 9, 30));
+    EXPECT_EQ(res->fills[1].price, D("14.2"));
+    EXPECT_TRUE(res->positions.empty());
+}
+
+TEST(Breakout, ACloseBarTimeExitSellsAtTheNextOpen) {
+    // Long 30m max_hold_bars = 1 hit on 15:30..16:00 bar: protective stop
+    // rests overnight and OnSessionOpen sells at 09:30 (not 10:00).
+    auto p = Params();
+    p.timeframe = Timeframe::kM30;
+    p.target_multiple = D("0");
+    p.max_hold_bars = 1;
+    auto opts = Options(0);
+    opts.start = HalfHour(0, 14, 30);
+    opts.end = HalfHour(1, 11, 0);
+    auto data = HalfHourCloseBars({"12.5", "14", "12.4", "13.8"},
+                                  {"13.8", "14", "13.5", "13.9"},
+                                  {"13.7", "13.8", "13.6", "13.7"});
+    auto res = backtest::RunBacktest(
+        data, std::make_unique<Breakout>(p), opts);
+    ASSERT_OK(res);
+    ASSERT_EQ(res->fills.size(), 2u);
+    EXPECT_EQ(res->fills[1].side, Side::kSell);
+    EXPECT_EQ(res->fills[1].time, HalfHour(1, 9, 30));
+    EXPECT_EQ(res->fills[1].price, D("13.7"));
+    EXPECT_TRUE(res->positions.empty());
+}
+
+TEST(Breakout, AnOpenGappingThroughTheStopSellsOnlyOnce) {
+    // Overnight gap below the resting stop (10.98) at 09:30 open after the
+    // 15:30..16:00 bar hit the target: the resting stop fills at 10.5 and
+    // OnSessionOpen does not send a duplicate market sell.
+    auto p = Params();
+    p.timeframe = Timeframe::kM30;
+    auto opts = Options(0);
+    opts.start = HalfHour(0, 14, 30);
+    opts.end = HalfHour(1, 11, 0);
+    auto data = HalfHourCloseBars({"12.5", "14", "12.4", "13.8"},
+                                  {"13.8", "15.5", "13.5", "15.2"},
+                                  {"10.5", "11.5", "10.4", "11.2"});
+    auto res = backtest::RunBacktest(
+        data, std::make_unique<Breakout>(p), opts);
+    ASSERT_OK(res);
+    ASSERT_EQ(res->fills.size(), 2u);
+    EXPECT_EQ(res->fills[1].side, Side::kSell);
+    EXPECT_EQ(res->fills[1].time, HalfHour(1, 9, 30));
+    EXPECT_EQ(res->fills[1].price, D("10.5"));
+    EXPECT_TRUE(res->positions.empty());
+}
+
+TEST(Breakout, AStopFilledBeforeTheOpenLeavesNothingDue) {
+    // Verify FakeContext ordering when OnFill of the resting stop arrives
+    // strictly before OnSessionOpen (GoFlat clears mExitDue -> no second sell).
+    FakeContext ctx;
+    Breakout strategy(Params());
+    Feed(strategy, ctx);  // arms order-1
+    strategy.OnFill(ctx, FillOf("order-1", Side::kBuy, "1", "13.01"));
+    ASSERT_EQ(ctx.venue.orders.size(), 2u);  // stop order-2 rests
+
+    ctx.open = false;
+    Feed(strategy, ctx, {"13.8", "15.5", "13.5", "15.2"});  // close target
+    EXPECT_TRUE(ctx.venue.cancels.empty());  // stop preserved overnight
+    EXPECT_EQ(ctx.venue.orders.size(), 2u);
+
+    // Stop fills before OnSessionOpen runs.
+    strategy.OnFill(ctx, FillOf("order-2", Side::kSell, "1", "10.5"));
+    ctx.open = true;
+    strategy.OnSessionOpen(ctx);
+    EXPECT_EQ(ctx.venue.orders.size(), 2u);  // no duplicate exit!
+}
+
+TEST(Breakout, AShortsCloseBarTargetCoversAtTheNextOpen) {
+    // Short 30m close-bar target hit (9.8 <= 9.99 at 16:00) -> covered at
+    // 09:30 OnSessionOpen even when day 1 opens above target (10.8), plus
+    // short overnight gap-up through buy-stop (14.5 > 14.02) without duplicate.
+    AllowShort shorts;
+    auto sp = ShortParams();
+    sp.timeframe = Timeframe::kM30;
+    auto opts = Options(0);
+    opts.paper.allow_short = true;
+    opts.start = HalfHour(0, 14, 30);
+    opts.end = HalfHour(1, 11, 0);
+
+    // Mirrored {"14.2", ...} -> 25 - 14.2 = 10.8 (> target 9.99, < 14.02).
+    auto cover_open = HalfHourCloseBars({"12.5", "14", "12.4", "13.8"},
+                                        {"13.8", "15.5", "13.5", "15.2"},
+                                        {"14.2", "14.3", "14", "14.1"},
+                                        /*mirrored=*/true);
+    auto res = backtest::RunBacktest(
+        cover_open, std::make_unique<Breakout>(sp), opts);
+    ASSERT_OK(res);
+    ASSERT_EQ(res->fills.size(), 2u);
+    EXPECT_EQ(res->fills[0].side, Side::kSell);
+    EXPECT_EQ(res->fills[0].price, D("11.99"));
+    EXPECT_EQ(res->fills[1].side, Side::kBuy);
+    EXPECT_EQ(res->fills[1].time, HalfHour(1, 9, 30));
+    EXPECT_EQ(res->fills[1].price, D("10.8"));
+    EXPECT_TRUE(res->positions.empty());
+
+    // Mirrored {"10.5", ...} -> open at 25 - 10.5 = 14.5 (> stop 14.02).
+    auto gap_stop = HalfHourCloseBars({"12.5", "14", "12.4", "13.8"},
+                                      {"13.8", "15.5", "13.5", "15.2"},
+                                      {"10.5", "11.5", "10.4", "11.2"},
+                                      /*mirrored=*/true);
+    auto gapped = backtest::RunBacktest(
+        gap_stop, std::make_unique<Breakout>(sp), opts);
+    ASSERT_OK(gapped);
+    ASSERT_EQ(gapped->fills.size(), 2u);
+    EXPECT_EQ(gapped->fills[1].side, Side::kBuy);
+    EXPECT_EQ(gapped->fills[1].time, HalfHour(1, 9, 30));
+    EXPECT_EQ(gapped->fills[1].price, D("14.5"));
+    EXPECT_TRUE(gapped->positions.empty());
+}
+
+namespace {
+
+// flatten_at_close, entering at market on the first close past the trigger.
+BreakoutParams FlattenOnCloses(BreakoutParams::Direction dir) {
+    auto p = FlattenAtClose();
+    p.direction = dir;
+    p.confirm = BreakoutParams::Confirm::kCloses;
+    p.confirm_closes = 1;
+    return p;
+}
+
+}  // namespace
+
+
+TEST(Breakout, FlattenAtCloseCancelsAMarketEntryStillOut) {
+    // kEntering at OnSessionClosing: cancel succeeds unfilled -> flat.
+    FakeContext ctx;
+    Breakout strategy(FlattenOnCloses(BreakoutParams::Direction::kLong));
+    Feed(strategy, ctx);  // watching
+    Feed(strategy, ctx, {"12.5", "14", "12.4", "13.5"});  // EnterAtMarket
+    ASSERT_EQ(ctx.venue.orders.size(), 1u);
+    EXPECT_EQ(ctx.venue.orders[0].type, types::OrderType::kMarket);
+
+    ctx.venue.cancel_result = trading::CancelOutcome::kCancelled;
+    strategy.OnSessionClosing(ctx, Hour(6));
+    EXPECT_EQ(ctx.venue.cancels, std::vector<std::string>{"order-1"});
+    EXPECT_FALSE(strategy.BusyWithOrders());
+    EXPECT_EQ(ctx.venue.orders.size(), 1u);
+}
+
+TEST(Breakout, FlattenAtCloseSellsAnEntryFillingBeforeTheClose) {
+    // kEntering at OnSessionClosing (both long and short): the cancel fails
+    // and the entry fills while MarketOpen() -> immediately flattens at
+    // market.
+    for (const bool is_short : {false, true}) {
+        FakeContext ctx;
+        if (is_short) {
+            ShortSetup(ctx);
+        }
+        Breakout strategy(FlattenOnCloses(is_short
+                                          ? BreakoutParams::Direction::kShort
+                                          : BreakoutParams::Direction::kLong));
+        Feed(strategy, ctx);
+        if (!is_short) {
+            Feed(strategy, ctx, {"12.5", "14", "12.4", "13.5"});
+        } else {
+            Feed(strategy, ctx, {"12.5", "12.6", "11", "11.5"});
+        }
+        ASSERT_EQ(ctx.venue.orders.size(), 1u);
+
+        // Cancel fails on the market entry; OnSessionClosing latches flatten.
+        ctx.venue.cancel_error = types::ErrorCategory::kRejected;
+        strategy.OnSessionClosing(ctx, Hour(6));
+        EXPECT_EQ(ctx.venue.cancels, std::vector<std::string>{"order-1"});
+        ctx.venue.cancel_error.reset();
+        ctx.venue.cancel_result = trading::CancelOutcome::kCancelled;
+
+        strategy.OnFill(
+            ctx, FillOf("order-1", is_short ? Side::kSell : Side::kBuy, "1",
+                        is_short ? "11.5" : "13.5"));
+        // order-1 (entry), order-2 (direct market flatten, no redundant stop).
+        ASSERT_EQ(ctx.venue.orders.size(), 2u);
+        EXPECT_EQ(ctx.venue.cancels, std::vector<std::string>{"order-1"});
+        EXPECT_EQ(ctx.venue.orders[1].type, types::OrderType::kMarket);
+        EXPECT_EQ(ctx.venue.orders[1].side,
+                  is_short ? Side::kBuy : Side::kSell);
+        EXPECT_EQ(ctx.venue.orders[1].quantity, D("1"));
+
+        strategy.OnFill(
+            ctx, FillOf("order-2", is_short ? Side::kBuy : Side::kSell, "1",
+                        is_short ? "11.4" : "13.6"));
+        EXPECT_FALSE(strategy.BusyWithOrders());
+        EXPECT_EQ(strategy.HeldPositions()->at(kSymbol), D("0"));
+    }
+}
+
+TEST(Breakout, FlattenAtCloseSellsAnEntryFillingAfterTheCloseAtTheOpen) {
+    // kEntering fills after 16:00 (!MarketOpen()): no order can be placed
+    // while closed, the stop included, so it is sold at 09:30 OnSessionOpen.
+    FakeContext ctx;
+    Breakout strategy(FlattenOnCloses(BreakoutParams::Direction::kLong));
+    Feed(strategy, ctx);
+    Feed(strategy, ctx, {"12.5", "14", "12.4", "13.5"});  // order-1
+    ctx.venue.cancel_result = trading::CancelOutcome::kAlreadyFilled;
+    strategy.OnSessionClosing(ctx, Hour(6));
+    EXPECT_EQ(ctx.venue.cancels, std::vector<std::string>{"order-1"});
+
+    ctx.open = false;
+    ctx.venue.cancel_result = trading::CancelOutcome::kCancelled;
+    strategy.OnFill(ctx, FillOf("order-1", Side::kBuy, "1", "13.5"));
+    EXPECT_EQ(ctx.venue.orders.size(), 1u);
+    EXPECT_EQ(ctx.venue.cancels, std::vector<std::string>{"order-1"});
+
+    ctx.open = true;
+    strategy.OnSessionOpen(ctx);
+    EXPECT_EQ(ctx.venue.cancels, std::vector<std::string>{"order-1"});
+    ASSERT_EQ(ctx.venue.orders.size(), 2u);
+    EXPECT_EQ(ctx.venue.orders[1].type, types::OrderType::kMarket);
+    EXPECT_EQ(ctx.venue.orders[1].side, Side::kSell);
+}
+
+TEST(Breakout, AStopRefusedAtTheOpenSells) {
+    // The entry fills after the close, when no stop can be placed; at the
+    // open the stop is refused (the price gapped through it), so it sells.
+    FakeContext ctx;
+    Breakout strategy(Params());
+    Feed(strategy, ctx);  // arms order-1
+    ctx.open = false;
+    strategy.OnFill(ctx, FillOf("order-1", Side::kBuy, "1", "13.01"));
+    EXPECT_EQ(ctx.venue.orders.size(), 1u);
+
+    ctx.open = true;
+    ctx.venue.reject_type = types::OrderType::kStop;
+    strategy.OnSessionOpen(ctx);
+    ASSERT_EQ(ctx.venue.orders.size(), 2u);
+    EXPECT_EQ(ctx.venue.orders[1].type, types::OrderType::kMarket);
+    EXPECT_EQ(ctx.venue.orders[1].side, Side::kSell);
+    EXPECT_EQ(ctx.venue.orders[1].quantity, D("1"));
+}
+
+TEST(Breakout, FlattenAtCloseSellsAPartlyFilledEntryAndItsLateRestAtTheOpen) {
+    // Partial fill in kEntering after OnSessionClosing + crossing fill in
+    // kLong while !MarketOpen(): nothing is placed while closed, and all 1.0 is
+    // sold at OnSessionOpen.
+    FakeContext ctx;
+    Breakout strategy(FlattenOnCloses(BreakoutParams::Direction::kLong));
+    Feed(strategy, ctx);
+    Feed(strategy, ctx, {"12.5", "14", "12.4", "13.5"});  // order-1
+    ctx.venue.cancel_error = types::ErrorCategory::kNetwork;
+    strategy.OnSessionClosing(ctx, Hour(6));
+    ctx.venue.cancel_error.reset();
+    ctx.venue.cancel_result = trading::CancelOutcome::kCancelled;
+
+    ctx.open = false;
+    // 0.4 partial fill arrives while closed: Disarm cancels the remainder of
+    // order-1, and the sale waits for the open.
+    strategy.OnFill(ctx, FillOf("order-1", Side::kBuy, "0.4", "13.5"));
+    EXPECT_EQ(ctx.venue.orders.size(), 1u);
+
+    // A crossing 0.6 fill arrives while still closed: nothing more is
+    // cancelled or placed.
+    const auto cancels_before = ctx.venue.cancels.size();
+    strategy.OnFill(ctx, FillOf("order-1", Side::kBuy, "0.6", "13.5"));
+    EXPECT_EQ(ctx.venue.cancels.size(), cancels_before);
+    EXPECT_EQ(ctx.venue.orders.size(), 1u);
+
+    // At OnSessionOpen all 1.0 is sold.
+    ctx.open = true;
+    strategy.OnSessionOpen(ctx);
+    ASSERT_EQ(ctx.venue.orders.size(), 2u);
+    EXPECT_EQ(ctx.venue.orders[1].type, types::OrderType::kMarket);
+    EXPECT_EQ(ctx.venue.orders[1].quantity, D("1"));
+}
+
+TEST(Breakout, FlattenAtCloseCancelsAnUnansweredEntryAdoptedAfterTheHook) {
+    // Unanswered kEntering adopted active after OnSessionClosing ->
+    // immediately cancelled.
+    FakeContext ctx;
+    Breakout strategy(FlattenOnCloses(BreakoutParams::Direction::kLong));
+    Feed(strategy, ctx);
+    ctx.venue.reject_category = types::ErrorCategory::kTimeout;
+    Feed(strategy, ctx, {"12.5", "14", "12.4", "13.5"});  // unanswered!
+    ctx.venue.reject_category.reset();
+    EXPECT_TRUE(strategy.BusyWithOrders());
+
+    strategy.OnSessionClosing(ctx, Hour(6));
+    ctx.venue.cancel_result = trading::CancelOutcome::kCancelled;
+    types::OrderStatus active;
+    active.order_id = "mkt-1";
+    active.symbol = kSymbol;
+    active.side = Side::kBuy;
+    active.type = types::OrderType::kMarket;
+    active.quantity = D("1");
+    active.state = types::OrderState::kNew;
+    strategy.OnOrderUpdate(ctx, active);
+    EXPECT_EQ(ctx.venue.cancels, std::vector<std::string>{"mkt-1"});
+    EXPECT_FALSE(strategy.BusyWithOrders());
+}
+
+TEST(Breakout, FlattenAtCloseSellsAnUnansweredEntryFilledInParts) {
+    // Unanswered kEntering gets OnOrderUpdate(kFilled) before OnFill (in two
+    // partial fills): still remembers mFlattenTrade and flattens on fill.
+    FakeContext ctx;
+    Breakout strategy(FlattenOnCloses(BreakoutParams::Direction::kLong));
+    Feed(strategy, ctx);
+    ctx.venue.reject_category = types::ErrorCategory::kTimeout;
+    Feed(strategy, ctx, {"12.5", "14", "12.4", "13.5"});
+    ctx.venue.reject_category.reset();
+    strategy.OnSessionClosing(ctx, Hour(6));
+
+    types::OrderStatus filled;
+    filled.order_id = "mkt-2";
+    filled.symbol = kSymbol;
+    filled.side = Side::kBuy;
+    filled.type = types::OrderType::kMarket;
+    filled.quantity = D("1");
+    filled.filled_quantity = D("1");
+    filled.state = types::OrderState::kFilled;
+    strategy.OnOrderUpdate(ctx, filled);
+
+    ctx.venue.cancel_error = types::ErrorCategory::kRejected;
+    strategy.OnFill(ctx, FillOf("mkt-2", Side::kBuy, "0.4", "13.5"));
+    ctx.venue.cancel_error.reset();
+    ctx.venue.cancel_result = trading::CancelOutcome::kCancelled;
+    strategy.OnFill(ctx, FillOf("mkt-2", Side::kBuy, "0.6", "13.5"));
+    ASSERT_EQ(ctx.venue.orders.size(), 1u);
+    EXPECT_EQ(ctx.venue.orders[0].type, types::OrderType::kMarket);
+    EXPECT_EQ(ctx.venue.orders[0].side, Side::kSell);
+    EXPECT_EQ(ctx.venue.orders[0].quantity, D("1"));
+}
+
+TEST(Breakout, FlattenAtCloseSellsALateEntryFill) {
+    // mLateEntry (post-grace-expiry orphan, long while open & short while
+    // closed): flattens immediately when open, or at OnSessionOpen when closed.
+    for (const bool while_open : {true, false}) {
+        FakeContext ctx;
+        const bool is_short = !while_open;
+        if (is_short) {
+            ShortSetup(ctx);
+        }
+        Breakout strategy(FlattenOnCloses(is_short
+                                          ? BreakoutParams::Direction::kShort
+                                          : BreakoutParams::Direction::kLong));
+        Feed(strategy, ctx);
+        ctx.venue.reject_category = types::ErrorCategory::kTimeout;
+        if (!is_short) {
+            Feed(strategy, ctx, {"12.5", "14", "12.4", "13.5"});
+        } else {
+            Feed(strategy, ctx, {"12.5", "12.6", "11", "11.5"});
+        }
+        ctx.venue.reject_category.reset();
+
+        // Unfound grace-period expiry moves unanswered entry into mLateEntry.
+        types::OrderStatus expired;
+        expired.symbol = kSymbol;
+        expired.side = is_short ? Side::kSell : Side::kBuy;
+        expired.state = types::OrderState::kExpired;
+        strategy.OnOrderUpdate(ctx, expired);
+        EXPECT_FALSE(strategy.BusyWithOrders());
+
+        // Session closing hook runs while flat with mLateEntry waiting.
+        strategy.OnSessionClosing(ctx, Hour(6));
+        ctx.open = while_open;
+        ctx.venue.cancel_result = trading::CancelOutcome::kCancelled;
+
+        strategy.OnFill(
+            ctx, FillOf("orphan-1", is_short ? Side::kSell : Side::kBuy, "1",
+                        is_short ? "11.5" : "13.5"));
+        if (while_open) {
+            ASSERT_EQ(ctx.venue.orders.size(), 1u);
+            EXPECT_EQ(ctx.venue.orders[0].type, types::OrderType::kMarket);
+            EXPECT_EQ(ctx.venue.orders[0].side, Side::kSell);
+        } else {
+            // Short while closed: nothing placed until the open covers it.
+            EXPECT_TRUE(ctx.venue.orders.empty());
+            EXPECT_TRUE(ctx.venue.cancels.empty());
+
+            ctx.open = true;
+            strategy.OnSessionOpen(ctx);
+            ASSERT_EQ(ctx.venue.orders.size(), 1u);
+            EXPECT_EQ(ctx.venue.orders[0].type, types::OrderType::kMarket);
+            EXPECT_EQ(ctx.venue.orders[0].side, Side::kBuy);
+        }
+    }
+}
+
+TEST(Breakout, FlattenAtCloseRetriesAnExitClosedUnfilled) {
+    // kExiting (both from an earlier target exit before OnSessionClosing,
+    // and from OnSessionClosing itself) closes unfilled while MarketOpen() ->
+    // immediately sends a new market flatten.
+    for (const bool from_earlier_target : {true, false}) {
+        FakeContext ctx;
+        auto p = FlattenAtClose();
+        if (from_earlier_target) {
+            p.target_multiple = D("1");
+        }
+        Breakout strategy(p);
+        Feed(strategy, ctx);  // order-1
+        strategy.OnFill(ctx, FillOf("order-1", Side::kBuy, "1", "13.01"));
+        ctx.venue.cancel_result = trading::CancelOutcome::kCancelled;
+
+        if (from_earlier_target) {
+            Feed(strategy, ctx, {"13", "15.5", "13", "15.2"});  // exit order-3
+            ASSERT_EQ(ctx.venue.orders.size(), 3u);
+            strategy.OnSessionClosing(ctx, Hour(6));  // latches mFlattenTrade
+            EXPECT_EQ(ctx.venue.orders.size(), 3u);   // no duplicate while out
+        } else {
+            strategy.OnSessionClosing(ctx, Hour(6));  // exit order-3
+            ASSERT_EQ(ctx.venue.orders.size(), 3u);
+        }
+
+        types::OrderStatus unfilled;
+        unfilled.order_id = "order-3";
+        unfilled.symbol = kSymbol;
+        unfilled.side = Side::kSell;
+        unfilled.state = types::OrderState::kExpired;
+        strategy.OnOrderUpdate(ctx, unfilled);
+
+        // Immediately re-flattens (order-4) instead of resting overnight.
+        ASSERT_EQ(ctx.venue.orders.size(), 4u);
+        EXPECT_EQ(ctx.venue.orders[3].type, types::OrderType::kMarket);
+        EXPECT_EQ(ctx.venue.orders[3].side, Side::kSell);
+        EXPECT_EQ(ctx.venue.orders[3].quantity, D("1"));
+    }
+}
+
+TEST(Breakout, FlattenAtCloseSellsAtTheOpenAnExitClosedUnfilledAfterTheClose) {
+    // kExiting closes unfilled after 16:00 (!MarketOpen()): nothing can be
+    // placed while closed, so the sale is due at OnSessionOpen.
+    FakeContext ctx;
+    Breakout strategy(FlattenAtClose());
+    Feed(strategy, ctx);
+    strategy.OnFill(ctx, FillOf("order-1", Side::kBuy, "1", "13.01"));
+    ctx.venue.cancel_result = trading::CancelOutcome::kCancelled;
+    strategy.OnSessionClosing(ctx, Hour(6));  // order-3
+    ASSERT_EQ(ctx.venue.orders.size(), 3u);
+
+    ctx.open = false;
+    types::OrderStatus expired;
+    expired.order_id = "order-3";
+    expired.symbol = kSymbol;
+    expired.side = Side::kSell;
+    expired.state = types::OrderState::kExpired;
+    strategy.OnOrderUpdate(ctx, expired);
+
+    EXPECT_EQ(ctx.venue.orders.size(), 3u);
+
+    ctx.open = true;
+    strategy.OnSessionOpen(ctx);
+    ASSERT_EQ(ctx.venue.orders.size(), 4u);
+    EXPECT_EQ(ctx.venue.orders[3].type, types::OrderType::kMarket);
+    EXPECT_EQ(ctx.venue.orders[3].side, Side::kSell);
+}
+
+TEST(Breakout, FlattenAtCloseRetriesARefusedExit) {
+    // Synchronous non-rate-limit refusal (kRejected) or immediate
+    // ClosedUnfilled ack on Exit("session closing"): puts protective stop back
+    // without recursing, and retries on the next bar / OnSessionOpen.
+    FakeContext ctx;
+    Breakout strategy(FlattenAtClose());
+    Feed(strategy, ctx);
+    strategy.OnFill(ctx, FillOf("order-1", Side::kBuy, "1", "13.01"));
+    ctx.venue.cancel_result = trading::CancelOutcome::kCancelled;
+    ctx.venue.reject_type = types::OrderType::kMarket;
+
+    strategy.OnSessionClosing(ctx, Hour(6));
+    // order-2 cancelled, market exit rejected, stop order-3 put back.
+    ASSERT_EQ(ctx.venue.orders.size(), 3u);
+    EXPECT_EQ(ctx.venue.orders[2].type, types::OrderType::kStop);
+
+    ctx.venue.reject_type.reset();
+    strategy.OnSessionOpen(ctx);
+    ASSERT_EQ(ctx.venue.orders.size(), 4u);
+    EXPECT_EQ(ctx.venue.orders[3].type, types::OrderType::kMarket);
+}
+
+TEST(Breakout, FlattenAtCloseNeverCancelsTheStopWhileClosed) {
+    // Real PaperTradingVenue + SessionGatedVenue closed-market trap check:
+    // while closed (>= 16:00), SessionGatedVenue allows CancelOrder but refuses
+    // PlaceOrder; Breakout never cancels the resting stop while closed, and
+    // flattens cleanly once the clock reaches 09:30 OnSessionOpen.
+    auto data = Nr4Then({});
+    auto hours = std::make_shared<types::MarketHours>(
+        std::make_shared<EquitySession>(), false);
+    data->SetHours(hours);
+
+    types::Timestamp now = HalfHour(0, 15, 0);
+    data->SetTime(now);
+    trading::PaperOptions paper_opts;
+    paper_opts.slippage = D("0");
+    paper_opts.maker_fee_rate = D("0");
+    paper_opts.taker_fee_rate = D("0");
+    auto paper = std::make_shared<trading::PaperTradingVenue>(
+        data, paper_opts, [&] { return now; });
+    auto gated = std::make_shared<trading::SessionGatedVenue>(
+        paper, hours, [&] { return now; });
+
+    struct GatedContext : FakeContext {
+        GatedContext(std::shared_ptr<trading::TradingVenue> v,
+                     std::shared_ptr<types::MarketHours> h,
+                     types::Timestamp& clock)
+            : gated_venue(std::move(v)),
+              market_hours(std::move(h)),
+              now_ref(clock) {}
+        types::Timestamp Now() const override { return now_ref; }
+        trading::TradingVenue& Venue() override { return *gated_venue; }
+        bool MarketOpen() const override {
+            return market_hours->IsOpen(now_ref);
+        }
+        std::shared_ptr<trading::TradingVenue> gated_venue;
+        std::shared_ptr<types::MarketHours> market_hours;
+        types::Timestamp& now_ref;
+    } gctx(gated, hours, now);
+
+    types::Quote q;
+    q.symbol = kSymbol;
+    q.received_time = now;
+    q.bid = q.ask = q.last = D("12");
+    paper->OnQuote(q);
+
+    Breakout strategy(FlattenAtClose());
+    Feed(strategy, gctx);  // arms buy-stop @ 13.01
+
+    // Trigger entry at 15:10 -> places protective stop @ 10.98.
+    now = HalfHour(0, 15, 10);
+    data->SetTime(now);
+    q.received_time = now;
+    q.bid = q.ask = q.last = D("13.5");
+    paper->OnQuote(q);
+    auto fills = paper->GetFills(types::Timestamp{});
+    ASSERT_OK(fills);
+    ASSERT_EQ(fills->size(), 1u);
+    strategy.OnFill(gctx, (*fills)[0]);
+
+    auto open_orders = gated->GetOpenOrders();
+    ASSERT_OK(open_orders);
+    ASSERT_EQ(open_orders->size(), 1u);
+    const std::string stop_id = (*open_orders)[0].order_id;
+    EXPECT_EQ((*open_orders)[0].type, types::OrderType::kStop);
+
+    // Advance to 16:00 (market closed). Calling OnSessionClosing and OnBar
+    // while closed MUST leave `stop_id` resting on the venue.
+    now = HalfHour(0, 16, 0);
+    data->SetTime(now);
+    ASSERT_FALSE(gctx.MarketOpen());
+    strategy.OnSessionClosing(gctx, now);
+    Feed(strategy, gctx, kQuietBar);
+
+    open_orders = gated->GetOpenOrders();
+    ASSERT_OK(open_orders);
+    ASSERT_EQ(open_orders->size(), 1u);
+    EXPECT_EQ((*open_orders)[0].order_id, stop_id);
+
+    // Next session opens at 09:30 -> OnSessionOpen cancels `stop_id` and
+    // flattens at market.
+    now = HalfHour(1, 9, 30);
+    data->SetTime(now);
+    q.received_time = now;
+    q.bid = q.ask = q.last = D("13.6");
+    paper->OnQuote(q);
+    ASSERT_TRUE(gctx.MarketOpen());
+    strategy.OnSessionOpen(gctx);
+
+    open_orders = gated->GetOpenOrders();
+    ASSERT_OK(open_orders);
+    EXPECT_TRUE(open_orders->empty());
+    auto positions = gated->GetPositions();
+    ASSERT_OK(positions);
+    EXPECT_TRUE(positions->empty());
+}
+
+TEST(Breakout, FlattenAtCloseDoesNotReverseAStopFilledAfterTheHook) {
+    // reverse = true + flatten_at_close = true: if the stop fills after
+    // OnSessionClosing (having raced Exit's cancel), Breakout goes flat and
+    // does not Reverse() into a new short held overnight.
+    FakeContext ctx;
+    auto p = FlattenAtClose();
+    p.reverse = true;
+    Breakout strategy(p);
+    Feed(strategy, ctx);  // order-1
+    strategy.OnFill(ctx, FillOf("order-1", Side::kBuy, "1", "13.01"));
+    ASSERT_EQ(ctx.venue.orders.size(), 2u);  // stop order-2
+
+    ctx.venue.cancel_result = trading::CancelOutcome::kAlreadyFilled;
+    strategy.OnSessionClosing(ctx, Hour(6));
+    EXPECT_EQ(ctx.venue.orders.size(), 2u);  // Exit returned early
+
+    // Stop's fill arrives during the closing window -> must not reverse.
+    strategy.OnFill(ctx, FillOf("order-2", Side::kSell, "1", "10.98"));
+    EXPECT_EQ(ctx.venue.orders.size(), 2u);
+    EXPECT_FALSE(strategy.BusyWithOrders());
+    EXPECT_EQ(strategy.HeldPositions()->at(kSymbol), D("0"));
+
+    // Nor may a bar closing later in the closing window arm a new setup.
+    Feed(strategy, ctx, {"12", "14", "10", "12"});
+    Feed(strategy, ctx, {"12", "13", "10", "12"});
+    Feed(strategy, ctx, {"12", "15", "10", "12"});
+    Feed(strategy, ctx, {"12", "13", "11", "12"});
+    EXPECT_EQ(ctx.venue.orders.size(), 2u);
+
+    // Once the next session opens, setups arm again as normal.
+    strategy.OnSessionOpen(ctx);
+    Feed(strategy, ctx, {"12", "12.8", "11.2", "12"});  // inside/NR4
+    EXPECT_EQ(ctx.venue.orders.size(), 3u);
+}
+
+TEST(Breakout, FlattenAtCloseCoversAReversalFilledAfterTheHook) {
+    // reverse = true + flatten_at_close = true: stop filled just BEFORE
+    // OnSessionClosing, placing a reversal market short (order-3, kEntering);
+    // OnSessionClosing fires before order-3 fills -> when order-3 fills, it is
+    // immediately covered at market.
+    FakeContext ctx;
+    auto p = FlattenAtClose();
+    p.reverse = true;
+    Breakout strategy(p);
+    Feed(strategy, ctx);  // order-1
+    strategy.OnFill(ctx, FillOf("order-1", Side::kBuy, "1", "13.01"));
+    strategy.OnFill(ctx, FillOf("order-2", Side::kSell, "1", "10.98"));
+    // order-3 is the reversal short market entry.
+    ASSERT_EQ(ctx.venue.orders.size(), 3u);
+    EXPECT_EQ(ctx.venue.orders[2].side, Side::kSell);
+    EXPECT_EQ(ctx.venue.orders[2].type, types::OrderType::kMarket);
+
+    ctx.venue.cancel_result = trading::CancelOutcome::kAlreadyFilled;
+    strategy.OnSessionClosing(ctx, Hour(6));
+    ctx.venue.cancel_result = trading::CancelOutcome::kCancelled;
+
+    strategy.OnFill(ctx, FillOf("order-3", Side::kSell, "1", "10.98"));
+    // order-4 is the direct market buy cover (no redundant buy-stop).
+    ASSERT_EQ(ctx.venue.orders.size(), 4u);
+    EXPECT_EQ(ctx.venue.orders[3].side, Side::kBuy);
+    EXPECT_EQ(ctx.venue.orders[3].type, types::OrderType::kMarket);
+    EXPECT_EQ(ctx.venue.orders[3].quantity, D("1"));
+}
+
+TEST(Breakout, AnAdoptedStopMovedWhileClosedMovesAtTheOpen) {
+    // PlaceStop while !MarketOpen() adopts an unanswered stop whose
+    // stop_price differs (mStopMoved = true) WITHOUT calling MoveStop while
+    // closed; OnSessionOpen then moves (or flattens) once open.
+    for (const bool flatten : {false, true}) {
+        const auto p = flatten ? FlattenAtClose() : Params();
+        FakeContext closed_ctx;
+        Breakout closed_strat(p);
+        Feed(closed_strat, closed_ctx);  // order-1 (qty 1)
+        closed_strat.OnFill(closed_ctx,
+                            FillOf("order-1", Side::kBuy, "0.4", "13.01"));
+        closed_ctx.venue.cancel_result = trading::CancelOutcome::kAlreadyClosed;
+        closed_ctx.venue.reject_category = types::ErrorCategory::kTimeout;
+        Feed(closed_strat, closed_ctx, kQuietBar);  // 0.4 stop unanswered!
+        closed_ctx.venue.reject_category.reset();
+
+        closed_ctx.open = false;
+        if (flatten) {
+            closed_strat.OnSessionClosing(closed_ctx, Hour(6));
+        }
+        // Venue has a 1.0 stop at 10.50; crossing 0.6 entry fill arrives while
+        // closed -> mHeld == 1.0, mStopId empty -> PlaceStop adopts stop-1050
+        // (setting mStopMoved = true) and MUST not cancel it while closed.
+        closed_ctx.venue.open_orders = {OpenOrder(
+            "stop-1050", Side::kSell, types::OrderType::kStop, "1", "10.5")};
+        closed_ctx.venue.cancel_result = trading::CancelOutcome::kCancelled;
+        const auto cancels_before = closed_ctx.venue.cancels.size();
+        closed_strat.OnFill(closed_ctx,
+                            FillOf("order-1", Side::kBuy, "0.6", "13.01"));
+        EXPECT_EQ(closed_ctx.tracked_orders,
+                  std::vector<std::string>{"stop-1050"});
+        EXPECT_EQ(closed_ctx.venue.cancels.size(), cancels_before);
+
+        closed_ctx.open = true;
+        closed_ctx.venue.open_orders.clear();
+        closed_strat.OnSessionOpen(closed_ctx);
+        EXPECT_EQ(closed_ctx.venue.cancels.back(), "stop-1050");
+        if (flatten) {
+            EXPECT_EQ(closed_ctx.venue.orders.back().type,
+                      types::OrderType::kMarket);
+        } else {
+            EXPECT_EQ(closed_ctx.venue.orders.back().type,
+                      types::OrderType::kStop);
+            EXPECT_EQ(closed_ctx.venue.orders.back().stop_price, D("10.98"));
+        }
+    }
+}
+
+TEST(Breakout, FlattenAtCloseRetriesAFailedDisarm) {
+    // Disarm retries: (a) kEntering whose cancel failed at OnSessionClosing
+    // retries Disarm on subsequent OnBar; (b) kArmed whose cancel failed at
+    // OnSessionClosing and close bar retries Disarm at OnSessionOpen.
+    {
+        auto p = FlattenAtClose();
+        p.confirm = BreakoutParams::Confirm::kCloses;
+        p.confirm_closes = 1;
+        FakeContext ctx;
+        Breakout entering(p);
+        Feed(entering, ctx);
+        Feed(entering, ctx, {"12.5", "14", "12.4", "13.5"});  // order-1
+        ctx.venue.cancel_error = types::ErrorCategory::kNetwork;
+        entering.OnSessionClosing(ctx, Hour(6));
+        EXPECT_EQ(ctx.venue.cancels.size(), 1u);
+        EXPECT_TRUE(entering.BusyWithOrders());
+
+        // Next bar retries Disarm and cancels order-1.
+        ctx.venue.cancel_error.reset();
+        ctx.venue.cancel_result = trading::CancelOutcome::kCancelled;
+        Feed(entering, ctx, kQuietBar);
+        EXPECT_EQ(ctx.venue.cancels,
+                  (std::vector<std::string>{"order-1", "order-1"}));
+        EXPECT_FALSE(entering.BusyWithOrders());
+    }
+    {
+        FakeContext ctx;
+        Breakout armed(Params());
+        Feed(armed, ctx);  // order-1 armed
+        ctx.venue.cancel_error = types::ErrorCategory::kNetwork;
+        armed.OnSessionClosing(ctx, Hour(6));
+        EXPECT_EQ(ctx.venue.cancels.size(), 1u);
+
+        // Next morning OnSessionOpen retries Disarm on the stale armed entry.
+        ctx.venue.cancel_error.reset();
+        ctx.venue.cancel_result = trading::CancelOutcome::kCancelled;
+        armed.OnSessionOpen(ctx);
+        EXPECT_EQ(ctx.venue.cancels,
+                  (std::vector<std::string>{"order-1", "order-1"}));
+    }
+}
+
+TEST(Breakout, AnExitFilledBesideALateEntryFillSellsTheRest) {
+    // Crossing late entry fill while kExiting: 0.4 partial entry disarmed at
+    // OnSessionClosing -> exits 0.4 (order-2); 0.6 crossing entry fill arrives
+    // while exiting; when order-2 fills 0.4, mExitRemaining hits 0 with 0.6
+    // still held -> immediately sells 0.6 when open, or at the open when
+    // closed.
+    for (const bool open_at_exit_fill : {true, false}) {
+        FakeContext ctx;
+        Breakout strategy(FlattenAtClose());
+        Feed(strategy, ctx);  // order-1 (qty 1)
+        strategy.OnFill(ctx, FillOf("order-1", Side::kBuy, "0.4", "13.01"));
+        ctx.venue.cancel_result = trading::CancelOutcome::kCancelled;
+        strategy.OnSessionClosing(ctx, Hour(6));
+        // order-1 cancelled, order-2 (market sell 0.4) placed directly.
+        ASSERT_EQ(ctx.venue.orders.size(), 2u);
+        EXPECT_EQ(ctx.venue.orders[1].type, types::OrderType::kMarket);
+        EXPECT_EQ(ctx.venue.orders[1].quantity, D("0.4"));
+
+        // Crossing 0.6 fill of order-1 arrives while in kExiting.
+        strategy.OnFill(ctx, FillOf("order-1", Side::kBuy, "0.6", "13.01"));
+        ctx.open = open_at_exit_fill;
+
+        // order-2 fills its 0.4 -> 0.6 remains held.
+        strategy.OnFill(ctx, FillOf("order-2", Side::kSell, "0.4", "13"));
+        if (open_at_exit_fill) {
+            ASSERT_EQ(ctx.venue.orders.size(), 3u);
+            EXPECT_EQ(ctx.venue.orders[2].type, types::OrderType::kMarket);
+            EXPECT_EQ(ctx.venue.orders[2].side, Side::kSell);
+            EXPECT_EQ(ctx.venue.orders[2].quantity, D("0.6"));
+            strategy.OnFill(ctx, FillOf("order-3", Side::kSell, "0.6", "13"));
+            EXPECT_FALSE(strategy.BusyWithOrders());
+            EXPECT_EQ(strategy.HeldPositions()->at(kSymbol), D("0"));
+        } else {
+            // Closed: nothing placed until the open sells the 0.6.
+            EXPECT_EQ(ctx.venue.orders.size(), 2u);
+            ctx.open = true;
+            strategy.OnSessionOpen(ctx);
+            ASSERT_EQ(ctx.venue.orders.size(), 3u);
+            EXPECT_EQ(ctx.venue.orders[2].type, types::OrderType::kMarket);
+            EXPECT_EQ(ctx.venue.orders[2].quantity, D("0.6"));
+        }
+    }
+}
+
+TEST(Breakout, ALateEntryFillKeepsItsFlattenAfterTheOpen) {
+    // mLateEntry retains flatten intent even after OnSessionOpen clears
+    // mClosingSession (both when expiring before and after OnSessionClosing).
+    for (const bool expire_after_closing : {false, true}) {
+        auto p = FlattenAtClose();
+        p.confirm = BreakoutParams::Confirm::kCloses;
+        p.confirm_closes = 1;
+        FakeContext ctx;
+        Breakout strategy(p);
+        Feed(strategy, ctx);
+        ctx.venue.reject_category = types::ErrorCategory::kTimeout;
+        Feed(strategy, ctx, {"12.5", "14", "12.4", "13.5"});
+        ctx.venue.reject_category.reset();
+
+        types::OrderStatus expired;
+        expired.symbol = kSymbol;
+        expired.side = Side::kBuy;
+        expired.state = types::OrderState::kExpired;
+        if (!expire_after_closing) {
+            strategy.OnOrderUpdate(ctx, expired);
+            strategy.OnSessionClosing(ctx, Hour(6));
+        } else {
+            strategy.OnSessionClosing(ctx, Hour(6));
+            strategy.OnOrderUpdate(ctx, expired);
+        }
+
+        // Next session opens (clearing mClosingSession), then the orphan fill
+        // from yesterday's flattened session arrives -> flattens at once.
+        strategy.OnSessionOpen(ctx);
+        strategy.OnFill(ctx, FillOf("late-prev", Side::kBuy, "1", "13.5"));
+        ASSERT_EQ(ctx.venue.orders.size(), 1u);
+        EXPECT_EQ(ctx.venue.orders[0].type, types::OrderType::kMarket);
+        EXPECT_EQ(ctx.venue.orders[0].side, Side::kSell);
+        EXPECT_EQ(ctx.venue.orders[0].quantity, D("1"));
+    }
+}
+
+TEST(Breakout, AnExitDueAfterTheTargetSoldIsSentWhenThePairCloses) {
+    // OCO CancelOutcome::kAlreadyClosed in Exit followed by unfilled
+    // OnOrderUpdate on both OCO legs: executes the pending mExitDue instead of
+    // placing a new stop.
+    auto p = FlattenAtClose();
+    p.resting_target = true;
+    p.target_multiple = D("1");
+    FakeContext ctx;
+    ctx.venue.oco = true;
+    Breakout strategy(p);
+    Feed(strategy, ctx);  // order-1
+    strategy.OnFill(ctx, FillOf("order-1", Side::kBuy, "1", "13.01"));
+    ASSERT_EQ(ctx.venue.ocos.size(), 1u);  // limit order-2, stop order-3
+
+    ctx.venue.cancel_result = trading::CancelOutcome::kAlreadyClosed;
+    strategy.OnSessionClosing(ctx, Hour(6));
+    // Exit returned waiting for OCO updates; mExitDue == "session closing".
+    EXPECT_EQ(ctx.venue.orders.size(), 3u);
+
+    types::OrderStatus closed_leg;
+    closed_leg.symbol = kSymbol;
+    closed_leg.side = Side::kSell;
+    closed_leg.state = types::OrderState::kExpired;
+    closed_leg.order_id = "order-2";
+    strategy.OnOrderUpdate(ctx, closed_leg);
+    closed_leg.order_id = "order-3";
+    strategy.OnOrderUpdate(ctx, closed_leg);
+
+    // Immediately sends market flatten (order-4), not a new stop.
+    ASSERT_EQ(ctx.venue.orders.size(), 4u);
+    EXPECT_EQ(ctx.venue.orders[3].type, types::OrderType::kMarket);
+    EXPECT_EQ(ctx.venue.orders[3].side, Side::kSell);
+    EXPECT_EQ(ctx.venue.orders[3].quantity, D("1"));
 }
 
 }  // namespace kestrel::strategy

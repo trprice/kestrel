@@ -168,10 +168,17 @@ On a market that closes (Schwab), with intraday bars:
   cancelled in the closing hook, so a setup never carries into the next
   session's open. A watch for `confirm = "closes"` or a throwback is
   dropped there too: closes do not count across the night.
-- A target or time exit due on a bar that closes with the market (the 15:30
-  bar, at 16:00) is not remembered: the next bar checks again, the stop
-  resting meanwhile. A time exit is still due then; a target sells only if
-  that bar also closes at or above it (see [#43](https://github.com/trprice/kestrel/issues/43)).
+- A target or time exit due on a bar that closes with or after the market
+  (the 15:30 bar, at 16:00) waits with the protective stop resting overnight
+  and sells at the next open, unless the open gaps through the stop first.
+- With `flatten_at_close`, the closing hook flattens a held position, cancels
+  or flattens any entry still in flight (selling on arrival while open, or at
+  the next open if it fills after the close), retries an exit that closes
+  unfilled, and neither arms a new setup nor reverses until the next open.
+- No order can be placed while the market is closed, a stop included: a
+  position that fills or is left without its stop after the close (a late
+  entry fill, an exit that closes unfilled) is held unprotected until the
+  open, which sells it if an exit is due or places its stop.
 
 Daily (and longer) bars all close after the market:
 

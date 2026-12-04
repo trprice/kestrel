@@ -121,8 +121,6 @@ Sections in priority order: safety first, then what is in use.
 - [#40](https://github.com/trprice/kestrel/issues/40) `breakout`: a chandelier trailing stop (`trail_atr`)
 - [#41](https://github.com/trprice/kestrel/issues/41) Indicators: `Keltner`, `Adx`, `Supertrend`, `SessionVwap`
 - [#42](https://github.com/trprice/kestrel/issues/42) `ma_crossover` trades only on the bar of a cross
-- [#43](https://github.com/trprice/kestrel/issues/43) `breakout`: a target due at an intraday close is forgotten
-- [#44](https://github.com/trprice/kestrel/issues/44) `breakout` with `flatten_at_close` misses orders still out at the hook
 - [#46](https://github.com/trprice/kestrel/issues/46) `momentum_rotation`: the lookback can land on a weekend on stock bars
 - [#47](https://github.com/trprice/kestrel/issues/47) `mean_reversion`: allow turning the RSI exit off
 - [#48](https://github.com/trprice/kestrel/issues/48) `market_maker`: a lost exit and a lost quote fill can double-count
@@ -978,6 +976,10 @@ the header of the code concerned.
       regular-session filter uses the calendar (early closes, holidays).
 
 ### Breakout strategy
+- [x] `breakout`: sell close-bar due exits at `OnSessionOpen` and flatten
+      in-flight entries and unfilled exits under `flatten_at_close`
+      ([#43](https://github.com/trprice/kestrel/issues/43),
+      [#44](https://github.com/trprice/kestrel/issues/44)).
 - [x] `breakout`: hold unanswered entries and adopt recovered orders or late
       fills ([#58](https://github.com/trprice/kestrel/issues/58)).
 - [x] `breakout`: check the holding (`StillHeld`: held, sold, unknown) before

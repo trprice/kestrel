@@ -340,6 +340,11 @@ void Breakout::OnBar(Context& context, const types::Symbol& symbol,
             LongBar(context, bar);
             break;
         case State::kEntering:
+            if (mFlattenTrade && !mEntryId.empty()) {
+                Disarm(context);
+                look = mState == State::kFlat;
+            }
+            break;
         case State::kExiting:
             // Waiting on a market order: its fill or final update moves on.
             // (An exit placed just before a close that has not filled by it
@@ -375,9 +380,14 @@ bool Breakout::WatchingBar(Context& context, const types::Bar& bar) {
         if (++mCloses >= ClosesNeeded()) {
             const bool throwback =
                 mParams.entry == BreakoutParams::Entry::kThrowback;
-            if (!context.MarketOpen() && CarriesOver()) {
+            if ((!context.MarketOpen() || mClosingSession) && CarriesOver()) {
                 Pend(throwback ? Due::kThrowback : Due::kMarket,
                      throwback ? mParams.throwback_bars : 1);
+                return false;
+            }
+            if (!context.MarketOpen() || mClosingSession) {
+                mState = State::kFlat;
+                mLevels.reset();
                 return false;
             }
             if (throwback) {
@@ -430,16 +440,20 @@ void Breakout::LongBar(Context& context, const types::Bar& bar) {
         } else if (mParams.max_hold_bars > 0 &&
                    mBarsHeld >= mParams.max_hold_bars) {
             due = "held long enough";
+        } else if (reconcile == ReconcileOutcome::kClear && mStopId.empty() &&
+                   bar.close <= mLevels->stop) {
+            // An earlier attempt failed, and a (raised) stop the price has
+            // already fallen through would be refused or sell at once.
+            due = "closed through its stop";
         }
     }
     if (!due) {
         RaiseStop(context, bar);
     }
     // Orders are refused while closed: the resting stop protects until the
-    // next bar in the session, or with daily bars until the open, where a due
-    // exit sells (an exit already deferred into mExitDue stays set).
+    // next open, where a due exit sells (or a moved stop is placed).
     if (!context.MarketOpen()) {
-        if (due && CarriesOver()) {
+        if (due) {
             mExitDue = due;
         }
         return;
@@ -450,14 +464,8 @@ void Breakout::LongBar(Context& context, const types::Bar& bar) {
         }
         return;
     }
-    if (mStopId.empty()) {
-        // An earlier attempt failed. A (raised) stop the price has already
-        // fallen through would be refused, or sell at once: sell now.
-        if (!due && bar.close <= mLevels->stop) {
-            due = "closed through its stop";
-        } else if (!due) {
-            PlaceStop(context);
-        }
+    if (mStopId.empty() && !due) {
+        PlaceStop(context);
     } else if (mStopMoved && !due) {
         MoveStop(context);
     }
@@ -468,10 +476,11 @@ void Breakout::LongBar(Context& context, const types::Bar& bar) {
 }
 
 void Breakout::LookForSetup(Context& context) {
-    // Not on intraday bars while the market is closed: an order then is
-    // refused, and an entry must not rest into the next open. Daily bars
-    // always close after it: the entry waits for the open.
-    const bool open = context.MarketOpen();
+    // Not on intraday bars while the market is closed or flattening for the
+    // close: an order while closed is refused, and an entry must not rest
+    // into the next open. Daily bars always close after it: the entry waits
+    // for the open.
+    const bool open = context.MarketOpen() && !mClosingSession;
     if (!open && !CarriesOver()) {
         return;
     }
@@ -631,10 +640,10 @@ void Breakout::Arm(Context& context, const Levels& levels) {
     mBarsLeft = mParams.arm_bars;
     if (sub.outcome == SubmitOutcome::kUnanswered) {
         mEntryId.clear();
-        mUnansweredEntry =
-            UnansweredEntry{levels,   *size,     Due::kStop,
-                            mShort,   mReversal, sub.client_order_id,
-                            mTrade};
+        mUnansweredEntry = UnansweredEntry{
+            levels,   *size,              Due::kStop,
+            mShort,   mReversal,          sub.client_order_id,
+            mTrade,   mClosingSession || mFlattenTrade};
         Log(context).Warn(
             "entry stop got no answer; waiting for the venue before arming "
             "another");
@@ -689,10 +698,10 @@ void Breakout::ArmThrowback(Context& context) {
     mBarsLeft = mParams.throwback_bars;
     if (sub.outcome == SubmitOutcome::kUnanswered) {
         mEntryId.clear();
-        mUnansweredEntry =
-            UnansweredEntry{*mLevels, *size,     Due::kThrowback,
-                            mShort,   mReversal, sub.client_order_id,
-                            mTrade};
+        mUnansweredEntry = UnansweredEntry{
+            *mLevels, *size,              Due::kThrowback,
+            mShort,   mReversal,          sub.client_order_id,
+            mTrade,   mClosingSession || mFlattenTrade};
         Log(context).Warn(
             "throwback limit got no answer; waiting for the venue");
         return;
@@ -729,10 +738,10 @@ void Breakout::EnterAtMarket(Context& context,
     mState = State::kEntering;
     if (sub.outcome == SubmitOutcome::kUnanswered) {
         mEntryId.clear();
-        mUnansweredEntry =
-            UnansweredEntry{*mLevels, *size,     Due::kMarket,
-                            mShort,   mReversal, sub.client_order_id,
-                            mTrade};
+        mUnansweredEntry = UnansweredEntry{
+            *mLevels, *size,              Due::kMarket,
+            mShort,   mReversal,          sub.client_order_id,
+            mTrade,   mClosingSession || mFlattenTrade};
         Log(context).Warn("market entry got no answer; waiting for the venue");
         return;
     }
@@ -741,8 +750,11 @@ void Breakout::EnterAtMarket(Context& context,
 }
 
 void Breakout::GoLong(Context& context) {
+    if (mClosingSession) {
+        mFlattenTrade = true;
+    }
     mState = State::kLong;
-    mExitDue = nullptr;
+    mExitDue = mFlattenTrade ? "session closing" : nullptr;
     mBarsHeld = 0;
     mEntryId.clear();
     mUnansweredEntry.reset();
@@ -761,6 +773,10 @@ void Breakout::GoLong(Context& context) {
                       mShort ? "short" : "long", mHeld.ToString(),
                       Price(mEntryPrice), Price(mLevels->stop),
                       mTarget ? Price(*mTarget) : std::string("none"));
+    if (mFlattenTrade && context.MarketOpen()) {
+        Exit(context, std::exchange(mExitDue, nullptr));
+        return;
+    }
     PlaceStop(context);
 }
 
@@ -769,6 +785,7 @@ void Breakout::GoFlat() {
     mState = State::kFlat;
     mShort = mParams.direction == BreakoutParams::Direction::kShort;
     mReversal = false;
+    mFlattenTrade = false;
     mStopMoved = false;
     mExitDue = nullptr;
     mLevels.reset();
@@ -778,6 +795,7 @@ void Breakout::GoFlat() {
     mEntryId.clear();
     mStopId.clear();
     mExitId.clear();
+    mExitRemaining = Decimal();
     mTargetId.clear();
     mClosers.clear();
     mUnansweredEntry.reset();
@@ -897,6 +915,7 @@ Breakout::ReconcileOutcome Breakout::ReconcileUnansweredClosers(
             CancelOther(context, mStopId, "protective stop");
             CancelOther(context, mTargetId, "target");
             mExitId.clear();
+            mExitRemaining = Decimal();
             mExitPartFilled = false;
             mUnansweredExitBars = 0;
             mState = State::kExiting;
@@ -970,6 +989,7 @@ Breakout::ReconcileOutcome Breakout::ReconcileUnansweredClosers(
             }
             context.TrackOrder(*exit);
             mExitId = exit->order_id;
+            mExitRemaining = expected_quantity;
             mExitPartFilled = false;
             mClosers[mExitId] = "the exit";
             mExitDue = nullptr;
@@ -1097,10 +1117,19 @@ Breakout::StopPlacement Breakout::PlaceStop(Context& context,
         // RaiseStop moved the level while GetOpenOrders was down), MoveStop
         // cancels mStopId and calls PlaceStop once with mUnansweredCloser ==
         // kNone and mStopId empty, so this cannot recurse further.
-        if (mStopMoved) {
+        if (mStopMoved && context.MarketOpen()) {
             MoveStop(context);
         }
         return StopPlacement::kPlaced;
+    }
+    if (!context.MarketOpen()) {
+        // Every order is refused while closed (SessionGatedVenue): the
+        // stop, or a due exit instead, goes at the open (OnSessionOpen).
+        Log(context).Warn(
+            "the market is closed: {} held without a protective stop until "
+            "the open",
+            mHeld.ToString());
+        return StopPlacement::kDeferred;
     }
     mStopMoved = false;  // placed at mLevels->stop, or retried next bar
     if (mBaseFeePaid) {
@@ -1331,6 +1360,7 @@ void Breakout::Exit(Context& context, const char* why) {
         }
         if (*cancelled == trading::CancelOutcome::kAlreadyClosed &&
             !mTargetId.empty()) {
+            mExitDue = why;
             return;  // the target sold first; its updates settle it
         }
         mStopId.clear();
@@ -1350,9 +1380,13 @@ void Breakout::Exit(Context& context, const char* why) {
     request.quantity = mHeld;
     Log(context).Info("exit ({})", why);
     auto ack = context.Venue().PlaceOrder(ToVenueTerms(request));
+    if (mState != State::kLong) {
+        return;  // synchronous fill callback already settled the trade
+    }
     if (ack && !ClosedUnfilled(ack->state)) {
         mExitDue = nullptr;
         mExitId = ack->order_id;
+        mExitRemaining = request.quantity;
         mExitPartFilled = false;
         mUnansweredExit = false;
         mClosers[mExitId] = "the exit";
@@ -1392,12 +1426,16 @@ void Breakout::Exit(Context& context, const char* why) {
             PlaceStop(context, true);
             return;
         }
-        if (ack.error().category == types::ErrorCategory::kRateLimit) {
+        if (ack.error().category == types::ErrorCategory::kRateLimit ||
+            mFlattenTrade) {
             mExitDue = why;
         }
     } else {
         Log(context).Warn("exit closed without a fill: {}",
                           types::ToString(ack->state));
+        if (mFlattenTrade) {
+            mExitDue = why;
+        }
     }
     if (mState == State::kLong) {
         PlaceStop(context);  // not out: protect it again
@@ -1569,7 +1607,6 @@ void Breakout::OnFill(Context& context, const types::Fill& raw) {
         return;
     }
     bool disarm_after_fill = false;
-    bool flatten_after_fill = false;
     if (mUnansweredEntry) {
         const Side expected_side =
             mUnansweredEntry->is_short ? Side::kSell : Side::kBuy;
@@ -1578,8 +1615,15 @@ void Breakout::OnFill(Context& context, const types::Fill& raw) {
              raw.client_order_id.empty() ||
              raw.client_order_id == mUnansweredEntry->client_order_id)) {
             disarm_after_fill =
-                mState == State::kArmed && (mDisarmOnAdopt || mBarsLeft == 0);
-            flatten_after_fill = mDisarmOnAdopt && mParams.flatten_at_close;
+                (mState == State::kArmed &&
+                 (mDisarmOnAdopt || mBarsLeft == 0)) ||
+                (mState == State::kEntering && mDisarmOnAdopt);
+            if (mDisarmOnAdopt && mParams.flatten_at_close) {
+                mFlattenTrade = true;
+            }
+            if (mUnansweredEntry->flatten) {
+                mFlattenTrade = true;
+            }
             if (!raw.order_id.empty()) {
                 mEntryId = raw.order_id;
                 mUnansweredEntry.reset();
@@ -1608,6 +1652,9 @@ void Breakout::OnFill(Context& context, const types::Fill& raw) {
             mCloses = 0;
             mBarsLeft = 0;
             mDisarmOnAdopt = false;
+            if (mClosingSession || adopted.flatten) {
+                mFlattenTrade = true;
+            }
             mState = State::kEntering;
             Log(context).Warn(
                 "adopting late {} fill of {} (order {}) from unanswered entry",
@@ -1647,6 +1694,24 @@ void Breakout::OnFill(Context& context, const types::Fill& raw) {
                               fill.quantity.ToString());
             mHeld += received;
             mEntryFilled += fill.quantity;
+            if (mClosingSession) {
+                mFlattenTrade = true;
+            }
+            if (!context.MarketOpen()) {
+                if (mFlattenTrade) {
+                    mExitDue = "session closing";
+                }
+                if (mStopId.empty()) {
+                    PlaceStop(context);
+                } else {
+                    mStopMoved = true;
+                }
+                return;
+            }
+            if (mFlattenTrade) {
+                Exit(context, "session closing");
+                return;
+            }
             CancelOther(context, mStopId, "protective stop");
             mTargetId.clear();  // cancelled with its stop
             PlaceStop(context);
@@ -1677,15 +1742,14 @@ void Breakout::OnFill(Context& context, const types::Fill& raw) {
         mEntryFilled += fill.quantity;
         if (mEntryFilled >= mEntryQuantity) {
             GoLong(context);
-            if (mState == State::kLong && flatten_after_fill) {
-                Exit(context, "session closing");
+        } else if (!mEntryId.empty() &&
+                   (mFlattenTrade || mClosingSession ||
+                    (mState == State::kArmed &&
+                     (disarm_after_fill || mBarsLeft == 0)))) {
+            if (mClosingSession) {
+                mFlattenTrade = true;
             }
-        } else if (mState == State::kArmed && disarm_after_fill &&
-                   !mEntryId.empty()) {
             Disarm(context);
-            if (mState == State::kLong && flatten_after_fill) {
-                Exit(context, "session closing");
-            }
         }
         return;
     }
@@ -1698,6 +1762,33 @@ void Breakout::OnFill(Context& context, const types::Fill& raw) {
     mHeld = std::max(mHeld - fill.quantity, Decimal());
     if (mState == State::kExiting && mExitId.empty() && mHeld.Sign() > 0) {
         mExitPartFilled = true;
+    }
+    if (mState == State::kExiting && !mExitId.empty() &&
+        fill.order_id == mExitId) {
+        mExitRemaining = std::max(mExitRemaining - fill.quantity, Decimal());
+        if (mExitRemaining.IsZero() && mHeld.Sign() > 0) {
+            if (mBaseFeePaid &&
+                RoundDownToLot(context, mParams.symbol, mHeld).Sign() <= 0) {
+                mHeld = Decimal();
+            } else {
+                // A late entry fill arrived while mExitId was out: mExitId has
+                // filled in full, leaving the late fill's shares still held.
+                mExitId.clear();
+                mState = State::kLong;
+                if (mClosingSession) {
+                    mFlattenTrade = true;
+                }
+                const char* why =
+                    mFlattenTrade ? "session closing" : "exit, the rest";
+                if (context.MarketOpen()) {
+                    Exit(context, why);
+                } else {
+                    mExitDue = why;
+                    PlaceStop(context);
+                }
+                return;
+            }
+        }
     }
     if (!mTargetId.empty() && fill.order_id == mTargetId) {
         const bool first = !std::exchange(mTargetHit, true);
@@ -1726,6 +1817,7 @@ void Breakout::OnFill(Context& context, const types::Fill& raw) {
                           Price(fill.price), Price(mEntryPrice));
         // A failed breakout: the stop, never moved, closed all of it.
         const bool reverse = mParams.reverse && !mReversal &&
+                             !mClosingSession && !mFlattenTrade &&
                              fill.order_id == mStopId && !mTargetHit &&
                              mState == State::kLong && mLevels &&
                              mLevels->stop == mFirstStop;
@@ -1826,37 +1918,46 @@ void Breakout::OnOrderUpdate(Context& context,
              status.client_order_id == mUnansweredEntry->client_order_id)) {
             if (types::IsActive(status.state)) {
                 if (!status.order_id.empty()) {
+                    const bool prev_flatten = mUnansweredEntry->flatten;
                     mEntryId = status.order_id;
                     if (status.quantity.Sign() > 0) {
                         mEntryQuantity = status.quantity;
                     }
                     mUnansweredEntry.reset();
                     mLateEntry.reset();
+                    if (prev_flatten) {
+                        mFlattenTrade = true;
+                    }
                     context.TrackOrder(status);
                     Log(context).Info("adopted unanswered entry {} ({})",
                                       mEntryId, types::ToString(status.state));
-                    if (mState == State::kArmed &&
-                        (mBarsLeft == 0 || mDisarmOnAdopt)) {
+                    if ((mState == State::kArmed &&
+                         (mBarsLeft == 0 || mDisarmOnAdopt)) ||
+                        (mState == State::kEntering && mDisarmOnAdopt)) {
+                        const bool was_armed = mState == State::kArmed;
                         const bool was_closing =
                             std::exchange(mDisarmOnAdopt, false);
+                        if ((was_closing && mParams.flatten_at_close) ||
+                            (status.state == OrderState::kPartiallyFilled &&
+                             mClosingSession)) {
+                            mFlattenTrade = true;
+                        }
                         const std::size_t left = mBarsLeft;
                         const auto levels = mLevels;
                         const Due due = mDue;
                         Disarm(context);
-                        if (was_closing && mState == State::kFlat &&
-                            CarriesOver() && left > 1 && levels) {
+                        if (was_armed && was_closing &&
+                            mState == State::kFlat && CarriesOver() &&
+                            left > 1 && levels) {
                             mLevels = levels;
                             Pend(due, left);
-                        }
-                        if (was_closing && mState == State::kLong &&
-                            mParams.flatten_at_close) {
-                            Exit(context, "session closing");
                         }
                     }
                 }
                 return;
             }
             if (status.state == OrderState::kFilled) {
+                const bool prev_flatten = mUnansweredEntry->flatten;
                 if (!status.order_id.empty()) {
                     mEntryId = status.order_id;
                 }
@@ -1867,13 +1968,13 @@ void Breakout::OnOrderUpdate(Context& context,
                 }
                 mUnansweredEntry.reset();
                 mLateEntry.reset();
-                const bool flatten = std::exchange(mDisarmOnAdopt, false) &&
-                                     mParams.flatten_at_close;
+                if (prev_flatten ||
+                    (std::exchange(mDisarmOnAdopt, false) &&
+                     mParams.flatten_at_close)) {
+                    mFlattenTrade = true;
+                }
                 if (mHeld.Sign() > 0 && mEntryFilled >= mEntryQuantity) {
                     GoLong(context);
-                    if (mState == State::kLong && flatten) {
-                        Exit(context, "session closing");
-                    }
                 } else {
                     mState = State::kEntering;
                 }
@@ -1882,8 +1983,13 @@ void Breakout::OnOrderUpdate(Context& context,
             if (ClosedUnfilled(status.state)) {
                 UnansweredEntry expired = *mUnansweredEntry;
                 mUnansweredEntry.reset();
-                const bool flatten = std::exchange(mDisarmOnAdopt, false) &&
-                                     mParams.flatten_at_close;
+                if (expired.flatten ||
+                    (std::exchange(mDisarmOnAdopt, false) &&
+                     mParams.flatten_at_close)) {
+                    mFlattenTrade = true;
+                }
+                expired.flatten =
+                    expired.flatten || mFlattenTrade || mClosingSession;
                 Log(context).Warn(
                     "unanswered entry {} closed: {}, {} of {} filled",
                     status.order_id.empty()
@@ -1894,9 +2000,6 @@ void Breakout::OnOrderUpdate(Context& context,
                 if (mHeld.Sign() > 0) {
                     mLateEntry.reset();
                     GoLong(context);
-                    if (mState == State::kLong && flatten) {
-                        Exit(context, "session closing");
-                    }
                 } else {
                     const bool unfound_grace_expiry =
                         status.order_id.empty() &&
@@ -1959,6 +2062,12 @@ void Breakout::OnOrderUpdate(Context& context,
             Exit(context, "target, the rest");
             return;
         }
+        if (mExitDue && !mUnansweredExit &&
+            mUnansweredCloser == UnansweredCloser::kNone &&
+            context.MarketOpen()) {
+            Exit(context, std::exchange(mExitDue, nullptr));
+            return;
+        }
         Log(context).Warn(
             "protective stop {} closed: {}; placing it again for {}",
             status.order_id, types::ToString(status.state), mHeld.ToString());
@@ -1968,12 +2077,30 @@ void Breakout::OnOrderUpdate(Context& context,
         Log(context).Warn("exit {} closed: {}; {} still held", status.order_id,
                           types::ToString(status.state), mHeld.ToString());
         mExitId.clear();
+        mExitRemaining = Decimal();
+        if (mHeld.IsZero()) {
+            GoFlat();
+            return;
+        }
         mState = State::kLong;
+        if (mClosingSession) {
+            mFlattenTrade = true;
+        }
+        if (mFlattenTrade) {
+            if (context.MarketOpen()) {
+                Exit(context, "session closing");
+            } else {
+                mExitDue = "session closing";
+                PlaceStop(context);
+            }
+            return;
+        }
         PlaceStop(context);
     }
 }
 
 void Breakout::OnSessionOpen(Context& context) {
+    mClosingSession = false;
     SettlePartFilledExit(context);
     if (mState == State::kPending) {
         const std::size_t left = mBarsLeft;
@@ -1994,12 +2121,21 @@ void Breakout::OnSessionOpen(Context& context) {
         } else if (mState == State::kPending) {
             GoFlat();  // the order was refused
         }
+    } else if (!mEntryId.empty() &&
+               ((mState == State::kEntering && mFlattenTrade) ||
+                (mState == State::kArmed &&
+                 (mFlattenTrade || mBarsLeft == 0)))) {
+        Disarm(context);
     } else if (mState == State::kLong) {
         if (ReconcileUnansweredClosers(context) != ReconcileOutcome::kClear) {
             return;
         }
         if (mStopId.empty() && !mExitDue) {
-            PlaceStop(context);
+            // A stop the open has gapped through is refused (see MoveStop):
+            // it said to be out, so sell.
+            if (PlaceStop(context) == StopPlacement::kRefused) {
+                Exit(context, "the stop was refused at the open");
+            }
         } else if (mStopMoved && !mExitDue) {
             MoveStop(context);
         }
@@ -2011,10 +2147,20 @@ void Breakout::OnSessionOpen(Context& context) {
 
 void Breakout::OnSessionClosing(Context& context, types::Timestamp) {
     if (mParams.flatten_at_close) {
+        mClosingSession = true;
+        if (mUnansweredEntry) {
+            mUnansweredEntry->flatten = true;
+        }
+        if (mLateEntry) {
+            mLateEntry->flatten = true;
+        }
         SettlePartFilledExit(context);
     }
     switch (mState) {
         case State::kArmed: {
+            if (mParams.flatten_at_close) {
+                mFlattenTrade = true;
+            }
             if (mEntryId.empty()) {
                 mDisarmOnAdopt = true;
                 break;
@@ -2029,11 +2175,18 @@ void Breakout::OnSessionClosing(Context& context, types::Timestamp) {
                 mLevels = levels;
                 Pend(due, left);
             }
-            if (mState == State::kLong && mParams.flatten_at_close) {
-                Exit(context, "session closing");  // it had partly filled
-            }
             break;
         }
+        case State::kEntering:
+            if (mParams.flatten_at_close) {
+                mFlattenTrade = true;
+                if (mEntryId.empty()) {
+                    mDisarmOnAdopt = true;
+                } else {
+                    Disarm(context);
+                }
+            }
+            break;
         case State::kWatching:
             // Intraday, a watch does not span the night; daily bars count
             // their closes across sessions.
@@ -2044,10 +2197,21 @@ void Breakout::OnSessionClosing(Context& context, types::Timestamp) {
             break;
         case State::kLong:
             if (mParams.flatten_at_close) {
-                Exit(context, "session closing");
+                mFlattenTrade = true;
+                if (context.MarketOpen()) {
+                    Exit(context, "session closing");
+                } else {
+                    mExitDue = "session closing";
+                }
             }
             break;
-        default:
+        case State::kExiting:
+            if (mParams.flatten_at_close) {
+                mFlattenTrade = true;
+            }
+            break;
+        case State::kFlat:
+        case State::kPending:
             break;
     }
 }
