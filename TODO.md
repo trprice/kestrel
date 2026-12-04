@@ -121,7 +121,6 @@ Sections in priority order: safety first, then what is in use.
 - [#40](https://github.com/trprice/kestrel/issues/40) `breakout`: a chandelier trailing stop (`trail_atr`)
 - [#41](https://github.com/trprice/kestrel/issues/41) Indicators: `Keltner`, `Adx`, `Supertrend`, `SessionVwap`
 - [#42](https://github.com/trprice/kestrel/issues/42) `ma_crossover` trades only on the bar of a cross
-- [#46](https://github.com/trprice/kestrel/issues/46) `momentum_rotation`: the lookback can land on a weekend on stock bars
 - [#47](https://github.com/trprice/kestrel/issues/47) `mean_reversion`: allow turning the RSI exit off
 - [#48](https://github.com/trprice/kestrel/issues/48) `market_maker`: a lost exit and a lost quote fill can double-count
 - [#49](https://github.com/trprice/kestrel/issues/49) `market_maker`: `ReconcileUnconfirmed` checks one fill per quote
@@ -1063,6 +1062,9 @@ the header of the code concerned.
       its universe the account holds as held, so a restarted run sells or
       keeps what the last one bought instead of stranding it (off by
       default: for an account of its own).
+- [x] `momentum_rotation`: count `lookback_bars` in bars on markets that close
+      (taking the latest lookback bar across the universe), keeping exact time
+      on 24/7 markets ([#46](https://github.com/trprice/kestrel/issues/46)).
 - [x] Database size: migration 10 drops two quote indexes no query used
       (over a third of the table's indexes, 1.8 to 1.1 GB), and `Migrate`
       turns on TimescaleDB compression for `quotes`, `market_trades` and

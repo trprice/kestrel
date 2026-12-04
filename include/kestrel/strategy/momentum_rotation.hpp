@@ -14,6 +14,9 @@ namespace kestrel::strategy {
 // The parameters are described in docs/strategies/momentum-rotation.md.
 struct MomentumRotationParams {
     std::vector<types::Symbol> symbols;  // sharing one quote asset, the cash
+    // The cash of symbols without a quote asset (stocks, "SPY"): `[paper]
+    // default_quote_asset` in paper mode, else USD.
+    std::string default_quote_asset = "USD";
     types::Timeframe timeframe = types::Timeframe::kD1;
     std::size_t lookback_bars = 28;
     std::size_t rebalance_bars = 7;

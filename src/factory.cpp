@@ -732,6 +732,7 @@ Result<StrategyPtr> BuildMomentumRotation(ParamReader& p) {
          params.invest_fraction, error);
     Take(p.Flag("adopt_holdings", params.adopt_holdings), params.adopt_holdings,
          error);
+    params.default_quote_asset = p.DefaultQuoteAsset();
     if (error) {
         return std::unexpected(*error);
     }

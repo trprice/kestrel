@@ -42,8 +42,8 @@ that stays significant once the market and size are allowed for.
 ## How it works
 
 The universe is every symbol in `[general] symbols`: two or more, none listed
-twice, all with one quote asset (a symbol without one is refused), which is
-the cash.
+twice, all with one quote asset (the cash). Stocks have none (`SPY`): they
+are in `[paper] default_quote_asset` in paper mode, USD live.
 
 Every `rebalance_bars` bars it ranks the symbols by their return over
 `lookback_bars` and holds the strongest `top_n`, each with `invest_fraction`
@@ -58,14 +58,16 @@ between the sizing and the fill.
 every symbol's bar for it has closed, or, if one never comes, when a bar of
 the next period arrives. A symbol that missed a period (halted, or not listed
 yet) is not waited for again until it sends a bar, so it holds up only the
-first period it misses. The lookback is measured in time: a symbol without a
-bar for the ranked period, or for exactly `lookback_bars` periods of time
-before it, sits that ranking out, and if held it is kept (with its slot)
-rather than sold. With fewer than half the symbols ranked there is no
-rebalance. On stock daily bars, which skip weekends and holidays, a lookback
-that lands on a day without bars leaves every symbol unranked, so that
-rebalance does not happen: keep `lookback_bars` a multiple of 7 there, and
-expect holidays to skip one (see [#46](https://github.com/trprice/kestrel/issues/46)).
+first period it misses. On a market that never closes, the lookback is
+measured in time (`lookback_bars` periods of `timeframe` earlier), so a gap in
+a symbol's bars does not lengthen it; on a market that closes (stocks, which
+skip weekends, nights and holidays), it counts `lookback_bars` bars back and
+takes the latest such bar across the universe as the start of the window, so
+weekends and market holidays do not leave symbols unranked while one symbol's
+own gap cannot reach further back. A symbol without a bar for the ranked
+period or for the start of the lookback sits that ranking out, and if held it
+is kept (with its slot) rather than sold. With fewer than half the symbols
+ranked there is no rebalance.
 
 **Rebalancing.** A rebalance sells what dropped out of the top at market
 first. Once those sells have filled and their fills have been seen (or the
@@ -115,7 +117,7 @@ In the `[strategy]` table (see [configuration.md](../configuration.md#strategy))
 | Key | Meaning |
 |---|---|
 | `timeframe` | the bars it ranks on (default `1d`); not a calendar timeframe (a week or a month) |
-| `lookback_bars` | momentum: the return since the bar this many periods of `timeframe` earlier, found by time (default 28) |
+| `lookback_bars` | momentum: the return over this many bars, found by time on a 24/7 market and by bar count on a market that closes (default 28) |
 | `rebalance_bars` | rebalance every this many bars, starting with the first (default 7) |
 | `top_n` | how many symbols to hold (default 3); at most the number of symbols |
 | `positive_only` | hold only symbols whose momentum is above zero, else cash (default `true`) |

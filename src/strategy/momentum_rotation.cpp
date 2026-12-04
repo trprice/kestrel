@@ -1,8 +1,15 @@
 #include "kestrel/strategy/momentum_rotation.hpp"
 
 #include <algorithm>
+#include <cstdint>
+#include <optional>
+#include <set>
+#include <span>
 #include <stdexcept>
+#include <string>
+#include <string_view>
 #include <utility>
+#include <vector>
 
 #include "kestrel/types/timeframe.hpp"
 
@@ -33,7 +40,8 @@ const MomentumRotationParams& Checked(const MomentumRotationParams& params) {
 
 MomentumRotation::MomentumRotation(MomentumRotationParams params)
     : mParams(std::move(params)),
-      mBook(Checked(mParams).symbols, mParams.timeframe),
+      mBook(Checked(mParams).symbols, mParams.timeframe,
+            mParams.default_quote_asset),
       mGate(mParams.symbols.size()) {
     if (mParams.lookback_bars == 0 || mParams.rebalance_bars == 0 ||
         mParams.top_n == 0) {
@@ -117,43 +125,65 @@ void MomentumRotation::Rebalance(Context& context) {
     // Buys queued by an earlier rebalance are superseded by this one, even
     // when it ends without trading.
     mEntries.clear();
-    // Momentum of each symbol with a bar for the ranked period and one
-    // lookback_bars of time before it.
-    const auto step = *types::FixedDuration(mParams.timeframe);
-    const types::Timestamp from =
-        mRanked - step * static_cast<std::int64_t>(mParams.lookback_bars);
-    std::vector<std::pair<Decimal, types::Symbol>> ranked;
-    for (const auto& symbol : mParams.symbols) {
-        // The bar of the ranked period: the newest, or one before it when
-        // the period is ranked late, on a bar of the next.
-        const auto bars = context.Bars(symbol, mParams.timeframe);
+    // The bar of `bars` for the ranked period: the newest, or one before it
+    // when the period is ranked late, on a bar of the next.
+    const auto ranked_index =
+        [&](std::span<const types::Bar> bars) -> std::optional<std::size_t> {
         std::size_t at = bars.size();
         while (at > 0 && bars[at - 1].open_time > mRanked) {
             --at;
         }
         if (at == 0 || bars[at - 1].open_time != mRanked) {
-            continue;  // no bar for it
+            return std::nullopt;
         }
-        // The bar lookback_bars before it, by time (a gap in the bars does
-        // not lengthen the lookback).
-        std::optional<std::size_t> then;
-        for (std::size_t i = at - 1; i-- > 0;) {
-            if (bars[i].open_time == from) {
-                then = i;
-                break;
+        return at - 1;
+    };
+    // Start of the lookback: by time on a 24/7 market (a gap does not lengthen
+    // it); `lookback_bars` bars back on a market that closes, taking the
+    // latest across the universe so one symbol's gap cannot reach further back.
+    std::optional<types::Timestamp> from;
+    if (context.CurrentOrNextSession()) {
+        for (const auto& symbol : mParams.symbols) {
+            const auto bars = context.Bars(symbol, mParams.timeframe);
+            const auto at = ranked_index(bars);
+            if (at && *at >= mParams.lookback_bars) {
+                const types::Timestamp candidate =
+                    bars[*at - mParams.lookback_bars].open_time;
+                from = from ? std::max(*from, candidate) : candidate;
             }
-            if (bars[i].open_time < from) {
-                break;
+        }
+    } else {
+        const auto step = *types::FixedDuration(mParams.timeframe);
+        from =
+            mRanked - step * static_cast<std::int64_t>(mParams.lookback_bars);
+    }
+    std::vector<std::pair<Decimal, types::Symbol>> ranked;
+    if (from) {
+        for (const auto& symbol : mParams.symbols) {
+            const auto bars = context.Bars(symbol, mParams.timeframe);
+            const auto at = ranked_index(bars);
+            if (!at) {
+                continue;  // no bar for it
             }
+            std::optional<std::size_t> then;
+            for (std::size_t i = *at; i-- > 0;) {
+                if (bars[i].open_time == *from) {
+                    then = i;
+                    break;
+                }
+                if (bars[i].open_time < *from) {
+                    break;
+                }
+            }
+            if (!then || bars[*then].close.Sign() <= 0) {
+                continue;
+            }
+            const Decimal momentum =
+                Decimal::Divide(bars[*at].close, bars[*then].close, 8,
+                                Rounding::kNearest) -
+                Decimal::FromInt(1);
+            ranked.emplace_back(momentum, symbol);
         }
-        if (!then || bars[*then].close.Sign() <= 0) {
-            continue;
-        }
-        const Decimal momentum =
-            Decimal::Divide(bars[at - 1].close, bars[*then].close, 8,
-                            Rounding::kNearest) -
-            Decimal::FromInt(1);
-        ranked.emplace_back(momentum, symbol);
     }
     // A period ranked from a few bars (a backfill delivering one symbol's
     // bars ahead of the others) is no ranking to trade on.
