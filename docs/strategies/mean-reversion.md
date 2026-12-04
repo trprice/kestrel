@@ -3,7 +3,7 @@
 `mean_reversion` is a long-only RSI mean reversion on closed bars: it buys
 when the Relative Strength Index falls to `oversold` and sells on the
 rebound. With its defaults it is Wilder's RSI(14) at 30 and 70; with
-`rsi_period = 2`, `oversold = 10`, `overbought = 90`, `trend_sma = 200` and
+`rsi_period = 2`, `oversold = 10`, `overbought = 0`, `trend_sma = 200` and
 `exit_sma = 5` it is close to Larry Connors's RSI(2) pullback
 ([StockCharts: RSI(2)](https://chartschool.stockcharts.com/table-of-contents/trading-strategies-and-models/trading-strategies/rsi-2)).
 
@@ -53,7 +53,7 @@ at or below `oversold` and, if they are set:
 - the close is above the `trend_sma` average.
 
 While long, it sells everything at market at the first of:
-- the RSI at or above `overbought`;
+- the RSI at or above `overbought` (unless turned off with 0 or 100);
 - the close at or above the `exit_sma` average;
 - the close at or below the stop, `atr_stop` ATRs under the average price
   paid (the ATR of the bar that signalled the entry);
@@ -64,6 +64,11 @@ The stop is checked at each bar's close: no stop order rests at the venue,
 so a fall inside a bar is not caught until it closes, and the sell is at the
 next price, which can be well under the stop. `flatten_at_close` does nothing
 on a crypto venue, which has no session close.
+
+With the RSI exit off (`overbought = 0` or `100`) another exit must be set,
+but only `max_hold_bars` is sure to end every trade: `exit_sma` sells only
+once the close recovers to its average, an `atr_stop` only a loser, and
+`flatten_at_close`, on a crypto venue, nothing.
 
 On a market that closes, an order due while it is closed is sent at the next
 open. An entry goes only if the signal still stands on the last bar before
@@ -84,7 +89,7 @@ while holding begins flat, and does not sell what it holds.
 | What the RSI means | Wilder: 70 and 30 as warnings, with failure swings and divergences | the level alone trades; no failure swings or divergences |
 | Entry timing | Connors buys just before the close, on that day's signal | the signal is the bar's close and the order goes after it, at the next price: on daily stock bars the next open, so the overnight gap is the strategy's, not the source's |
 | Entry level | under 10, better under 5 | at or under `oversold`; the example uses 10 |
-| Exits | Connors: the 5-day average only, no stop | the 5-day average, and always an RSI at `overbought` too: it cannot be turned off (it must be under 100), and at the default of 70 an RSI(2) can sell before the average is reached, so the example sets 90. Optional ones of Kestrel's: an ATR stop checked at closes, `max_hold_bars` and the session's close (see [#47](https://github.com/trprice/kestrel/issues/47)) |
+| Exits | Connors: the 5-day average only, no stop | the same with `overbought = 0` and `exit_sma = 5`; Kestrel also has the RSI exit at `overbought` (on by default at 70) and optional `atr_stop` (checked at closes), `max_hold_bars` and `flatten_at_close` |
 | Shorts | Connors shorts the mirror image below the 200-day average | long only |
 | Size | not set by the sources | a fixed `quantity` a trade |
 | Restarts | not covered by the sources | a run started while holding begins flat |
@@ -105,7 +110,8 @@ In the `[strategy]` table (see [configuration.md](../configuration.md#strategy))
 | `symbol`, `quantity` | required; `quantity` is base units per order, above zero |
 | `timeframe` | the bars it trades (default `1h`) |
 | `rsi_period` | Wilder RSI period (default 14; above zero) |
-| `oversold`, `overbought` | the RSI to buy at or under, and to sell at or over (defaults 30 and 70; `0 < oversold < overbought < 100`) |
+| `oversold` | the RSI to buy at or under (default 30; `0 < oversold < 100`) |
+| `overbought` | the RSI to sell at or over; 0 or 100 for no RSI exit, when another exit is set (default 70; else `oversold < overbought < 100`) |
 | `bollinger_period` | the band's period; 0 (default) for no band filter, else at least 2 |
 | `bollinger_width` | the band's width in standard deviations (default 2; above zero) |
 | `exit_sma` | sell when the close reaches this average; 0 (default) for none, else at least 2 |
@@ -150,7 +156,7 @@ quantity      = "10"
 timeframe     = "1d"
 rsi_period    = 2
 oversold      = 10
-overbought    = 90
+overbought    = 0
 trend_sma     = 200
 exit_sma      = 5
 max_hold_bars = 10

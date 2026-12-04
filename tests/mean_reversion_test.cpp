@@ -1,5 +1,11 @@
 #include "kestrel/strategy/mean_reversion.hpp"
 
+#include <filesystem>
+#include <string>
+
+#include "kestrel/config/configuration.hpp"
+#include "kestrel/factory.hpp"
+#include "kestrel/strategy/patterns.hpp"
 #include "strategy_fakes.hpp"
 #include "test_helpers.hpp"
 
@@ -86,13 +92,80 @@ TEST(MeanReversionTest, RejectsBadParameters) {
     EXPECT_THROW(MeanReversion{p}, std::invalid_argument);
 
     p = Params();
+    p.oversold = D("-5");
+    EXPECT_THROW(MeanReversion{p}, std::invalid_argument);
+
+    p = Params();
+    p.oversold = D("100");
+    EXPECT_THROW(MeanReversion{p}, std::invalid_argument);
+
+    p = Params();
+    p.oversold = D("100");
+    p.overbought = D("0");
+    p.exit_sma = 5;
+    EXPECT_THROW(MeanReversion{p}, std::invalid_argument);
+
+    p = Params();
+    p.oversold = D("100");
+    p.overbought = D("100");
+    p.exit_sma = 5;
+    EXPECT_THROW(MeanReversion{p}, std::invalid_argument);
+
+    p = Params();
     p.oversold = D("75");
     p.overbought = D("75");
     EXPECT_THROW(MeanReversion{p}, std::invalid_argument);
 
     p = Params();
+    p.oversold = D("25");
+    p.overbought = D("20");
+    EXPECT_THROW(MeanReversion{p}, std::invalid_argument);
+
+    p = Params();
+    p.overbought = D("-1");
+    p.exit_sma = 5;
+    EXPECT_THROW(MeanReversion{p}, std::invalid_argument);
+
+    p = Params();
+    p.overbought = D("100.01");
+    p.exit_sma = 5;
+    EXPECT_THROW(MeanReversion{p}, std::invalid_argument);
+
+    p = Params();
+    p.overbought = D("101");
+    p.exit_sma = 5;
+    EXPECT_THROW(MeanReversion{p}, std::invalid_argument);
+
+    // Turning overbought off requires at least one other exit.
+    p = Params();
+    p.overbought = D("0");
+    EXPECT_THROW(MeanReversion{p}, std::invalid_argument);
+
+    p = Params();
     p.overbought = D("100");
     EXPECT_THROW(MeanReversion{p}, std::invalid_argument);
+
+    for (const char* off : {"0", "100"}) {
+        p = Params();
+        p.overbought = D(off);
+        p.exit_sma = 2;
+        EXPECT_NO_THROW(MeanReversion{p});
+
+        p = Params();
+        p.overbought = D(off);
+        p.atr_stop = D("1");
+        EXPECT_NO_THROW(MeanReversion{p});
+
+        p = Params();
+        p.overbought = D(off);
+        p.max_hold_bars = 1;
+        EXPECT_NO_THROW(MeanReversion{p});
+
+        p = Params();
+        p.overbought = D(off);
+        p.flatten_at_close = true;
+        EXPECT_NO_THROW(MeanReversion{p});
+    }
 
     p = Params();
     p.bollinger_period = 1;
@@ -518,6 +591,148 @@ TEST(MeanReversionTest, ARandomEntryTakesTheAtrStop) {
     strategy.OnBar(context, "BTC/USD", Timeframe::kH1, context.bars.back());
     ASSERT_EQ(context.venue.orders.size(), 2u);
     EXPECT_EQ(context.venue.orders[1].side, Side::kSell);
+}
+
+TEST(MeanReversionTest, RsiExitOffHoldsAtRsiOneHundredUntilConfiguredExit) {
+    for (const char* off : {"0", "100"}) {
+        // Pure gains (zero losses): RSI(2) is 100 on every bar held, yet the
+        // position waits for max_hold_bars.
+        auto p = Params();
+        p.overbought = D(off);
+        p.max_hold_bars = 3;
+        MeanReversion strategy(p);
+        FixedEntries always(true);
+        ASSERT_TRUE(strategy.SetEntryOverride(&always));
+        FakeContext context;
+
+        Feed(strategy, context, "100");
+        Feed(strategy, context, "101");
+        Feed(strategy, context, "102");
+        ASSERT_EQ(context.venue.orders.size(), 1u);
+        strategy.OnFill(context, FillOf(Side::kBuy, "102"));
+
+        Feed(strategy, context, "103");  // bar 1 held, RSI(2) == 100
+        EXPECT_EQ(strategy::Rsi(context.bars, 2), D("100"));
+        EXPECT_EQ(context.venue.orders.size(), 1u);
+
+        Feed(strategy, context, "104");  // bar 2 held, RSI(2) == 100
+        EXPECT_EQ(strategy::Rsi(context.bars, 2), D("100"));
+        EXPECT_EQ(context.venue.orders.size(), 1u);
+
+        Feed(strategy, context, "105");  // bar 3 held -> max_hold_bars sells
+        ASSERT_EQ(context.venue.orders.size(), 2u);
+        EXPECT_EQ(context.venue.orders[1].side, Side::kSell);
+    }
+}
+
+TEST(MeanReversionTest, CreateStrategyWithOverboughtOffHoldsUntilExitSma) {
+    config::LoadOptions no_env;
+    no_env.getenv = [](const std::string&) -> std::optional<std::string> {
+        return std::nullopt;
+    };
+    no_env.base_dir =
+        std::filesystem::temp_directory_path() / "kestrel-no-such-dir";
+
+    auto make = [&](const std::string& strategy_body)
+        -> types::Result<std::unique_ptr<strategy::Strategy>> {
+        const std::string toml =
+            "[general]\nprovider='binanceus'\nmode='paper'\n"
+            "symbols=['BTC/USD']\n[strategy]\nsymbol='BTC/USD'\n"
+            "quantity='0.5'\n" +
+            strategy_body;
+        auto cfg = config::BinanceUSConfiguration::Parse(toml, no_env);
+        if (!cfg) {
+            ADD_FAILURE() << cfg.error().ToString();
+            return std::unexpected(cfg.error());
+        }
+        return CreateStrategy("mean_reversion", *cfg);
+    };
+
+    EXPECT_FALSE(make("overbought=-1\nexit_sma=5\n").has_value());
+    EXPECT_FALSE(make("overbought=101\nexit_sma=5\n").has_value());
+    EXPECT_FALSE(make("oversold=30\noverbought=20\nexit_sma=5\n").has_value());
+    EXPECT_FALSE(make("overbought=0\n").has_value());
+    EXPECT_FALSE(make("overbought=100\n").has_value());
+    EXPECT_TRUE(make("overbought=100\nexit_sma=5\n").has_value());
+
+    // Connors RSI(2): rsi_period = 2, oversold = 10, overbought = 0,
+    // exit_sma = 5, trend_sma = 200.
+    auto connors = make(
+        "timeframe='1d'\nrsi_period=2\noversold=10\noverbought=0\n"
+        "exit_sma=5\ntrend_sma=200\n");
+    ASSERT_OK(connors);
+    FakeContext connors_ctx;
+    auto feed_daily = [](strategy::Strategy& s, FakeContext& ctx,
+                         const char* close) {
+        const types::Bar& bar = ctx.Add(close);
+        s.OnBar(ctx, "BTC/USD", Timeframe::kD1, bar);
+    };
+    for (int i = 0; i < 196; ++i) {
+        feed_daily(**connors, connors_ctx, "100");
+    }
+    for (int i = 0; i < 4; ++i) {
+        feed_daily(**connors, connors_ctx, "1000");
+    }
+    // Pullback to 120 (> SMA(200) = 118.1, RSI(2) ~ 6.01 <= 10): buys.
+    feed_daily(**connors, connors_ctx, "120");
+    const auto connors_entry_rsi = strategy::Rsi(connors_ctx.bars, 2);
+    ASSERT_TRUE(connors_entry_rsi.has_value());
+    EXPECT_LE(*connors_entry_rsi, D("10"));
+    ASSERT_EQ(connors_ctx.venue.orders.size(), 1u);
+    EXPECT_EQ(connors_ctx.venue.orders[0].side, Side::kBuy);
+    (*connors)->OnFill(connors_ctx, FillOf(Side::kBuy, "120"));
+
+    // Multi-bar rally below SMA(5) holds, then close >= SMA(5) sells.
+    feed_daily(**connors, connors_ctx, "130");
+    feed_daily(**connors, connors_ctx, "550");
+    auto sma5 = strategy::Sma(connors_ctx.bars, 5);
+    ASSERT_TRUE(sma5.has_value());
+    EXPECT_LT(connors_ctx.bars.back().close, *sma5);
+    EXPECT_EQ(connors_ctx.venue.orders.size(), 1u);
+
+    feed_daily(**connors, connors_ctx, "560");
+    sma5 = strategy::Sma(connors_ctx.bars, 5);
+    ASSERT_TRUE(sma5.has_value());
+    EXPECT_GE(connors_ctx.bars.back().close, *sma5);
+    ASSERT_EQ(connors_ctx.venue.orders.size(), 2u);
+    EXPECT_EQ(connors_ctx.venue.orders[1].side, Side::kSell);
+
+    // Multi-bar rally driving RSI(2) == 100 while close < exit_sma holds until
+    // close >= exit_sma.
+    auto long_sma = make(
+        "timeframe='1d'\nrsi_period=2\noversold=10\noverbought=0\n"
+        "exit_sma=50\ntrend_sma=200\n");
+    ASSERT_OK(long_sma);
+    FakeContext rally_ctx;
+    for (int i = 0; i < 150; ++i) {
+        feed_daily(**long_sma, rally_ctx, "10");
+    }
+    for (int i = 0; i < 49; ++i) {
+        feed_daily(**long_sma, rally_ctx, "1000");
+    }
+    feed_daily(**long_sma, rally_ctx, "300");  // > SMA(200), RSI(2) <= 10
+    const auto rally_entry_rsi = strategy::Rsi(rally_ctx.bars, 2);
+    ASSERT_TRUE(rally_entry_rsi.has_value());
+    EXPECT_LE(*rally_entry_rsi, D("10"));
+    ASSERT_EQ(rally_ctx.venue.orders.size(), 1u);
+    (*long_sma)->OnFill(rally_ctx, FillOf(Side::kBuy, "300"));
+
+    for (int price = 301; price <= 345; ++price) {
+        const std::string text = std::to_string(price);
+        feed_daily(**long_sma, rally_ctx, text.c_str());
+    }
+    EXPECT_EQ(strategy::Rsi(rally_ctx.bars, 2), D("100"));
+    auto sma50 = strategy::Sma(rally_ctx.bars, 50);
+    ASSERT_TRUE(sma50.has_value());
+    EXPECT_LT(rally_ctx.bars.back().close, *sma50);
+    EXPECT_EQ(rally_ctx.venue.orders.size(), 1u);
+
+    feed_daily(**long_sma, rally_ctx, "400");  // >= SMA(50): exits
+    sma50 = strategy::Sma(rally_ctx.bars, 50);
+    ASSERT_TRUE(sma50.has_value());
+    EXPECT_GE(rally_ctx.bars.back().close, *sma50);
+    ASSERT_EQ(rally_ctx.venue.orders.size(), 2u);
+    EXPECT_EQ(rally_ctx.venue.orders[1].side, Side::kSell);
 }
 
 }  // namespace

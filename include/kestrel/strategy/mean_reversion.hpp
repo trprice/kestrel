@@ -17,7 +17,7 @@ struct MeanReversionParams {
     types::Timeframe timeframe = types::Timeframe::kH1;
     std::size_t rsi_period = 14;
     types::Decimal oversold{30, 0};
-    types::Decimal overbought{70, 0};
+    types::Decimal overbought{70, 0};  // 0 or 100: off
     std::size_t bollinger_period = 0;  // zero: off
     types::Decimal bollinger_width{2, 0};
     std::size_t exit_sma = 0;   // zero: off
@@ -73,6 +73,7 @@ class MeanReversion : public Strategy {
     void Apply(Context& context, SingleOrderPosition::Change change);
 
     MeanReversionParams mParams;
+    bool mRsiExit = true;
     SingleOrderPosition mPosition;
     types::Decimal mEntryAtr;   // the ATR when the entry was signalled
     types::Decimal mStopPrice;  // zero: none

@@ -21,10 +21,14 @@ MeanReversion::MeanReversion(MeanReversionParams params)
         throw std::invalid_argument("rsi_period must be positive");
     }
     const Decimal hundred = Decimal::FromInt(100);
-    if (mParams.oversold.Sign() <= 0 ||
-        mParams.oversold >= mParams.overbought ||
-        mParams.overbought >= hundred) {
-        throw std::invalid_argument("need 0 < oversold < overbought < 100");
+    if (mParams.oversold.Sign() <= 0 || mParams.oversold >= hundred) {
+        throw std::invalid_argument("need 0 < oversold < 100");
+    }
+    mRsiExit = !mParams.overbought.IsZero() && mParams.overbought != hundred;
+    if (mRsiExit && (mParams.overbought <= mParams.oversold ||
+                     mParams.overbought >= hundred)) {
+        throw std::invalid_argument(
+            "overbought must be 0 or 100 (off), or between oversold and 100");
     }
     if (mParams.bollinger_period == 1) {
         throw std::invalid_argument("bollinger_period must be 0 or at least 2");
@@ -43,6 +47,12 @@ MeanReversion::MeanReversion(MeanReversionParams params)
     if (mParams.exit_sma == 1 || mParams.trend_sma == 1) {
         throw std::invalid_argument(
             "exit_sma and trend_sma must be 0 or at least 2");
+    }
+    if (!mRsiExit && mParams.exit_sma == 0 && mParams.atr_stop.IsZero() &&
+        mParams.max_hold_bars == 0 && !mParams.flatten_at_close) {
+        throw std::invalid_argument(
+            "with overbought off, set exit_sma, atr_stop, max_hold_bars or "
+            "flatten_at_close");
     }
 }
 
@@ -71,10 +81,6 @@ void MeanReversion::OnBar(Context& context, const types::Symbol& symbol,
         return;
     }
     const auto bars = context.Bars(symbol, timeframe);
-    const auto rsi = Rsi(bars, mParams.rsi_period);
-    if (!rsi) {
-        return;
-    }
 
     if (!mPosition.Long()) {
         // An entry due at the next open stands only while its signal does,
@@ -82,6 +88,10 @@ void MeanReversion::OnBar(Context& context, const types::Symbol& symbol,
         mDueSide.reset();
         mEntryAtr = Decimal();
         mStopPrice = Decimal();
+        const auto rsi = Rsi(bars, mParams.rsi_period);
+        if (!rsi) {
+            return;
+        }
         // The signal: oversold, and under the lower band if one is set.
         bool signal = *rsi <= mParams.oversold;
         if (!signal && !mEntries) {
@@ -135,7 +145,11 @@ void MeanReversion::OnBar(Context& context, const types::Symbol& symbol,
     }
 
     ++mBarsHeld;
-    const bool overbought = *rsi >= mParams.overbought;
+    bool overbought = false;
+    if (mRsiExit) {
+        const auto rsi = Rsi(bars, mParams.rsi_period);
+        overbought = rsi && *rsi >= mParams.overbought;
+    }
     bool sma_exit = false;
     if (mParams.exit_sma > 0) {
         const auto avg = Sma(bars, mParams.exit_sma);
