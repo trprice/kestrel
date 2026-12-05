@@ -37,6 +37,60 @@ std::string_view ToString(Provider p) {
     return "unknown";
 }
 
+std::vector<std::string> AlertSecrets(const Configuration& config) {
+    std::vector<std::string> secrets;
+    if (const auto& database = config.GetDatabase()) {
+        secrets.push_back(database->password);
+    }
+    if (const auto* kraken = dynamic_cast<const KrakenConfiguration*>(&config);
+        kraken && kraken->Credentials()) {
+        secrets.push_back(kraken->Credentials()->api_key);
+        secrets.push_back(kraken->Credentials()->api_secret);
+    }
+    if (const auto* binance =
+            dynamic_cast<const BinanceUSConfiguration*>(&config);
+        binance && binance->Credentials()) {
+        secrets.push_back(binance->Credentials()->api_key);
+        secrets.push_back(binance->Credentials()->api_secret);
+    }
+    if (const auto* schwab = dynamic_cast<const SchwabConfiguration*>(&config);
+        schwab && schwab->Credentials()) {
+        secrets.push_back(schwab->Credentials()->app_key);
+        secrets.push_back(schwab->Credentials()->app_secret);
+    }
+    if (const auto* schwab = dynamic_cast<const SchwabConfiguration*>(&config);
+        schwab && schwab->AccountNumber().size() >= 6) {
+        // Kestrel masks it in its own lines, but a Schwab error body quoted
+        // in a log line can carry it. Shorter would mask ordinary numbers.
+        secrets.push_back(schwab->AccountNumber());
+    }
+    if (const auto* databento =
+            dynamic_cast<const DatabentoConfiguration*>(&config);
+        databento && databento->Credentials()) {
+        secrets.push_back(databento->Credentials()->api_key);
+    }
+    if (const auto& alerts = config.GetAlerts(); alerts.credentials) {
+        secrets.push_back(alerts.credentials->heartbeat_ping_key);
+        // Each Alerter masks its own webhook; this masks the other one too,
+        // with its <id>/<token> and its token alone, as the Alerter does.
+        const auto& credentials = *alerts.credentials;
+        for (const std::string& url : {credentials.discord_webhook_url,
+                                       credentials.report_webhook_url}) {
+            secrets.push_back(url);
+            constexpr std::string_view kWebhooks = "/webhooks/";
+            if (const auto at = url.find(kWebhooks); at != std::string::npos) {
+                const std::string path = url.substr(at + kWebhooks.size());
+                secrets.push_back(path);
+                if (const auto slash = path.find('/');
+                    slash != std::string::npos) {
+                    secrets.push_back(path.substr(slash + 1));
+                }
+            }
+        }
+    }
+    return secrets;
+}
+
 namespace {
 
 // The shortest [recording] account_sync_interval_ms other than 0.
@@ -745,7 +799,7 @@ class ConfigParser {
         if (section) {
             for (const char* key :
                  {"discord_webhook_url", "webhook_url", "heartbeat_url",
-                  "heartbeat_ping_key", "ping_key"}) {
+                  "heartbeat_ping_key", "ping_key", "report_webhook_url"}) {
                 if (section->contains(key)) {
                     return MakeError(
                         ErrorCategory::kInvalidArgument,
@@ -835,7 +889,8 @@ class ConfigParser {
             if (const auto* table = node.as_table()) {
                 for (const auto& [key, value] : *table) {
                     if (key.str() != "discord_webhook_url" &&
-                        key.str() != "heartbeat_ping_key") {
+                        key.str() != "heartbeat_ping_key" &&
+                        key.str() != "report_webhook_url") {
                         return MakeError(ErrorCategory::kInvalidArgument,
                                          "the secrets file's [alerts] has an "
                                          "unknown key '" +
@@ -867,16 +922,30 @@ class ConfigParser {
                 "the alerts heartbeat_ping_key must be 1-128 characters of "
                 "A-Z, a-z, 0-9, '_' or '-'");
         }
-        if (url || ping_key) {
+        const auto report_url =
+            Secret(o, secrets, "alerts", "report_webhook_url",
+                   "KESTREL_ALERTS_REPORT_WEBHOOK_URL");
+        if (report_url && !net::IsDiscordWebhookUrl(*report_url)) {
+            return MakeError(
+                ErrorCategory::kInvalidArgument,
+                "the alerts report_webhook_url is not a Discord webhook "
+                "URL (https://discord.com/api/webhooks/<id>/<token>)");
+        }
+        if (url || ping_key || report_url) {
             a.credentials =
-                AlertCredentials{url.value_or(""), ping_key.value_or("")};
+                AlertCredentials{url.value_or(""), ping_key.value_or(""),
+                                 report_url.value_or("")};
         }
         if (section && a.enabled) {
-            const bool discord_keys =
-                section->contains("lifecycle") || section->contains("name");
+            // `lifecycle` applies only to `discord_webhook_url`; `name` heads
+            // both Discord alerts and the daily report (`report_webhook_url`).
+            const bool lifecycle_only = section->contains("lifecycle");
+            const bool named = section->contains("name");
             const bool heartbeat_tuning =
                 section->contains("heartbeat_interval_ms") ||
                 section->contains("heartbeat_base_url");
+            const bool heartbeat_any =
+                a.heartbeat_slug.has_value() || heartbeat_tuning;
             if (a.heartbeat_slug && !ping_key) {
                 spdlog::warn(
                     "[alerts] heartbeat_slug is set but no heartbeat_ping_key "
@@ -887,8 +956,10 @@ class ConfigParser {
                     "[alerts] sets heartbeat options without heartbeat_slug: "
                     "heartbeat is off");
             }
-            if (!url &&
-                (discord_keys || (!a.heartbeat_slug && !heartbeat_tuning))) {
+            const bool needs_discord =
+                lifecycle_only || (named && !report_url) ||
+                (!heartbeat_any && !report_url);
+            if (!url && needs_discord) {
                 spdlog::warn(
                     "[alerts] is set but no discord_webhook_url was found (the "
                     "secrets file's [alerts], or "

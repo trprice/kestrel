@@ -53,6 +53,7 @@ for the config file.
 | `backtest <strategy> --from <date> --to <date> [--quotes-from-trades] [--bars-from-database] [--keep-flagged-bars] [--fill-at-close] [--fill-timeframe TF [--fill-delay TF]] [--equity-csv FILE [--equity-interval TF]] [--random-entries N [--seed N]] [--sweep KEY=V1,V2... [--walk-forward TRAIN:TEST]]` | replays a strategy over stored bars and quotes (or quotes rebuilt from stored trades) and prints a P&L summary; `--bars-from-database` never fetches bars from the provider; `--keep-flagged-bars` leaves bars marked `bad` or `wick` in `bar_flags` untouched instead of dropping or clamping them; `--fill-at-close` fills orders placed on a bar's close at that close; `--fill-timeframe` fills on finer bars (e.g. `1m`) than the strategy's; `--fill-delay` holds the orders placed on a close for that fixed timeframe (e.g. `4h`, a whole number of `--fill-timeframe` bars and shorter than the strategy's; not with `--fill-at-close` or daily bars on a closing market) before they fill; `--equity-csv` also writes the equity curve, sampled every `--equity-interval` (default `1m`; use `1h` or `1d` for a backtest of years); without it only the curve's ends are kept; `--random-entries` also runs the strategy N times entering at random and ranks the real run among them; `--sweep` (repeatable) loads the market data once and replays each `[strategy]` parameter combination into one summary and markout table, or with `--walk-forward` tunes on `<train>` and evaluates out-of-sample on `<test>` across the range |
 | `trades --from <date> --to <date> [--store]` | the venue's public trades per symbol, a day at a time (Binance.US); `--store` saves them for `backtest --quotes-from-trades` |
 | `run <strategy>` | trades a strategy on live data, through the paper or live venue; with `[alerts]` configured, posts error lines, notices and start/stop messages to Discord and pings a dead-man's-switch heartbeat while the runner's loop turns (see [configuration.md](configuration.md#alerts)) |
+| `report [--post]` | the daily P&L report from the `[database]`: a line per recorded run still going or ended in the last 24 hours, stale runs flagged; printed, or posted to `[alerts] report_webhook_url` with `--post`; see [below](#the-daily-pl-report) |
 | `alert [message] [--heartbeat]` | sends a test message to the Discord webhook, a test ping to the configured heartbeat (`--heartbeat`), or both, to check `[alerts]` before a run |
 | `account [--days N] [--order ID] [--store] [--backfill-orders] [--check-run RUN_ID]` | the venue's balances, positions, open orders and the fills of the last `N` days (default 7), and one order by ID; on Kraken, also the account's maker and taker fees on the `[general] symbols`; `--store` syncs fills into `account_fills`; `--backfill-orders` looks up unchecked Binance.US `account_fills` orders (`GET /api/v3/order`, weight 4 each) and records Kestrel's orders in `run_orders`; `--check-run` checks a live run's fills against `account_fills` (alone, it reads only the database); read-only on the venue |
 | `order <buy\|sell> <symbol> <quantity> [--limit P \| --stop P] [--tif gtc\|ioc\|fok\|day] [--post-only] [--client-id ID] [--no-risk] (--test \| --confirm)` | one order on the live venue, checked against the `[risk]` limits that apply to one order; Binance.US refuses `day`, and a stop order must be `gtc` (the default); `--post-only` makes a limit order refused rather than take liquidity; `--confirm` with a `[database]` also records the order in `run_orders` (`run_id` NULL) |
@@ -420,6 +421,137 @@ The strategies, with their parameters, are described in
 [strategies/](strategies/README.md), and the risk limits in
 [configuration.md](configuration.md#risk). To write your own strategy, see
 [writing-strategies.md](writing-strategies.md).
+
+## The daily P&L report
+
+`report` reads the recorded runs from the `[database]`, not from the
+processes, so a process that died still shows, and ten runs make one message,
+not ten. It covers the 24 hours up to the moment it runs. Only runs recorded
+with `[recording] enabled = true` are in the database, and a run must write a
+P&L snapshot at least hourly (`pnl_interval_ms`, by default every minute; not
+0) or it is reported as stale.
+
+```sh
+./build/kestrel_app -c config/kestrel.toml report          # print it
+./build/kestrel_app -c config/kestrel.toml report --post   # post it to Discord
+```
+
+Any config with the `[database]` and the secrets file will do: `report` never
+contacts the venue, so the provider, mode and symbols do not matter. `--post`
+needs `[alerts] report_webhook_url` (see
+[configuration.md](configuration.md#alerts)), a webhook of its own so the
+reports do not bury the error alerts. Each message is headed with `[alerts]
+name` (the config file's name by default), so name the machine or database
+there. With `[alerts] enabled = false`, `--post` prints the report instead.
+`report` opens the database as every other command does, applying any
+pending migrations first, so the role it connects as needs the same rights as
+`run` and `init-db`; a read-only role fails.
+
+```text
+kestrel: daily P&L report
+24 h to 2026-12-04 00:00Z: 2 going (1 live, 1 paper), 1 stale
+#44 market_maker ZEC/USDT (binanceus live): day -0.42 (r +1.10 u -1.52), start +3.05 (r +6.20 u -3.15), 212 fills (105 buy 107 sell), pos 1.8
+#41 trend_ensemble BTC/USD (binanceus paper): day +15.76 (r +12.50 u +3.26), start +30.76 (r +22.50 u +8.26), 3 fills (2 buy 1 sell), pos 0.015, held day +5.00% start +25.00%
+#40 breakout ETH/USD (kraken paper): STALE, replaced by #45, no P&L snapshot since 2026-12-03 14:02Z (10 h ago), start +3.10 then
+r realized, u unrealized, in the quote currency; held: the pair's own price change (paper runs)
+```
+
+- **Which runs.** Every run whose `runs.ended_at` is NULL, and every run that
+  ended in the 24 hours (`, ended <time>` after its name), so a run's last day
+  is still reported. Going runs come first, then the ended ones, then the
+  stale ones; within each section, `live` runs come ahead of `paper` runs and
+  then by run ID, and any section mixing modes splits its count (`2 going (1
+  live, 1 paper)`).
+- **Stale.** A crashed run leaves `ended_at` NULL too, so a run with no
+  `pnl_snapshots` row in the last hour (or, before its first snapshot, started
+  over an hour ago) is listed as stale instead, with its last snapshot and its
+  P&L then. The threshold is fixed: `runs` does not record the run's
+  `pnl_interval_ms`. A crashed run stays stale beside its restart for 7
+  days, so when a later run of the same strategy, venue, mode and symbols
+  started after it went silent, the stale line names it (`replaced by #45`).
+  The symbols are those in each run's newest snapshot, which lists only
+  symbols with a position or a mark, so a restart of a multi-symbol run is
+  matched only once it has priced all of them; a run with no snapshot at
+  all has no known symbols and is never matched. A
+  run silent for over 7 days is only counted, in one line with the run IDs,
+  and nothing more of it is read, so old crashes do not fill every report.
+- **P&L**, grouped by quote currency from `pnl_snapshots` (bare equity tickers
+  default to `USD`), rounded to 2 decimals for fiat and USD-pegged quote
+  assets (`USD`, `USDT`, `USDC`, ...) and 2–8 decimals for non-fiat quote
+  assets (`BTC`, `ETH`, ...): `day` is the change since the newest snapshot at
+  or before the 24 hours began (or `start` when the run has no snapshot from
+  before then), and `start` is the change since the run began. On a `paper`
+  run, `start` is measured from `0` realized and `0` unrealized at `t = 0`
+  (paper carries no external inventory), so fills before the first snapshot
+  are included in full. On a `live` run, `start` is the change in both
+  realized (`r`, net of fees) and unrealized (`u`) P&L since the run's first
+  snapshot (`latest - first`), conserving `r + u` so earlier gains or losses
+  on carried-in account positions are excluded even when sold before the first
+  snapshot (and any trades before that first snapshot fall before the
+  baseline). A symbol with no mark at a snapshot has `0` unrealized P&L
+  there, so a position unmarked at the baseline puts its whole unrealized P&L
+  into the change once marked.
+- **Fills**: the run's fills in the 24 hours. **Position** (`pos`): the
+  quantity held at the last snapshot, per symbol when there are several, or
+  `flat`.
+- **Held**, for paper runs: the pair's own price change over the day and since
+  the run's first mark, to compare the strategy with holding the pair. The
+  marks are the run's own (`pnl_snapshots.mark_price`). The day runs from the
+  mark at the day's baseline snapshot, or from the first mark when the run has
+  no snapshot from before the day began; with neither it shows `?`.
+- The report shows P&L, never the account's size: no equity or balances.
+  Like the alerts, it is masked before it is printed or posted (see
+  [configuration.md](configuration.md#alerts)).
+- Discord takes 2,000 characters a message, so a long report goes as several
+  messages, `part 1 of 3` and so on, a second apart, never splitting a line.
+  A failed post is retried three times (a rate limit or an outage), then
+  `report` exits with 1. The parts already posted stay posted, so running it
+  again repeats them.
+
+### Running it daily
+
+`report --post` is meant for a timer on the machine with the database. With
+systemd, a service and a timer (the user, paths and config are examples):
+
+```ini
+# /etc/systemd/system/kestrel-report.service
+[Unit]
+Description=Kestrel daily P&L report
+Wants=network-online.target
+After=network-online.target postgresql.service
+
+[Service]
+Type=oneshot
+User=kestrel
+WorkingDirectory=/home/kestrel/kestrel
+ExecStart=/home/kestrel/kestrel/build/kestrel_app -c config/kestrel.toml report --post
+```
+
+```ini
+# /etc/systemd/system/kestrel-report.timer
+[Unit]
+Description=Kestrel daily P&L report, at midnight UTC
+
+[Timer]
+OnCalendar=*-*-* 00:00:00 UTC
+# Run at boot if the machine was off at midnight.
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+```
+
+```sh
+sudo systemctl daemon-reload
+sudo systemctl enable --now kestrel-report.timer
+systemctl list-timers kestrel-report.timer   # when it runs next
+sudo systemctl start kestrel-report.service  # post one now
+journalctl -u kestrel-report.service         # what it logged
+```
+
+Each report covers the 24 hours before it runs, so a timer at a fixed time
+gives days that follow on from each other; one run late (`Persistent`, after
+the machine was off) overlaps the next report's day.
 
 ## Live trading on Binance.US
 

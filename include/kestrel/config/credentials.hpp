@@ -33,6 +33,9 @@ struct DatabentoCredentials {
 struct AlertCredentials {
     std::string discord_webhook_url;
     std::string heartbeat_ping_key;
+    // Where `kestrel_app report --post` posts, apart from the error alerts
+    // so the daily report does not bury them.
+    std::string report_webhook_url;
 };
 
 }  // namespace kestrel::config

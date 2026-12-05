@@ -78,8 +78,9 @@ struct AlertSettings {
     std::chrono::milliseconds heartbeat_interval{120'000};
     std::string heartbeat_base_url = "https://hc-ping.com";
     // Env KESTREL_ALERTS_DISCORD_WEBHOOK_URL /
-    // KESTREL_ALERTS_HEARTBEAT_PING_KEY, or [alerts] discord_webhook_url /
-    // heartbeat_ping_key in the secrets file.
+    // KESTREL_ALERTS_HEARTBEAT_PING_KEY / KESTREL_ALERTS_REPORT_WEBHOOK_URL,
+    // or [alerts] discord_webhook_url / heartbeat_ping_key /
+    // report_webhook_url in the secrets file.
     std::optional<AlertCredentials> credentials;
 
     // <heartbeat_base_url>/<heartbeat_ping_key>/<heartbeat_slug> when both
@@ -390,6 +391,12 @@ class DatabentoConfiguration : public Configuration {
     bool mExtendedHours = false;
     std::optional<DatabentoCredentials> mCredentials;
 };
+
+// Every credential `config` holds (the venue's keys, the database password,
+// the Schwab account number, the heartbeat ping key, and both Discord
+// webhooks with their tokens alone), for net::AlerterOptions::secrets, so
+// none can reach Discord even if a log line or an error quotes one.
+std::vector<std::string> AlertSecrets(const Configuration& config);
 
 // Reads [general] provider from the file and returns the matching subclass.
 types::Result<std::unique_ptr<Configuration>> LoadConfiguration(

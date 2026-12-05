@@ -96,6 +96,8 @@ add_library(kestrel
   src/db/market_trade_store.cpp
   src/db/strategy_state_store.cpp
   src/db/trade_store.cpp
+  src/db/run_report.cpp
+  src/reporting/run_report.cpp
   src/trading/order_latency.cpp
   src/trading/order_rules.cpp
   src/trading/order_recovery.cpp
@@ -168,6 +170,7 @@ if(KESTREL_BUILD_APP)
     app/commands/authorize.cpp
     app/commands/databento.cpp
     app/commands/alerts.cpp
+    app/commands/report.cpp
   )
   target_include_directories(kestrel_app PRIVATE app)
   target_link_libraries(kestrel_app PRIVATE kestrel::kestrel CLI11::CLI11)
@@ -239,6 +242,8 @@ if(KESTREL_BUILD_APP)
       "run_live_without_risk|${_live}|1|live mode needs a [risk]|run,ma_crossover"
       "alert_no_discord|${_good}|1|no Discord webhook|alert"
       "alert_heartbeat_no_slug|${_good}|1|set heartbeat_slug|alert,--heartbeat"
+      "report_no_database|${_good}|1|no [database]|report"
+      "report_post_no_webhook|${_good}|1|no report webhook|report,--post"
       "databento_wrong_provider|${_good}|2|provider = \"databento\"|databento,--schema,ohlcv-1m,--file,/tmp/x.csv"
       "databento_bad_schema|${_databento}|105|unknown Databento schema|databento,--schema,mbo,--file,/tmp/x.csv"
       "databento_needs_cost_guard|${_databento}|2|--dry-run|databento,--schema,ohlcv-1m,--from,2025-01-02,--to,2025-01-03"
@@ -307,6 +312,7 @@ if(KESTREL_BUILD_TESTS)
     tests/binanceus_api_test.cpp
     tests/binanceus_trading_venue_test.cpp
     tests/risk_gate_test.cpp
+    tests/run_report_test.cpp
     tests/session_gated_venue_test.cpp
     tests/runner_test.cpp
     tests/run_recorder_test.cpp
@@ -337,6 +343,7 @@ if(KESTREL_BUILD_TESTS)
   include(GoogleTest)
   string(CONCAT _kestrel_db_test_filter "MigrateTest.*:"
     "AccountFillStoreTest.*:BacktestDbTest.*:BarStoreTest.*:CompressedQuoteStoreTest.*:DatabentoDbTest.*:FixtureDataTest.*:MarketTradeStoreTest.*:QuoteStoreTest.*:StrategyStateStoreTest.*:TradeStoreTest.*")
+  string(APPEND _kestrel_db_test_filter ":RunReportDbTest.*")
   gtest_discover_tests(kestrel_tests
     DISCOVERY_MODE PRE_TEST
     TEST_FILTER "-${_kestrel_db_test_filter}"

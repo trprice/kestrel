@@ -13,49 +13,6 @@ namespace kestrel::app {
 
 namespace {
 
-// Every credential the configuration holds, so none can reach Discord even
-// if a log line quotes one.
-std::vector<std::string> Credentials(const config::Configuration& config) {
-    std::vector<std::string> secrets;
-    if (const auto& database = config.GetDatabase()) {
-        secrets.push_back(database->password);
-    }
-    if (const auto* kraken =
-            dynamic_cast<const config::KrakenConfiguration*>(&config);
-        kraken && kraken->Credentials()) {
-        secrets.push_back(kraken->Credentials()->api_key);
-        secrets.push_back(kraken->Credentials()->api_secret);
-    }
-    if (const auto* binance =
-            dynamic_cast<const config::BinanceUSConfiguration*>(&config);
-        binance && binance->Credentials()) {
-        secrets.push_back(binance->Credentials()->api_key);
-        secrets.push_back(binance->Credentials()->api_secret);
-    }
-    if (const auto* schwab =
-            dynamic_cast<const config::SchwabConfiguration*>(&config);
-        schwab && schwab->Credentials()) {
-        secrets.push_back(schwab->Credentials()->app_key);
-        secrets.push_back(schwab->Credentials()->app_secret);
-    }
-    if (const auto* schwab =
-            dynamic_cast<const config::SchwabConfiguration*>(&config);
-        schwab && schwab->AccountNumber().size() >= 6) {
-        // Kestrel masks it in its own lines, but a Schwab error body quoted
-        // in a log line can carry it. Shorter would mask ordinary numbers.
-        secrets.push_back(schwab->AccountNumber());
-    }
-    if (const auto* databento =
-            dynamic_cast<const config::DatabentoConfiguration*>(&config);
-        databento && databento->Credentials()) {
-        secrets.push_back(databento->Credentials()->api_key);
-    }
-    if (const auto& alerts = config.GetAlerts(); alerts.credentials) {
-        secrets.push_back(alerts.credentials->heartbeat_ping_key);
-    }
-    return secrets;
-}
-
 class AlertCommand : public Command {
    public:
     AlertCommand(std::optional<std::string> message, bool heartbeat)
@@ -144,7 +101,7 @@ std::unique_ptr<net::Alerter> MakeAlerter(const config::Configuration& config,
     net::AlerterOptions options;
     options.header =
         alerts.name.empty() ? what : alerts.name + " (" + what + ")";
-    options.secrets = Credentials(config);
+    options.secrets = config::AlertSecrets(config);
     if (heartbeat) {
         options.heartbeat_url = *heartbeat;
         options.heartbeat_interval = alerts.heartbeat_interval;
@@ -152,6 +109,20 @@ std::unique_ptr<net::Alerter> MakeAlerter(const config::Configuration& config,
     return std::make_unique<net::Alerter>(
         std::make_shared<net::CprHttpClient>(std::chrono::seconds(3)), webhook,
         std::move(options));
+}
+
+std::unique_ptr<net::Alerter> MakeReportAlerter(
+    const config::Configuration& config, std::string header) {
+    const auto& alerts = config.GetAlerts();
+    if (!alerts.credentials || alerts.credentials->report_webhook_url.empty()) {
+        return nullptr;
+    }
+    net::AlerterOptions options;
+    options.header = std::move(header);
+    options.secrets = config::AlertSecrets(config);
+    return std::make_unique<net::Alerter>(
+        std::make_shared<net::CprHttpClient>(std::chrono::seconds(10)),
+        alerts.credentials->report_webhook_url, std::move(options));
 }
 
 AlertSession::AlertSession(const config::Configuration& config,

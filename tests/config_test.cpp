@@ -597,6 +597,42 @@ TEST(Config, AlertsTakeTheEnvironmentOverTheSecretsFile) {
     EXPECT_EQ(cfg->GetAlerts().credentials->discord_webhook_url, env_url);
 }
 
+TEST(Config, AlertsTakeTheReportWebhookOnItsOwn) {
+    const std::string url = "https://discord.com/api/webhooks/9/report-tok";
+    const auto dir =
+        std::filesystem::temp_directory_path() / "kestrel-alerts-report-test";
+    std::filesystem::create_directories(dir);
+    {
+        std::ofstream(dir / "secrets.toml")
+            << "[alerts]\nreport_webhook_url = '" << url << "'\n";
+    }
+    std::filesystem::permissions(dir / "secrets.toml",
+                                 std::filesystem::perms::owner_read |
+                                     std::filesystem::perms::owner_write);
+    auto o = NoEnv();
+    o.base_dir = dir;
+    auto cfg = config::KrakenConfiguration::Parse(kKrakenToml, o);
+    std::filesystem::remove_all(dir);
+    ASSERT_OK(cfg);
+    ASSERT_TRUE(cfg->GetAlerts().credentials.has_value());
+    EXPECT_EQ(cfg->GetAlerts().credentials->report_webhook_url, url);
+    EXPECT_TRUE(cfg->GetAlerts().credentials->discord_webhook_url.empty());
+
+    const std::string env_url = "https://discord.com/api/webhooks/8/env-tok";
+    auto from_env = config::KrakenConfiguration::Parse(
+        kKrakenToml, NoEnv({{"KESTREL_ALERTS_REPORT_WEBHOOK_URL", env_url}}));
+    ASSERT_OK(from_env);
+    EXPECT_EQ(from_env->GetAlerts().credentials->report_webhook_url, env_url);
+
+    auto bad = config::KrakenConfiguration::Parse(
+        kKrakenToml, NoEnv({{"KESTREL_ALERTS_REPORT_WEBHOOK_URL",
+                             "https://example.com/hooks/secret-token"}}));
+    ASSERT_FALSE(bad.has_value());
+    EXPECT_NE(bad.error().message.find("report_webhook_url is not a Discord"),
+              std::string::npos);
+    EXPECT_EQ(bad.error().message.find("secret-token"), std::string::npos);
+}
+
 TEST(Config, AlertsRefuseAMisspeltKeyInTheSecretsFile) {
     const auto dir =
         std::filesystem::temp_directory_path() / "kestrel-alerts-typo-test";
@@ -670,7 +706,7 @@ TEST(Config, AlertsRefuseABadWebhookWithoutEchoingIt) {
 TEST(Config, AlertsRefuseAWebhookInTheMainFile) {
     for (const char* key :
          {"discord_webhook_url", "webhook_url", "heartbeat_url",
-          "heartbeat_ping_key", "ping_key", "token"}) {
+          "heartbeat_ping_key", "ping_key", "report_webhook_url", "token"}) {
         auto cfg = config::KrakenConfiguration::Parse(
             std::string(kKrakenToml) + "\n[alerts]\n" + key + " = 'x'\n",
             NoEnv());
@@ -797,6 +833,29 @@ TEST(Config, AlertsDecoupleDiscordAndHeartbeatWarnings) {
     });
     EXPECT_NE(missing_slug.find("without heartbeat_slug"), std::string::npos)
         << missing_slug;
+
+    // Report-only config (`[alerts] name` + `report_webhook_url`, no
+    // `discord_webhook_url`): no spurious missing-Discord warning.
+    const std::string report_url = "https://discord.com/api/webhooks/9/rep-tok";
+    const std::string report_only = capture([&] {
+        auto cfg = config::KrakenConfiguration::Parse(
+            std::string(kKrakenToml) + "\n[alerts]\nname = 'cpp-dev'\n",
+            NoEnv({{"KESTREL_ALERTS_REPORT_WEBHOOK_URL", report_url}}));
+        ASSERT_OK(cfg);
+    });
+    EXPECT_EQ(report_only, "");
+
+    // `lifecycle` applies only to `discord_webhook_url`, so setting it
+    // alongside `report_webhook_url` alone still warns.
+    const std::string report_with_lifecycle = capture([&] {
+        auto cfg = config::KrakenConfiguration::Parse(
+            std::string(kKrakenToml) + "\n[alerts]\nlifecycle = true\n",
+            NoEnv({{"KESTREL_ALERTS_REPORT_WEBHOOK_URL", report_url}}));
+        ASSERT_OK(cfg);
+    });
+    EXPECT_NE(report_with_lifecycle.find("no discord_webhook_url"),
+              std::string::npos)
+        << report_with_lifecycle;
 }
 
 TEST(Config, AlertsValidateHeartbeatFieldsWithoutEchoingSecrets) {

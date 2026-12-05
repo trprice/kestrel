@@ -42,5 +42,6 @@ void AddTradesCommand(CLI::App& app, CommandSlot& slot);
 void AddAuthorizeCommand(CLI::App& app, CommandSlot& slot);
 void AddDatabentoCommand(CLI::App& app, CommandSlot& slot);
 void AddAlertCommand(CLI::App& app, CommandSlot& slot);
+void AddReportCommand(CLI::App& app, CommandSlot& slot);
 
 }  // namespace kestrel::app

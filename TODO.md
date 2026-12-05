@@ -90,7 +90,6 @@ Sections in priority order: safety first, then what is in use.
 - [#11](https://github.com/trprice/kestrel/issues/11) A live Schwab run and the quote recorder cannot stream at once
 - [#12](https://github.com/trprice/kestrel/issues/12) Record crypto quotes continuously under systemd
 - [#13](https://github.com/trprice/kestrel/issues/13) Quote retention by venue
-- [#14](https://github.com/trprice/kestrel/issues/14) A daily P&L report on Discord
 - [#16](https://github.com/trprice/kestrel/issues/16) Roll out migration 14 on `cpp-dev` and backfill older orders
 - [#17](https://github.com/trprice/kestrel/issues/17) Persist orders' final state and strategy decisions
 - [#19](https://github.com/trprice/kestrel/issues/19) Run several strategies in one process, sharing data subscriptions
@@ -1285,6 +1284,10 @@ the header of the code concerned.
       fill model
 
 ### Operations
+- [x] `kestrel_app report [--post]`: a daily P&L report of the recorded runs
+      (going, ended in the day, stale), posted to `[alerts]
+      report_webhook_url` in parts that fit Discord's limit
+      ([#14](https://github.com/trprice/kestrel/issues/14)).
 - [x] `account_fills` synced during recorded live runs (every
       `[recording] account_sync_interval_ms`, an hour, and as the run ends;
       sync marks in `account_fill_syncs` and `runs.symbols`, migration 16),

@@ -43,10 +43,10 @@ warns if other users can read it):
 | Schwab | `KESTREL_SCHWAB_APP_KEY`, `KESTREL_SCHWAB_APP_SECRET` | `[schwab] app_key`, `app_secret` |
 | Databento | `KESTREL_DATABENTO_API_KEY` | `[databento] api_key` |
 | Database | `KESTREL_DATABASE_PASSWORD` | `[database] password` |
-| Alerts | `KESTREL_ALERTS_DISCORD_WEBHOOK_URL`, `KESTREL_ALERTS_HEARTBEAT_PING_KEY` | `[alerts] discord_webhook_url`, `heartbeat_ping_key` |
+| Alerts | `KESTREL_ALERTS_DISCORD_WEBHOOK_URL`, `KESTREL_ALERTS_HEARTBEAT_PING_KEY`, `KESTREL_ALERTS_REPORT_WEBHOOK_URL` | `[alerts] discord_webhook_url`, `heartbeat_ping_key`, `report_webhook_url` |
 
 Environment variables win over the file, and a venue key and its secret must
-both be given (the two `[alerts]` credentials are independent).
+both be given (the `[alerts]` credentials are independent of each other).
 `KESTREL_SECRETS_FILE` or `[general] secrets_file` points at a different
 file. Kraken and Binance.US market data need no credentials, so paper mode on
 them needs none at all. Schwab's market data is behind OAuth, so Schwab needs
@@ -268,6 +268,13 @@ Whether `run` stores what it does in the `[database]`; see
   `-`), set a distinct `heartbeat_slug` in each process's config file, and
   check it with `kestrel_app -c config/kestrel.toml alert --heartbeat`.
 
+A third credential, `report_webhook_url` (or
+`KESTREL_ALERTS_REPORT_WEBHOOK_URL`), is where `kestrel_app report --post`
+posts the daily P&L report (see [running.md](running.md#the-daily-pl-report)).
+Give it a webhook of its own, in another channel, so the reports do not bury
+the error alerts; it is never used for anything else, and the report never
+falls back to `discord_webhook_url`.
+
 Why `heartbeat_slug` goes in each config rather than the secrets file:
 processes on one host often share `secrets.toml`. Sharing one check URL would
 let surviving processes mask a dead one; pairing the shared
@@ -290,18 +297,19 @@ Set the checks up in Healthchecks.io before the run:
   pings like a crash does, so an unpaused check goes down after its grace
   time; the first ping after the restart resumes it.
 
-Credentials (`discord_webhook_url`, `webhook_url`, `heartbeat_ping_key`,
-`ping_key`, `heartbeat_url`) are refused in the main config, as are unknown
-keys in the secrets file's `[alerts]`. Either channel can run without the
-other, or both together. When `enabled` is `true`, setting `heartbeat_slug`
-without `heartbeat_ping_key` logs a warning and leaves the heartbeat off; an
-`[alerts]` table with neither a webhook nor a configured heartbeat warns too.
+Credentials (`discord_webhook_url`, `report_webhook_url`, `webhook_url`,
+`heartbeat_ping_key`, `ping_key`, `heartbeat_url`) are refused in the main
+config, as are unknown keys in the secrets file's `[alerts]`. Either channel
+can run without the other, or both together. When `enabled` is `true`, setting
+`heartbeat_slug` without `heartbeat_ping_key` logs a warning and leaves the
+heartbeat off; an `[alerts]` table with neither a webhook nor a configured
+heartbeat warns too.
 
 | Key | Meaning |
 |---|---|
-| `enabled` | default `true`; `false` mutes both a configured webhook and heartbeat |
+| `enabled` | default `true`; `false` mutes both a configured webhook and heartbeat, and `report --post` prints instead of posting |
 | `lifecycle` | Discord: also post when the command starts and stops (default `true`); a start with no stop before it means the process died |
-| `name` | Discord: what the messages call this process: 1-100 bytes on one line (default the config file's name, e.g. `trend-paper`) |
+| `name` | Discord: what the messages call this process: 1-100 bytes on one line (default the config file's name, e.g. `trend-paper`); also heads the daily report |
 | `heartbeat_slug` | Heartbeat: this process's check slug (1-100 of `a-z`, `0-9`, `_`, `-`); omit for no heartbeat |
 | `heartbeat_interval_ms` | Heartbeat: period between pings in ms (default 120000, 2 minutes; 5000–3600000) |
 | `heartbeat_base_url` | Heartbeat: `https://` base URL without credentials, query or fragment (default `"https://hc-ping.com"`; one trailing `/` is stripped, and `//` is refused) |
@@ -322,7 +330,7 @@ logs how many lines it could not send.
 
 Before a message leaves the machine, every credential in the configuration
 (`heartbeat_ping_key` included, even when shorter than 32 characters),
-the Schwab account number and the webhook (and its token on its own) are
+the Schwab account number and the webhooks (and their tokens on their own) are
 masked, as is any run of 32 or more letters and digits (a
 Schwab account hash, a token) and the amount after "balance of", "balance
 is", "balance is still" and "equity" (in any case, with or without a `$`).

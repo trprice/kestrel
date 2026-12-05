@@ -1,0 +1,284 @@
+#include "kestrel/db/run_report.hpp"
+
+#include <map>
+#include <utility>
+
+#include "sql_rows.hpp"
+
+namespace kestrel::db {
+
+using types::Decimal;
+using types::Result;
+using types::Timestamp;
+
+namespace {
+
+std::string Millis(const char* column) {
+    return std::string(sql::kMillis) + column + ") * 1000)::bigint";
+}
+
+Result<std::optional<Timestamp>> OptionalMillis(
+    const std::optional<std::string>& text, std::string_view what) {
+    if (!text) {
+        return std::optional<Timestamp>{};
+    }
+    auto time = sql::ParseMillis(text, what);
+    if (!time) {
+        return std::unexpected(time.error());
+    }
+    return std::optional<Timestamp>(*time);
+}
+
+// Loads per-symbol rows at the run's first, newest, and (for non-stale runs)
+// day-start snapshots in one indexed query using the exact TIMESTAMPTZ text
+// returned by PostgreSQL, avoiding millisecond round-tripping. Sums P&L per
+// quote currency and populates `run.symbols` at `last_text`.
+Result<void> LoadSnapshots(Database& database, ReportedRun& run,
+                           const std::optional<std::string>& first_text,
+                           const std::string& last_text,
+                           const std::optional<std::string>& day_text,
+                           bool load_first_marks) {
+    auto rows = database.Query(
+        "SELECT snapshot_time = $2::timestamptz, "
+        "snapshot_time = $3::timestamptz, "
+        "snapshot_time = $4::timestamptz, "
+        "symbol, quantity, mark_price, realized, COALESCE(unrealized, 0) "
+        "FROM pnl_snapshots "
+        "WHERE run_id = $1 "
+        "AND snapshot_time IN ($2::timestamptz, $3::timestamptz, "
+        "$4::timestamptz) "
+        "ORDER BY symbol",
+        {std::to_string(run.run_id), first_text, last_text, day_text});
+    if (!rows) {
+        return std::unexpected(rows.error());
+    }
+    std::map<types::Symbol, std::optional<Decimal>> day_start_marks;
+    std::map<types::Symbol, Decimal> first_marks;
+    if (first_text) {
+        run.first.emplace();
+    }
+    run.latest.emplace();
+    if (day_text) {
+        run.day_start.emplace();
+    }
+    for (const auto& row : *rows) {
+        if (row.size() < 8 || !row[3]) {
+            return types::MakeError(types::ErrorCategory::kParse,
+                                    "pnl_snapshots: malformed row");
+        }
+        const bool is_first = row[0] == "t";
+        const bool is_last = row[1] == "t";
+        const bool is_day = row[2] == "t";
+        const types::Symbol& symbol = *row[3];
+        auto quantity = sql::ParseDecimal(row[4], "pnl_snapshots: quantity");
+        auto mark = sql::ParseOptional(row[5], "pnl_snapshots: mark_price");
+        auto realized = sql::ParseDecimal(row[6], "pnl_snapshots: realized");
+        auto unrealized =
+            sql::ParseDecimal(row[7], "pnl_snapshots: unrealized");
+        if (!quantity || !mark || !realized || !unrealized) {
+            return std::unexpected(!quantity   ? quantity.error()
+                                   : !mark     ? mark.error()
+                                   : !realized ? realized.error()
+                                               : unrealized.error());
+        }
+        const std::string quote = QuoteCurrency(symbol);
+        const auto add = [&](PnlByQuote& totals) {
+            PnlTotals& slot = totals[quote];
+            slot.realized += *realized;
+            slot.unrealized += *unrealized;
+        };
+        if (is_first && run.first) {
+            add(*run.first);
+            if (*mark) {
+                first_marks[symbol] = **mark;
+            }
+        }
+        if (is_last && run.latest) {
+            add(*run.latest);
+            run.symbols.push_back({symbol, *quantity, *mark, {}, {}});
+        }
+        if (is_day && run.day_start) {
+            add(*run.day_start);
+            day_start_marks[symbol] = *mark;
+        }
+    }
+    for (ReportedSymbol& symbol : run.symbols) {
+        if (const auto it = day_start_marks.find(symbol.symbol);
+            it != day_start_marks.end()) {
+            symbol.day_start_mark = it->second;
+        }
+        if (!load_first_marks) {
+            continue;
+        }
+        if (const auto it = first_marks.find(symbol.symbol);
+            it != first_marks.end()) {
+            symbol.first_mark = it->second;
+            continue;
+        }
+        // Symbol gained its first mark after `first_snapshot`: walk forward
+        // along the primary key from the run's start.
+        auto first = database.Query(
+            "SELECT mark_price FROM pnl_snapshots "
+            "WHERE run_id = $1 AND symbol = $2 AND mark_price IS NOT NULL "
+            "AND snapshot_time <= $3::timestamptz "
+            "ORDER BY snapshot_time LIMIT 1",
+            {std::to_string(run.run_id), symbol.symbol, last_text});
+        if (!first) {
+            return std::unexpected(first.error());
+        }
+        if (!first->empty() && !(*first)[0].empty()) {
+            auto mark =
+                sql::ParseOptional((*first)[0][0], "pnl_snapshots: mark_price");
+            if (!mark) {
+                return std::unexpected(mark.error());
+            }
+            symbol.first_mark = *mark;
+        }
+    }
+    return {};
+}
+
+Result<void> LoadFillCounts(Database& database, ReportedRun& run,
+                            Timestamp day_start, Timestamp now) {
+    auto rows = database.Query(
+        "SELECT side, count(*) FROM fills WHERE run_id = $1 "
+        "AND fill_time > $2 AND fill_time <= $3 GROUP BY side",
+        {std::to_string(run.run_id), types::FormatIso8601(day_start),
+         types::FormatIso8601(now)});
+    if (!rows) {
+        return std::unexpected(rows.error());
+    }
+    for (const auto& row : *rows) {
+        if (row.size() < 2 || !row[0]) {
+            return types::MakeError(types::ErrorCategory::kParse,
+                                    "fills: malformed count");
+        }
+        auto count = sql::ParseInt(row[1], "fills: count");
+        if (!count) {
+            return std::unexpected(count.error());
+        }
+        if (*row[0] == "buy") {
+            run.buys = static_cast<std::size_t>(*count);
+        } else if (*row[0] == "sell") {
+            run.sells = static_cast<std::size_t>(*count);
+        }
+    }
+    return {};
+}
+
+}  // namespace
+
+Timestamp LastSeen(const ReportedRun& run) {
+    return run.last_snapshot.value_or(run.started);
+}
+
+RunState ClassifyRun(const ReportedRun& run, const ReportOptions& options) {
+    if (run.ended) {
+        return RunState::kEnded;
+    }
+    const auto silent = options.now - LastSeen(run);
+    if (silent <= options.stale_after) {
+        return RunState::kGoing;
+    }
+    return silent > options.forget_after ? RunState::kForgotten
+                                         : RunState::kStale;
+}
+
+std::string QuoteCurrency(std::string_view symbol) {
+    const types::Symbol norm =
+        types::NormalizeSymbol(symbol).value_or(std::string(symbol));
+    if (const auto parts = types::SplitSymbol(norm)) {
+        return parts->quote.value_or("USD");
+    }
+    const auto slash = norm.find('/');
+    if (slash != std::string::npos && slash + 1 < norm.size()) {
+        return norm.substr(slash + 1);
+    }
+    return "USD";
+}
+
+Result<std::vector<ReportedRun>> LoadReportedRuns(
+    Database& database, const ReportOptions& options) {
+    const Timestamp now = options.now;
+    const Timestamp day_start = now - options.day;
+    // A run that ended after `now` is reported as it stood at `now`.
+    // Select both epoch milliseconds (for Timestamp fields) and raw text (so
+    // detail queries bind exact microsecond TIMESTAMPTZ values).
+    auto rows = database.Query(
+        "SELECT r.run_id, r.strategy, r.venue, r.mode, " +
+            Millis("r.started_at") + ", " +
+            "CASE WHEN r.ended_at <= $2 THEN " + Millis("r.ended_at") +
+            " END, " + Millis("s.first_time") + ", " + Millis("s.last_time") +
+            ", s.first_time::text, s.last_time::text, d.day_time::text "
+            "FROM runs r "
+            "LEFT JOIN LATERAL (SELECT min(snapshot_time) AS first_time, "
+            "max(snapshot_time) AS last_time FROM pnl_snapshots p "
+            "WHERE p.run_id = r.run_id AND p.snapshot_time <= $2) s ON true "
+            "LEFT JOIN LATERAL (SELECT max(snapshot_time) AS day_time "
+            "FROM pnl_snapshots p WHERE p.run_id = r.run_id "
+            "AND p.snapshot_time <= $1) d ON true "
+            "WHERE r.started_at <= $2 "
+            "AND (r.ended_at IS NULL OR r.ended_at > $1) "
+            "ORDER BY r.run_id",
+        {types::FormatIso8601(day_start), types::FormatIso8601(now)});
+    if (!rows) {
+        return std::unexpected(rows.error());
+    }
+    std::vector<ReportedRun> runs;
+    runs.reserve(rows->size());
+    for (const auto& row : *rows) {
+        if (row.size() < 11 || !row[1] || !row[2] || !row[3]) {
+            return types::MakeError(types::ErrorCategory::kParse,
+                                    "runs: malformed row");
+        }
+        ReportedRun run;
+        auto run_id = sql::ParseInt(row[0], "runs: run_id");
+        auto started = sql::ParseMillis(row[4], "runs: started_at");
+        auto ended = OptionalMillis(row[5], "runs: ended_at");
+        auto first = OptionalMillis(row[6], "pnl_snapshots: snapshot_time");
+        auto last = OptionalMillis(row[7], "pnl_snapshots: snapshot_time");
+        if (!run_id || !started || !ended || !first || !last) {
+            return std::unexpected(!run_id    ? run_id.error()
+                                   : !started ? started.error()
+                                   : !ended   ? ended.error()
+                                   : !first   ? first.error()
+                                              : last.error());
+        }
+        run.run_id = *run_id;
+        run.strategy = *row[1];
+        run.venue = *row[2];
+        run.mode = *row[3];
+        run.started = *started;
+        run.ended = *ended;
+        run.first_snapshot = *first;
+        run.last_snapshot = *last;
+        const RunState state = ClassifyRun(run, options);
+        // Only counted in the report: a crash long ago costs no more queries
+        // than this one, however long the run had been going.
+        if (state == RunState::kForgotten) {
+            runs.push_back(std::move(run));
+            continue;
+        }
+        const bool stale = state == RunState::kStale;
+        if (run.last_snapshot && row[9]) {
+            const bool load_first_marks = !stale && run.mode == "paper";
+            const std::optional<std::string>& day_text =
+                stale ? std::nullopt : row[10];
+            if (auto loaded = LoadSnapshots(database, run, row[8], *row[9],
+                                            day_text, load_first_marks);
+                !loaded) {
+                return std::unexpected(loaded.error());
+            }
+        }
+        if (!stale) {
+            if (auto loaded = LoadFillCounts(database, run, day_start, now);
+                !loaded) {
+                return std::unexpected(loaded.error());
+            }
+        }
+        runs.push_back(std::move(run));
+    }
+    return runs;
+}
+
+}  // namespace kestrel::db

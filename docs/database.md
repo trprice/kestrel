@@ -257,6 +257,9 @@ SELECT * FROM pnl_totals WHERE run_id = (SELECT max(run_id) FROM runs)
 ORDER BY snapshot_time DESC LIMIT 10;
 ```
 
+`kestrel_app report` reads these tables for the daily P&L report, one line
+per run; see [running.md](running.md#the-daily-pl-report).
+
 P&L is the same average-cost figure the risk gate uses, realized net of fees,
 starting from the positions the venue reported at startup (or, on a live spot
 venue, from `account_fills`, synced from the venue first, replayed for the

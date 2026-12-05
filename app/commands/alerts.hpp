@@ -20,6 +20,12 @@ namespace kestrel::app {
 std::unique_ptr<net::Alerter> MakeAlerter(const config::Configuration& config,
                                           std::string_view strategy);
 
+// An Alerter for the daily report's own webhook ([alerts]
+// report_webhook_url), its messages headed `header` and every credential in
+// the configuration masked. Null when no report webhook is configured.
+std::unique_ptr<net::Alerter> MakeReportAlerter(
+    const config::Configuration& config, std::string header);
+
 // Alerts for one command (`run`, or `stream`/`bars` with `--store`): error
 // lines from the log, util::Notice's notices (a risk-gate halt, say), notices
 // when it starts and stops ([alerts] lifecycle), and a periodic heartbeat
