@@ -61,6 +61,13 @@ real database is no substitute: `Database::Connect` sets its own `options`
 in the connection string, which libpq lets override `PGOPTIONS`, so
 `PGOPTIONS='-c search_path=...'` is ignored and the tests use `public`.
 
+`MigrateTest` (`tests/migrate_test.cpp`) runs `Database::Migrate`'s failure
+paths with made-up migrations, each test in a scratch schema of its own
+(`migrate_test_<test name>`, created and dropped by the test, first on its
+connections' `search_path`), so it never changes the shared `public` schema.
+Every made-up migration checks that it runs in such a schema before doing
+anything.
+
 `tests/db_fixture.hpp` has the shared helpers (`ConnectTestDatabase`,
 `ReadFixtureData`, `LoadFixtureData`); `tests/fixture_data_test.cpp` is the
 suite built on them. To refresh the data, store a new pull into a scratch

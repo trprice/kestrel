@@ -23,8 +23,7 @@ were done (see Done). Each step's details are in its issues, labelled
 
 1. The Schwab real-account checks, then `live_trading` on by default
    (In progress; [#2]), when live trading there is planned.
-2. The `Migrate()` failure tests (Engineering; [#51]), then quote retention by
-   venue (Operations; [#13]).
+2. Quote retention by venue (Operations; [#13]).
 3. Continuous crypto recording (Operations; [#12]), once retention is in.
 4. Research: backtest-against-live checks, the pair scanner (Backtesting and
    research; [#26], [#29]).
@@ -34,7 +33,6 @@ were done (see Done). Each step's details are in its issues, labelled
 [#13]: https://github.com/trprice/kestrel/issues/13
 [#26]: https://github.com/trprice/kestrel/issues/26
 [#29]: https://github.com/trprice/kestrel/issues/29
-[#51]: https://github.com/trprice/kestrel/issues/51
 
 Not now: new strategies, the indicator backlog, MSVC, paper shorting fees.
 
@@ -132,7 +130,6 @@ four recorded days. Check a change's markouts, not only "vs hold".
 ### Engineering
 From the Nov 2026 project review:
 - [#50](https://github.com/trprice/kestrel/issues/50) Stream callbacks that cannot throw
-- [#51](https://github.com/trprice/kestrel/issues/51) Test `Migrate()`'s failure paths
 
 Other engineering:
 - [#52](https://github.com/trprice/kestrel/issues/52) Exercise the cpr FetchContent fallback
@@ -1291,6 +1288,11 @@ the header of the code concerned.
       (`sql::ParseNumber`, `sql::ParseDecimal`).
 
 ### Engineering
+- [x] `Migrate()`'s failure paths tested (`MigrateTest`, in scratch schemas;
+      `MigrationListTest`): a migration that ends its own transaction is
+      reported unrecorded, applied migrations are matched by version and
+      name, no reconnect while migrating, and the unlock is exception-safe
+      ([#51](https://github.com/trprice/kestrel/issues/51)).
 - [x] Paper shorting borrow fees (`short_borrow_bps`) and margin calls
       (`short_maintenance_margin`) in `PaperTradingVenue`
       ([#55](https://github.com/trprice/kestrel/issues/55)).

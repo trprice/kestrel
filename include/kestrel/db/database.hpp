@@ -1,6 +1,7 @@
 #pragma once
 
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <mutex>
@@ -13,6 +14,9 @@
 struct pg_conn;
 
 namespace kestrel::db {
+
+struct Migration;
+struct Compression;
 
 // Empty fields fall back to libpq's own defaults (PGHOST, PGUSER, ~/.pgpass,
 // the local socket, ...).
@@ -55,6 +59,17 @@ class Database {
     // quote, market trade and bar hypertables if it is off and TimescaleDB
     // offers it (its community edition; the Apache-only build does not).
     // Safe to call on every startup and from several processes at once.
+    // Fails, applying nothing, when schema_migrations disagrees with this
+    // build's migrations (a version recorded under another name, or missing
+    // below a recorded one); a database migrated by a newer build is only
+    // warned about. A failed migration leaves nothing of itself behind and
+    // its error names it (unless its SQL ended its own transaction; see
+    // src/db/migrations.hpp); those before it stay applied. A compression
+    // failure is only logged, but a connection lost while turning on
+    // compression fails Migrate, though the migrations are applied and
+    // recorded: the connection does not reconnect while Migrate runs.
+    // Concurrent calls on the same Database are refused; callers migrating at
+    // once use their own connections.
     types::Result<void> Migrate();
 
     // Rows come back as text; a SQL NULL is nullopt.
@@ -66,17 +81,42 @@ class Database {
         const std::vector<std::optional<std::string>>& params = {});
 
    private:
+    friend struct MigrationRunner;
     Database(ConnectionOptions options, pg_conn* conn);
+    // Reconnects a dropped connection, except while Migrate holds the
+    // migration lock.
     types::Result<void> EnsureConnected();
+    // Query without the lock or the reconnect; mMutex must be held.
+    types::Result<std::vector<Row>> QueryLocked(
+        const std::string& sql,
+        const std::vector<std::optional<std::string>>& params);
     // Runs a script of several statements in a single transaction.
     types::Result<void> ExecScript(const std::string& sql);
+    // ExecScript without the lock or the reconnect; mMutex must be held.
+    types::Result<void> ExecLocked(const std::string& sql);
+    // Runs these migrations and compressions; Migrate() passes Kestrel's own.
+    types::Result<void> Migrate(const Migration* migrations,
+                                std::size_t migration_count,
+                                const Compression* compressions,
+                                std::size_t compression_count);
+    // Runs one migration and records it, in one transaction.
+    types::Result<void> ApplyMigration(const Migration& migration);
+    // Takes Migrate's lock and stops reconnecting until UnlockMigrations.
+    types::Result<void> LockMigrations();
+    // Releases Migrate's lock (rolling back any stranded transaction first),
+    // unless the session holding it is gone, and lets the connection reconnect
+    // again.
+    void UnlockMigrations() noexcept;
     // Migrate's compression step: logs a failure rather than returning it,
     // since the tables work the same uncompressed.
-    void EnableCompression();
+    void EnableCompression(const Compression* compressions,
+                           std::size_t compression_count);
 
     ConnectionOptions mOptions;
     std::mutex mMutex;
     pg_conn* mConn;
+    // Migrate holds the migration lock on mConn's session.
+    bool mMigrating = false;
 };
 
 }  // namespace kestrel::db

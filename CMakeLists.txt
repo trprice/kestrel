@@ -311,6 +311,7 @@ if(KESTREL_BUILD_TESTS)
     tests/sweep_test.cpp
     tests/ma_crossover_test.cpp
     tests/mean_reversion_test.cpp
+    tests/migrate_test.cpp
     tests/momentum_rotation_test.cpp
     tests/trend_ensemble_test.cpp
     tests/spot_book_test.cpp
@@ -323,11 +324,12 @@ if(KESTREL_BUILD_TESTS)
   )
   target_link_libraries(kestrel_tests PRIVATE kestrel::kestrel GTest::gtest_main)
   target_compile_options(kestrel_tests PRIVATE ${KESTREL_WARNINGS})
-  target_include_directories(kestrel_tests PRIVATE tests)
+  # src for the library's internal headers (db/migrations.hpp).
+  target_include_directories(kestrel_tests PRIVATE tests src)
   target_compile_definitions(kestrel_tests PRIVATE
     KESTREL_TEST_DATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/data")
   include(GoogleTest)
-  set(_kestrel_db_test_filter
+  string(CONCAT _kestrel_db_test_filter "MigrateTest.*:"
     "AccountFillStoreTest.*:BacktestDbTest.*:BarStoreTest.*:CompressedQuoteStoreTest.*:DatabentoDbTest.*:FixtureDataTest.*:MarketTradeStoreTest.*:QuoteStoreTest.*:StrategyStateStoreTest.*:TradeStoreTest.*")
   gtest_discover_tests(kestrel_tests
     DISCOVERY_MODE PRE_TEST

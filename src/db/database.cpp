@@ -4,9 +4,15 @@
 #include <spdlog/spdlog.h>
 
 #include <algorithm>
+#include <cctype>
 #include <charconv>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
 #include <deque>
 #include <format>
+#include <map>
+#include <span>
 #include <string_view>
 
 #include "migrations.hpp"
@@ -20,8 +26,12 @@ using types::Result;
 
 namespace {
 
-// Arbitrary application-wide key serialising concurrent migrators.
-constexpr const char* kMigrationLockKey = "7452135901";
+// Arbitrary application-wide key (7452135901) serialising concurrent
+// migrators. Kept as string literals so UnlockMigrations needs no allocation.
+constexpr const char* kLockMigrationsSql =
+    "SELECT pg_advisory_lock(7452135901)";
+constexpr const char* kUnlockMigrationsSql =
+    "SELECT pg_advisory_unlock(7452135901)";
 
 struct ResultDeleter {
     void operator()(PGresult* r) const { PQclear(r); }
@@ -150,6 +160,14 @@ Result<void> Database::EnsureConnected() {
     if (PQstatus(mConn) == CONNECTION_OK) {
         return {};
     }
+    if (mMigrating) {
+        // A new session would not hold the migration lock, nor any session
+        // setting the migration relies on (its search_path, say).
+        return std::unexpected(ConnectionError(
+            mConn,
+            "database: connection lost while migrating, and the migration "
+            "lock with it; not reconnecting until Migrate returns"));
+    }
     spdlog::warn("database: connection lost, reconnecting");
     PQfinish(mConn);
     mConn = Open(mOptions);
@@ -170,6 +188,12 @@ Result<std::vector<Database::Row>> Database::Query(
     if (auto ok = EnsureConnected(); !ok) {
         return std::unexpected(ok.error());
     }
+    return QueryLocked(sql, params);
+}
+
+Result<std::vector<Database::Row>> Database::QueryLocked(
+    const std::string& sql,
+    const std::vector<std::optional<std::string>>& params) {
     std::vector<const char*> values;
     values.reserve(params.size());
     for (const auto& p : params) {
@@ -213,7 +237,11 @@ Result<void> Database::ExecScript(const std::string& sql) {
         return std::unexpected(ok.error());
     }
     // One simple-protocol string with several statements runs in a single
-    // implicit transaction, so a failed migration leaves nothing behind.
+    // implicit transaction, so a failed script leaves nothing behind.
+    return ExecLocked(sql);
+}
+
+Result<void> Database::ExecLocked(const std::string& sql) {
     ResultPtr res(PQexec(mConn, sql.c_str()));
     if (!res) {
         return std::unexpected(ConnectionError(mConn, "database script"));
@@ -225,29 +253,150 @@ Result<void> Database::ExecScript(const std::string& sql) {
     return {};
 }
 
+namespace {
+
+std::string MigrationLabel(const Migration& m) {
+    return std::format("migration {} ({})", m.version, m.name);
+}
+
+types::Error MigrationError(const Migration& m, types::Error err) {
+    err.message = MigrationLabel(m) + ": " + err.message;
+    return err;
+}
+
+bool IsBlank(const char* s) {
+    if (s == nullptr) {
+        return true;
+    }
+    for (; *s != '\0'; ++s) {
+        if (!std::isspace(static_cast<unsigned char>(*s))) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// What schema_migrations records must be this build's migrations, by
+// version and name, with none of this build's missing below the newest
+// recorded. Otherwise another build (a branch, or one whose migrations were
+// renumbered) migrated the database, and applying this build's on top could
+// skip a migration or apply one twice. Versions above this build's newest
+// are a newer build's, checked by the caller.
+Result<void> CheckApplied(std::span<const Migration> migrations,
+                          const std::map<std::int64_t, std::string>& applied) {
+    constexpr const char* kAdvice =
+        "; another build migrated this database: compare schema_migrations "
+        "with src/db/migrations.cpp";
+    const std::int64_t newest_known =
+        migrations.empty() ? 0 : migrations.back().version;
+    for (const auto& [version, name] : applied) {
+        if (version > newest_known) {
+            break;
+        }
+        const auto it =
+            std::ranges::find(migrations, version, &Migration::version);
+        if (it == migrations.end()) {
+            return MakeError(
+                ErrorCategory::kInternal,
+                std::format("schema_migrations records migration {} ({}), "
+                            "which this build does not have{}",
+                            version, name, kAdvice));
+        }
+        if (name != it->name) {
+            return MakeError(
+                ErrorCategory::kInternal,
+                std::format("schema_migrations records migration {} as "
+                            "\"{}\", but this build's migration {} is "
+                            "\"{}\"{}",
+                            version, name, version, it->name, kAdvice));
+        }
+    }
+    const std::int64_t newest_applied =
+        applied.empty() ? 0 : applied.rbegin()->first;
+    for (const auto& m : migrations) {
+        if (m.version < newest_applied && !applied.contains(m.version)) {
+            return MakeError(
+                ErrorCategory::kInternal,
+                std::format("{} is not applied, but the later migration {} "
+                            "is{}",
+                            MigrationLabel(m), newest_applied, kAdvice));
+        }
+    }
+    return {};
+}
+
+}  // namespace
+
+// Versions must be positive and strictly increasing, so that the list's
+// order is the order schema_migrations records them in.
+Result<void> CheckMigrationList(std::span<const Migration> migrations) {
+    int previous = 0;
+    for (const auto& m : migrations) {
+        if (m.version <= previous) {
+            return MakeError(
+                ErrorCategory::kInternal,
+                std::format("migrations: version {} after {}: versions must "
+                            "be positive and strictly increasing",
+                            m.version, previous));
+        }
+        if (IsBlank(m.name) || IsBlank(m.sql)) {
+            return MakeError(
+                ErrorCategory::kInternal,
+                std::format("migrations: version {} has no name or no SQL",
+                            m.version));
+        }
+        previous = m.version;
+    }
+    return {};
+}
+
+Result<void> CheckCompressionList(std::span<const Compression> compressions) {
+    for (std::size_t i = 0; i < compressions.size(); ++i) {
+        const auto& c = compressions[i];
+        if (IsBlank(c.table) || IsBlank(c.segment_by) || IsBlank(c.order_by) ||
+            IsBlank(c.compress_after)) {
+            return MakeError(
+                ErrorCategory::kInternal,
+                std::format("compressions: entry {} has an empty table, "
+                            "segment_by, order_by or compress_after",
+                            i));
+        }
+    }
+    return {};
+}
+
 Result<void> Database::Migrate() {
-    // Session-level advisory lock: held on this connection until released.
-    auto locked = Query(std::string("SELECT pg_advisory_lock(") +
-                        kMigrationLockKey + ")");
+    const auto& migrations = Migrations();
+    const auto& compressions = Compressions();
+    return Migrate(migrations.data(), migrations.size(), compressions.data(),
+                   compressions.size());
+}
+
+Result<void> Database::Migrate(const Migration* migration_ptr,
+                               std::size_t migration_count,
+                               const Compression* compression_ptr,
+                               std::size_t compression_count) {
+    const std::span<const Migration> migrations(migration_ptr,
+                                                migration_count);
+    const std::span<const Compression> compressions(compression_ptr,
+                                                    compression_count);
+    if (auto valid = CheckMigrationList(migrations); !valid) {
+        return valid;
+    }
+    if (auto valid = CheckCompressionList(compressions); !valid) {
+        return valid;
+    }
+    auto locked = MigrationRunner::ScopedLock::Acquire(*this);
     if (!locked) {
         return std::unexpected(locked.error());
     }
-    auto unlock = [&] {
-        (void)Query(std::string("SELECT pg_advisory_unlock(") +
-                    kMigrationLockKey + ")");
-    };
-
-    auto fail = [&](types::Error err) -> Result<void> {
-        unlock();
-        return std::unexpected(std::move(err));
-    };
 
     // CREATE EXTENSION needs a superuser the first time for timescaledb, so
     // only attempt it when the extension is missing.
     auto ext =
         Query("SELECT 1 FROM pg_extension WHERE extname = 'timescaledb'");
     if (!ext) {
-        return fail(ext.error());
+        return std::unexpected(ext.error());
     }
     if (ext->empty()) {
         if (auto ok = ExecScript("CREATE EXTENSION IF NOT EXISTS timescaledb");
@@ -256,52 +405,199 @@ Result<void> Database::Migrate() {
             err.message +=
                 " (a superuser must run CREATE EXTENSION timescaledb in this "
                 "database once)";
-            return fail(std::move(err));
+            return std::unexpected(std::move(err));
         }
     }
     if (auto ok = ExecScript("CREATE TABLE IF NOT EXISTS schema_migrations ("
                              "version INTEGER PRIMARY KEY, name TEXT NOT NULL, "
                              "applied_at TIMESTAMPTZ NOT NULL DEFAULT now())");
         !ok) {
-        return fail(ok.error());
+        return std::unexpected(ok.error());
     }
-    auto applied =
-        Query("SELECT COALESCE(MAX(version), 0) FROM schema_migrations");
-    if (!applied) {
-        return fail(applied.error());
+    auto rows = Query("SELECT version, name FROM schema_migrations");
+    if (!rows) {
+        return std::unexpected(rows.error());
     }
-    if (applied->empty() || applied->front().empty()) {
-        return fail(types::Error{ErrorCategory::kParse,
-                                 "schema_migrations: empty version query",
-                                 std::nullopt, std::nullopt, std::nullopt});
+    std::map<std::int64_t, std::string> applied;
+    for (const auto& row : *rows) {
+        if (row.size() != 2 || !row[1]) {
+            return std::unexpected(types::Error{ErrorCategory::kParse,
+                                     "schema_migrations: unexpected row",
+                                     std::nullopt, std::nullopt,
+                                     std::nullopt});
+        }
+        const auto version =
+            sql::ParseInt(row[0], "schema_migrations: version");
+        if (!version) {
+            return std::unexpected(version.error());
+        }
+        applied.emplace(*version, *row[1]);
     }
-    const auto version =
-        sql::ParseInt(applied->front().front(), "schema_migrations: version");
-    if (!version) {
-        return fail(version.error());
+    if (auto ok = CheckApplied(migrations, applied); !ok) {
+        return std::unexpected(ok.error());
     }
-    const auto current = *version;
+    const int newest_known = migrations.empty() ? 0 : migrations.back().version;
+    if (!applied.empty() && applied.rbegin()->first > newest_known) {
+        // Not refused: a newer build's migrations add to the schema, and
+        // refusing would stop an older build from running after a rollback.
+        spdlog::warn(
+            "database: schema_migrations records migration {} ({}), newer "
+            "than this build's newest ({}): a newer build migrated this "
+            "database, and this build may not match its schema",
+            applied.rbegin()->first, applied.rbegin()->second, newest_known);
+    }
 
-    for (const auto& m : Migrations()) {
-        if (m.version <= current) {
+    for (const auto& m : migrations) {
+        if (applied.contains(m.version)) {
             continue;
         }
         spdlog::info("database: applying migration {} ({})", m.version, m.name);
-        // Migration names are string literals from migrations.cpp.
-        const std::string script =
-            std::string(m.sql) +
-            "\nINSERT INTO schema_migrations (version, name) VALUES (" +
-            std::to_string(m.version) + ", '" + m.name + "');";
-        if (auto ok = ExecScript(script); !ok) {
-            auto err = ok.error();
-            err.message =
-                "migration " + std::to_string(m.version) + ": " + err.message;
-            return fail(std::move(err));
+        if (auto ok = ApplyMigration(m); !ok) {
+            return std::unexpected(ok.error());
         }
     }
-    EnableCompression();
-    unlock();
+    EnableCompression(compressions.data(), compressions.size());
+    // Compression failures are only logged, but not a lost connection: the
+    // caller's next query would run on a new session.
+    std::optional<types::Error> lost;
+    {
+        std::lock_guard lock(mMutex);
+        if (PQstatus(mConn) != CONNECTION_OK) {
+            lost = ConnectionError(mConn,
+                                   "database: connection lost while turning "
+                                   "on compression");
+        }
+    }
+    if (lost) {
+        return std::unexpected(std::move(*lost));
+    }
     return {};
+}
+
+Result<void> Database::LockMigrations() {
+    std::lock_guard lock(mMutex);
+    if (mMigrating) {
+        return MakeError(
+            ErrorCategory::kInternal,
+            "database: Migrate is already running on this connection");
+    }
+    if (auto ok = EnsureConnected(); !ok) {
+        return ok;
+    }
+    // Session-level advisory lock: held on this connection until released or
+    // until the connection closes. A second process waits here (up to the
+    // statement timeout), then finds the migrations applied.
+    auto locked = QueryLocked(kLockMigrationsSql, {});
+    if (!locked) {
+        auto err = locked.error();
+        err.message = "waiting for the migration lock: " + err.message;
+        return std::unexpected(std::move(err));
+    }
+    // Taken in the same hold of mMutex as the lock, so no other thread can
+    // replace the connection in between.
+    mMigrating = true;
+    return {};
+}
+
+Result<void> Database::ApplyMigration(const Migration& m) {
+    std::lock_guard lock(mMutex);
+    // Fails rather than reconnects while migrating.
+    if (auto ok = EnsureConnected(); !ok) {
+        return std::unexpected(MigrationError(m, ok.error()));
+    }
+    // An explicit transaction rather than a several-statement string's
+    // implicit one, so the session's transaction state shows afterwards
+    // whether the SQL ended the transaction itself. A COMMIT or ROLLBACK in
+    // the middle of a migration commits part of it, which no rollback here
+    // can undo; recording it as applied would hide that.
+    // A failed ROLLBACK means the connection is gone, and the transaction
+    // with it.
+    const auto roll_back = [this] {
+        if (auto rolled = ExecLocked("ROLLBACK"); !rolled) {
+            spdlog::debug("database: rollback failed: {}",
+                          rolled.error().ToString());
+        }
+    };
+    auto ran = ExecLocked(std::string("BEGIN;\n") + m.sql);
+    const auto state = PQtransactionStatus(mConn);
+    if (state == PQTRANS_IDLE) {
+        std::string message =
+            MigrationLabel(m) +
+            " ended its own transaction (a COMMIT, ROLLBACK or END in its "
+            "SQL), so it may be partly applied, and it is not recorded as "
+            "applied; take the transaction control out and check the "
+            "schema by hand";
+        if (!ran) {
+            message += ": " + ran.error().message;
+        }
+        return MakeError(ErrorCategory::kInternal, std::move(message));
+    }
+    if (!ran) {
+        if (state == PQTRANS_INTRANS || state == PQTRANS_INERROR) {
+            roll_back();
+        }
+        return std::unexpected(MigrationError(m, ran.error()));
+    }
+    std::unique_ptr<char, void (*)(void*)> name(
+        PQescapeLiteral(mConn, m.name, std::strlen(m.name)), PQfreemem);
+    if (!name) {
+        auto err = ConnectionError(mConn, "database");
+        if (const auto tx = PQtransactionStatus(mConn);
+            tx == PQTRANS_INTRANS || tx == PQTRANS_INERROR) {
+            roll_back();
+        }
+        return std::unexpected(MigrationError(m, std::move(err)));
+    }
+    auto recorded = ExecLocked(
+        std::format("INSERT INTO schema_migrations (version, name) "
+                    "VALUES ({}, {});\nCOMMIT;",
+                    m.version, name.get()));
+    if (!recorded) {
+        // A failed INSERT leaves the transaction open and aborted; a failed
+        // COMMIT has already rolled it back.
+        if (const auto tx = PQtransactionStatus(mConn);
+            tx == PQTRANS_INTRANS || tx == PQTRANS_INERROR) {
+            roll_back();
+        }
+        return std::unexpected(MigrationError(m, recorded.error()));
+    }
+    return {};
+}
+
+void Database::UnlockMigrations() noexcept {
+    try {
+        std::lock_guard lock(mMutex);
+        mMigrating = false;
+        // A lost connection took the lock with its session; a new session
+        // would have nothing to release.
+        if (PQstatus(mConn) != CONNECTION_OK) {
+            return;
+        }
+        // An exception unwinding out of ApplyMigration can leave an open or
+        // aborted transaction on mConn; roll it back before unlocking so
+        // pg_advisory_unlock neither runs inside it nor fails on an aborted
+        // transaction.
+        if (const auto state = PQtransactionStatus(mConn);
+            state == PQTRANS_INTRANS || state == PQTRANS_INERROR) {
+            PQclear(PQexec(mConn, "ROLLBACK"));
+            if (PQstatus(mConn) != CONNECTION_OK) {
+                return;
+            }
+        }
+        ResultPtr res(PQexec(mConn, kUnlockMigrationsSql));
+        if (!res || (PQresultStatus(res.get()) != PGRES_COMMAND_OK &&
+                     PQresultStatus(res.get()) != PGRES_TUPLES_OK)) {
+            const auto err = res ? StatementError(res.get(), mConn)
+                                 : ConnectionError(mConn, "database script");
+            spdlog::warn(
+                "database: cannot release the migration lock, held until the "
+                "connection closes: {}",
+                err.ToString());
+        }
+    } catch (...) {
+        // Never let a destructor-triggered unlock terminate during unwind.
+        std::fputs("database: failed to release migration lock\n", stderr);
+    }
 }
 
 namespace {
@@ -332,7 +628,13 @@ bool CompressionSupportedVersion(std::string_view v) {
 
 }  // namespace
 
-void Database::EnableCompression() {
+void Database::EnableCompression(const Compression* compression_ptr,
+                                 std::size_t compression_count) {
+    const std::span<const Compression> compressions(compression_ptr,
+                                                    compression_count);
+    if (compressions.empty()) {
+        return;
+    }
     // Compression is in TimescaleDB's community edition (license
     // "timescale"); the Apache-only build has none.
     auto license = Query("SELECT current_setting('timescaledb.license', true)");
@@ -378,7 +680,7 @@ void Database::EnableCompression() {
             enabled.error().ToString());
         return;
     }
-    for (const auto& c : Compressions()) {
+    for (const auto& c : compressions) {
         const bool on = std::ranges::any_of(*enabled, [&](const Row& row) {
             return !row.empty() && row.front() == c.table;
         });

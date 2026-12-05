@@ -43,6 +43,11 @@ Compressed chunks still take inserts and upserts (a backfill, or `bars
 written into a compressed chunk stay uncompressed until the background policy
 recompresses the chunk.
 
+If compression cannot be turned on for a table, the migration run logs a
+warning and goes on: the table works the same uncompressed. A connection
+lost during this step does fail the command, although the migrations are
+already applied and recorded; the next run turns compression on.
+
 Compression requires TimescaleDB 2.11 or newer in the community edition.
 Debian's and Ubuntu's `postgresql-NN-timescaledb` package is the Apache-only
 build (`SHOW timescaledb.license` says `apache`), which has none; there (and on
@@ -414,11 +419,37 @@ build/kestrel_app --config config/kestrel.toml init-db
 ```
 
 Any command that opens the database also migrates first, but running `init-db`
-yourself lets you choose when it happens. Migrations are tracked in the
-`schema_migrations` table: only those newer than the highest recorded version
-are applied, each one is logged (`database: applying migration N (...)`), and
-a database that is already current is left untouched. A lock keeps two
-processes from migrating at once.
+yourself lets you choose when it happens. Migrations are tracked by version
+and name in the `schema_migrations` table: those it does not record are
+applied in order, each one is logged (`database: applying migration N
+(...)`), and a database that is already current is left untouched. A lock
+keeps two processes from migrating at once: the second waits for the first
+(up to the statement timeout, 5 minutes by default) and then finds nothing
+to do.
+
+Each migration runs in one transaction together with its `schema_migrations`
+row, so it is applied whole or not at all; those before a failed one stay
+applied. Each statement in it has the connection's statement timeout, so a
+migration that deletes or rewrites a lot starts with its own `SET LOCAL
+statement_timeout`. Its SQL must not end the transaction itself (`COMMIT`,
+`ROLLBACK`, `END`) or use a statement that cannot run in one (`VACUUM`,
+`CREATE INDEX CONCURRENTLY`, a continuous aggregate created `WITH DATA`).
+Migrating checks this only by the transaction state the SQL leaves, without
+parsing it: SQL that ends the transaction and leaves none open is reported
+and not recorded, but SQL that ends it and opens another (`COMMIT; BEGIN;
+...`) goes unnoticed, so it is recorded as applied, or its failure reported
+as an ordinary one while what came before the `COMMIT` stays applied.
+
+Migrating refuses, applying nothing, a database whose `schema_migrations`
+disagrees with the build: a version recorded under another name, a recorded
+version the build does not have, or one of the build's missing below a
+recorded one. Another build (a branch, or one with renumbered migrations)
+migrated it; compare `schema_migrations` with `src/db/migrations.cpp` and
+fix it by hand. A development or test database migrated by another branch's
+build is better dropped (`DROP DATABASE`) and set up again with
+`scripts/setup_database.sh` or `scripts/setup_test_database.sh` than edited
+by hand. A database a newer build migrated only gets a warning, so an older
+build still runs after a rollback, though it may not match the schema.
 
 Before upgrading a database that holds data you care about:
 
@@ -434,9 +465,10 @@ Before upgrading a database that holds data you care about:
 4. Run `init-db`, then confirm with
    `SELECT * FROM schema_migrations ORDER BY version;`.
 
-If a migration fails, the error names its version. Fix the cause and re-run; if
-you are unsure whether it applied partway, compare the schema against the
-migration's SQL, or restore the backup.
+If a migration fails, the error names its version and name, and nothing of it
+is applied: fix the cause and re-run. The exception is a migration whose SQL
+ends its own transaction (see above): part of it may be applied, so compare
+the schema against the migration's SQL, or restore the backup.
 
 ## Testing against a database
 
