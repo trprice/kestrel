@@ -197,6 +197,14 @@ TEST(MarketMakerTest, RejectsBadParameters) {
     }
 }
 
+// Its starting inventory is the account's, quoted around but not bought: the
+// risk gate must not take it over (Strategy::AdoptedPositions).
+TEST(MarketMakerTest, AdoptsNothingOfItsStartingInventory) {
+    Maker m("2");
+    EXPECT_EQ(m.strategy.HeldPositions()->at("ZEC/USDT"), D("2"));
+    EXPECT_TRUE(m.strategy.AdoptedPositions().empty());
+}
+
 TEST(MarketMakerTest, AsksForQuotesOnly) {
     MarketMaker strategy(Params());
     const auto needs = strategy.Needs();
@@ -1478,6 +1486,11 @@ TEST(MarketMakerProtectionTest, APositionLeftByTheLastRunIsTakenBackOn) {
         R"({"halted":false,"pnl":"-0.8","peak":"0","stand_until_ms":0,)"
         R"("cooldown_until_ms":0,"position":"0.5","entry":"99","mark":"100"})";
     Maker m("1", LossCapped("1"), &store);
+    // Only that position is the maker's own for the risk gate, not the
+    // starting holding.
+    EXPECT_EQ(
+        m.strategy.AdoptedPositions(),
+        (std::map<types::Symbol, types::Decimal>{{"ZEC/USDT", D("0.5")}}));
     // Mid 99.50: the carried position lost 0.25 since its mark, so -1.05:
     // halted, and it sells the 0.5 it took on, not the starting holding.
     m.Quote("99.49", "99.51");

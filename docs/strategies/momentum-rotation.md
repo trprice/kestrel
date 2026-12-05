@@ -42,8 +42,9 @@ that stays significant once the market and size are allowed for.
 ## How it works
 
 The universe is every symbol in `[general] symbols`: two or more, none listed
-twice, all with one quote asset (the cash). Stocks have none (`SPY`): they
-are in `[paper] default_quote_asset` in paper mode, USD live.
+twice, no two of one coin (`SPY` beside `SPY/USD` would share one balance),
+all with one quote asset (the cash). Stocks have none (`SPY`): they are in
+`[paper] default_quote_asset` in paper mode, USD live.
 
 Every `rebalance_bars` bars it ranks the symbols by their return over
 `lookback_bars` and holds the strongest `top_n`, each with `invest_fraction`

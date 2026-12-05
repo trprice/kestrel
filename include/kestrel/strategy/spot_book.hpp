@@ -25,8 +25,9 @@ class SpotBook {
    public:
     // A symbol without a quote asset (a stock, "SPY") is quoted in
     // `default_quote`. Throws std::invalid_argument when a symbol has no
-    // quote asset and there is no default, is listed twice, or the quote
-    // assets differ.
+    // quote asset and there is no default, is listed twice, shares its base
+    // asset with another ("SPY" and "SPY/USD": their holdings would be one
+    // balance), or the quote assets differ.
     SpotBook(const std::vector<types::Symbol>& symbols,
              types::Timeframe timeframe, const std::string& default_quote = {});
 
@@ -34,8 +35,15 @@ class SpotBook {
 
     // For OnStart: with `adopt`, counts the universe's coins the account
     // holds (their free part) as held, so a restarted run sells or keeps
-    // them; without, warns that they are neither counted nor sold.
+    // them (and the Runner's risk gate counts them, through Adopted);
+    // without, warns that they are neither counted nor sold.
     void AdoptHoldings(Context& context, bool adopt);
+    // What AdoptHoldings took over, for Strategy::AdoptedPositions. No two
+    // symbols share a base asset (the constructor refuses it), so a balance
+    // is adopted once.
+    const std::map<types::Symbol, types::Decimal>& Adopted() const {
+        return mAdopted;
+    }
 
     // An order found closed without its closing update.
     struct Closed {
@@ -96,6 +104,7 @@ class SpotBook {
     std::string mQuote;                          // the shared quote asset
     std::map<types::Symbol, std::string> mBase;  // each symbol's base asset
     std::map<types::Symbol, types::Decimal> mHeld;
+    std::map<types::Symbol, types::Decimal> mAdopted;
     struct OrderInfo {
         bool sell = false;
         types::Symbol symbol;

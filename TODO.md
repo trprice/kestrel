@@ -155,9 +155,14 @@ the header of the code concerned.
   (10 minutes) behind the newest fill, and a pushed fill older than that is
   dropped as stale. The paper venue pushes at once unless `[paper]
   report_latency_ms` is set.
-- The fill poll starts from the time `Begin()` ran and assumes the venue's fill
-  times and the runner's clock roughly agree. A fill stamped earlier than the
-  start (clock skew) is missed.
+- The fill poll starts `Runner::kFillStartLead` (30 s) before the time
+  `Begin()` ran, for a venue whose clock is behind ours, and delivers a fill
+  stamped before the start only if its order is one the run placed (not one
+  it adopted with `TrackOrder` in `OnStart`). Such a fill whose order is not
+  known at all yet, or whose ownership cannot be checked, is looked at again
+  until 30 s after the start, then dropped. A
+  fill stamped further back than the lead (a local clock more than 30 s
+  ahead) is missed; `clock_skew_warning` reports the skew.
 - Calendar timeframes (`1M`) get no gap backfill, and warmup sizing for them
   uses a 31-day estimate.
 - One `Runner` drives one strategy; running several means one runner (and one
@@ -221,9 +226,11 @@ the header of the code concerned.
   can pass up to 10 s after the age is reached; backtests do not check it.
 - `max_consecutive_losses` counts losing sell fills, so a sell that fills in
   several pieces counts each losing piece.
-- Daily loss counts only fills at or after the baseline call, relying on the
-  venue's and the gate's clocks roughly agreeing. A fill landing between the
-  positions snapshot and the baseline time is missed.
+- Daily loss counts only fills at or after the baseline call, or, from the
+  Runner, up to `kFillStartLead` (30 s) before it for the run's own orders,
+  relying on the venue's and the gate's clocks agreeing that closely. A fill
+  of another order landing between the positions snapshot and the baseline
+  time is missed.
 - A fee in an asset that is neither the quote nor the base (e.g. BNB) is
   valued from `<FEE>/<QUOTE>` (or `<QUOTE>/<FEE>`, with a 1m/1h bar fallback
   from the runner when the pair is outside the strategy's symbols); if neither
@@ -235,15 +242,22 @@ the header of the code concerned.
   `allow_short`): a sell larger than the holding is treated as not reducing a
   position.
 - What is held is the venue's position, or what the gate has seen fill since
-  its loss count started if that is more. On a venue that reports no
-  positions (Binance.US and Kraken spot), the gate limits only what the
-  strategy holds, by choice: holdings from before the run are invisible to it,
-  so `max_position_notional`, `max_loss_per_position` and the drawdown limits
-  do not count them, a starting holding is never closed at market by the
-  gate, and a halted gate will not let them be sold. (The recorder, not the
-  gate, gives them a cost basis from `account_fills`.) If the fills cannot be
-  read, an exit is checked against the venue's position alone, and an entry
-  is refused.
+  its loss count started, plus what the strategy adopted at its start
+  (`AdoptPositions`), if that is more. On a venue that reports no positions
+  (Binance.US and Kraken spot), the gate limits only what the strategy holds,
+  by choice: holdings from before the run that the strategy does not claim
+  (`Strategy::AdoptedPositions`) are invisible to it, so
+  `max_position_notional`, `max_loss_per_position` and the drawdown limits do
+  not count them, they are never closed at market by the gate, and a halted
+  gate will not let them be sold. What the strategy adopts is counted at its
+  cost from `account_fills` (as the recorder works it out, so only with a
+  `[database]` on a live spot venue), or at the startup price, with a
+  warning, which forgives a loss before the restart. That cost is the
+  account's average, so trades of the same coin by hand or by another run
+  blend in. The gate's peak equity restarts at that cost on each start, so a
+  gain given back before a restart is not counted by the drawdown limits. If
+  the fills cannot be read, an exit is checked against the venue's position
+  alone, and an entry is refused.
 - With a loss, drawdown or consecutive-loss limit set, an order is refused,
   exits included, while the venue's fills cannot be read.
 - Checks and the venue call run under one lock, so concurrent orders are
@@ -661,6 +675,13 @@ the header of the code concerned.
 - [x] Run recording: fills and P&L snapshots in the database (`[recording]`)
 
 ### Strategy system and risk gate
+- [x] The risk gate counts what the strategy adopts at its start
+      (`Strategy::AdoptedPositions`, `RiskGatedVenue::AdoptPositions`) at its
+      cost from `account_fills`, or the startup price with a warning
+      ([#70](https://github.com/trprice/kestrel/issues/70)); the fill poll
+      and the gate's loss count start `kFillStartLead` (30 s) early, taking
+      pre-start fills of the run's own orders only
+      ([#62](https://github.com/trprice/kestrel/issues/62)).
 - [x] `mean_reversion`: `overbought = 0` or `100` turns off the RSI exit
       ([#47](https://github.com/trprice/kestrel/issues/47)).
 - [x] Hold new entries, alert, and claim late fills after unanswered placements

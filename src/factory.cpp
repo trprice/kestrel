@@ -1241,9 +1241,16 @@ Result<std::unique_ptr<strategy::Runner>> CreateRunner(
                          store.error().ToString(), strategy_name);
         }
     }
-    // Only the recorder uses the starting cost basis: the risk gate counts
-    // what fills during the run, never the holdings it started with.
-    if (options.trade_log && cfg.GetMode() == config::Mode::kLive &&
+    // The starting cost basis is the recorder's, and the risk gate's for what
+    // the strategy adopts at its start. Unrecorded, it is loaded for the gate
+    // when the strategy may adopt and there is a [database]; if that cannot be
+    // reached, the gate counts what is adopted at the startup price instead of
+    // refusing the run.
+    const bool gate_basis = !options.trade_log && options.risk.has_value() &&
+                            strategy->MayAdopt() &&
+                            cfg.GetDatabase().has_value();
+    if ((options.trade_log || gate_basis) &&
+        cfg.GetMode() == config::Mode::kLive &&
         cfg.GetProvider() != config::Provider::kSchwab &&
         components->venue->Name() != "paper") {
         options.account_symbols = cfg.GetSymbols();
@@ -1251,6 +1258,11 @@ Result<std::unique_ptr<strategy::Runner>> CreateRunner(
             make_account_fills(cfg, std::string(components->venue->Name()));
         if (fills) {
             options.starting_fills = std::move(*fills);
+        } else if (gate_basis) {
+            spdlog::warn(
+                "account fills: {}; the risk gate counts what the strategy "
+                "adopts at its start at the startup price",
+                fills.error().ToString());
         } else if (fills.error().category == ErrorCategory::kNotFound) {
             options.starting_fills =
                 [](trading::TradingVenue&,

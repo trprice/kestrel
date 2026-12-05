@@ -112,8 +112,9 @@ using StateStoreFactory =
 types::Result<std::shared_ptr<strategy::StateStore>> OpenStateStore(
     const config::Configuration& configuration, const std::string& venue);
 
-// Where a live spot run with a recorder reads the venue's trade history
-// (account_fills) to work out the starting holdings' cost basis for its P&L.
+// Where a live spot run reads the venue's trade history (account_fills) to
+// work out the starting holdings' cost basis for the recorder's P&L, and for
+// the risk gate when the strategy may adopt at its start (Strategy::MayAdopt).
 // The default, OpenAccountFills, connects to the [database] and applies the
 // migrations; its loader syncs account_fills from the venue it is handed and
 // then loads that venue's rows (db::SyncAndLoadStartingFills). It fails with

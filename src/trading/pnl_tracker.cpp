@@ -104,6 +104,23 @@ void PnlTracker::ResetRealized() {
     }
 }
 
+bool PnlTracker::Add(const types::Position& position) {
+    if (position.quantity.Sign() <= 0) {
+        return false;
+    }
+    Holding& holding = mHoldings[position.symbol];
+    if (holding.quantity.IsNegative()) {
+        return false;
+    }
+    const Decimal size = holding.quantity;
+    holding.average_price = Decimal::Divide(
+        holding.average_price * size +
+            position.average_price * position.quantity,
+        size + position.quantity, kScale, Rounding::kNearest);
+    holding.quantity += position.quantity;
+    return true;
+}
+
 void PnlTracker::Apply(const types::Fill& fill) {
     const types::Symbol norm =
         types::NormalizeSymbol(fill.symbol).value_or(fill.symbol);
@@ -181,7 +198,11 @@ std::vector<types::Position> ReconcileStartingPositions(
     std::span<const types::Symbol> symbols, std::span<const types::Fill> fills,
     std::span<const types::Balance> balances,
     const std::function<std::optional<Decimal>(const types::Symbol&)>&
-        reference_price) {
+        reference_price,
+    std::map<types::Symbol, ReconciledExcess>* excess_by_symbol) {
+    if (excess_by_symbol) {
+        excess_by_symbol->clear();
+    }
     const auto by_time_and_id = [](const types::Fill& a, const types::Fill& b) {
         if (a.time != b.time) {
             return a.time < b.time;
@@ -411,6 +432,9 @@ std::vector<types::Position> ReconcileStartingPositions(
                     avg_0 = it->second.average_price;
                 }
                 if (sym == target) {
+                    if (excess_by_symbol) {
+                        (*excess_by_symbol)[sym] = {qty_0, excess, mark};
+                    }
                     if (mark) {
                         const Decimal new_qty = qty_0 + excess;
                         const Decimal cost = avg_0 * qty_0 + *mark * excess;

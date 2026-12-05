@@ -141,9 +141,9 @@ struct RiskLimits {
 // only kind allowed while trading is halted or a loss, drawdown, order-count
 // or stale-quote limit is hit. What is held is the venue's position, or what
 // the gate has seen fill (net of a fee paid in the coin) since its loss count
-// started if that is more: a venue that reports no positions (Binance.US spot)
-// still has its exits let through, and max_position_notional counts what was
-// bought since then.
+// started, plus what was adopted (AdoptPositions), if that is more: a venue
+// that reports no positions (Binance.US spot) still has its exits let
+// through, and max_position_notional counts what was bought since then.
 //
 // Closing: max_drawdown_close and max_loss_per_position close positions by
 // themselves, with market orders the gate places on the venue directly (not
@@ -224,9 +224,23 @@ class RiskGatedVenue : public TradingVenue {
     // so the venue's and the gate's clocks should roughly agree.
     types::Result<void> ResetDailyBaseline();
     // Starts the loss count from `positions` (the runner passes what the
-    // venue reports, so on spot only what fills during the run is counted),
-    // counting fills at or after `since` and skipping any fill ID already in
-    // `seen_fill_ids`.
+    // venue reports, so on spot only what fills during the run, and what
+    // AdoptPositions adds, is counted), counting fills at or after `since`
+    // and skipping any fill ID already in `seen_fill_ids`.
+    // With `lead`, a fill stamped up to `lead` before `since` counts too, if
+    // its order is one this run placed (OwnedOrders::PlacedOrder): a venue
+    // whose clock is behind ours stamps a fill of an order placed just after
+    // `since` before it. A fill there of any other order (an earlier run's, a
+    // manual one, one the strategy adopted with TrackOrder) is not counted,
+    // even on a venue that does not share its fills (HasSharedAccountFills),
+    // where every fill is taken as the run's. Until `lead` has passed after
+    // `since`, such a fill is read again at each catch-up if its order is not
+    // known at all, as it may be the run's and not known yet (an unanswered
+    // placement claimed later); then it is dropped, logged once, as is one
+    // whose ownership still cannot be checked then. Only for a start before
+    // which no order this run placed can have filled (the runner's, which
+    // places none before `since`), as such a fill would be in `positions`
+    // already.
     // As with ResetDailyBaseline(), peak equity restarts at zero (the starting
     // holdings' cost basis), so a starting holding already below its average
     // cost counts that unrealized loss towards max_drawdown,
@@ -234,7 +248,27 @@ class RiskGatedVenue : public TradingVenue {
     // across a restart.
     void ResetDailyBaseline(const std::vector<types::Position>& positions,
                             types::Timestamp since,
-                            std::span<const std::string> seen_fill_ids = {});
+                            std::span<const std::string> seen_fill_ids = {},
+                            std::chrono::milliseconds lead = {});
+
+    // Adds `positions` (longs, each at its average price as its cost) to what
+    // the loss count holds: holdings a strategy took over at its start
+    // (Strategy::AdoptedPositions) rather than bought. They are not fills:
+    // the day's realized loss, the consecutive losses and the order counts
+    // are unchanged, and peak equity is not reset (it stays where the
+    // baseline put it, so an adopted holding below its cost counts that
+    // unrealized loss towards the drawdown limits). From then
+    // on they count as what filled does: towards max_position_notional,
+    // max_total_notional and the drawdown limits; max_loss_per_position and
+    // max_drawdown_close close them; their sale realizes against that cost
+    // (towards max_daily_loss); and a halted gate lets them be sold. The
+    // runner passes what the strategy adopted, once OnStart has run (or at
+    // its first order there), beyond what the venue's positions cover, at its
+    // cost from the fill history (or the startup price). A symbol held short
+    // is left out, with a warning. Starts the loss count first if it has not
+    // started.
+    types::Result<void> AdoptPositions(
+        const std::vector<types::Position>& positions);
 
     // Kill switch: stops all orders except position-reducing ones and cancels
     // everything open. The first cancel is issued at once, without the order
@@ -362,11 +396,15 @@ class RiskGatedVenue : public TradingVenue {
         std::optional<std::vector<types::Position>>& cached_positions);
     void ResetBaseline(const std::vector<types::Position>& positions,
                        types::Timestamp since,
-                       std::span<const std::string> seen_fill_ids);
+                       std::span<const std::string> seen_fill_ids,
+                       std::chrono::milliseconds lead);
     types::Result<void> StartLossCount();
     // Starts the loss count if needed and applies the venue's fills since
     // the last call to mPnl.
     types::Result<void> CatchUpFills(types::Timestamp now);
+    // Marks a fill stamped before mCountStart as seen without counting it,
+    // logging it once.
+    void DropPreStartFill(const types::Fill& fill);
     // Why trading is blocked by the losses, and whether a limit was reached
     // (not when the drawdown is only unknown, a held symbol unpriced).
     struct LossBlock {
@@ -458,6 +496,11 @@ class RiskGatedVenue : public TradingVenue {
     // hour before the last read if later; fills at or after it come back on
     // every poll, so mSeenFills (pruned to the cursor) filters them out.
     bool mCounting = false;
+    // When the loss count started, and how far before it fills are read
+    // (ResetDailyBaseline's lead); a fill stamped before it counts only if
+    // this run placed its order.
+    types::Timestamp mCountStart{};
+    std::chrono::milliseconds mCountLead{0};
     types::Timestamp mCatchUpNow{};
     PnlTracker mPnl;
     std::chrono::sys_days mDay{};

@@ -329,7 +329,16 @@ TEST(TrendEnsemble, AdoptsAndSellsAHoldingOutOfTrend) {
         context.SetBalance("USD", D("1000"));
         context.SetBalance("B", D("10"));
         TrendEnsemble strategy(params);
+        EXPECT_EQ(strategy.MayAdopt(), adopt);
         strategy.OnStart(context);
+        // What it adopted is what the runner's risk gate counts.
+        if (adopt) {
+            EXPECT_EQ(strategy.AdoptedPositions(),
+                      (std::map<types::Symbol, types::Decimal>{
+                          {"B/USD", D("10")}}));
+        } else {
+            EXPECT_TRUE(strategy.AdoptedPositions().empty());
+        }
         for (int d = 1; d <= 3; ++d) {
             context.Close(strategy, d);
         }

@@ -316,6 +316,7 @@ bool MarketMaker::LoadState(Context& context) {
             held = mInventory;
         }
         mStart = mInventory - held;
+        mCarriedPosition = held;
         // Its value at the mark is in the carried P&L already, so only its
         // moves from the mark count. (Its holding age starts again.)
         mCash = -held * mark;

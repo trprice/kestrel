@@ -102,6 +102,21 @@ class MarketMaker : public Strategy {
         return std::map<types::Symbol, types::Decimal>{
             {mParams.symbol, mInventory}};
     }
+    // Only the long position its saved state carried over (Position() as
+    // LoadState set it): the rest of the starting balance is inventory the
+    // account held, not something the maker bought, so the risk gate must
+    // not close it or count it against max_position_notional.
+    std::map<types::Symbol, types::Decimal> AdoptedPositions() const override {
+        if (mCarriedPosition.Sign() <= 0) {
+            return {};
+        }
+        return {{mParams.symbol, mCarriedPosition}};
+    }
+    // It carries a position over only from saved state, which it loads
+    // unless reset_state starts it afresh.
+    bool MayAdopt() const override {
+        return KeepsState() && !mParams.protection.reset_state;
+    }
     bool BusyWithOrders() const override {
         if (!mUnconfirmed.empty() || mExit.has_value() ||
             !mUnanswered.empty()) {
@@ -320,6 +335,9 @@ class MarketMaker : public Strategy {
     bool mReady = false;
     types::Decimal mInventory;  // base units held
     types::Decimal mStart;      // what was held at the start
+    // The position LoadState took back on from the saved state (zero if
+    // none, or if the state could not be read).
+    types::Decimal mCarriedPosition;
     // The quotes on each side, the touch's level first (levels of them).
     std::vector<Resting> mBids;
     std::vector<Resting> mAsks;

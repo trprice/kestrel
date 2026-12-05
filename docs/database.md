@@ -262,8 +262,12 @@ starting from the positions the venue reported at startup (or, on a live spot
 venue, from `account_fills`, synced from the venue first, replayed for the
 run's coins and reconciled against the wallet's balances: unexplained excess
 coins are valued at the startup market price, or left out of the basis without
-one, and deficits are clamped to the wallet balance). The risk gate does not
-use this basis; it limits only what fills during the run. The mark is the last
+one, and deficits are clamped to the wallet balance). The risk gate limits
+what fills during the run, and uses this basis only for the coins the strategy
+adopts at its start (see [running.md](running.md)); when the strategy can
+adopt holdings, a live spot `run` with `[risk]` and a `[database]` connects,
+applies the migrations and syncs `account_fills` at startup even without
+`[recording]` (an unreachable database then only warns). The mark is the last
 quote mid or bar close (`run` streams quotes for the marks even when the
 strategy takes only bars). A failed write is logged and retried, never fatal
 to the run; if the database cannot be reached at startup, `run` refuses to

@@ -179,10 +179,13 @@ void RiskGatedVenue::SetCloseCallback(CloseOrderCallback callback) {
 
 void RiskGatedVenue::ResetBaseline(
     const std::vector<types::Position>& positions, types::Timestamp since,
-    std::span<const std::string> seen_fill_ids) {
+    std::span<const std::string> seen_fill_ids,
+    std::chrono::milliseconds lead) {
     mPnl.Reset(positions);
     mDay = DayOf(since);
-    mFillCursor = since;
+    mCountStart = since;
+    mCountLead = std::max(lead, std::chrono::milliseconds::zero());
+    mFillCursor = since - mCountLead;
     mSeenFills.clear();
     for (const std::string& id : seen_fill_ids) {
         if (!id.empty()) {
@@ -201,7 +204,7 @@ types::Result<void> RiskGatedVenue::StartLossCount() {
     if (!positions) {
         return std::unexpected(positions.error());
     }
-    ResetBaseline(*positions, mClock(), {});
+    ResetBaseline(*positions, mClock(), {}, {});
     return {};
 }
 
@@ -212,9 +215,35 @@ types::Result<void> RiskGatedVenue::ResetDailyBaseline() {
 
 void RiskGatedVenue::ResetDailyBaseline(
     const std::vector<types::Position>& positions, types::Timestamp since,
-    std::span<const std::string> seen_fill_ids) {
+    std::span<const std::string> seen_fill_ids,
+    std::chrono::milliseconds lead) {
     std::lock_guard lock(mMutex);
-    ResetBaseline(positions, since, seen_fill_ids);
+    ResetBaseline(positions, since, seen_fill_ids, lead);
+}
+
+types::Result<void> RiskGatedVenue::AdoptPositions(
+    const std::vector<types::Position>& positions) {
+    std::lock_guard lock(mMutex);
+    if (!mCounting) {
+        if (auto started = StartLossCount(); !started) {
+            return started;
+        }
+    }
+    for (const auto& position : positions) {
+        types::Position adopted = position;
+        adopted.symbol =
+            types::NormalizeSymbol(position.symbol).value_or(position.symbol);
+        adopted.realized_pnl = Decimal();
+        if (adopted.quantity.Sign() <= 0) {
+            continue;
+        }
+        if (!mPnl.Add(adopted)) {
+            spdlog::warn("risk: not counting {} {} taken over at the start: "
+                         "the loss count holds it short",
+                         adopted.quantity.ToString(), adopted.symbol);
+        }
+    }
+    return {};
 }
 
 types::Result<std::vector<std::string>> RiskGatedVenue::Halt(
@@ -362,7 +391,15 @@ types::Result<void> RiskGatedVenue::CatchUpFills(types::Timestamp now) {
         // both owned and foreign verdicts, bounding that lookup to at most once
         // per unknown order (shared with Runner's OrderTracker).
         const auto verdict = mOrders->Classify(fill, *mVenue);
+        const bool lead_over = now >= mCountStart + mCountLead;
         if (verdict.ownership == FillOwnership::kUnverified) {
+            if (fill.time < mCountStart && lead_over) {
+                // Stamped before the start and still not verified once the
+                // lead has passed: not held back for as long as the venue
+                // cannot answer.
+                DropPreStartFill(fill);
+                continue;
+            }
             spdlog::warn(
                 "risk: could not verify ownership of fill {} (order {}): {}; "
                 "retrying on next poll",
@@ -384,12 +421,32 @@ types::Result<void> RiskGatedVenue::CatchUpFills(types::Timestamp now) {
             mFillCursor = std::max(mFillCursor, fill.time);
             continue;
         }
+        if (fill.time < mCountStart &&
+            !mOrders->PlacedOrder(fill.order_id, fill.symbol)) {
+            if (!lead_over &&
+                !mOrders->KnowsOrder(fill.order_id, fill.symbol)) {
+                // Its order may be the run's and not known yet (an unanswered
+                // placement not claimed yet): read it again next time, until
+                // the lead has passed after the start too. One known but
+                // adopted never becomes the run's: dropped at once below.
+                earliest_unverified =
+                    earliest_unverified
+                        ? std::min(*earliest_unverified, fill.time)
+                        : fill.time;
+                continue;
+            }
+            DropPreStartFill(fill);
+            continue;
+        }
         if (!mSeenFills.emplace(fill.fill_id, fill.time).second) {
             continue;
         }
         // A fill from a new day starts that day's count before it is applied.
-        if (DayOf(fill.time) != mDay) {
-            NewDay(DayOf(fill.time));
+        // The day never goes back: a fill of yesterday reported after
+        // midnight, or one stamped before the start (clock skew), counts
+        // towards the current day rather than restarting it.
+        if (const auto day = std::max(DayOf(fill.time), mDay); day != mDay) {
+            NewDay(day);
         }
         const Decimal before = mPnl.Realized(fill.symbol);
         const Decimal held = mPnl.Held(fill.symbol);
@@ -435,10 +492,27 @@ types::Result<void> RiskGatedVenue::CatchUpFills(types::Timestamp now) {
     std::erase_if(mSeenFills, [this](const auto& seen) {
         return seen.second < mFillCursor;
     });
-    if (DayOf(now) != mDay) {
+    if (DayOf(now) > mDay) {
         NewDay(DayOf(now));
     }
     return {};
+}
+
+void RiskGatedVenue::DropPreStartFill(const types::Fill& fill) {
+    // In the lead before the start, of an order this run did not place (an
+    // earlier run's or a manual one, which a venue that does not share its
+    // fills still reports as ours; one the strategy adopted, whose fill is in
+    // the starting balances), or one whose ownership could not be checked.
+    if (!fill.fill_id.empty()) {
+        mSeenFills.emplace(fill.fill_id, fill.time);
+    }
+    if (mOrders->NoteForeignFillWarned(fill.fill_id)) {
+        spdlog::info(
+            "risk: not counting fill {} on {} stamped before the start, of "
+            "order {} this run did not place or could not check",
+            fill.fill_id, fill.symbol, fill.order_id);
+    }
+    mFillCursor = std::max(mFillCursor, fill.time);
 }
 
 std::optional<Decimal> RiskGatedVenue::Drawdown(types::Timestamp now) {

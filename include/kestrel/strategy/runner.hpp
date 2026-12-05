@@ -111,10 +111,10 @@ struct RunnerOptions {
     // it off.
     std::chrono::milliseconds late_bar_error{std::chrono::minutes(30)};
     // Run() only: warns when a live venue timestamp is more than this far
-    // ahead of (local clock behind) or behind (local clock ahead, where fills
-    // stamped before startup or the loss baseline can be missed) the local
-    // receipt time, and logs when timestamps return within it. Zero turns it
-    // off.
+    // ahead of (local clock behind) or behind (local clock ahead, where a
+    // fill stamped more than Runner::kFillStartLead before the start is
+    // missed by the fill poll and the loss count) the local receipt time, and
+    // logs when timestamps return within it. Zero turns it off.
     std::chrono::milliseconds clock_skew_warning{std::chrono::seconds(5)};
     // End() cancels the orders open on the strategy's symbols that would open
     // or add to a position (entries), and leaves those that close it (a
@@ -136,17 +136,21 @@ struct RunnerOptions {
     // name is empty, the runner sets it to Strategy::Name(); when the strategy
     // trades one symbol and `symbol` is not set, Begin() adds symbol=<symbol>.
     LogContext log;
-    // Live spot runs with a recorder only (where GetPositions returns
-    // nothing): syncs the venue's account_fills through `venue`, stamps
-    // `since` from `clock` once the sync returns, and loads the rows with
-    // fill_time <= since, so Begin() can work out the starting holdings' cost
-    // basis against GetBalances() for the recorder's P&L without counting a
-    // fill twice (see db::SyncAndLoadStartingFills). The risk gate never
-    // sees these holdings: it counts only what fills during the run (see
-    // RiskGatedVenue). An empty function leaves GetPositions as the only
-    // source of starting positions; one that returns an empty `fills` vector
-    // (when no [database] is configured) still reconciles the live wallet
-    // balances against an empty fill history.
+    // Live spot runs with a recorder, or with a risk gate when the strategy
+    // may adopt (where GetPositions returns nothing; the factory sets it for a
+    // gate only with Strategy::MayAdopt and a [database]): syncs the venue's
+    // account_fills through `venue`, stamps `since` from `clock` once the sync
+    // returns, and loads the rows with fill_time <= since, so Begin() can work
+    // out the starting holdings' cost basis against GetBalances() for the
+    // recorder's P&L without counting a fill twice (see
+    // db::SyncAndLoadStartingFills). The risk gate counts only what fills
+    // during the run, and what the strategy adopts at its start
+    // (Strategy::AdoptedPositions), at the cost this works out (see
+    // RiskGatedVenue::AdoptPositions); coins the strategy does not claim stay
+    // outside it. A failure only warns. An empty function leaves
+    // GetPositions as the only source of starting positions; one that returns
+    // an empty `fills` vector (when no [database] is configured) still
+    // reconciles the live wallet balances against an empty fill history.
     using StartingFills = types::StartingFills;
     using Clock = std::function<types::Timestamp()>;
     using StartingFillsLoader = std::function<types::Result<StartingFills>(
@@ -245,10 +249,25 @@ EntryCancels EntriesToCancel(
 // stream is not yet live or reports `live = false`, and polling on
 // `catch_up = true` as soon as fill_poll_interval has passed since the last
 // poll (no faster than polling without a stream). Otherwise fills are found by
-// polling TradingVenue::GetFills every fill_poll_interval. The poll starts from
-// the time Begin() ran, and it assumes the venue's fill times and the runner's
-// clock roughly agree; a fill is recognised as a duplicate by its ID for
-// kSeenFillHorizon behind the newest fill seen.
+// polling TradingVenue::GetFills every fill_poll_interval. The poll starts
+// kFillStartLead before the time Begin() ran, so a fill a venue whose clock is
+// behind ours stamps before the start is not missed; a fill stamped before
+// the start is delivered only if its order is one this run placed (an earlier
+// run's or a manual order's is not, even on a venue that does not share its
+// fills, nor one the strategy adopts with TrackOrder in OnStart). One whose
+// order is not known at all yet, or whose ownership cannot be checked, is
+// looked at again until kFillStartLead after the start, then dropped. A fill
+// is recognised as a duplicate by its ID for kSeenFillHorizon behind the
+// newest fill seen.
+//
+// With a risk gate, what the strategy reports having adopted at its start
+// (Strategy::AdoptedPositions: adopt_holdings, market_maker's carried-over
+// position), read once OnStart has run (or when it places its first order
+// there, if that comes first), is counted by the gate beyond the venue's
+// positions (RiskGatedVenue::AdoptPositions), at its cost from the replayed
+// fill history (options.starting_fills, on a live spot venue), or else at
+// the startup price, with a warning, as a loss before the start is then not
+// counted.
 //
 // With options.trade_log the runner also records the fills it sees (as it
 // polls them) and periodic P&L snapshots, valued at the last bar close or
@@ -274,6 +293,14 @@ class Runner : private Context {
     // drop a fill that arrives both pushed and polled. A pushed fill older
     // than that is dropped as stale (and logged).
     static constexpr std::chrono::minutes kSeenFillHorizon{10};
+    // How far before the start the first fill poll and the risk gate's loss
+    // count reach, for a venue whose clock is behind ours: a fill of an order
+    // placed just after the start can be stamped before it. A constant, not
+    // an option: clock_skew_warning (5 s) reports a clock off by more than a
+    // few seconds, and one off by 30 s needs fixing (NTP), not a longer
+    // reach. It must stay under kSeenFillHorizon.
+    static constexpr std::chrono::seconds kFillStartLead{30};
+    static_assert(kFillStartLead < kSeenFillHorizon);
 
     // `clock` may be called from the stream and poller threads as well as
     // Run()'s, so it must be thread-safe.
@@ -414,12 +441,46 @@ class Runner : private Context {
         std::optional<std::vector<types::Balance>> balances;
         bool balances_failed = false;
         std::vector<types::Position> positions;
+        // `positions` were replayed from account_fills (a live spot run with
+        // a recorder or an adopting risk gate), rather than the venue's.
+        bool replayed = false;
+        std::map<types::Symbol, trading::ReconciledExcess> reconciled_excess;
         std::vector<std::string> seen_fill_ids;
         std::vector<std::pair<types::Symbol, StartupMark>> marks;
+        std::set<types::Symbol> unpriceable_marks;
+    };
+    struct AdoptedCost {
+        types::Decimal cost;
+        types::Decimal history_quantity;
+        types::Decimal startup_priced_quantity;
+        std::optional<types::Decimal> startup_price;
+        bool has_unpriced_excess = false;
+    };
+    // What the risk gate needs to count what the strategy adopts at its
+    // start (AdoptForGate), worked out before OnStart.
+    struct PendingAdoption {
+        // What the venue's positions hold of each symbol: counted already.
+        std::map<types::Symbol, types::Decimal> covered;
+        // The reconciled cost of each symbol, when account_fills ran.
+        std::map<types::Symbol, AdoptedCost> cost;
+        // Else the startup price, for a symbol whose coin the account holds.
+        std::map<types::Symbol, types::Decimal> price;
+        bool replayed = false;
     };
 
     types::Result<void> Warmup(const Requirements& requirements);
     types::Result<StartingBasis> LoadStartingBasis(bool quote_stream);
+    // Works out mPendingAdoption before OnStart, so AdoptForGate itself
+    // calls neither the venue nor the data source. For a strategy that may
+    // adopt (Strategy::MayAdopt) it also reads the starting balances into
+    // `basis` if it has none, and prices each symbol whose coin the account
+    // holds beyond the venue's position and the history does not price.
+    PendingAdoption PrepareAdoption(StartingBasis& basis, bool quote_stream);
+    // Gives the risk gate what the strategy adopted
+    // (Strategy::AdoptedPositions) beyond the venue's positions, once: after
+    // OnStart, or at its first order if OnStart places one, so none of the
+    // run's fills is counted before it. Runner thread only.
+    void AdoptForGate();
     std::optional<StartupMark> StartupReferencePrice(
         const types::Symbol& symbol, types::Timestamp now, bool quote_stream);
     void HandleBar(const BarEvent& event);
@@ -609,6 +670,8 @@ class Runner : private Context {
     types::Timestamp mLastStreamDown{};   // guarded by mPollerMutex
     bool mLiveTransitionCatchUp = false;  // guarded by mPollerMutex
     bool mVenueCatchUp = false;           // guarded by mPollerMutex
+    bool mPendingPreStart = false;        // guarded by mPollerMutex
+    std::uint64_t mPendingPreStartGen = 0;  // guarded by mPollerMutex
     // mFillCursor in milliseconds since the epoch, for FetchFills to read on
     // the poller thread.
     std::atomic<std::int64_t> mPublishedCursor{0};
@@ -639,10 +702,14 @@ class Runner : private Context {
     types::Timestamp mLastExecSkewReceived{};
     int mWarnedSkewSign = 0;  // +1 local ahead, -1 local behind, 0 clear
     std::size_t mWindowSize = 1;
-    types::Timestamp mRunStart;     // when Begin() ran; no fill before counts
+    // When Begin() ran; a fill before it counts only if its order is known.
+    types::Timestamp mRunStart;
+    // mRunStart - kFillStartLead: where the fill poll starts.
+    types::Timestamp mFillWindowStart;
     types::Timestamp mFillCursor;   // published cursor for GetFills
     types::Timestamp mMaxFillTime;  // newest verified/ignored fill time seen
     std::optional<types::Timestamp> mPendingUnverified;
+    std::vector<types::Fill> mHeldPushedFills;
     std::uint64_t mLastFillPollSeq = 0;
     // Fill IDs seen, by fill time, kept for kSeenFillHorizon behind the cursor.
     std::map<std::string, types::Timestamp> mSeenFills;
@@ -659,6 +726,12 @@ class Runner : private Context {
     std::optional<types::Timestamp> mLastHoldingsCheck;
     bool mReconcileHoldings = false;
     bool mHoldingsBaselineReady = false;
+    // Set in Begin() for AdoptForGate, until it has run. Touched only on the
+    // thread driving the strategy (OnStart, and order calls made in it).
+    std::optional<PendingAdoption> mPendingAdoption;
+    // OnStart is running: an order TrackOrder takes over then that this run
+    // did not place is adopted (OwnedOrders::NoteAdopted).
+    bool mInOnStart = false;
 
     // Last: destroyed first, so no callback outlives the members above.
     std::vector<std::unique_ptr<data::Subscription>> mSubscriptions;

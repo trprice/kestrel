@@ -305,6 +305,28 @@ types::OrderStatus Filled(const std::string& order_id, const char* symbol) {
     return status;
 }
 
+// What adopt_holdings takes over is what the runner's risk gate counts
+// (Strategy::AdoptedPositions), and only with it set (MayAdopt).
+TEST(MomentumRotation, ReportsWhatItAdoptsForTheRiskGate) {
+    for (const bool adopt : {true, false}) {
+        auto params = Params();
+        params.adopt_holdings = adopt;
+        MomentumRotation strategy(params);
+        EXPECT_EQ(strategy.MayAdopt(), adopt);
+        FakeContext context;
+        context.venue.balances = {{"USD", D("1000"), D("1000"), D("0")},
+                                  {"C", D("10"), D("8"), D("2")}};
+        strategy.OnStart(context);
+        if (adopt) {
+            EXPECT_EQ(strategy.AdoptedPositions(),
+                      (std::map<types::Symbol, types::Decimal>{
+                          {"C/USD", D("8")}}));
+        } else {
+            EXPECT_TRUE(strategy.AdoptedPositions().empty());
+        }
+    }
+}
+
 // Days 0-6 of Rotating(), A first on days 2 and 3, B first from day 4.
 struct Live {
     MomentumRotation strategy{Params()};

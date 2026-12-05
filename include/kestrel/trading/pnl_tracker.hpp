@@ -96,6 +96,11 @@ class PnlTracker {
     // Zeroes the realized P&L but keeps the cost basis, for a new day.
     void ResetRealized();
 
+    // Adds `position` (a long) to what is held of its symbol at its average
+    // price, realizing nothing: coins taken over, not bought. False, adding
+    // nothing, if the quantity is not above zero or the symbol is held short.
+    bool Add(const types::Position& position);
+
     // Applies a fill; each fill must be applied once.
     void Apply(const types::Fill& fill);
 
@@ -128,11 +133,20 @@ class PnlTracker {
         std::make_shared<UnpricedFeeNotices>();
 };
 
+// Unexplained wallet excess reconciled onto a symbol when wallet > replayed
+// across that coin's symbols in ReconcileStartingPositions.
+struct ReconciledExcess {
+    types::Decimal history_quantity;
+    types::Decimal excess_quantity;
+    std::optional<types::Decimal> reference_price;
+};
+
 // Works out a live spot account's starting holdings and average-cost basis for
 // `symbols` from the venue's stored `fills` (replayed oldest first by
 // (time, length(fill_id), fill_id) through PnlTracker, with historical realized
 // P&L zeroed) reconciled against the account's `balances` by base asset. Used
-// for the recorder's P&L only; the risk gate never counts these holdings.
+// for the recorder's P&L, and by the Runner as the risk gate's cost basis for
+// what the strategy adopts at its start (RiskGatedVenue::AdoptPositions).
 //   - A fill quoted in one of the symbols' base assets (a ZEC/BTC buy spends
 //     BTC) takes the coins spent off that asset's replayed holdings at their
 //     average cost; coins received that way, or bought on pairs outside
@@ -146,7 +160,8 @@ class PnlTracker {
 //     average price, and logs a warning (if no symbol for that base asset has
 //     a positive reference price, the unpriced excess is left out of the
 //     starting positions with a warning, so selling it realizes nothing rather
-//     than a phantom gain);
+//     than a phantom gain); when `excess_by_symbol` is non-null, records the
+//     target symbol's replayed quantity, unexplained excess and mark;
 //   - wallet < replayed across `symbols` (a withdrawal, or an unsynced sale):
 //     clamps `symbols` in order down to the wallet balance while keeping each
 //     symbol's average price (zero when clamped to zero), and logs a warning.
@@ -159,6 +174,7 @@ std::vector<types::Position> ReconcileStartingPositions(
     std::span<const types::Symbol> symbols, std::span<const types::Fill> fills,
     std::span<const types::Balance> balances,
     const std::function<std::optional<types::Decimal>(const types::Symbol&)>&
-        reference_price = {});
+        reference_price = {},
+    std::map<types::Symbol, ReconciledExcess>* excess_by_symbol = nullptr);
 
 }  // namespace kestrel::trading

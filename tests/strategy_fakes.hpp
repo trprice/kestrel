@@ -258,7 +258,8 @@ class RecordingVenue : public trading::TradingVenue {
     types::OrderState ack_state = types::OrderState::kNew;
     bool fail_reads = false;  // positions and open orders
     bool fail_open_orders = false;
-    bool fail_fills = false;
+    // Atomic: a test may flip it while the runner's poller reads it.
+    std::atomic<bool> fail_fills{false};
     bool fail_balances = false;
     // Called at the start of each GetPositions (to move a test clock on).
     std::function<void()> on_get_positions;

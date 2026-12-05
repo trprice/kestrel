@@ -147,6 +147,15 @@ class OwnedOrders {
     void RememberClientId(const std::string& client_id);
     bool KnowsOrder(const std::string& order_id,
                     std::string_view symbol = {}) const;
+    // Notes a known order as adopted, not placed: one the strategy took over
+    // at its start (Context::TrackOrder in OnStart) that this run did not
+    // place. Its fills are the run's, but one stamped before the start is in
+    // the starting balances already.
+    void NoteAdopted(const std::string& order_id, std::string_view symbol = {});
+    // Whether this run placed (or claimed as its unanswered placement) the
+    // order: known, and not only adopted.
+    bool PlacedOrder(const std::string& order_id,
+                     std::string_view symbol = {}) const;
 
     // Registers `placement` (assigning `placement.id` if zero) so late orders
     // and fills without client order IDs (Schwab) can be claimed 1-for-1 by
@@ -194,6 +203,7 @@ class OwnedOrders {
     mutable std::mutex mMutex;
     std::uint64_t mNextPendingId = 0;
     BoundedSet mOwned;
+    BoundedSet mAdopted;  // of mOwned, those NoteAdopted names
     BoundedSet mClientIds;
     BoundedSet mForeign;
     BoundedSet mWarnedForeignFills;

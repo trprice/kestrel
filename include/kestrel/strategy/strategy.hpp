@@ -168,6 +168,23 @@ class Strategy {
     HeldPositions() const {
         return std::nullopt;
     }
+    // What the strategy took over at its start as its own and trades as if
+    // it had bought it (adopt_holdings; market_maker's position carried over
+    // in its saved state), per symbol, long quantities in base units. The
+    // runner's risk gate counts it (RiskGatedVenue::AdoptPositions), so it
+    // must be the strategy's own: coins it holds only as an account balance
+    // (market_maker's starting inventory) are not. Read once, after OnStart,
+    // or from inside the first order call the strategy makes in OnStart, so
+    // it must not take a lock the strategy holds then. Default: nothing.
+    virtual std::map<types::Symbol, types::Decimal> AdoptedPositions() const {
+        return {};
+    }
+    // Whether AdoptedPositions can report anything this run, known before
+    // OnStart from the strategy's parameters alone. When false, the factory
+    // and runner skip the unrecorded starting-fills load, the starting
+    // balances read, and the startup prices needed only for adopted holdings.
+    // Default: false.
+    virtual bool MayAdopt() const { return false; }
     // True while an immediate order or unconfirmed fill is actively settling,
     // so holdings reconciliation waits rather than comparing mid-settlement.
     virtual bool BusyWithOrders() const { return false; }

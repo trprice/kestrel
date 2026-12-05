@@ -160,9 +160,19 @@ class RecordingStrategy : public strategy::Strategy {
         if (track_on_start) {
             context.TrackOrder(*track_on_start);
         }
+        if (oco_on_start) {
+            types::OcoRequest oco;
+            oco.symbol = kSymbol;
+            oco.side = start_side;
+            oco.quantity = types::Decimal::FromInt(1);
+            oco.limit_price = types::Decimal::FromInt(10);
+            oco.stop_price = types::Decimal::FromInt(2);
+            oco_placed = context.Venue().PlaceOco(oco).has_value();
+        }
         for (int i = 0; i < orders_on_start; ++i) {
             types::OrderRequest request;
             request.symbol = kSymbol;
+            request.side = start_side;
             request.type = types::OrderType::kLimit;
             request.quantity = types::Decimal::FromInt(1);
             request.limit_price = types::Decimal::FromInt(10);
@@ -214,8 +224,23 @@ class RecordingStrategy : public strategy::Strategy {
         }
     }
     void OnStop(strategy::Context&) override { stopped = true; }
+    std::optional<std::map<types::Symbol, types::Decimal>> HeldPositions()
+        const override {
+        return held;
+    }
+    std::map<types::Symbol, types::Decimal> AdoptedPositions() const override {
+        return adopted;
+    }
+    bool MayAdopt() const override { return !adopted.empty(); }
 
     Requirements requirements;
+    // What HeldPositions reports (the strategy's own count); nullopt for none.
+    std::optional<std::map<types::Symbol, types::Decimal>> held;
+    // What AdoptedPositions reports (what adopt_holdings took over).
+    std::map<types::Symbol, types::Decimal> adopted;
+    types::Side start_side = types::Side::kBuy;  // of orders_on_start
+    bool oco_on_start = false;  // one OCO of start_side in OnStart, first
+    bool oco_placed = false;
     std::vector<types::Timestamp> timers;
     std::function<void()> on_timer;
     bool throw_on_bar = false;
@@ -2138,9 +2163,10 @@ TEST_F(RunnerTest,
     ASSERT_NE(gate, nullptr);
     gate->NoteReferencePrice(kSymbol, D("100"));
 
-    // The gate limits only what the strategy holds: the starting 2 BTC do not
-    // count against max_position_notional (250), so +2 BTC @ 100 (200) is
-    // allowed, where counting them would make it 400.
+    // The gate limits only what the strategy holds: the strategy adopts none
+    // of the starting 2 BTC (AdoptedPositions), so they do not count against
+    // max_position_notional (250), and +2 BTC @ 100 (200) is allowed, where
+    // counting them would make it 400.
     types::OrderRequest buy_two;
     buy_two.symbol = kSymbol;
     buy_two.side = Side::kBuy;
@@ -2227,9 +2253,11 @@ TEST_F(RunnerTest,
     ASSERT_OK(runner->Begin());
     EXPECT_TRUE(runner->Drain());
 
-    // Poll cursor started at `after_sync` (not Hour(5)), and neither sync-time
-    // fill was re-delivered or double-counted in the recorder.
-    EXPECT_EQ(venue->last_fills_since.load(), after_sync);
+    // Poll cursor started a lead before `after_sync` (not Hour(5)), and
+    // neither sync-time fill was re-delivered or double-counted in the
+    // recorder.
+    EXPECT_EQ(venue->last_fills_since.load(),
+              after_sync - strategy::Runner::kFillStartLead);
     EXPECT_TRUE(strategy->fills.empty());
     EXPECT_TRUE(log->fills.empty());
 
@@ -2256,6 +2284,17 @@ class LogCapture {
     bool Saw(const std::string& text) const {
         for (const auto& line : mSink->last_formatted()) {
             if (line.find(text) != std::string::npos) {
+                return true;
+            }
+        }
+        return false;
+    }
+    bool SawAt(spdlog::level::level_enum level,
+               const std::string& text) const {
+        for (const auto& msg : mSink->last_raw()) {
+            if (msg.level == level &&
+                std::string_view(msg.payload.data(), msg.payload.size())
+                        .find(text) != std::string_view::npos) {
                 return true;
             }
         }
@@ -2297,6 +2336,895 @@ TEST_F(RunnerTest, ValuesUnexplainedStartingBalanceAtWarmupReferencePrice) {
     EXPECT_EQ(row.quantity, D("1"));
     EXPECT_EQ(row.average_price, D("4"));
     EXPECT_EQ(row.realized, D("0"));
+}
+
+// A strategy that adopts the account's coins at its start (adopt_holdings)
+// reports them as held after OnStart: the gate counts them, at their cost from
+// the fill history the recorder replays.
+TEST_F(RunnerTest, TheGateCountsWhatTheStrategyAdoptsAtItsFillHistoryCost) {
+    using kestrel::testing::D;
+    using Clock = strategy::RunnerOptions::Clock;
+    using StartingFills = strategy::RunnerOptions::StartingFills;
+    auto log = std::make_shared<kestrel::testing::FakeTradeLog>();
+    options.trade_log = log;
+    options.pnl_interval = std::chrono::milliseconds(0);
+    options.risk = trading::RiskLimits{};
+    options.risk->max_daily_loss = D("15");
+    types::Fill bought = FillAt("h-buy", 3);
+    bought.side = types::Side::kBuy;
+    bought.quantity = D("2");
+    bought.price = D("100");
+    options.starting_fills = [&](trading::TradingVenue&, const Clock& clock) {
+        return types::Result<StartingFills>(StartingFills{clock(), {bought}});
+    };
+    venue->balances = {types::Balance{"BTC", D("2"), D("2"), {}}};
+    strategy->adopted =
+        std::map<types::Symbol, types::Decimal>{{kSymbol, D("2")}};
+
+    Build();
+    ASSERT_OK(runner->Begin());
+    auto gate = runner->RiskGate();
+    ASSERT_NE(gate, nullptr);
+    gate->NoteReferencePrice(kSymbol, D("100"));
+
+    types::OrderRequest buy;
+    buy.symbol = kSymbol;
+    buy.side = types::Side::kBuy;
+    buy.type = types::OrderType::kLimit;
+    buy.quantity = D("0.1");
+    buy.limit_price = D("100");
+    ASSERT_OK(gate->PlaceOrder(buy));  // taking them over lost nothing
+
+    // Selling 1 at 80 realizes -20 against the history's cost of 100, over
+    // max_daily_loss (15); counted against the startup price (4) it would
+    // be a gain.
+    types::Fill sell = FillAt("in-run-sell", 5);
+    sell.time += std::chrono::seconds(1);
+    sell.side = types::Side::kSell;
+    sell.quantity = D("1");
+    sell.price = D("80");
+    venue->fills.push_back(sell);
+    EXPECT_TRUE(runner->Drain());
+    auto refused = gate->PlaceOrder(buy);
+    ASSERT_FALSE(refused);
+    EXPECT_NE(refused.error().message.find("daily loss limit reached"),
+              std::string::npos)
+        << refused.error().message;
+
+    // The one left can still be sold, not more.
+    types::OrderRequest sell_rest = buy;
+    sell_rest.side = types::Side::kSell;
+    sell_rest.quantity = D("1.1");
+    EXPECT_FALSE(gate->PlaceOrder(sell_rest));
+    sell_rest.quantity = D("1");
+    ASSERT_OK(gate->PlaceOrder(sell_rest));
+    runner->End();
+}
+
+TEST_F(RunnerTest, AnAdoptedHoldingCanBeSoldWhileTheGateIsHalted) {
+    using kestrel::testing::D;
+    options.risk = trading::RiskLimits{};
+    venue->balances = {types::Balance{"BTC", D("2"), D("2"), {}}};
+    strategy->adopted =
+        std::map<types::Symbol, types::Decimal>{{kSymbol, D("2")}};
+    Build();
+    ASSERT_OK(runner->Begin());
+    auto gate = runner->RiskGate();
+    ASSERT_OK(gate->Halt("test"));
+
+    types::OrderRequest sell;
+    sell.symbol = kSymbol;
+    sell.side = types::Side::kSell;
+    sell.type = types::OrderType::kLimit;
+    sell.quantity = D("2.5");
+    sell.limit_price = D("4");
+    EXPECT_FALSE(gate->PlaceOrder(sell));  // more than was adopted
+    sell.quantity = D("2");
+    ASSERT_OK(gate->PlaceOrder(sell));
+    runner->End();
+}
+
+// Without [recording] (or on a venue with no fill history) the gate counts
+// them at the startup price, and says so.
+TEST_F(RunnerTest, WithoutFillHistoryAnAdoptedHoldingIsCountedAtTheStartPrice) {
+    using kestrel::testing::D;
+    LogCapture captured;
+    options.risk = trading::RiskLimits{};
+    options.risk->max_loss_per_position = D("1.5");
+    options.risk->watch_interval = std::chrono::milliseconds(0);
+    venue->balances = {types::Balance{"BTC", D("2"), D("2"), {}}};
+    strategy->adopted =
+        std::map<types::Symbol, types::Decimal>{{kSymbol, D("2")}};
+
+    Build();  // warmup loads BarAt(2..4), so the newest close is 4
+    ASSERT_OK(runner->Begin());
+    EXPECT_TRUE(captured.Saw("startup price"));
+    auto gate = runner->RiskGate();
+    gate->NoteReferencePrice(kSymbol, D("3.5"));  // -1 on 2 at 4
+    EXPECT_TRUE(venue->orders.empty());
+
+    gate->NoteReferencePrice(kSymbol, D("3.25"));  // -1.5: closed at market
+    ASSERT_EQ(venue->orders.size(), 1u);
+    EXPECT_EQ(venue->orders[0].side, types::Side::kSell);
+    EXPECT_EQ(venue->orders[0].type, types::OrderType::kMarket);
+    EXPECT_EQ(venue->orders[0].quantity, D("2"));
+    runner->End();
+}
+
+// Replayed account_fills with no fills for the symbol (a transfer in, buys
+// before the first sync, or [recording] without [database]) still fell back to
+// the startup price: the gate warns rather than claiming fill-history cost.
+TEST_F(RunnerTest,
+       EmptyReplayedHistoryWarnsThatAdoptedHoldingsUseStartupPrice) {
+    using kestrel::testing::D;
+    using Clock = strategy::RunnerOptions::Clock;
+    using StartingFills = strategy::RunnerOptions::StartingFills;
+    LogCapture captured;
+    options.trade_log = std::make_shared<kestrel::testing::FakeTradeLog>();
+    options.pnl_interval = std::chrono::milliseconds(0);
+    options.risk = trading::RiskLimits{};
+    options.risk->max_loss_per_position = D("1.5");
+    options.risk->watch_interval = std::chrono::milliseconds(0);
+    options.starting_fills = [](trading::TradingVenue&, const Clock& clock) {
+        return types::Result<StartingFills>(StartingFills{clock(), {}});
+    };
+    venue->balances = {types::Balance{"BTC", D("2"), D("2"), {}}};
+    strategy->adopted =
+        std::map<types::Symbol, types::Decimal>{{kSymbol, D("2")}};
+
+    Build();  // warmup close is 4
+    ASSERT_OK(runner->Begin());
+    EXPECT_TRUE(captured.SawAt(spdlog::level::warn,
+                               "counting them at the startup price, 4"));
+    EXPECT_TRUE(captured.SawAt(
+        spdlog::level::warn, "loss on them before this start is not counted"));
+    EXPECT_FALSE(captured.Saw("at their cost from the fill history"));
+
+    runner->RiskGate()->NoteReferencePrice(kSymbol, D("3.25"));  // -1.5 on 2@4
+    ASSERT_EQ(venue->orders.size(), 1u);
+    EXPECT_EQ(venue->orders[0].side, types::Side::kSell);
+    EXPECT_EQ(venue->orders[0].quantity, D("2"));
+    runner->End();
+}
+
+// When account_fills explains only part of the wallet balance, the unexplained
+// coins are blended at the startup price: the gate counts the blended cost and
+// warns that a loss before this start on the unexplained part is not counted.
+TEST_F(RunnerTest,
+       PartiallyExplainedHistoryWarnsOnBlendedStartupPriceForAdoptedHoldings) {
+    using kestrel::testing::D;
+    using Clock = strategy::RunnerOptions::Clock;
+    using StartingFills = strategy::RunnerOptions::StartingFills;
+    LogCapture captured;
+    options.trade_log = std::make_shared<kestrel::testing::FakeTradeLog>();
+    options.pnl_interval = std::chrono::milliseconds(0);
+    options.risk = trading::RiskLimits{};
+    options.risk->max_daily_loss = D("15");
+    types::Fill bought = FillAt("h-buy", 3);
+    bought.side = types::Side::kBuy;
+    bought.quantity = D("1");
+    bought.price = D("100");
+    options.starting_fills = [&](trading::TradingVenue&, const Clock& clock) {
+        return types::Result<StartingFills>(StartingFills{clock(), {bought}});
+    };
+    // 1 BTC @ 100 from history + 1 BTC unexplained @ startup price 4 -> 2 @ 52.
+    venue->balances = {types::Balance{"BTC", D("2"), D("2"), {}}};
+    strategy->adopted =
+        std::map<types::Symbol, types::Decimal>{{kSymbol, D("2")}};
+
+    Build();
+    ASSERT_OK(runner->Begin());
+    EXPECT_TRUE(captured.SawAt(spdlog::level::warn,
+                               "fill history explains only 1 of 2 BTC/USD"));
+    EXPECT_TRUE(captured.SawAt(spdlog::level::warn, "blended cost, 52"));
+    EXPECT_TRUE(captured.SawAt(
+        spdlog::level::warn,
+        "loss before this start on the unexplained part is not counted"));
+    EXPECT_FALSE(captured.Saw("at their cost from the fill history"));
+
+    auto gate = runner->RiskGate();
+    gate->NoteReferencePrice(kSymbol, D("52"));
+    types::Fill sell = FillAt("in-run-sell", 5);
+    sell.time += std::chrono::seconds(1);
+    sell.side = types::Side::kSell;
+    sell.quantity = D("1");
+    sell.price = D("32");  // -20 against blended 52 -> over max_daily_loss (15)
+    venue->fills.push_back(sell);
+    EXPECT_TRUE(runner->Drain());
+
+    types::OrderRequest buy;
+    buy.symbol = kSymbol;
+    buy.side = types::Side::kBuy;
+    buy.type = types::OrderType::kLimit;
+    buy.quantity = D("0.1");
+    buy.limit_price = D("32");
+    EXPECT_FALSE(gate->PlaceOrder(buy));
+    runner->End();
+}
+
+// PrepareAdoption does not re-call StartupReferencePrice for a symbol that
+// ReconcileStartingPositions already tried and found unpriceable.
+TEST_F(RunnerTest, UnpriceableAdoptedHoldingLooksUpStartupPriceOnce) {
+    using kestrel::testing::D;
+    using Clock = strategy::RunnerOptions::Clock;
+    using StartingFills = strategy::RunnerOptions::StartingFills;
+    LogCapture captured;
+    data->history.clear();
+    strategy->requirements.warmup_bars = 0;
+    options.risk = trading::RiskLimits{};
+    options.starting_fills = [](trading::TradingVenue&, const Clock& clock) {
+        return types::Result<StartingFills>(StartingFills{clock(), {}});
+    };
+    venue->balances = {types::Balance{"BTC", D("2"), D("2"), {}}};
+    strategy->adopted =
+        std::map<types::Symbol, types::Decimal>{{kSymbol, D("2")}};
+
+    Build();
+    ASSERT_OK(runner->Begin());
+    // StartupReferencePrice queries 1m then 1h once in LoadStartingBasis (2
+    // GetBars calls total, not 4).
+    EXPECT_EQ(data->get_bars_calls.size(), 2u);
+    EXPECT_TRUE(
+        captured.SawAt(spdlog::level::warn, "no fill history and no price"));
+    runner->End();
+}
+
+// A venue that reports positions (Schwab, the paper venue) counts them
+// itself: the gate adopts only what the strategy holds beyond them.
+TEST_F(RunnerTest, TheGateAdoptsOnlyWhatTheVenuesPositionsDoNotCover) {
+    using kestrel::testing::D;
+    options.risk = trading::RiskLimits{};
+    venue->positions = {types::Position{kSymbol, D("1"), D("100"), D("0")}};
+    venue->balances = {types::Balance{"BTC", D("1.5"), D("1.5"), {}}};
+    strategy->adopted =
+        std::map<types::Symbol, types::Decimal>{{kSymbol, D("1.5")}};
+    Build();
+    ASSERT_OK(runner->Begin());
+    auto gate = runner->RiskGate();
+    ASSERT_OK(gate->Halt("test"));
+
+    // 1 the venue's and 0.5 beyond it: 1.5 held, not 2.5.
+    types::OrderRequest sell;
+    sell.symbol = kSymbol;
+    sell.side = types::Side::kSell;
+    sell.type = types::OrderType::kLimit;
+    sell.quantity = D("1.6");
+    sell.limit_price = D("4");
+    EXPECT_FALSE(gate->PlaceOrder(sell));
+    sell.quantity = D("1.5");
+    ASSERT_OK(gate->PlaceOrder(sell));
+    runner->End();
+}
+
+// The adoption comes before the strategy's first order, so none of the run's
+// fills is counted before it: here a halted gate lets OnStart sell what the
+// strategy took over.
+TEST_F(RunnerTest, TheGateCountsAnAdoptedHoldingBeforeTheFirstOrder) {
+    using kestrel::testing::D;
+    options.risk = trading::RiskLimits{};
+    venue->balances = {types::Balance{"BTC", D("1"), D("1"), {}}};
+    strategy->adopted =
+        std::map<types::Symbol, types::Decimal>{{kSymbol, D("1")}};
+    strategy->orders_on_start = 1;
+    strategy->start_side = types::Side::kSell;
+    Build();
+    ASSERT_OK(runner->RiskGate()->Halt("before the start"));
+    ASSERT_OK(runner->Begin());
+    ASSERT_EQ(venue->orders.size(), 1u);
+    EXPECT_EQ(venue->orders[0].side, types::Side::kSell);
+    runner->End();
+}
+
+// A venue whose clock is behind ours can stamp a fill of an order placed
+// just after the start before it: the first poll and the gate's loss count
+// reach back Runner::kFillStartLead for it.
+TEST_F(RunnerTest, AFillOfTheRunsOrderStampedBeforeTheStartIsDeliveredOnce) {
+    using kestrel::testing::D;
+    options.risk = trading::RiskLimits{};
+    options.risk->max_daily_loss = D("15");
+    strategy->orders_on_start = 1;  // order-1
+    types::Fill early = FillAt("early", 5);
+    early.time -= std::chrono::seconds(5);
+    early.order_id = "order-1";
+    early.side = types::Side::kBuy;
+    early.price = D("10");
+    early.fee = D("10");
+    early.fee_asset = "USD";
+
+    Build();
+    ASSERT_OK(runner->Begin());
+    EXPECT_TRUE(runner->Drain());
+    EXPECT_EQ(venue->last_fills_since.load(),
+              Hour(5) - strategy::Runner::kFillStartLead);
+    venue->fills = {early};  // shows up once the order is out
+    EXPECT_TRUE(runner->Drain());
+    EXPECT_EQ(strategy->fills, (std::vector<std::string>{"early"}));
+    EXPECT_TRUE(runner->Drain());
+    EXPECT_EQ(strategy->fills, (std::vector<std::string>{"early"}));
+
+    auto gate = runner->RiskGate();
+    types::OrderRequest buy;
+    buy.symbol = kSymbol;
+    buy.side = types::Side::kBuy;
+    buy.type = types::OrderType::kLimit;
+    buy.quantity = D("1");
+    buy.limit_price = D("10");
+    ASSERT_OK(gate->PlaceOrder(buy));  // lost its fee, 10, of 15
+    ASSERT_OK(gate->PlaceOrder(buy));  // counted once, not 20
+
+    types::Fill later = FillAt("later", 5);
+    later.order_id = "order-1";
+    later.side = types::Side::kBuy;
+    later.price = D("10");
+    later.fee = D("5");
+    later.fee_asset = "USD";
+    venue->fills.push_back(later);
+    EXPECT_FALSE(gate->PlaceOrder(buy));  // 15: the early fee counted
+    runner->End();
+}
+
+// In the lead, a fill of an order the run did not place (an earlier run's,
+// a manual one) is not the run's, even on a venue that does not share its
+// fills and so reports every fill as the run's.
+TEST_F(RunnerTest, AnotherOrdersFillStampedBeforeTheStartIsNotTheRuns) {
+    using kestrel::testing::D;
+    LogCapture captured;
+    options.risk = trading::RiskLimits{};
+    options.risk->max_daily_loss = D("10");
+    types::Fill earlier = FillAt("earlier", 5);
+    earlier.time -= std::chrono::seconds(5);
+    earlier.order_id = "earlier-run-order";
+    earlier.side = types::Side::kBuy;
+    earlier.fee = D("10");
+    earlier.fee_asset = "USD";
+    types::Fill manual = earlier;
+    manual.fill_id = "manual";
+    manual.order_id.clear();
+    manual.time = Hour(5) - std::chrono::seconds(1);
+    venue->fills = {earlier, manual};
+
+    types::Timestamp now = Hour(5);
+    runner = std::make_unique<strategy::Runner>(
+        data, venue, std::move(strategy_owner), options, [&] { return now; });
+    ASSERT_OK(runner->Begin());
+    // Within the lead after the start, they wait: their order may be the
+    // run's and not known yet.
+    EXPECT_TRUE(runner->Drain());
+    EXPECT_TRUE(strategy->fills.empty());
+    EXPECT_FALSE(captured.Saw("stamped before the start"));
+
+    auto gate = runner->RiskGate();
+    types::OrderRequest buy;
+    buy.symbol = kSymbol;
+    buy.side = types::Side::kBuy;
+    buy.type = types::OrderType::kLimit;
+    buy.quantity = D("1");
+    buy.limit_price = D("10");
+    ASSERT_OK(gate->PlaceOrder(buy));  // neither fee counted
+
+    // Then they are dropped, said once, and never counted.
+    now += strategy::Runner::kFillStartLead;
+    EXPECT_TRUE(runner->Drain());
+    EXPECT_TRUE(runner->Drain());
+    EXPECT_TRUE(strategy->fills.empty());
+    EXPECT_TRUE(captured.Saw("stamped before the start"));
+    ASSERT_OK(gate->PlaceOrder(buy));
+    runner->End();
+}
+
+// An order the strategy takes over in OnStart (Context::TrackOrder) that the
+// run did not place: its fill stamped before the start is in the starting
+// balances already, so it is neither delivered nor counted.
+TEST_F(RunnerTest, AnAdoptedOrdersFillStampedBeforeTheStartIsNotCounted) {
+    using kestrel::testing::D;
+    options.risk = trading::RiskLimits{};
+    options.risk->max_daily_loss = D("10");
+    types::OrderStatus old_order;
+    old_order.order_id = "adopted-1";
+    old_order.symbol = kSymbol;
+    old_order.side = types::Side::kBuy;
+    old_order.type = types::OrderType::kLimit;
+    old_order.quantity = D("2");
+    old_order.limit_price = D("10");
+    old_order.filled_quantity = D("1");
+    old_order.state = types::OrderState::kPartiallyFilled;
+    strategy->track_on_start = old_order;
+    types::Fill early = FillAt("adopted-early", 5);
+    early.time -= std::chrono::seconds(5);
+    early.order_id = "adopted-1";
+    early.side = types::Side::kBuy;
+    early.price = D("10");
+    early.fee = D("10");
+    early.fee_asset = "USD";
+    venue->fills = {early};
+
+    LogCapture captured;
+    types::Timestamp now = Hour(5);
+    runner = std::make_unique<strategy::Runner>(
+        data, venue, std::move(strategy_owner), options, [&] { return now; });
+    ASSERT_OK(runner->Begin());
+    // Known but adopted, its order never becomes the run's: dropped at once,
+    // not held back for the lead.
+    EXPECT_TRUE(runner->Drain());
+    EXPECT_TRUE(strategy->fills.empty());
+    EXPECT_TRUE(captured.Saw("stamped before the start"));
+    now += strategy::Runner::kFillStartLead;
+
+    types::OrderRequest buy;
+    buy.symbol = kSymbol;
+    buy.side = types::Side::kBuy;
+    buy.type = types::OrderType::kLimit;
+    buy.quantity = D("1");
+    buy.limit_price = D("10");
+    ASSERT_OK(runner->RiskGate()->PlaceOrder(buy));  // its fee not counted
+
+    // A fill of it after the start is the run's as usual.
+    types::Fill later = early;
+    later.fill_id = "adopted-later";
+    later.time = now;
+    venue->fills.push_back(later);
+    EXPECT_TRUE(runner->Drain());
+    EXPECT_EQ(strategy->fills, (std::vector<std::string>{"adopted-later"}));
+    runner->End();
+}
+
+// An unanswered placement (#58) on a venue that does not share its fills:
+// its fill, stamped before the start, can come before the order is found and
+// claimed. It waits for the claim, then is delivered and counted.
+TEST_F(RunnerTest, AnUnansweredOrdersFillBeforeTheStartWaitsForItsClaim) {
+    using kestrel::testing::D;
+    options.risk = trading::RiskLimits{};
+    options.risk->max_daily_loss = D("10");
+    strategy->orders_on_start = 1;
+    venue->reject_category = ErrorCategory::kTimeout;
+    Build();
+    ASSERT_OK(runner->Begin());
+    venue->reject_category.reset();
+
+    types::Fill early = FillAt("unanswered-early", 5);
+    early.time -= std::chrono::seconds(5);
+    early.order_id = "late-1";
+    early.side = types::Side::kBuy;
+    early.price = D("10");
+    early.fee = D("10");
+    early.fee_asset = "USD";
+    venue->fills = {early};
+    EXPECT_TRUE(runner->Drain());  // the order is not found yet
+    EXPECT_TRUE(strategy->fills.empty());
+
+    types::OrderStatus found;
+    found.order_id = "late-1";
+    found.symbol = kSymbol;
+    found.side = types::Side::kBuy;
+    found.type = types::OrderType::kLimit;
+    found.quantity = D("1");
+    found.limit_price = D("10");
+    found.state = types::OrderState::kNew;
+    found.created_time = Hour(5);
+    venue->open_orders = {found};
+    venue->order_states["late-1"] = found;
+    EXPECT_TRUE(runner->Drain());
+    EXPECT_TRUE(runner->Drain());
+    EXPECT_EQ(strategy->fills, (std::vector<std::string>{"unanswered-early"}));
+
+    types::OrderRequest buy;
+    buy.symbol = kSymbol;
+    buy.side = types::Side::kBuy;
+    buy.type = types::OrderType::kLimit;
+    buy.quantity = D("1");
+    buy.limit_price = D("10");
+    auto refused = runner->RiskGate()->PlaceOrder(buy);
+    ASSERT_FALSE(refused);
+    EXPECT_NE(refused.error().message.find("daily loss limit reached"),
+              std::string::npos)
+        << refused.error().message;
+    runner->End();
+}
+
+// The adoption also comes before an OCO placed first in OnStart.
+TEST_F(RunnerTest, TheGateCountsAnAdoptedHoldingBeforeTheFirstOco) {
+    using kestrel::testing::D;
+    options.risk = trading::RiskLimits{};
+    venue->oco = true;
+    venue->balances = {types::Balance{"BTC", D("1"), D("1"), {}}};
+    strategy->adopted =
+        std::map<types::Symbol, types::Decimal>{{kSymbol, D("1")}};
+    strategy->oco_on_start = true;
+    strategy->start_side = types::Side::kSell;
+    Build();
+    ASSERT_OK(runner->RiskGate()->Halt("before the start"));
+    ASSERT_OK(runner->Begin());
+    EXPECT_TRUE(strategy->oco_placed);
+    EXPECT_EQ(venue->ocos.size(), 1u);
+    runner->End();
+}
+
+// A fill stamped before the start whose ownership cannot be checked (GetOrder
+// keeps failing) is held back only until the lead has passed after the
+// start; then it is dropped, said once, and no longer looked up.
+TEST_F(RunnerTest, AnUncheckableFillBeforeTheStartIsDroppedAfterTheLead) {
+    using kestrel::testing::D;
+    LogCapture captured;
+    venue->shared_account_fills = true;
+    venue->client_id_prefix = "kst-2-abcd-";
+    options.risk = trading::RiskLimits{};
+    options.risk->max_daily_loss = D("10");
+    types::Fill early = FillAt("uncheckable", 5);
+    early.time -= std::chrono::seconds(5);
+    early.order_id = "x";
+    early.side = types::Side::kBuy;
+    early.fee = D("10");
+    early.fee_asset = "USD";
+    venue->fills = {early};
+    venue->per_order_errors["x"] = ErrorCategory::kRateLimit;
+
+    types::Timestamp now = Hour(5);
+    runner = std::make_unique<strategy::Runner>(
+        data, venue, std::move(strategy_owner), options, [&] { return now; });
+    ASSERT_OK(runner->Begin());
+    EXPECT_TRUE(runner->Drain());
+    EXPECT_TRUE(strategy->fills.empty());
+    EXPECT_FALSE(captured.Saw("stamped before the start"));
+
+    now += strategy::Runner::kFillStartLead;
+    EXPECT_TRUE(runner->Drain());
+    EXPECT_TRUE(captured.Saw("stamped before the start"));
+    types::OrderRequest buy;
+    buy.symbol = kSymbol;
+    buy.side = types::Side::kBuy;
+    buy.type = types::OrderType::kLimit;
+    buy.quantity = D("1");
+    buy.limit_price = D("10");
+    ASSERT_OK(runner->RiskGate()->PlaceOrder(buy));  // dropped by the gate too
+    const int lookups = venue->get_order_calls;
+    EXPECT_TRUE(runner->Drain());
+    ASSERT_OK(runner->RiskGate()->PlaceOrder(buy));
+    EXPECT_EQ(venue->get_order_calls, lookups);  // no longer looked up
+    EXPECT_TRUE(strategy->fills.empty());
+    runner->End();
+}
+
+// On a live execution stream (mPushed && mStreamLive), a pushed pre-start fill
+// held back by HandleExecution wakes mPollerWake and bounds the poller's wait
+// by mRunStart + kFillStartLead even when fill_backstop_interval is 0 or 30 s.
+TEST_F(RunnerTest,
+       PushedPreStartFillOnLiveStreamWakesPollerAndBoundsDueByTheLead) {
+    using kestrel::testing::D;
+    for (const auto backstop :
+         {std::chrono::milliseconds(0),
+          std::chrono::milliseconds(std::chrono::seconds(30))}) {
+        SCOPED_TRACE(backstop.count());
+        LogCapture captured;
+        auto local_data = std::make_shared<FakeDataSource>();
+        for (int h = 0; h <= 10; ++h) {
+            local_data->history.push_back(BarAt(h));
+        }
+        auto local_venue = std::make_shared<RecordingVenue>();
+        local_venue->pushes = true;
+        local_venue->pushes_live_on_subscribe = true;
+
+        types::Fill early = FillAt("pushed-pre-start", 5);
+        early.time -= std::chrono::seconds(5);
+        early.order_id = "unknown-order";
+        early.side = types::Side::kBuy;
+        local_venue->fills = {early};
+
+        auto strat_owner = std::make_unique<RecordingStrategy>();
+        auto* strat = strat_owner.get();
+        strat->requirements.symbols = {kSymbol};
+        strat->requirements.bar_timeframes = {Timeframe::kH1};
+        strat->requirements.warmup_bars = 3;
+
+        strategy::RunnerOptions opts;
+        opts.fill_backstop_interval = backstop;
+        opts.fill_poll_interval = std::chrono::seconds(30);
+
+        std::atomic<std::int64_t> t0_ns{0};
+        const types::Timestamp base_near_lead =
+            Hour(5) + strategy::Runner::kFillStartLead -
+            std::chrono::milliseconds(40);
+        auto local_runner = std::make_unique<strategy::Runner>(
+            local_data, local_venue, std::move(strat_owner), opts,
+            [&]() -> types::Timestamp {
+                const std::int64_t anchor = t0_ns.load();
+                if (anchor == 0) {
+                    return Hour(5);
+                }
+                const auto elapsed =
+                    std::chrono::duration_cast<std::chrono::milliseconds>(
+                        std::chrono::steady_clock::now().time_since_epoch() -
+                        std::chrono::nanoseconds(anchor));
+                return base_near_lead + elapsed;
+            });
+
+        auto started = strat->started.get_future();
+        std::thread run_thread([&] { result = local_runner->Run(); });
+        started.wait();
+
+        // Only 40 ms remain in kFillStartLead, while both poll intervals are
+        // off or 30 s: only the lead bound on mPollerWake drops the fill soon.
+        t0_ns.store(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                        std::chrono::steady_clock::now().time_since_epoch())
+                        .count());
+        local_venue->pushed(trading::ExecutionUpdate{.fill = early});
+
+        bool dropped = false;
+        const auto deadline =
+            std::chrono::steady_clock::now() + std::chrono::seconds(2);
+        while (std::chrono::steady_clock::now() < deadline) {
+            if (captured.Saw("stamped before the start")) {
+                dropped = true;
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        EXPECT_TRUE(dropped);
+
+        local_runner->Stop();
+        run_thread.join();
+        ASSERT_OK(result);
+        EXPECT_TRUE(strat->fills.empty());
+    }
+
+    // With fill_backstop_interval == 0, a pushed pre-start fill of an
+    // unanswered placement also wakes the poller so FetchOrders claims the
+    // order and DeliverPolled delivers the fill promptly.
+    {
+        auto local_data = std::make_shared<FakeDataSource>();
+        for (int h = 0; h <= 10; ++h) {
+            local_data->history.push_back(BarAt(h));
+        }
+        auto local_venue = std::make_shared<RecordingVenue>();
+        local_venue->pushes = true;
+        local_venue->pushes_live_on_subscribe = true;
+        local_venue->reject_category = ErrorCategory::kTimeout;
+
+        types::Fill early = FillAt("pushed-unanswered", 5);
+        early.time -= std::chrono::seconds(5);
+        early.order_id = "late-1";
+        early.side = types::Side::kBuy;
+        early.price = D("10");
+        local_venue->fills = {early};
+
+        types::OrderStatus found;
+        found.order_id = "late-1";
+        found.symbol = kSymbol;
+        found.side = types::Side::kBuy;
+        found.type = types::OrderType::kLimit;
+        found.quantity = D("1");
+        found.limit_price = D("10");
+        found.state = types::OrderState::kNew;
+        found.created_time = Hour(5);
+
+        std::promise<void> filled;
+        auto filled_future = filled.get_future();
+        auto strat_owner = std::make_unique<RecordingStrategy>();
+        auto* strat = strat_owner.get();
+        strat->requirements.symbols = {kSymbol};
+        strat->requirements.bar_timeframes = {Timeframe::kH1};
+        strat->requirements.warmup_bars = 3;
+        strat->orders_on_start = 1;
+        strat->on_fill = [&] { filled.set_value(); };
+
+        strategy::RunnerOptions opts;
+        opts.fill_backstop_interval = std::chrono::milliseconds(0);
+        opts.fill_poll_interval = std::chrono::milliseconds(10);
+        auto local_runner = std::make_unique<strategy::Runner>(
+            local_data, local_venue, std::move(strat_owner), opts,
+            [] { return Hour(5); });
+
+        auto started = strat->started.get_future();
+        std::thread run_thread([&] { result = local_runner->Run(); });
+        started.wait();
+
+        // Give StartPoller a moment to park in wait() with fill_backstop == 0,
+        // then publish the order and push the pre-start fill.
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        local_venue->reject_category.reset();
+        local_venue->open_orders = {found};
+        local_venue->order_states["late-1"] = found;
+        local_venue->pushed(trading::ExecutionUpdate{.fill = early});
+        EXPECT_EQ(filled_future.wait_for(std::chrono::seconds(2)),
+                  std::future_status::ready);
+
+        local_runner->Stop();
+        run_thread.join();
+        ASSERT_OK(result);
+        EXPECT_EQ(strat->fills,
+                  (std::vector<std::string>{"pushed-unanswered"}));
+    }
+}
+
+// A fill after the start whose ownership cannot be checked (the venue's order
+// lookup failing) is retried at the usual polls, the backstop while the
+// stream is live: only one stamped before the start, which kFillStartLead
+// bounds, is looked at again at fill_poll_interval.
+TEST_F(RunnerTest, AnUnverifiedFillAfterTheStartKeepsTheBackstopPollRate) {
+    LogCapture captured;
+    auto local_data = std::make_shared<FakeDataSource>();
+    for (int h = 0; h <= 10; ++h) {
+        local_data->history.push_back(BarAt(h));
+    }
+    auto local_venue = std::make_shared<RecordingVenue>();
+    local_venue->pushes = true;
+    local_venue->pushes_live_on_subscribe = true;
+    local_venue->shared_account_fills = true;
+    local_venue->get_order_error = ErrorCategory::kTimeout;
+
+    // The run starts at Hour(5) + 1 min (its clock); the fill is after it.
+    types::Fill later = FillAt("pushed-unverified", 5);
+    later.time += std::chrono::minutes(2);
+    later.order_id = "unknown-order";
+    later.side = types::Side::kBuy;
+
+    auto strat_owner = std::make_unique<RecordingStrategy>();
+    auto* strat = strat_owner.get();
+    strat->requirements.symbols = {kSymbol};
+    strat->requirements.bar_timeframes = {Timeframe::kH1};
+    strat->requirements.warmup_bars = 3;
+
+    strategy::RunnerOptions opts;
+    opts.fill_backstop_interval = std::chrono::seconds(30);
+    opts.fill_poll_interval = std::chrono::milliseconds(10);
+    auto local_runner = std::make_unique<strategy::Runner>(
+        local_data, local_venue, std::move(strat_owner), opts,
+        [] { return Hour(5) + std::chrono::minutes(1); });
+
+    auto started = strat->started.get_future();
+    std::thread run_thread([&] { result = local_runner->Run(); });
+    started.wait();
+    local_venue->pushed(trading::ExecutionUpdate{.fill = later});
+    // Once the runner has found it cannot check the fill, and the start's
+    // catch-up poll has settled, count.
+    const auto checked_by =
+        std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (!captured.Saw("could not verify whether fill 'pushed-unverified'") &&
+           std::chrono::steady_clock::now() < checked_by) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    EXPECT_TRUE(
+        captured.Saw("could not verify whether fill 'pushed-unverified'"));
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    const int before = local_venue->get_fills_calls.load();
+    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+    // At fill_poll_interval this would be some 30 polls.
+    EXPECT_LE(local_venue->get_fills_calls.load() - before, 1);
+
+    local_runner->Stop();
+    run_thread.join();
+    ASSERT_OK(result);
+    EXPECT_GT(local_venue->get_order_calls, 0);  // its ownership was checked
+    EXPECT_TRUE(strat->fills.empty());
+}
+
+// A held-back pre-start fill whose polls fail from the end of the lead on is
+// looked at again until a poll reads the fills and drops it, even with the
+// stream live and fill_backstop_interval off, where nothing else would poll.
+TEST_F(RunnerTest, APreStartFillIsDroppedOnceAPollAfterTheLeadSucceeds) {
+    LogCapture captured;
+    auto local_data = std::make_shared<FakeDataSource>();
+    for (int h = 0; h <= 10; ++h) {
+        local_data->history.push_back(BarAt(h));
+    }
+    auto local_venue = std::make_shared<RecordingVenue>();
+    local_venue->pushes = true;
+    local_venue->pushes_live_on_subscribe = true;
+
+    types::Fill early = FillAt("held-pre-start", 5);
+    early.time -= std::chrono::seconds(5);
+    early.order_id = "unknown-order";
+    early.side = types::Side::kBuy;
+    local_venue->fills = {early};
+
+    auto strat_owner = std::make_unique<RecordingStrategy>();
+    auto* strat = strat_owner.get();
+    strat->requirements.symbols = {kSymbol};
+    strat->requirements.bar_timeframes = {Timeframe::kH1};
+    strat->requirements.warmup_bars = 3;
+
+    strategy::RunnerOptions opts;
+    opts.fill_backstop_interval = std::chrono::milliseconds(0);
+    opts.fill_poll_interval = std::chrono::milliseconds(10);
+    std::atomic<bool> lead_over{false};
+    auto local_runner = std::make_unique<strategy::Runner>(
+        local_data, local_venue, std::move(strat_owner), opts, [&lead_over] {
+            return lead_over.load()
+                       ? Hour(5) + strategy::Runner::kFillStartLead +
+                             std::chrono::seconds(1)
+                       : Hour(5);
+        });
+
+    auto started = strat->started.get_future();
+    std::thread run_thread([&] { result = local_runner->Run(); });
+    started.wait();
+    // Pushed, the fill is held while the lead lasts (nothing else polls:
+    // the stream is live and the backstop off); then the polls fail across
+    // its end, so no poll that read the fills could have dropped it.
+    local_venue->pushed(trading::ExecutionUpdate{.fill = early});
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    local_venue->fail_fills = true;
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    lead_over = true;
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    EXPECT_FALSE(captured.Saw("stamped before the start"));
+    local_venue->fail_fills = false;
+
+    bool dropped = false;
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (std::chrono::steady_clock::now() < deadline) {
+        if (captured.Saw("stamped before the start")) {
+            dropped = true;
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    EXPECT_TRUE(dropped);
+
+    local_runner->Stop();
+    run_thread.join();
+    ASSERT_OK(result);
+    EXPECT_TRUE(strat->fills.empty());
+}
+
+// market_maker reports its starting balance as held but adopts none of it:
+// the gate neither counts nor closes coins the strategy did not take over.
+TEST_F(RunnerTest, TheGateLeavesAStartingBalanceTheStrategyDidNotAdopt) {
+    using kestrel::testing::D;
+    options.risk = trading::RiskLimits{};
+    options.risk->max_loss_per_position = D("1");
+    options.risk->watch_interval = std::chrono::milliseconds(0);
+    venue->balances = {types::Balance{"BTC", D("2"), D("2"), {}}};
+    strategy->held =
+        std::map<types::Symbol, types::Decimal>{{kSymbol, D("2")}};
+    Build();
+    ASSERT_OK(runner->Begin());
+    auto gate = runner->RiskGate();
+    gate->NoteReferencePrice(kSymbol, D("1"));  // far below the start's 4
+    EXPECT_TRUE(venue->orders.empty());
+
+    ASSERT_OK(gate->Halt("test"));
+    types::OrderRequest sell;
+    sell.symbol = kSymbol;
+    sell.side = types::Side::kSell;
+    sell.type = types::OrderType::kLimit;
+    sell.quantity = D("1");
+    sell.limit_price = D("4");
+    EXPECT_FALSE(gate->PlaceOrder(sell));
+    runner->End();
+}
+
+// On a live venue, which shares the account's fills, an earlier run's fill in
+// the lead fails the ownership check (its client order ID is another run's).
+TEST_F(RunnerTest, AnEarlierRunsFillStampedBeforeTheStartIsForeign) {
+    using kestrel::testing::D;
+    venue->shared_account_fills = true;
+    venue->client_id_prefix = "kst-2-abcd-";
+    options.risk = trading::RiskLimits{};
+    options.risk->max_daily_loss = D("10");
+    types::Fill earlier = FillAt("earlier", 5);
+    earlier.time -= std::chrono::seconds(5);
+    earlier.order_id = "earlier-run-order";
+    earlier.client_order_id = "kst-1-wxyz-7";
+    earlier.side = types::Side::kBuy;
+    earlier.fee = D("10");
+    earlier.fee_asset = "USD";
+    venue->fills = {earlier};
+
+    Build();
+    ASSERT_OK(runner->Begin());
+    EXPECT_TRUE(runner->Drain());
+    EXPECT_TRUE(strategy->fills.empty());
+
+    auto gate = runner->RiskGate();
+    types::OrderRequest buy;
+    buy.symbol = kSymbol;
+    buy.side = types::Side::kBuy;
+    buy.type = types::OrderType::kLimit;
+    buy.quantity = D("1");
+    buy.limit_price = D("10");
+    ASSERT_OK(gate->PlaceOrder(buy));
+    runner->End();
 }
 
 TEST_F(RunnerTest,
@@ -2522,8 +3450,9 @@ TEST_F(RunnerTest,
         runner->End();
     }
 
-    // With the risk gate on but no recorder, starting_fills is never called
-    // (the gate counts only the run's own fills).
+    // With the risk gate on and no recorder, starting_fills is skipped when
+    // the strategy cannot adopt, and called when it may adopt so the gate gets
+    // the fill-history cost.
     {
         options = strategy::RunnerOptions{};
         options.risk = trading::RiskLimits{};
@@ -2536,6 +3465,17 @@ TEST_F(RunnerTest,
         make_runner();
         ASSERT_OK(runner->Begin());
         EXPECT_FALSE(called);
+        runner->End();
+
+        auto adopting = std::make_unique<RecordingStrategy>();
+        adopting->requirements.symbols = {kSymbol};
+        adopting->requirements.bar_timeframes = {Timeframe::kH1};
+        adopting->requirements.warmup_bars = 3;
+        adopting->adopted = {{kSymbol, D("1")}};
+        runner = std::make_unique<strategy::Runner>(
+            data, venue, std::move(adopting), options, [] { return Hour(5); });
+        ASSERT_OK(runner->Begin());
+        EXPECT_TRUE(called);
         runner->End();
     }
     // With the gate and a recorder, a starting_fills or GetBalances failure

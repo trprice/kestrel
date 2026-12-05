@@ -107,6 +107,30 @@ TEST(SpotBook, CountsFillsAndSellsWhatIsLeft) {
     EXPECT_THROW(SpotBook({"A/USD", "A/USD"}, Timeframe::kD1),
                  std::invalid_argument);
     EXPECT_THROW(SpotBook({"A"}, Timeframe::kD1), std::invalid_argument);
+    // Two symbols of one coin would share its balance (and AdoptHoldings
+    // would take it over twice); with one quote asset, only an equity ticker
+    // beside its own pair can do that.
+    EXPECT_THROW(SpotBook({"SPY", "SPY/USD"}, Timeframe::kD1, "USD"),
+                 std::invalid_argument);
+}
+
+// AdoptHoldings takes over the free part of each coin of the universe, and
+// Adopted reports exactly that (for Strategy::AdoptedPositions), not what is
+// bought later.
+TEST(SpotBook, AdoptedIsWhatAdoptHoldingsTookOver) {
+    BookContext context;
+    context.venue.balances = {{"A", D("2"), D("1.5"), D("0.5")},
+                              {"C", D("9"), D("9"), D("0")},
+                              {"USD", D("100"), D("100"), D("0")}};
+    SpotBook book({"A/USD", "B/USD"}, Timeframe::kD1);
+    book.AdoptHoldings(context, false);
+    EXPECT_TRUE(book.Adopted().empty());
+    book.AdoptHoldings(context, true);
+    EXPECT_EQ(book.Adopted(),
+              (std::map<types::Symbol, types::Decimal>{{"A/USD", D("1.5")}}));
+    book.OnFill(FillOf("o1", Side::kBuy, "1"));
+    EXPECT_EQ(book.Held("A/USD"), D("2.5"));
+    EXPECT_EQ(book.Adopted().at("A/USD"), D("1.5"));
 }
 
 // An order whose closing update never came is found closed by Reconcile,

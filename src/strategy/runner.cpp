@@ -441,6 +441,13 @@ class OrderTracker : public trading::TradingVenue {
         mOnReleaseHold = std::move(callback);
     }
 
+    // Called before each order or OCO is placed, on the placing thread (the
+    // runner's AdoptForGate while OnStart runs); null for none.
+    void SetBeforeOrderCallback(std::function<void()> callback) {
+        std::lock_guard lock(mMutex);
+        mBeforeOrder = std::move(callback);
+    }
+
     bool IsEntryHeld(const types::Symbol& symbol) const {
         const types::Symbol norm = NormSymbol(symbol);
         std::lock_guard lock(mMutex);
@@ -452,6 +459,7 @@ class OrderTracker : public trading::TradingVenue {
     types::Result<types::OrderAcknowledgement> PlaceOrder(
         const types::OrderRequest& request) override {
         trading::ClearLastPendingPlacement(this);
+        BeforeOrder();
         const types::Symbol norm = NormSymbol(request.symbol);
         if (auto allowed =
                 CheckEntryHold(norm, request.side, request.quantity);
@@ -541,6 +549,7 @@ class OrderTracker : public trading::TradingVenue {
     types::Result<types::OcoAcknowledgement> PlaceOco(
         const types::OcoRequest& request) override {
         trading::ClearLastPendingPlacement(this);
+        BeforeOrder();
         const types::Symbol norm = NormSymbol(request.symbol);
         if (auto allowed =
                 CheckEntryHold(norm, request.side, request.quantity);
@@ -1741,6 +1750,17 @@ class OrderTracker : public trading::TradingVenue {
     }
 
    private:
+    void BeforeOrder() {
+        std::function<void()> before;
+        {
+            std::lock_guard lock(mMutex);
+            before = mBeforeOrder;
+        }
+        if (before) {
+            before();
+        }
+    }
+
     struct KnownOrder {
         types::Symbol symbol;
         Decimal requested;
@@ -2252,6 +2272,7 @@ class OrderTracker : public trading::TradingVenue {
     LogContext mLog;
     OrderCallback mOnOrder;
     ReleaseHoldCallback mOnReleaseHold;
+    std::function<void()> mBeforeOrder;
     std::map<std::string, Seen> mActive;
     std::uint64_t mNextSyntheticId = 0;
     std::map<std::string, std::deque<std::uint64_t>> mQueuedPolled;
@@ -2384,7 +2405,16 @@ Runner::Runner(std::shared_ptr<data::DataSource> data_source,
 Runner::~Runner() { StopPoller(); }
 
 void Runner::TrackOrder(const types::OrderStatus& order) {
+    // An order the strategy takes over in OnStart that this run did not
+    // place is adopted: a fill of it stamped before the start is in the
+    // starting balances already, so the lead must not count it again.
+    const bool adopted =
+        mInOnStart && !order.order_id.empty() &&
+        !mTracker->Orders()->KnowsOrder(order.order_id, order.symbol);
     mTracker->Track(order);
+    if (adopted) {
+        mTracker->Orders()->NoteAdopted(order.order_id, order.symbol);
+    }
 }
 
 void Runner::Push(Event event) {
@@ -2755,11 +2785,20 @@ types::Result<void> Runner::Begin() {
     }
     if (mGate) {
         // Losses are counted from here, from the positions the venue reports
-        // (none on spot): the gate limits only what the strategy holds, never
-        // coins the account had before the run. Boundary fill IDs already in
-        // the stored history are skipped.
+        // (none on spot), plus what the strategy adopts in OnStart
+        // (AdoptForGate): the gate limits only what the strategy holds, never
+        // coins the account had before the run that it does not claim.
+        // Boundary fill IDs already in the stored history are skipped. No
+        // order this run places can have filled before `since`, and only
+        // those count in the lead (not one the strategy adopts with
+        // TrackOrder), so reaching back kFillStartLead counts none twice.
         mGate->ResetDailyBaseline(basis->venue_positions, basis->since,
-                                  basis->seen_fill_ids);
+                                  basis->seen_fill_ids, kFillStartLead);
+    }
+    // Before the holdings check below, which reuses the balances it reads.
+    mPendingAdoption.reset();
+    if (mGate) {
+        mPendingAdoption = PrepareAdoption(*basis, quote_stream);
     }
     if (mRecorder) {
         for (const auto& [sym, mark] : basis->marks) {
@@ -2769,10 +2808,20 @@ types::Result<void> Runner::Begin() {
         }
     }
 
-    mRunStart = mFillCursor = mMaxFillTime = basis->since;
+    mRunStart = basis->since;
+    // A venue whose clock is behind ours can stamp a fill of an order placed
+    // just after the start before it; DeliverFill takes one only if its order
+    // is the run's.
+    mFillWindowStart = mFillCursor = mMaxFillTime = mRunStart - kFillStartLead;
     mPublishedCursor = mFillCursor.time_since_epoch().count();
     mPendingUnverified.reset();
-    mHasPendingUnverified.store(false);
+    mHeldPushedFills.clear();
+    {
+        std::lock_guard lock(mPollerMutex);
+        mHasPendingUnverified.store(false);
+        mPendingPreStart = false;
+        mPendingPreStartGen = 0;
+    }
     mLastFillPollSeq = 0;
     mSeenFills.clear();
     for (const std::string& id : basis->seen_fill_ids) {
@@ -2854,7 +2903,16 @@ types::Result<void> Runner::Begin() {
         mRecorder->Start(basis->positions, mClock());
     }
     mBegun = true;
+    if (mPendingAdoption) {
+        mTracker->SetBeforeOrderCallback([this] { AdoptForGate(); });
+    }
+    mInOnStart = true;
     Guarded("OnStart", [this] { mStrategy->OnStart(*this); });
+    mInOnStart = false;
+    if (mGate) {
+        mTracker->SetBeforeOrderCallback(nullptr);
+        AdoptForGate();
+    }
     if (mReconcileHoldings && pre_start_ok) {
         if (const auto held = mStrategy->HeldPositions()) {
             std::map<std::string, Decimal> adopted;
@@ -3836,8 +3894,22 @@ void Runner::HandleExecution(const ExecutionEvent& event) {
                 mPendingUnverified
                     ? std::min(*mPendingUnverified, *pushed_unverified)
                     : *pushed_unverified;
-            mHasPendingUnverified.store(true);
+            if (!fill.fill_id.empty() &&
+                std::ranges::find(mHeldPushedFills, fill.fill_id,
+                                  &types::Fill::fill_id) ==
+                    mHeldPushedFills.end()) {
+                mHeldPushedFills.push_back(fill);
+            }
             mLastFillPollSeq = mNextFillPollSeq.fetch_add(1);
+            {
+                std::lock_guard lock(mPollerMutex);
+                mHasPendingUnverified.store(true);
+                mPendingPreStart = *mPendingUnverified < mRunStart;
+                if (mPendingPreStart) {
+                    ++mPendingPreStartGen;
+                }
+            }
+            mPollerWake.notify_one();
         }
         CommitFillCursor(mPendingUnverified);
         if (mRecorder) {
@@ -3985,10 +4057,12 @@ types::Result<Runner::StartingBasis> Runner::LoadStartingBasis(
     basis.venue_positions = *positions;
     basis.venue_positions_loaded = true;
     basis.positions = std::move(*positions);
-    // The reconciled cost basis is for the recorder only, so nothing below
-    // can stop the run: a failure records P&L from no starting holdings.
-    if (!mRecorder || !basis.positions.empty() || mPaper ||
-        !mOptions.starting_fills) {
+    // The reconciled cost basis is the recorder's, and the gate's for what
+    // the strategy adopts (AdoptForGate), so nothing below can stop the run:
+    // a failure records P&L from no starting holdings, and the gate counts
+    // what is adopted at the startup price.
+    if (!basis.positions.empty() || mPaper || !mOptions.starting_fills ||
+        (!mRecorder && !mStrategy->MayAdopt())) {
         return basis;
     }
     // `starting_fills` stamps `since` after its sync returns, so a fill the
@@ -4002,7 +4076,7 @@ types::Result<Runner::StartingBasis> Runner::LoadStartingBasis(
     auto starting = mOptions.starting_fills(*mVenue, mClock);
     if (!starting) {
         basis.since = mClock();
-        mLog.Warn("recording P&L without stored account fills: {}",
+        mLog.Warn("starting cost basis without stored account fills: {}",
                   starting.error().ToString());
         return basis;
     }
@@ -4016,7 +4090,7 @@ types::Result<Runner::StartingBasis> Runner::LoadStartingBasis(
     auto balances = mVenue->GetBalances();
     if (!balances) {
         basis.balances_failed = true;
-        mLog.Warn("recording P&L without the starting balances: {}",
+        mLog.Warn("starting cost basis without the starting balances: {}",
                   balances.error().ToString());
         return basis;
     }
@@ -4055,18 +4129,226 @@ types::Result<Runner::StartingBasis> Runner::LoadStartingBasis(
                     StartupReferencePrice(sym, basis.since, quote_stream);
                 if (it->second) {
                     basis.marks.emplace_back(sym, *it->second);
+                } else {
+                    basis.unpriceable_marks.insert(sym);
                 }
             }
             return it->second ? std::optional<Decimal>(it->second->price)
                               : std::nullopt;
-        });
+        },
+        &basis.reconciled_excess);
     basis.positions.clear();
     for (auto& pos : reconciled) {
         if (run_symbols.contains(pos.symbol)) {
             basis.positions.push_back(std::move(pos));
         }
     }
+    basis.replayed = true;
     return basis;
+}
+
+Runner::PendingAdoption Runner::PrepareAdoption(StartingBasis& basis,
+                                                bool quote_stream) {
+    PendingAdoption pending;
+    pending.replayed = basis.replayed;
+    for (const auto& pos : basis.venue_positions) {
+        pending.covered[types::NormalizeSymbol(pos.symbol).value_or(
+            pos.symbol)] += pos.quantity;
+    }
+    if (basis.replayed) {
+        for (const auto& pos : basis.positions) {
+            if (pos.quantity.Sign() <= 0 || pos.average_price.Sign() <= 0) {
+                continue;
+            }
+            const types::Symbol sym =
+                types::NormalizeSymbol(pos.symbol).value_or(pos.symbol);
+            AdoptedCost entry;
+            entry.cost = pos.average_price;
+            entry.history_quantity = pos.quantity;
+            if (const auto ex = basis.reconciled_excess.find(sym);
+                ex != basis.reconciled_excess.end()) {
+                entry.history_quantity = ex->second.history_quantity;
+                if (ex->second.reference_price) {
+                    entry.startup_priced_quantity = ex->second.excess_quantity;
+                    entry.startup_price = ex->second.reference_price;
+                } else {
+                    entry.has_unpriced_excess =
+                        ex->second.excess_quantity.Sign() > 0;
+                }
+            }
+            pending.cost[sym] = entry;
+        }
+    }
+    // The startup price for a symbol the history does not price, worked out
+    // here so the adoption, which can run inside the strategy's first order,
+    // makes no venue or data call. Only for a strategy that may adopt, and
+    // only a coin the account holds beyond the venue's position can be
+    // adopted, so only those are priced.
+    if (!mStrategy->MayAdopt()) {
+        return pending;
+    }
+    if (!basis.balances && !basis.balances_failed) {
+        if (auto fetched = mVenue->GetBalances()) {
+            basis.balances = std::move(*fetched);
+        } else {
+            basis.balances_failed = true;
+            mLog.Warn(
+                "could not read the starting balances (for the risk gate's "
+                "startup prices and the holdings check): {}",
+                fetched.error().ToString());
+        }
+    }
+    if (!basis.balances) {
+        return pending;
+    }
+    std::map<std::string, Decimal> held_assets;
+    for (const auto& balance : *basis.balances) {
+        if (balance.total.Sign() > 0) {
+            held_assets[balance.asset] += balance.total;
+        }
+    }
+    for (const auto& raw : mSymbols) {
+        const types::Symbol sym = types::NormalizeSymbol(raw).value_or(raw);
+        const auto parts = types::SplitSymbol(sym);
+        if (!parts || pending.cost.contains(sym) ||
+            pending.price.contains(sym) ||
+            basis.unpriceable_marks.contains(sym)) {
+            continue;
+        }
+        const auto held = held_assets.find(parts->base);
+        const auto covered = pending.covered.find(sym);
+        if (held == held_assets.end() ||
+            (covered != pending.covered.end() &&
+             held->second <= covered->second)) {
+            continue;
+        }
+        const auto marked =
+            std::ranges::find(basis.marks, sym, [](const auto& entry) {
+                return entry.first;
+            });
+        if (marked != basis.marks.end()) {
+            pending.price[sym] = marked->second.price;
+        } else if (const auto mark =
+                       StartupReferencePrice(sym, basis.since, quote_stream)) {
+            pending.price[sym] = mark->price;
+        } else {
+            basis.unpriceable_marks.insert(sym);
+        }
+    }
+    return pending;
+}
+
+void Runner::AdoptForGate() {
+    if (!mPendingAdoption) {
+        return;
+    }
+    const PendingAdoption pending = std::move(*mPendingAdoption);
+    mPendingAdoption.reset();
+    std::map<types::Symbol, Decimal> taken;
+    for (const auto& [raw, quantity] : mStrategy->AdoptedPositions()) {
+        taken[types::NormalizeSymbol(raw).value_or(raw)] += quantity;
+    }
+    std::vector<types::Position> adopted;
+    for (const auto& [sym, quantity] : taken) {
+        const auto covered_it = pending.covered.find(sym);
+        const Decimal covered =
+            covered_it != pending.covered.end() ? covered_it->second
+                                                : Decimal();
+        // A spot venue reports no positions; one that does (Schwab, the
+        // paper venue) counts its own, so only what is beyond them is new
+        // to the gate. Shorts are the venue's to report.
+        if (covered.IsNegative()) {
+            continue;
+        }
+        const Decimal beyond = quantity - covered;
+        if (beyond.Sign() <= 0) {
+            continue;
+        }
+        const std::string amount = beyond.Normalized().ToString();
+        Decimal cost;
+        if (const auto it = pending.cost.find(sym); it != pending.cost.end()) {
+            const AdoptedCost& entry = it->second;
+            cost = entry.cost;
+            if (entry.has_unpriced_excess && beyond > entry.history_quantity) {
+                const Decimal counted = entry.history_quantity;
+                const Decimal unpriced = beyond - counted;
+                mLog.Warn(
+                    "risk gate: fill history explains only {} of the {} {} the "
+                    "strategy took over at its start, and there is no startup "
+                    "price for the rest: counting {} {} at {} and leaving the "
+                    "unpriced {} out",
+                    counted.Normalized().ToString(), amount, sym,
+                    counted.Normalized().ToString(), sym,
+                    cost.Normalized().ToString(),
+                    unpriced.Normalized().ToString());
+                adopted.push_back({sym, counted, cost, Decimal()});
+                continue;
+            }
+            if (entry.history_quantity.Sign() == 0) {
+                mLog.Warn(
+                    "risk gate: no fill history for the {} {} the strategy "
+                    "took over at its start; counting them at the startup "
+                    "price, {}, so a loss on them before this start is not "
+                    "counted",
+                    amount, sym, cost.Normalized().ToString());
+            } else if (entry.startup_priced_quantity.Sign() > 0) {
+                const Decimal total =
+                    entry.history_quantity + entry.startup_priced_quantity;
+                mLog.Warn(
+                    "risk gate: fill history explains only {} of {} {} ({} "
+                    "valued at the startup price, {}); counting the {} {} the "
+                    "strategy took over at its start at their blended cost, "
+                    "{}, so a loss before this start on the unexplained part "
+                    "is not counted",
+                    entry.history_quantity.Normalized().ToString(),
+                    total.Normalized().ToString(), sym,
+                    entry.startup_priced_quantity.Normalized().ToString(),
+                    entry.startup_price->Normalized().ToString(), amount, sym,
+                    cost.Normalized().ToString());
+            } else {
+                mLog.Info(
+                    "risk gate: counting the {} {} the strategy took over at "
+                    "its start at their cost from the fill history, {}",
+                    amount, sym, cost.Normalized().ToString());
+            }
+        } else if (const auto price = pending.price.find(sym);
+                   price != pending.price.end()) {
+            cost = price->second;
+            if (!pending.replayed) {
+                mLog.Warn(
+                    "risk gate: no fill history for the {} {} the strategy "
+                    "took over at its start (it is replayed only with a "
+                    "[database], on a live spot venue); counting them at the "
+                    "startup price, {}, so a loss on them before this start "
+                    "is not counted",
+                    amount, sym, cost.Normalized().ToString());
+            } else {
+                mLog.Warn(
+                    "risk gate: no fill history for the {} {} the strategy "
+                    "took over at its start; counting them at the startup "
+                    "price, {}, so a loss on them before this start is not "
+                    "counted",
+                    amount, sym, cost.Normalized().ToString());
+            }
+        } else {
+            mLog.Warn(
+                "risk gate: no fill history and no price for the {} {} the "
+                "strategy took over at its start: the gate does not count "
+                "them, close them, or let them be sold while it is halted",
+                amount, sym);
+            continue;
+        }
+        adopted.push_back({sym, beyond, cost, Decimal()});
+    }
+    if (adopted.empty()) {
+        return;
+    }
+    if (auto counted = mGate->AdoptPositions(adopted); !counted) {
+        mLog.Error(
+            "risk gate: could not count the holdings the strategy took over "
+            "at its start: {}",
+            counted.error().ToString());
+    }
 }
 
 std::optional<Runner::StartupMark> Runner::StartupReferencePrice(
@@ -4238,6 +4520,11 @@ void Runner::StartPoller() {
     }
     mPoller = std::thread([this] {
         SteadyTime last_poll = std::chrono::steady_clock::now();
+        types::Timestamp last_poll_clock{};
+        // When the last poll that read the fills started: one that failed
+        // delivers nothing, so it cannot have dropped a held-back fill.
+        types::Timestamp last_ok_poll_clock{};
+        std::uint64_t last_poll_gen = 0;
         std::unique_lock lock(mPollerMutex);
         for (;;) {
             while (!mPollerStop && !mLiveTransitionCatchUp) {
@@ -4262,6 +4549,36 @@ void Runner::StartPoller() {
                             : now;
                     due = due ? std::min(*due, catch_up_due) : catch_up_due;
                 }
+                const types::Timestamp lead_end = mRunStart + kFillStartLead;
+                if (mPendingPreStart &&
+                    (last_poll_gen != mPendingPreStartGen ||
+                     last_poll_clock < lead_end)) {
+                    // A held-back pre-start fill either gets its order claimed
+                    // or is dropped once kFillStartLead has passed after
+                    // mRunStart, even when fill_backstop_interval is off or
+                    // longer than what remains of the lead.
+                    const types::Timestamp clock_now = mClock();
+                    const SteadyTime lead_due =
+                        clock_now >= lead_end ? now
+                                              : now + (lead_end - clock_now);
+                    due = due ? std::min(*due, lead_due) : lead_due;
+                }
+                // Until a poll from the end of the lead on has read the fills
+                // (and so dropped it), look again at the rate polling runs
+                // without a stream. Only for a fill stamped before the start,
+                // which the lead bounds: one after it stays unverified as
+                // long as its ownership cannot be checked (the venue down or
+                // limiting us), and is retried at the usual polls.
+                if (mPendingPreStart && last_ok_poll_clock < lead_end) {
+                    if (mOptions.fill_poll_interval >
+                        std::chrono::milliseconds::zero()) {
+                        const SteadyTime retry_due =
+                            last_poll + mOptions.fill_poll_interval;
+                        due = due ? std::min(*due, retry_due) : retry_due;
+                    } else if (!due) {
+                        due = last_poll + std::chrono::seconds(1);
+                    }
+                }
                 if (!due) {
                     mPollerWake.wait(lock);
                     continue;
@@ -4281,7 +4598,10 @@ void Runner::StartPoller() {
                 std::exchange(mLiveTransitionCatchUp, false);
             const bool venue_catch_up = std::exchange(mVenueCatchUp, false);
             const bool stream_live = mStreamLive;
+            const std::uint64_t poll_gen = mPendingPreStartGen;
             lock.unlock();
+            const types::Timestamp poll_clock = mClock();
+            bool fills_read = false;
             // Venues return errors rather than throw, but an exception here
             // would end the process: log it and poll again next time.
             try {
@@ -4295,6 +4615,7 @@ void Runner::StartPoller() {
                         "and orders");
                 }
                 auto fetched = FetchFills();
+                fills_read = fetched.ok;
                 PolledEvent polled{std::move(fetched.fills), FetchOrders(),
                                    fetched.ok, fetched.seq, fetched.polled_at};
                 if (!polled.fills.empty() || !polled.orders.empty() ||
@@ -4308,6 +4629,11 @@ void Runner::StartPoller() {
             }
             last_poll = std::chrono::steady_clock::now();
             lock.lock();
+            last_poll_clock = poll_clock;
+            if (fills_read) {
+                last_ok_poll_clock = poll_clock;
+            }
+            last_poll_gen = poll_gen;
         }
     });
 }
@@ -4582,7 +4908,8 @@ Runner::FetchedFills Runner::FetchFills() {
     const types::Timestamp cursor{
         std::chrono::milliseconds(mPublishedCursor.load())};
     const types::Timestamp since =
-        mPushed ? std::max(mRunStart, cursor - kSeenFillHorizon) : cursor;
+        mPushed ? std::max(mFillWindowStart, cursor - kSeenFillHorizon)
+                : cursor;
     auto fills = mVenue->GetFills(since);
     if (!fills) {
         mLog.Warn("could not read fills: {}", fills.error().ToString());
@@ -4604,7 +4931,11 @@ Runner::FetchedFills Runner::FetchFills() {
 std::size_t Runner::DeliverPolled(const PolledEvent& polled) {
     std::size_t delivered = 0;
     std::optional<types::Timestamp> earliest_unverified;
+    std::set<std::string> polled_ids;
     for (const types::Fill& fill : polled.fills) {
+        if (!fill.fill_id.empty()) {
+            polled_ids.insert(fill.fill_id);
+        }
         // GetFills includes fills at exactly the cursor, so the last poll's
         // newest fills come back every time; pushed ones come back too.
         if (DeliverFill(fill, &earliest_unverified)) {
@@ -4625,10 +4956,49 @@ std::size_t Runner::DeliverPolled(const PolledEvent& polled) {
             ++delivered;
         }
     }
+    if (polled.fill_poll_ok && !mHeldPushedFills.empty()) {
+        std::vector<types::Fill> held = std::move(mHeldPushedFills);
+        mHeldPushedFills.clear();
+        for (const types::Fill& fill : held) {
+            if (mSeenFills.contains(fill.fill_id)) {
+                continue;
+            }
+            if (polled_ids.contains(fill.fill_id)) {
+                mHeldPushedFills.push_back(fill);
+                continue;
+            }
+            std::optional<types::Timestamp> still_unverified;
+            if (DeliverFill(fill, &still_unverified)) {
+                ++delivered;
+            } else if (still_unverified) {
+                mHeldPushedFills.push_back(fill);
+                earliest_unverified =
+                    earliest_unverified
+                        ? std::min(*earliest_unverified, *still_unverified)
+                        : *still_unverified;
+            }
+        }
+    }
     if (polled.fill_poll_ok && polled.fill_poll_seq > mLastFillPollSeq) {
         mLastFillPollSeq = polled.fill_poll_seq;
         mPendingUnverified = earliest_unverified;
-        mHasPendingUnverified.store(mPendingUnverified.has_value());
+        bool wake_poller = false;
+        {
+            std::lock_guard lock(mPollerMutex);
+            mHasPendingUnverified.store(mPendingUnverified.has_value());
+            const bool pre_start =
+                mPendingUnverified && *mPendingUnverified < mRunStart;
+            if (pre_start && !mPendingPreStart) {
+                ++mPendingPreStartGen;
+                wake_poller = true;
+            } else if (mPendingUnverified) {
+                wake_poller = true;
+            }
+            mPendingPreStart = pre_start;
+        }
+        if (wake_poller) {
+            mPollerWake.notify_one();
+        }
         CommitFillCursor(mPendingUnverified);
     } else if (!polled.fills.empty() || earliest_unverified) {
         if (earliest_unverified) {
@@ -4636,7 +5006,16 @@ std::size_t Runner::DeliverPolled(const PolledEvent& polled) {
                 mPendingUnverified
                     ? std::min(*mPendingUnverified, *earliest_unverified)
                     : *earliest_unverified;
-            mHasPendingUnverified.store(true);
+            {
+                std::lock_guard lock(mPollerMutex);
+                mHasPendingUnverified.store(true);
+                const bool pre_start = *mPendingUnverified < mRunStart;
+                if (pre_start && !mPendingPreStart) {
+                    ++mPendingPreStartGen;
+                }
+                mPendingPreStart = pre_start;
+            }
+            mPollerWake.notify_one();
         }
         CommitFillCursor(mPendingUnverified);
     }
@@ -4716,7 +5095,30 @@ bool Runner::DeliverFill(const types::Fill& fill,
     }
 
     const auto verdict = mTracker->Orders()->Classify(fill, *mTracker);
+    const bool pre_start = fill.time < mRunStart;
+    const bool lead_over = mClock() >= mRunStart + kFillStartLead;
+    // A fill stamped before the start that is not the run's (an earlier
+    // run's or a manual order's, which a venue that does not share its fills
+    // still reports as ours; one the strategy adopted, whose fill is in the
+    // starting balances), or whose ownership still cannot be checked once the
+    // lead has passed after the start.
+    const auto drop_pre_start = [&] {
+        if (!fill.fill_id.empty()) {
+            mSeenFills.emplace(fill.fill_id, fill.time);
+        }
+        if (mTracker->Orders()->NoteForeignFillWarned(fill.fill_id)) {
+            mLog.Info(
+                "ignoring fill '{}' on {} stamped before the start, of order "
+                "'{}' this run did not place or could not check",
+                fill.fill_id, fill.symbol, fill.order_id);
+        }
+        NoteFillTime(fill.time);
+        return false;
+    };
     if (verdict.ownership == trading::FillOwnership::kUnverified) {
+        if (pre_start && lead_over) {
+            return drop_pre_start();
+        }
         mLog.Warn(
             "could not verify whether fill '{}' (order '{}') belongs to this "
             "run: {}; retrying on next poll",
@@ -4739,6 +5141,24 @@ bool Runner::DeliverFill(const types::Fill& fill,
         }
         NoteFillTime(fill.time);
         return false;
+    }
+    if (pre_start &&
+        !mTracker->Orders()->PlacedOrder(fill.order_id, fill.symbol)) {
+        if (!lead_over &&
+            !mTracker->Orders()->KnowsOrder(fill.order_id, fill.symbol)) {
+            // Its order may be the run's and not known yet (an unanswered
+            // placement not claimed yet): look again at the next poll, until
+            // the lead has passed after the start too. One known but adopted
+            // never becomes the run's: dropped at once.
+            if (earliest_unverified) {
+                *earliest_unverified =
+                    *earliest_unverified
+                        ? std::min(**earliest_unverified, fill.time)
+                        : fill.time;
+            }
+            return false;
+        }
+        return drop_pre_start();
     }
 
     if (!mSeenFills.emplace(fill.fill_id, fill.time).second) {

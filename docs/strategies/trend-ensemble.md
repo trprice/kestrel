@@ -59,9 +59,10 @@ coin lists are chosen with hindsight.
 ## How Kestrel runs it
 
 The universe is every symbol in `[general] symbols`: one or more, none
-listed twice, all with one quote asset (the cash). Stocks have none
-(`SPY`): they are in `[paper] default_quote_asset` in paper mode, USD live;
-set `days_per_year = 252` for them.
+listed twice, no two of one coin (`SPY` beside `SPY/USD` would share one
+balance), all with one quote asset (the cash). Stocks have none (`SPY`):
+they are in `[paper] default_quote_asset` in paper mode, USD live; set
+`days_per_year = 252` for them.
 
 **The models.** For each symbol and each of `lookbacks`, a model follows the
 paper's rules on the closes of `timeframe` bars: long on a close at the

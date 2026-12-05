@@ -44,6 +44,17 @@ SpotBook::SpotBook(const std::vector<types::Symbol>& symbols,
             throw std::invalid_argument("symbol " + symbol +
                                         " is listed twice");
         }
+        for (const auto& [other, base] : mBase) {
+            if (other != symbol && base == parts->base) {
+                std::string message = "symbols ";
+                message += other;
+                message += " and ";
+                message += symbol;
+                message += " share the base asset ";
+                message += base;
+                throw std::invalid_argument(message);
+            }
+        }
         if (mQuote.empty()) {
             mQuote = *parts->quote;
         } else if (*parts->quote != mQuote) {
@@ -78,6 +89,7 @@ void SpotBook::AdoptHoldings(Context& context, bool adopt) {
             } else if (balance.available.Sign() > 0) {
                 // What is free to sell: a part locked in an order is not.
                 mHeld[symbol] = balance.available;
+                mAdopted[symbol] = balance.available;
                 context.Log().Info(
                     "adopting {} {} the account holds: held from now on",
                     balance.available.Normalized().ToString(), base);

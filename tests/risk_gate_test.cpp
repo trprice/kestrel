@@ -1733,4 +1733,199 @@ TEST_F(RiskGateTest,
     EXPECT_EQ(over_cover.error().category, ErrorCategory::kRejected);
 }
 
+// A spot venue reports no positions: what a strategy took over at its start
+// (adopt_holdings) reaches the gate through AdoptPositions, at its cost.
+TEST_F(RiskGateTest, AnAdoptedHoldingIsClosedByThePositionLossLimit) {
+    limits.max_loss_per_position = D("30");
+    Build();
+    gate->ResetDailyBaseline({}, now);
+    ASSERT_OK(gate->AdoptPositions({HoldingOf("1", "100")}));
+    gate->NoteReferencePrice(kSymbol, D("71"));  // -29
+    EXPECT_TRUE(venue->orders.empty());
+
+    now += std::chrono::seconds(1);
+    gate->NoteReferencePrice(kSymbol, D("70"));  // -30
+    ASSERT_EQ(venue->orders.size(), 1u);
+    EXPECT_EQ(venue->orders[0].side, Side::kSell);
+    EXPECT_EQ(venue->orders[0].type, OrderType::kMarket);
+    EXPECT_EQ(venue->orders[0].quantity, D("1"));
+}
+
+TEST_F(RiskGateTest, AnAdoptedHoldingCanBeSoldWhileHalted) {
+    Build();
+    gate->ResetDailyBaseline({}, now);
+    ASSERT_OK(gate->AdoptPositions({HoldingOf("2", "100")}));
+    ASSERT_OK(gate->Halt("test"));
+    ExpectRejected(Market(Side::kBuy, "1"));
+    ExpectRejected(Market(Side::kSell, "2.5"));  // more than was adopted
+    ASSERT_OK(gate->PlaceOrder(Market(Side::kSell, "2")));
+}
+
+TEST_F(RiskGateTest, AnAdoptedHoldingsSaleCountsTowardsTheDailyLossAtItsCost) {
+    limits.max_daily_loss = D("50");
+    Build();
+    gate->ResetDailyBaseline({}, now);
+    ASSERT_OK(gate->AdoptPositions({HoldingOf("1", "100")}));
+    // Taking it over is not a fill: no loss, though it is far below its cost.
+    gate->NoteReferencePrice(kSymbol, D("10"));
+    ASSERT_OK(gate->PlaceOrder(Market(Side::kBuy, "0.1")));
+
+    now += std::chrono::seconds(1);
+    venue->fills = {FillOf("s", Side::kSell, "1", "40", now)};  // -60 on 100
+    auto refused = gate->PlaceOrder(Market(Side::kBuy, "0.1"));
+    ASSERT_FALSE(refused);
+    EXPECT_NE(refused.error().message.find("daily loss limit reached"),
+              std::string::npos)
+        << refused.error().message;
+}
+
+TEST_F(RiskGateTest, AdoptingStartsTheLossCountIfNoneWasStarted) {
+    limits.max_daily_loss = D("50");
+    Build();
+    ASSERT_OK(gate->AdoptPositions({HoldingOf("1", "100")}));
+    now += std::chrono::seconds(1);
+    venue->fills = {FillOf("s", Side::kSell, "1", "40", now)};
+    ExpectRejected(Market(Side::kBuy, "0.1"));
+}
+
+// The runner starts the count a lead before the start, as a venue whose clock
+// is behind ours can stamp a fill of an order placed just after the start
+// before it.
+TEST_F(RiskGateTest, TheLeadCountsTheRunsOwnFillStampedBeforeTheStartOnce) {
+    limits.max_daily_loss = D("15");
+    Build();
+    const types::Timestamp start = now;
+    gate->ResetDailyBaseline({}, start, {}, std::chrono::seconds(30));
+    ASSERT_OK(gate->PlaceOrder(Market(Side::kBuy, "1")));  // order-1
+    EXPECT_EQ(venue->last_fills_since.load(),
+              start - std::chrono::seconds(30));
+
+    types::Fill early = FillOf("early", Side::kBuy, "1", "100",
+                               start - std::chrono::seconds(5), "10");
+    early.order_id = "order-1";
+    venue->fills = {early};
+    now += std::chrono::seconds(1);
+    ASSERT_OK(gate->PlaceOrder(Market(Side::kBuy, "1")));  // lost 10 of 15
+    ASSERT_OK(gate->PlaceOrder(Market(Side::kBuy, "1")));  // not 20
+
+    types::Fill later = FillOf("later", Side::kBuy, "1", "100", now, "5");
+    later.order_id = "order-1";
+    venue->fills.push_back(later);
+    ExpectRejected(Market(Side::kBuy, "1"));  // 15: the early fee counted
+}
+
+TEST_F(RiskGateTest,
+       TheLeadDoesNotCountAnotherOrdersFillStampedBeforeTheStart) {
+    limits.max_daily_loss = D("10");
+    Build();
+    const types::Timestamp start = now;
+    gate->ResetDailyBaseline({}, start, {}, std::chrono::seconds(30));
+    // An earlier run's order and a manual one: a venue that does not share
+    // its fills reports them as the run's, but the gate placed neither.
+    types::Fill earlier = FillOf("earlier", Side::kBuy, "1", "100",
+                                 start - std::chrono::seconds(5), "10");
+    earlier.order_id = "earlier-run-order";
+    types::Fill manual = FillOf("manual", Side::kBuy, "1", "100",
+                                start - std::chrono::seconds(1), "10");
+    venue->fills = {earlier, manual};
+    ASSERT_OK(gate->PlaceOrder(Market(Side::kBuy, "1")));
+    ASSERT_OK(gate->PlaceOrder(Market(Side::kBuy, "1")));
+
+    // Once the lead has passed after the start too, they are dropped: still
+    // not counted.
+    now += std::chrono::seconds(30);
+    ASSERT_OK(gate->PlaceOrder(Market(Side::kBuy, "1")));
+    ASSERT_OK(gate->PlaceOrder(Market(Side::kBuy, "1")));
+
+    // Nor are their coins held: a halted gate does not let them be sold.
+    ASSERT_OK(gate->Halt("test"));
+    ExpectRejected(Market(Side::kSell, "1"));
+}
+
+// A lead fill whose ownership cannot be checked (GetOrder keeps failing) is
+// read again only until the lead has passed after the start, then dropped:
+// not counted, and no longer looked up.
+TEST_F(RiskGateTest, AnUncheckableLeadFillIsDroppedOnceTheLeadHasPassed) {
+    limits.max_daily_loss = D("10");
+    venue->shared_account_fills = true;
+    venue->client_id_prefix = "kst-1-";
+    Build();
+    const types::Timestamp start = now;
+    gate->ResetDailyBaseline({}, start, {}, std::chrono::seconds(30));
+    types::Fill early = FillOf("early", Side::kBuy, "1", "100",
+                               start - std::chrono::seconds(5), "10");
+    early.order_id = "x";
+    venue->fills = {early};
+    venue->per_order_errors["x"] = ErrorCategory::kRateLimit;
+    ASSERT_OK(gate->PlaceOrder(Market(Side::kBuy, "1")));
+    const int first = venue->get_order_calls;
+    EXPECT_GT(first, 0);
+
+    now += std::chrono::seconds(30);
+    ASSERT_OK(gate->PlaceOrder(Market(Side::kBuy, "1")));  // dropped
+    const int dropped = venue->get_order_calls;
+    // It could be checked now, but it is gone.
+    venue->per_order_errors.erase("x");
+    types::OrderStatus x;
+    x.order_id = "x";
+    x.symbol = kSymbol;
+    x.client_order_id = "kst-1-9";
+    venue->order_states["x"] = x;
+    now += std::chrono::seconds(1);
+    ASSERT_OK(gate->PlaceOrder(Market(Side::kBuy, "1")));
+    EXPECT_EQ(venue->get_order_calls, dropped);
+}
+
+// The venue can report a fill before the gate has its order's ID (here,
+// read while checking that very order): it is read again until the lead has
+// passed after the start, and counted once the order is known.
+TEST_F(RiskGateTest, ALeadFillReadBeforeItsOrderIsKnownCountsOnceItIs) {
+    limits.max_daily_loss = D("10");
+    Build();
+    const types::Timestamp start = now;
+    gate->ResetDailyBaseline({}, start, {}, std::chrono::seconds(30));
+    types::Fill early = FillOf("early", Side::kBuy, "1", "100",
+                               start - std::chrono::seconds(5), "10");
+    early.order_id = "order-1";
+    venue->fills = {early};
+    ASSERT_OK(gate->PlaceOrder(Market(Side::kBuy, "1")));  // becomes order-1
+
+    now += std::chrono::seconds(1);
+    ExpectRejected(Market(Side::kBuy, "1"));  // its fee, 10, counted now
+}
+
+// The day never goes back: yesterday's fill read after midnight (here, one
+// whose order could not be checked at first) counts towards today rather
+// than restarting today's count.
+TEST_F(RiskGateTest, AFillFromYesterdayReadAfterMidnightKeepsTodaysLoss) {
+    limits.max_daily_loss = D("15");
+    venue->shared_account_fills = true;
+    venue->client_id_prefix = "kst-1-";
+    const auto midnight = std::chrono::floor<std::chrono::days>(now) +
+                          std::chrono::days(1);
+    now = midnight - std::chrono::minutes(1);
+    Build();
+    ASSERT_OK(gate->ResetDailyBaseline());
+    ASSERT_OK(gate->PlaceOrder(Market(Side::kBuy, "1")));  // order-1
+
+    types::Fill late = FillOf("late", Side::kBuy, "1", "100",
+                              midnight - std::chrono::seconds(30), "5");
+    late.order_id = "x";
+    venue->per_order_errors["x"] = ErrorCategory::kRateLimit;
+    now = midnight + std::chrono::minutes(1);
+    types::Fill today = FillOf("today", Side::kBuy, "1", "100", now, "10");
+    today.order_id = "order-1";
+    venue->fills = {late, today};
+    ASSERT_OK(gate->PlaceOrder(Market(Side::kBuy, "1")));  // 10 of 15 today
+
+    venue->per_order_errors.erase("x");
+    types::OrderStatus x;
+    x.order_id = "x";
+    x.symbol = kSymbol;
+    x.client_order_id = "kst-1-9";
+    venue->order_states["x"] = x;
+    now += std::chrono::seconds(1);
+    ExpectRejected(Market(Side::kBuy, "1"));  // 15: today's 10 not reset
+}
+
 }  // namespace

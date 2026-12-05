@@ -361,6 +361,25 @@ bool OwnedOrders::KnowsOrder(const std::string& order_id,
     return KnowsOrderLocked(symbol, order_id);
 }
 
+void OwnedOrders::NoteAdopted(const std::string& order_id,
+                              std::string_view symbol) {
+    if (order_id.empty()) {
+        return;
+    }
+    std::lock_guard lock(mMutex);
+    mAdopted.Insert(OrderKey(symbol, order_id));
+}
+
+bool OwnedOrders::PlacedOrder(const std::string& order_id,
+                              std::string_view symbol) const {
+    std::lock_guard lock(mMutex);
+    if (!KnowsOrderLocked(symbol, order_id)) {
+        return false;
+    }
+    return !mAdopted.Contains(OrderKey(symbol, order_id)) &&
+           !mAdopted.Contains(OrderKey({}, order_id));
+}
+
 std::uint64_t OwnedOrders::RememberPending(PendingPlacement& placement) {
     std::lock_guard lock(mMutex);
     if (placement.id == 0) {

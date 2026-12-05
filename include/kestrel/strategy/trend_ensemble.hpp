@@ -72,6 +72,10 @@ class TrendEnsemble : public Strategy {
         const override {
         return mBook.Holdings();
     }
+    std::map<types::Symbol, types::Decimal> AdoptedPositions() const override {
+        return mBook.Adopted();
+    }
+    bool MayAdopt() const override { return mParams.adopt_holdings; }
     bool BusyWithOrders() const override { return mBook.OrdersOut(); }
 
     // The share of a symbol's models that are long, 0 to 1; for tests.

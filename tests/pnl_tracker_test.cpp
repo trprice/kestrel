@@ -50,6 +50,22 @@ TEST(PnlTrackerTest, SellRealizesAgainstTheAverageCost) {
     EXPECT_TRUE(t.Held("BTC/USD").IsZero());
 }
 
+TEST(PnlTrackerTest, AddTakesOverAHoldingAtItsCostRealizingNothing) {
+    PnlTracker t;
+    t.Apply(F(Side::kBuy, "1", "100"));
+    EXPECT_TRUE(t.Add({"BTC/USD", D("1"), D("200"), D("5")}));  // average 150
+    EXPECT_EQ(t.Held("BTC/USD"), D("2"));
+    EXPECT_TRUE(t.Realized().IsZero());
+    t.Apply(F(Side::kSell, "2", "120"));  // -30 * 2 against 150
+    EXPECT_EQ(t.Realized(), D("-60"));
+
+    EXPECT_FALSE(t.Add({"BTC/USD", D("0"), D("100"), D("0")}));
+    PnlTracker shorts(/*shorts=*/true);
+    shorts.Apply(F(Side::kSell, "1", "100"));
+    EXPECT_FALSE(shorts.Add({"BTC/USD", D("1"), D("100"), D("0")}));
+    EXPECT_EQ(shorts.Held("BTC/USD"), D("-1"));
+}
+
 TEST(PnlTrackerTest, FeesAreRealizedWhenPaid) {
     PnlTracker t;
     t.Apply(F(Side::kBuy, "1", "100", "0.4"));

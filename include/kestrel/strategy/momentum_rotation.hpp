@@ -55,6 +55,10 @@ class MomentumRotation : public Strategy {
         const override {
         return mBook.Holdings();
     }
+    std::map<types::Symbol, types::Decimal> AdoptedPositions() const override {
+        return mBook.Adopted();
+    }
+    bool MayAdopt() const override { return mParams.adopt_holdings; }
     bool BusyWithOrders() const override { return mBook.OrdersOut(); }
 
    private:

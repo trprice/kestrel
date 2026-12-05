@@ -190,6 +190,15 @@ session's close, can be far from where the market opens).
 `max_orders_per_day`, `max_consecutive_losses` and `max_drawdown` suit a
 trend follower like `ma_crossover`.
 
+What is held is the venue's positions, what fills during the run, and what
+the strategy takes over at its start as its own (`adopt_holdings`, the
+position `market_maker` carries over in its saved state), at its cost from
+the fill history (synced from the venue at startup when there is a
+`[database]`), or the startup price without one; coins on the account the
+strategy does not claim (`market_maker`'s starting inventory among them) are
+outside the limits (see
+[running.md](running.md#backtesting-and-running-strategies)).
+
 The prices are the quotes' midpoints and the bar closes. `run` streams quotes
 for the gate even when the strategy takes only bars, so a loss limit follows
 the market between a bar strategy's closes. The strategy does not see those

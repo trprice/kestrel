@@ -393,9 +393,12 @@ refresh token had expired or been refused); there is no need to restart them.
   also refuses new positions in that symbol until quotes return), warns when a
   live venue timestamp (an advancing quote `exchange_time`, or a quote
   timestamp in the local future, or a pushed execution fill) is more than 5 s
-  ahead of or behind local receipt time (a fast local clock can cause
-  `GetFills` and the daily-loss baseline to miss fills stamped before startup;
-  initial resting quote snapshots are ignored unless in the local future), logs
+  ahead of or behind local receipt time (the fill poll and the daily-loss
+  count reach 30 s before startup, `Runner::kFillStartLead`, for the run's
+  own orders' fills a venue whose clock is behind ours stamps early, and
+  ignore other fills there; a local clock further ahead than that makes them
+  miss such a fill; initial resting quote snapshots are ignored unless in the
+  local future), logs
   an error when no quote has come for any symbol for 5 minutes of regular open
   market time (`stream` does too) or when a daily (or longer) bar is 30
   minutes late, and logs when each returns; see
@@ -471,13 +474,38 @@ positions in `GetPositions`, and the two parts of a run treat the coins the
 account already holds differently, by design:
 
 - **The risk gate limits only what the strategy holds.** It counts what fills
-  during the run, never the holdings the account started with:
+  during the run, and the coins the strategy takes over at its start as its
+  own (`adopt_holdings` in `trend_ensemble` and `momentum_rotation`, and the
+  position `market_maker` carries over in its saved state), but never coins
+  the strategy does not claim (`market_maker`'s starting inventory among
+  them, which it quotes around but did not buy):
   `max_position_notional`, `max_loss_per_position`, `max_drawdown` and
-  `max_drawdown_close` do not see them, so a pre-existing holding that is
-  below its cost is never closed at market by the gate, and selling it does
-  not count towards `max_daily_loss`. A halted gate will not let those coins
-  be sold either (`order --no-risk` can). This is a deliberate choice: the
-  gate must never trade coins the strategy did not buy.
+  `max_drawdown_close` do not see those, so such a holding that is below its
+  cost is never closed at market by the gate, and selling it does not count
+  towards `max_daily_loss`. A halted gate will not let those coins be sold
+  either (`order --no-risk` can). This is a deliberate choice: the gate must
+  never trade coins the strategy did not buy or adopt.
+- **What the strategy adopts, the gate counts like what it bought.** Once
+  `OnStart` has run (or at the strategy's first order in it), the runner gives
+  the gate what the strategy reports having adopted beyond the venue's
+  positions (a venue that reports positions, Schwab or the paper venue,
+  counts those already). Their cost is the one the recorder works out below,
+  from `account_fills` (so with a `[database]`, on a live spot venue): a
+  restarted run then measures as one that never stopped. Without
+  `[recording]`, a gated live spot run with a `[database]` whose strategy can
+  adopt holdings (`adopt_holdings`, or `market_maker` keeping state without
+  `reset_state`) still connects at startup, applies migrations and syncs
+  `account_fills` from the venue for this (if the database cannot be reached,
+  it warns and uses the startup price). `max_loss_per_position` and the
+  drawdown limits can close them, their sale counts towards `max_daily_loss`
+  against that cost, and a halted gate lets the strategy sell them. Taking
+  them over is not a fill: it adds nothing to the day's loss or order counts.
+  Without that history (no `[database]`, it could not be read, a venue with
+  none, or coins `account_fills` does not explain), those coins are counted at
+  the startup price, with a warning: a loss on them before the restart is then
+  forgiven. The gate's peak equity still restarts at their cost on each start,
+  so a gain given back before a restart is not counted by `max_drawdown` or
+  `max_drawdown_close`.
 - **The P&L recorder uses their real cost basis.** At the start of a live spot
   run with `[recording]`, Kestrel first syncs `account_fills` from the venue
   (as `account --store` does, from 7 days back for a symbol never synced; a
@@ -509,11 +537,14 @@ Ctrl-C), all its strategy's orders stay open, entries too, until the next
 
 A cancel clears the order book, not history. An order that filled moments
 before the cancel has already moved its fill into history, and the next `run`
-starts from its position and balance without an `OnFill`: the risk gate and
-the recorded P&L are blind to it. With `[recording]`, the `account_fills`
-sync at the start of the next live spot run (above) brings it into the P&L
-recorder's starting cost basis, but the risk gate still does not see it;
-without `[recording]`, `account --store` writes fetched fills into
+starts from its position and balance without an `OnFill`. On a live spot
+venue, the startup `account_fills` sync (with `[recording]`, or with `[risk]`
+and `[database]` when the strategy can adopt holdings) brings that fill into
+the starting cost basis: the P&L recorder counts it when `[recording]` is on,
+and the risk gate counts it if the strategy adopts the holding
+(`adopt_holdings`, or `market_maker`'s carried-over position), while leaving
+it outside the gate for strategies that do not adopt pre-existing coins.
+Without automatic sync, `account --store` writes fetched fills into
 `account_fills` by hand.
 
 **Check the account** (read-only: nothing is placed or cancelled). This is the

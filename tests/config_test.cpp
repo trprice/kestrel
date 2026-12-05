@@ -1993,7 +1993,7 @@ TEST(Factory, CreateRunnerChecksBeforeConnecting) {
     EXPECT_EQ(fake.built, 0);  // refused before any connection was made
 }
 
-TEST(Factory, CreateRunnerScopesStartingAccountFillsToRecordedLiveSpotRuns) {
+TEST(Factory, CreateRunnerScopesStartingAccountFillsToLiveSpotRuns) {
     const auto binance_env = NoEnv({{"KESTREL_BINANCEUS_API_KEY", "k"},
                                     {"KESTREL_BINANCEUS_API_SECRET", "s"}});
     using Clock = strategy::RunnerOptions::Clock;
@@ -2043,8 +2043,8 @@ TEST(Factory, CreateRunnerScopesStartingAccountFillsToRecordedLiveSpotRuns) {
         }));
     EXPECT_FALSE(schwab_asked);
 
-    // Live spot mode without recording never asks either: only the recorder
-    // uses the starting cost basis, never the risk gate.
+    // Live spot mode without recording and without a [database] never asks
+    // either: there is no history to read.
     auto unrecorded = config::BinanceUSConfiguration::Parse(
         WithTables(std::string(kSmaParams) + "[risk]\nmax_open_orders=1\n",
                    "live"),
@@ -2059,6 +2059,75 @@ TEST(Factory, CreateRunnerScopesStartingAccountFillsToRecordedLiveSpotRuns) {
             return FillsResult{};
         }));
     EXPECT_FALSE(unrecorded_asked);
+
+    const auto fake_state = [](const config::Configuration&,
+                               const std::string&) {
+        return types::Result<std::shared_ptr<strategy::StateStore>>(
+            std::shared_ptr<strategy::StateStore>{});
+    };
+    constexpr const char* kStatelessMaker =
+        "[strategy]\nsymbol='BTC/USD'\nquantity='0.01'\nhalf_spread_bps=4\n"
+        "max_inventory='0.1'\n";
+
+    // Unrecorded with a [database], a strategy that cannot adopt (MayAdopt is
+    // false: ma_crossover, adopt_holdings=false, stateless market_maker, or
+    // market_maker with reset_state=true) never connects or syncs either.
+    for (const auto& [name, params] :
+         std::vector<std::pair<std::string, std::string>>{
+             {"ma_crossover", std::string(kSmaParams)},
+             {"trend_ensemble", "[strategy]\nadopt_holdings=false\n"},
+             {"market_maker", std::string(kStatelessMaker)},
+             {"market_maker", std::string(kCappedMaker) + "reset_state=true\n"},
+         }) {
+        SCOPED_TRACE(name);
+        auto non_adopting = config::BinanceUSConfiguration::Parse(
+            WithTables(
+                params + "[risk]\nmax_open_orders=2\n[database]\nhost='db'\n",
+                "live"),
+            binance_env);
+        ASSERT_OK(non_adopting);
+        FakeComponents fake;
+        bool asked = false;
+        ASSERT_OK(CreateRunner(
+            name, *non_adopting, fake.Factory(), no_log, fake_state,
+            [&](const config::Configuration&, const std::string&) {
+                asked = true;
+                return FillsResult{};
+            }));
+        EXPECT_FALSE(asked);
+    }
+
+    // Unrecorded with a [database] and a strategy that may adopt
+    // (adopt_holdings=true, or stateful market_maker without reset_state), it
+    // asks: the risk gate takes what the strategy adopts at its start at the
+    // history's cost. An unreachable database only warns: the gate falls back
+    // to the startup price.
+    for (const auto& [name, params] :
+         std::vector<std::pair<std::string, std::string>>{
+             {"trend_ensemble", "[strategy]\nadopt_holdings=true\n"},
+             {"momentum_rotation",
+              "[strategy]\ntop_n=1\nadopt_holdings=true\n"},
+             {"market_maker", std::string(kCappedMaker)},
+         }) {
+        SCOPED_TRACE(name);
+        auto gate_only = config::BinanceUSConfiguration::Parse(
+            WithTables(params +
+                           "[risk]\nmax_open_orders=2\n"
+                           "[database]\nhost='db.local'\n",
+                       "live"),
+            binance_env);
+        ASSERT_OK(gate_only);
+        FakeComponents gate_only_fake;
+        bool gate_only_asked = false;
+        ASSERT_OK(CreateRunner(
+            name, *gate_only, gate_only_fake.Factory(), no_log, fake_state,
+            [&](const config::Configuration&, const std::string&) {
+                gate_only_asked = true;
+                return FillsResult(types::MakeError(
+                    types::ErrorCategory::kNetwork, "db down"));
+            }));
+        EXPECT_TRUE(gate_only_asked);
+    }
 
     // Live spot mode with recording passes venue->Name() ("recording" on
     // FakeComponents), gracefully handles a missing [database] (default
