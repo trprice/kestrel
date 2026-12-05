@@ -53,6 +53,10 @@ struct RecordingOptions {
     // (venue_latency and order_latency), in windows of latency_interval.
     bool latency = true;
     std::chrono::milliseconds latency_interval{60'000};
+    // How often a recorded live run syncs the account's fills into
+    // account_fills (and once more as it ends); zero never does. See
+    // RunnerOptions::account_sync.
+    std::chrono::milliseconds account_sync_interval{std::chrono::hours(1)};
 };
 
 // The [http] table: how the HTTP calls to the venue are watched.
@@ -167,6 +171,7 @@ struct CommonSettings {
 //   pnl_interval_ms = 60000      # snapshot period; 0: only the last one
 //   latency = true               # store venue/order latency (default true)
 //   latency_interval_ms = 60000  # one row per endpoint or metric per window
+//   account_sync_interval_ms = 3600000  # live: sync account_fills; 0: never
 //
 //   [http]                       # optional
 //   slow_request_ms = 2000       # warn about calls at least this slow

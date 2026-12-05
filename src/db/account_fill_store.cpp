@@ -3,6 +3,7 @@
 #include <spdlog/spdlog.h>
 
 #include <algorithm>
+#include <set>
 
 #include "kestrel/db/trade_store.hpp"
 #include "kestrel/trading/binanceus_trading_venue.hpp"
@@ -27,12 +28,30 @@ std::string JoinedFillSelect() {
            sql::kMillis + "af.fill_time) * 1000)::bigint";
 }
 
+// The form the venues' fills use, so a configured "zec/usdt" and a stored
+// "ZEC/USDT" share one sync mark.
+types::Symbol Normalized(const types::Symbol& symbol) {
+    return types::NormalizeSymbol(symbol).value_or(symbol);
+}
+
+std::unexpected<types::Error> CancelledSync() {
+    return types::MakeError(types::ErrorCategory::kInternal,
+                            "account_fills: sync cancelled");
+}
+
 }  // namespace
 
 Result<std::size_t> AccountFillStore::Save(const std::string& venue,
-                                           std::span<const types::Fill> fills) {
+                                           std::span<const types::Fill> fills,
+                                           const std::stop_token& stop) {
+    if (stop.stop_requested()) {
+        return CancelledSync();
+    }
     std::size_t stored = 0;
     for (std::size_t done = 0; done < fills.size();) {
+        if (stop.stop_requested()) {
+            return CancelledSync();
+        }
         const auto batch = fills.subspan(
             done, std::min(sql::kRowsPerInsert, fills.size() - done));
         std::vector<std::optional<std::string>> params;
@@ -62,7 +81,7 @@ Result<std::optional<types::Timestamp>> AccountFillStore::Newest(
         std::string("SELECT ") + sql::kMillis +
             "max(fill_time)) * 1000)::bigint FROM account_fills "
             "WHERE venue = $1 AND symbol = $2",
-        {venue, symbol});
+        {venue, Normalized(symbol)});
     if (!rows) {
         return std::unexpected(rows.error());
     }
@@ -106,6 +125,50 @@ Result<std::vector<types::Fill>> AccountFillStore::Load(
         fills.push_back(std::move(*fill));
     }
     return fills;
+}
+
+Result<types::Timestamp> AccountFillStore::MarkSynced(
+    const std::string& venue, std::span<const types::Symbol> symbols,
+    types::Timestamp fetch_started) {
+    const types::Timestamp through = fetch_started - kLateFillMargin;
+    for (const types::Symbol& symbol : symbols) {
+        auto rows = mDatabase->Query(
+            "INSERT INTO account_fill_syncs (venue, symbol, synced_through) "
+            "VALUES ($1, $2, $3) ON CONFLICT (venue, symbol) DO UPDATE SET "
+            "synced_through = GREATEST(account_fill_syncs.synced_through, "
+            "EXCLUDED.synced_through), synced_at = now()",
+            {venue, Normalized(symbol), types::FormatIso8601(through)});
+        if (!rows) {
+            return std::unexpected(rows.error());
+        }
+    }
+    return through;
+}
+
+Result<std::map<types::Symbol, types::Timestamp>>
+AccountFillStore::SyncedThrough(const std::string& venue,
+                                std::span<const types::Symbol> symbols) const {
+    std::map<types::Symbol, types::Timestamp> marks;
+    for (const types::Symbol& symbol : symbols) {
+        auto rows = mDatabase->Query(
+            std::string("SELECT ") + sql::kMillis +
+                "synced_through) * 1000)::bigint FROM account_fill_syncs "
+                "WHERE venue = $1 AND symbol = $2",
+            {venue, Normalized(symbol)});
+        if (!rows) {
+            return std::unexpected(rows.error());
+        }
+        if (rows->empty() || rows->front().empty()) {
+            continue;
+        }
+        auto through = sql::ParseMillis(rows->front()[0],
+                                        "account_fill_syncs: synced_through");
+        if (!through) {
+            return std::unexpected(through.error());
+        }
+        marks.emplace(symbol, *through);
+    }
+    return marks;
 }
 
 Result<std::vector<AccountFill>> AccountFillStore::LoadWithRuns(
@@ -197,52 +260,359 @@ Result<std::vector<types::Fill>> AccountFillStore::LoadUpTo(
     return fills;
 }
 
-// Re-read before the newest stored fill: a venue may report a fill late
-// (Schwab's transactions can lag the executions they index), after a newer
-// one was stored.
-constexpr std::chrono::hours kSyncOverlap{1};
+namespace {
+
+// Which of the fields CompareRunFills compares differ between two fills
+// with the same fill ID.
+std::vector<FillField> DifferingFields(const types::Fill& run,
+                                       const types::Fill& venue) {
+    std::vector<FillField> fields;
+    if (run.symbol != venue.symbol) {
+        fields.push_back(FillField::kSymbol);
+    }
+    if (run.order_id != venue.order_id) {
+        fields.push_back(FillField::kOrderId);
+    }
+    if (run.side != venue.side) {
+        fields.push_back(FillField::kSide);
+    }
+    if (run.quantity != venue.quantity) {
+        fields.push_back(FillField::kQuantity);
+    }
+    if (run.price != venue.price) {
+        fields.push_back(FillField::kPrice);
+    }
+    if (run.fee != venue.fee) {
+        fields.push_back(FillField::kFee);
+    }
+    if (run.fee_asset != venue.fee_asset) {
+        fields.push_back(FillField::kFeeAsset);
+    }
+    return fields;
+}
+
+
+Result<std::vector<types::Fill>> ParseFills(
+    const std::vector<Database::Row>& rows) {
+    std::vector<types::Fill> fills;
+    fills.reserve(rows.size());
+    for (const auto& row : rows) {
+        auto fill = sql::ParseFill(row);
+        if (!fill) {
+            return std::unexpected(fill.error());
+        }
+        fills.push_back(std::move(*fill));
+    }
+    return fills;
+}
+
+// Orders placed from 5 minutes before a run started to a day after it ended
+// can be its own, as BackfillAccountOrders matches them.
+constexpr std::chrono::minutes kPlacedBeforeStart{5};
+constexpr std::chrono::hours kPlacedAfterEnd{24};
+
+}  // namespace
+
+std::string_view ToString(FillField field) {
+    switch (field) {
+        case FillField::kSymbol:
+            return "symbol";
+        case FillField::kOrderId:
+            return "order_id";
+        case FillField::kSide:
+            return "side";
+        case FillField::kQuantity:
+            return "quantity";
+        case FillField::kPrice:
+            return "price";
+        case FillField::kFee:
+            return "fee";
+        case FillField::kFeeAsset:
+            return "fee_asset";
+    }
+    return "?";
+}
+
+std::optional<types::Timestamp> RunFillCheck::CheckedThrough() const {
+    std::optional<types::Timestamp> earliest;
+    for (const types::Symbol& symbol : symbols) {
+        const auto mark = synced_through.find(symbol);
+        if (mark == synced_through.end()) {
+            return std::nullopt;
+        }
+        earliest = earliest ? std::min(*earliest, mark->second) : mark->second;
+    }
+    return earliest;
+}
+
+bool RunFillCheck::Verifiable() const {
+    if (!run.ended_at || symbols.empty() || !comparison.unsynced.empty()) {
+        return false;
+    }
+    return std::ranges::all_of(symbols, [&](const types::Symbol& symbol) {
+        const auto mark = synced_through.find(symbol);
+        return mark != synced_through.end() && mark->second >= *run.ended_at;
+    });
+}
+
+RunFillComparison CompareRunFills(
+    std::span<const types::Fill> run_fills,
+    std::span<const types::Fill> venue_fills,
+    std::optional<types::Timestamp> ended_at,
+    const std::map<types::Symbol, types::Timestamp>& synced_through) {
+    RunFillComparison out;
+    // Both tables key fills by fill ID (per run, per venue), so each side
+    // holds an ID at most once.
+    std::map<std::string, const types::Fill*> venue_by_id;
+    for (const types::Fill& fill : venue_fills) {
+        venue_by_id.emplace(fill.fill_id, &fill);
+    }
+    std::set<std::string> paired;
+    for (const types::Fill& run : run_fills) {
+        const auto venue = venue_by_id.find(run.fill_id);
+        if (venue == venue_by_id.end()) {
+            const auto mark = synced_through.find(run.symbol);
+            if (mark == synced_through.end() || run.time >= mark->second) {
+                out.unsynced.push_back(run);
+            } else {
+                out.not_on_venue.push_back(run);
+            }
+            continue;
+        }
+        paired.insert(run.fill_id);
+        auto fields = DifferingFields(run, *venue->second);
+        if (fields.empty()) {
+            ++out.matched;
+        } else {
+            out.mismatched.push_back(RunFillComparison::Mismatch{
+                run, *venue->second, std::move(fields)});
+        }
+    }
+    for (const types::Fill& venue : venue_fills) {
+        if (paired.contains(venue.fill_id)) {
+            continue;
+        }
+        if (ended_at && venue.time > *ended_at) {
+            out.after_end.push_back(venue);
+        } else {
+            out.missed.push_back(venue);
+        }
+    }
+    return out;
+}
+
+Result<RunFillCheck> AccountFillStore::CheckRun(std::int64_t run_id) const {
+    const std::string id = std::to_string(run_id);
+    auto runs = mDatabase->Query(
+        std::string("SELECT strategy, venue, mode, ") + sql::kMillis +
+            "started_at) * 1000)::bigint, " + sql::kMillis +
+            "ended_at) * 1000)::bigint FROM runs WHERE run_id = $1",
+        {id});
+    if (!runs) {
+        return std::unexpected(runs.error());
+    }
+    if (runs->empty()) {
+        return types::MakeError(types::ErrorCategory::kNotFound,
+                                "no run " + id);
+    }
+    const auto& row = (*runs)[0];
+    if (row.size() < 5 || !row[0] || !row[1] || !row[2]) {
+        return types::MakeError(types::ErrorCategory::kParse,
+                                "runs: malformed row for run " + id);
+    }
+    RunFillCheck check;
+    check.run.run_id = run_id;
+    check.run.strategy = *row[0];
+    check.run.venue = *row[1];
+    check.run.mode = *row[2];
+    auto started = sql::ParseMillis(row[3], "runs: started_at");
+    if (!started) {
+        return std::unexpected(started.error());
+    }
+    check.run.started_at = *started;
+    if (row[4]) {
+        auto ended = sql::ParseMillis(row[4], "runs: ended_at");
+        if (!ended) {
+            return std::unexpected(ended.error());
+        }
+        check.run.ended_at = *ended;
+    }
+    if (check.run.mode != "live") {
+        return types::MakeError(
+            types::ErrorCategory::kInvalidArgument,
+            "run " + id + " is a " + check.run.mode +
+                " run: only a live run has an account to check against");
+    }
+
+    auto run_rows = mDatabase->Query(
+        "SELECT " + sql::FillSelect() +
+            " FROM fills WHERE run_id = $1 ORDER BY fill_time, fill_id",
+        {id});
+    if (!run_rows) {
+        return std::unexpected(run_rows.error());
+    }
+    auto run_fills = ParseFills(*run_rows);
+    if (!run_fills) {
+        return std::unexpected(run_fills.error());
+    }
+
+    // The run's orders: recorded under its run_id; seen in its own fills,
+    // counting their fills from 5 minutes before the start or, for an order
+    // recorded under another run (one the run adopted), from the start, so
+    // the earlier run's fills of it are not counted against this one while
+    // the fills after the start that this run missed still are; or carrying
+    // its run_id in a `kst-` client order ID (an order whose run_orders row
+    // was lost) placed while it could have run. With no run_orders row there
+    // is no placement time, so the fill time stands in.
+    std::optional<std::string> placed_until;
+    if (check.run.ended_at) {
+        placed_until = types::FormatIso8601(*check.run.ended_at +
+                                            kPlacedAfterEnd);
+    }
+    auto venue_rows = mDatabase->Query(
+        "SELECT " + JoinedFillSelect() +
+            " FROM account_fills af "
+            "LEFT JOIN run_orders ro USING (venue, symbol, order_id) "
+            "WHERE af.venue = $1 AND (ro.run_id = $2 "
+            "OR EXISTS (SELECT 1 FROM fills f WHERE f.run_id = $2 "
+            "AND f.fill_id = af.fill_id) "
+            "OR (((ro.run_id IS NULL AND af.fill_time >= $4::timestamptz) "
+            "OR (ro.run_id <> $2 AND af.fill_time >= $6::timestamptz)) "
+            "AND EXISTS (SELECT 1 FROM fills f WHERE f.run_id = $2 "
+            "AND f.symbol = af.symbol AND f.order_id = af.order_id)) "
+            "OR (ro.run_id IS NULL "
+            "AND COALESCE(NULLIF(af.client_order_id, ''), "
+            "ro.client_order_id, '') LIKE $3 "
+            "AND COALESCE(ro.placed_at, af.fill_time) >= $4::timestamptz "
+            "AND ($5::timestamptz IS NULL "
+            "OR COALESCE(ro.placed_at, af.fill_time) <= $5::timestamptz))) "
+            "ORDER BY af.fill_time, af.fill_id",
+        {check.run.venue, id, "kst-" + id + "-%",
+         types::FormatIso8601(check.run.started_at - kPlacedBeforeStart),
+         placed_until, types::FormatIso8601(check.run.started_at)});
+    if (!venue_rows) {
+        return std::unexpected(venue_rows.error());
+    }
+    auto venue_fills = ParseFills(*venue_rows);
+    if (!venue_fills) {
+        return std::unexpected(venue_fills.error());
+    }
+
+    auto configured_symbols = mDatabase->Query(
+        "SELECT unnest(symbols) FROM runs WHERE run_id = $1", {id});
+    if (!configured_symbols) {
+        return std::unexpected(configured_symbols.error());
+    }
+    for (const auto& sym_row : *configured_symbols) {
+        if (!sym_row.empty() && sym_row[0] && !sym_row[0]->empty()) {
+            types::Symbol sym = Normalized(*sym_row[0]);
+            check.run.symbols.push_back(sym);
+            check.symbols.insert(std::move(sym));
+        }
+    }
+    auto recorded_symbols = mDatabase->Query(
+        "SELECT DISTINCT symbol FROM run_orders WHERE run_id = $1 "
+        "UNION SELECT DISTINCT symbol FROM pnl_snapshots WHERE run_id = $1",
+        {id});
+    if (!recorded_symbols) {
+        return std::unexpected(recorded_symbols.error());
+    }
+    for (const auto& sym_row : *recorded_symbols) {
+        if (!sym_row.empty() && sym_row[0] && !sym_row[0]->empty()) {
+            check.symbols.insert(Normalized(*sym_row[0]));
+        }
+    }
+    for (const auto* fills : {&*run_fills, &*venue_fills}) {
+        for (const types::Fill& fill : *fills) {
+            check.symbols.insert(fill.symbol);
+        }
+    }
+    const std::vector<types::Symbol> symbols(check.symbols.begin(),
+                                             check.symbols.end());
+    auto marks = SyncedThrough(check.run.venue, symbols);
+    if (!marks) {
+        return std::unexpected(marks.error());
+    }
+    check.synced_through = std::move(*marks);
+    check.run_fills = run_fills->size();
+    check.venue_fills = venue_fills->size();
+    check.comparison =
+        CompareRunFills(*run_fills, *venue_fills, check.run.ended_at,
+                        check.synced_through);
+    return check;
+}
 
 Result<types::Timestamp> SyncStart(const AccountFillStore& store,
                                    const std::string& venue,
                                    const std::vector<types::Symbol>& symbols,
-                                   types::Timestamp first_since) {
+                                   types::Timestamp first_since,
+                                   const std::stop_token& stop) {
+    if (stop.stop_requested()) {
+        return CancelledSync();
+    }
     if (symbols.empty()) {
         return first_since;
     }
+    auto marks = store.SyncedThrough(venue, symbols);
+    if (!marks) {
+        return std::unexpected(marks.error());
+    }
     std::optional<types::Timestamp> start;
     for (const types::Symbol& symbol : symbols) {
-        auto newest = store.Newest(venue, symbol);
-        if (!newest) {
-            return std::unexpected(newest.error());
+        if (stop.stop_requested()) {
+            return CancelledSync();
+        }
+        std::optional<types::Timestamp> known;
+        if (const auto mark = marks->find(symbol); mark != marks->end()) {
+            known = mark->second;
+        } else {
+            auto newest = store.Newest(venue, symbol);
+            if (!newest) {
+                return std::unexpected(newest.error());
+            }
+            known = *newest;
         }
         const types::Timestamp candidate =
-            *newest ? **newest - kSyncOverlap : first_since;
+            known ? *known - kSyncOverlap : first_since;
         start = start ? std::min(*start, candidate) : candidate;
     }
     return *start;
 }
 
-Result<FillSync> SyncAccountFills(trading::TradingVenue& venue,
-                                  AccountFillStore& store,
-                                  const std::vector<types::Symbol>& symbols,
-                                  types::Timestamp first_since) {
+Result<FillSync> SyncAccountFills(
+    trading::TradingVenue& venue, AccountFillStore& store,
+    const std::vector<types::Symbol>& symbols, types::Timestamp first_since,
+    const std::function<types::Timestamp()>& clock,
+    const std::stop_token& stop) {
+    if (stop.stop_requested()) {
+        return CancelledSync();
+    }
     const std::string name(venue.Name());
-    auto start = SyncStart(store, name, symbols, first_since);
+    auto start = SyncStart(store, name, symbols, first_since, stop);
     if (!start) {
         return std::unexpected(start.error());
     }
     FillSync sync;
     sync.since = *start;
-    auto fills = venue.GetFills(sync.since);
+    const types::Timestamp fetch_started = clock();
+    auto fills = venue.GetFillsUntilStopped(sync.since, stop);
     if (!fills) {
         return std::unexpected(fills.error());
     }
     sync.fetched = fills->size();
-    auto stored = store.Save(name, *fills);
+    auto stored = store.Save(name, *fills, stop);
     if (!stored) {
         return std::unexpected(stored.error());
     }
+    if (stop.stop_requested()) {
+        return CancelledSync();
+    }
     sync.stored = *stored;
+    auto marked = store.MarkSynced(name, symbols, fetch_started);
+    if (!marked) {
+        return std::unexpected(marked.error());
+    }
+    sync.through = *marked;
     return sync;
 }
 
@@ -252,8 +622,9 @@ Result<StartingFills> SyncAndLoadStartingFills(
     std::span<const std::string> assets,
     const std::function<types::Timestamp()>& clock) {
     const types::Timestamp now = clock();
-    const auto synced = SyncAccountFills(
-        venue, store, symbols, now - std::chrono::days(kFirstSyncDays));
+    const auto synced =
+        SyncAccountFills(venue, store, symbols,
+                         now - std::chrono::days(kFirstSyncDays), clock);
     if (synced) {
         spdlog::info(
             "account_fills: synced {} fills from {} ({} new) before working "

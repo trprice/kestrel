@@ -216,6 +216,10 @@ class TimedVenue final : public trading::TradingVenue {
         types::Timestamp since) override {
         return mVenue->GetFills(since);
     }
+    types::Result<std::vector<types::Fill>> GetFillsUntilStopped(
+        types::Timestamp since, const std::stop_token& stop) override {
+        return mVenue->GetFillsUntilStopped(since, stop);
+    }
     types::Result<std::vector<types::Position>> GetPositions() override {
         return mVenue->GetPositions();
     }
@@ -659,6 +663,10 @@ class OrderTracker : public trading::TradingVenue {
     types::Result<std::vector<types::Fill>> GetFills(
         types::Timestamp since) override {
         return mVenue->GetFills(since);
+    }
+    types::Result<std::vector<types::Fill>> GetFillsUntilStopped(
+        types::Timestamp since, const std::stop_token& stop) override {
+        return mVenue->GetFillsUntilStopped(since, stop);
     }
     types::Result<std::vector<types::Position>> GetPositions() override {
         return mVenue->GetPositions();
@@ -2358,6 +2366,8 @@ Runner::Runner(std::shared_ptr<data::DataSource> data_source,
                     ? mOptions.order_latency_source
                     : [stats] { return stats->TakeWindow(); });
         }
+        mRecorder->SyncAccountFills(mOptions.account_sync_interval,
+                                    mOptions.account_sync);
         const std::weak_ptr<RunRecorder> weak_recorder = mRecorder;
         auto note_order = [weak_recorder](const types::RecordedOrder& order) {
             if (auto recorder = weak_recorder.lock()) {
@@ -3643,6 +3653,17 @@ types::Result<void> Runner::Run() {
         if (mRecorder && mRecorder->HasQueuedOrders()) {
             const SteadyTime flush = steady + RunRecorder::kOrderFlushInterval;
             deadline = deadline ? std::min(*deadline, flush) : flush;
+        }
+        if (const auto due = mRecorder ? mRecorder->AccountSyncDue(mClock())
+                                       : std::nullopt) {
+            // The account sync starts (and is logged) on time even when
+            // nothing else wakes the loop. At most a minute, like the session
+            // events.
+            const auto wait = std::clamp<types::Timestamp::duration>(
+                *due - mClock(), types::Timestamp::duration::zero(),
+                std::chrono::minutes(1));
+            const SteadyTime at = steady + wait;
+            deadline = deadline ? std::min(*deadline, at) : at;
         }
         auto event = Pop(deadline);
         CheckSession(mClock());

@@ -213,11 +213,36 @@ Result<std::vector<types::RecordedOrder>> LoadRunOrders(
 
 Result<std::unique_ptr<TradeStore>> TradeStore::StartRun(
     std::shared_ptr<Database> database, const RunInfo& info) {
+    std::vector<std::optional<std::string>> params = {
+        info.strategy, info.venue, info.mode,
+        types::FormatIso8601(info.started)};
+    std::string symbols_sql = "'{}'::text[]";
+    std::vector<types::Symbol> normalized;
+    for (const auto& raw : info.symbols) {
+        if (raw.empty()) {
+            continue;
+        }
+        types::Symbol sym = types::NormalizeSymbol(raw).value_or(raw);
+        if (std::ranges::find(normalized, sym) == normalized.end()) {
+            normalized.push_back(std::move(sym));
+        }
+    }
+    if (!normalized.empty()) {
+        symbols_sql = "ARRAY[";
+        for (std::size_t i = 0; i < normalized.size(); ++i) {
+            if (i > 0) {
+                symbols_sql += ", ";
+            }
+            symbols_sql += "$" + std::to_string(params.size() + 1);
+            params.emplace_back(normalized[i]);
+        }
+        symbols_sql += "]";
+    }
     auto rows = database->Query(
-        "INSERT INTO runs (strategy, venue, mode, started_at) "
-        "VALUES ($1, $2, $3, $4) RETURNING run_id",
-        {info.strategy, info.venue, info.mode,
-         types::FormatIso8601(info.started)});
+        "INSERT INTO runs (strategy, venue, mode, started_at, symbols) "
+        "VALUES ($1, $2, $3, $4, " +
+            symbols_sql + ") RETURNING run_id",
+        params);
     if (!rows) {
         return std::unexpected(rows.error());
     }

@@ -229,6 +229,7 @@ Whether `run` stores what it does in the `[database]`; see
 | `pnl_interval_ms` | P&L snapshot period (default 60000; 0: only the last one) |
 | `latency` | also store venue HTTP and order-side latency (`venue_latency`, `order_latency`; default `true`) |
 | `latency_interval_ms` | one row per endpoint or metric per window (default 60000) |
+| `account_sync_interval_ms` | live runs on Binance.US, Kraken and Schwab: how often the account's fills are synced into `account_fills` while the run goes on, and once more as it ends, so the run can be checked against them (`account --check-run`); default 3600000 (an hour), at least 60000, 0 never |
 
 ## `[http]`
 

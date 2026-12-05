@@ -1503,6 +1503,70 @@ TEST_F(RunnerTest, SnapshotsPnlWhileRunning) {
     EXPECT_GE(log->snapshots.size(), 2u);
 }
 
+// The account sync in the options reaches the recorder: it runs while the
+// run goes on.
+TEST_F(RunnerTest, SyncsTheAccountWhileRunning) {
+    options.trade_log = std::make_shared<kestrel::testing::FakeTradeLog>();
+    options.fill_poll_interval = std::chrono::milliseconds(2);
+    options.account_sync_interval = std::chrono::milliseconds(1);
+    std::atomic<int> syncs{0};
+    options.account_sync = [&]() -> types::Result<types::FillSync> {
+        ++syncs;
+        return types::FillSync{};
+    };
+    std::atomic<int> ticks{0};
+    runner = std::make_unique<strategy::Runner>(
+        data, venue, std::move(strategy_owner), options,
+        [&ticks] { return Hour(5) + std::chrono::milliseconds(10 * ticks++); });
+    auto started = strategy->started.get_future();
+    thread = std::thread([this] { result = runner->Run(); });
+    started.wait();
+    for (int i = 0; i < 1000 && syncs < 2; ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+    EXPECT_GE(syncs, 2);
+    Finish();
+}
+
+// With the clock standing still no sync falls due, so the one sync is the
+// last, as the run ends.
+TEST_F(RunnerTest, SyncsTheAccountOnceMoreAtTheEnd) {
+    options.trade_log = std::make_shared<kestrel::testing::FakeTradeLog>();
+    std::atomic<int> syncs{0};
+    options.account_sync = [&]() -> types::Result<types::FillSync> {
+        ++syncs;
+        return types::FillSync{};
+    };
+    Start();
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    EXPECT_EQ(syncs, 0);
+    Finish();
+    EXPECT_EQ(syncs, 1);
+}
+
+// Nothing else wakes the loop (no polling, no quotes, no timer): it still
+// wakes for the sync.
+TEST_F(RunnerTest, WakesForTheAccountSyncWhenNothingElseDoes) {
+    options.trade_log = std::make_shared<kestrel::testing::FakeTradeLog>();
+    options.fill_poll_interval = std::chrono::milliseconds(0);
+    options.account_sync_interval = std::chrono::milliseconds(50);
+    std::atomic<int> syncs{0};
+    options.account_sync = [&]() -> types::Result<types::FillSync> {
+        ++syncs;
+        return types::FillSync{};
+    };
+    runner = std::make_unique<strategy::Runner>(
+        data, venue, std::move(strategy_owner), options);  // the real clock
+    auto started = strategy->started.get_future();
+    thread = std::thread([this] { result = runner->Run(); });
+    started.wait();
+    for (int i = 0; i < 1000 && syncs < 1; ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+    EXPECT_GE(syncs, 1);
+    Finish();
+}
+
 TEST_F(RunnerTest, RecordsNothingWithoutATradeLog) {
     venue->fills = {FillAt("f1", 6)};
     Build();

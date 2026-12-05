@@ -154,19 +154,23 @@ types::Result<HttpResponse> TimedHttpClient::Send(const HttpRequest& request) {
     return response;
 }
 
-LatencyStats& HttpLatency() {
-    static LatencyStats stats;
+namespace {
+
+const std::shared_ptr<LatencyStats>& SharedHttpLatency() {
+    static const auto stats = std::make_shared<LatencyStats>();
     return stats;
 }
+
+}  // namespace
+
+LatencyStats& HttpLatency() { return *SharedHttpLatency(); }
 
 std::shared_ptr<HttpClient> MakeTimedHttpClient(
     std::chrono::milliseconds slow_threshold,
     std::optional<std::chrono::milliseconds> request_timeout) {
-    // A non-owning shared_ptr: the statistics live for the whole process.
     return std::make_shared<TimedHttpClient>(
-        SharedHttpClient(),
-        std::shared_ptr<LatencyStats>(&HttpLatency(), [](LatencyStats*) {}),
-        slow_threshold, std::chrono::steady_clock::now, request_timeout);
+        SharedHttpClient(), SharedHttpLatency(), slow_threshold,
+        std::chrono::steady_clock::now, request_timeout);
 }
 
 }  // namespace kestrel::net

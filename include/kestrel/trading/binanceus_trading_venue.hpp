@@ -111,6 +111,8 @@ class BinanceUSTradingVenue : public TradingVenue {
         std::string_view symbol, std::string_view order_id) override;
     types::Result<std::vector<types::Fill>> GetFills(
         types::Timestamp since) override;
+    types::Result<std::vector<types::Fill>> GetFillsUntilStopped(
+        types::Timestamp since, const std::stop_token& stop) override;
     types::Result<std::vector<types::Position>> GetPositions() override;
     types::Result<std::vector<types::Balance>> GetBalances() override;
     types::Result<std::unique_ptr<data::Subscription>> StreamExecutions(

@@ -1428,12 +1428,20 @@ Result<types::OrderStatus> BinanceUSTradingVenue::GetOrder(
 
 Result<std::vector<types::Fill>> BinanceUSTradingVenue::GetFills(
     types::Timestamp since) {
+    return GetFillsUntilStopped(since, {});
+}
+
+Result<std::vector<types::Fill>> BinanceUSTradingVenue::GetFillsUntilStopped(
+    types::Timestamp since, const std::stop_token& stop) {
     const auto now =
         mClock() + std::chrono::milliseconds(
                        std::max<std::int64_t>(0, mApi.ClockOffsetMs()));
     std::vector<types::Fill> out;
 
     for (const auto& symbol : mSymbols) {
+        if (stop.stop_requested()) {
+            return MakeError(ErrorCategory::kInternal, "binanceus: cancelled");
+        }
         auto native = data::ToBinanceUSSymbol(symbol);
         if (!native) {
             return std::unexpected(native.error());
@@ -1441,6 +1449,10 @@ Result<std::vector<types::Fill>> BinanceUSTradingVenue::GetFills(
         std::set<std::int64_t> seen;
         types::Timestamp start = since;
         while (start <= now) {
+            if (stop.stop_requested()) {
+                return MakeError(ErrorCategory::kInternal,
+                                 "binanceus: cancelled");
+            }
             const auto end =
                 std::min(now, types::Timestamp(start + kTradeWindow -
                                                std::chrono::milliseconds(1)));

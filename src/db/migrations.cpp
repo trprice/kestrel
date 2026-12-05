@@ -252,6 +252,25 @@ CREATE TABLE order_latency (
     PRIMARY KEY (run_id, window_start, metric)
 );
 )sql"},
+        // Through when `account_fills` is known complete for a venue and
+        // symbol: 5 minutes before the newest successful sync started
+        // fetching (db::kLateFillMargin, for fills the venue shows late). A
+        // sync that finds nothing new leaves no row in `account_fills`, so
+        // without this a run's check could not tell "no fills" from "not
+        // synced", and syncs could not start where the last one left off.
+        // `runs.symbols` records the symbols configured for each run so a
+        // quiet run can still verify its sync marks.
+        {16, "create account fill sync table", R"sql(
+ALTER TABLE runs
+    ADD COLUMN symbols TEXT[] NOT NULL DEFAULT '{}';
+CREATE TABLE account_fill_syncs (
+    venue          TEXT        NOT NULL,
+    symbol         TEXT        NOT NULL,
+    synced_through TIMESTAMPTZ NOT NULL,
+    synced_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
+    PRIMARY KEY (venue, symbol)
+);
+)sql"},
     };
     return kMigrations;
 }

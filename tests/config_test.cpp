@@ -6,6 +6,7 @@
 #include <filesystem>
 #include <fstream>
 #include <thread>
+#include <tuple>
 
 #include "binanceus_trading_test_support.hpp"
 #include "kestrel/backtest/replay_data_source.hpp"
@@ -1737,6 +1738,8 @@ TEST(Config, RecordingSectionIsParsed) {
     EXPECT_EQ(off->GetRecording().pnl_interval, std::chrono::seconds(60));
     EXPECT_TRUE(off->GetRecording().latency);
     EXPECT_EQ(off->GetRecording().latency_interval, std::chrono::seconds(60));
+    EXPECT_EQ(off->GetRecording().account_sync_interval,
+              std::chrono::hours(1));
 
     auto on = config::BinanceUSConfiguration::Parse(
         WithTables("[recording]\nenabled=true\npnl_interval_ms=5000\n"),
@@ -1753,12 +1756,27 @@ TEST(Config, RecordingSectionIsParsed) {
     EXPECT_EQ(latency->GetRecording().latency_interval,
               std::chrono::seconds(15));
 
+    auto sync = config::BinanceUSConfiguration::Parse(
+        WithTables("[recording]\naccount_sync_interval_ms=600000\n"),
+        NoEnv());
+    ASSERT_OK(sync);
+    EXPECT_EQ(sync->GetRecording().account_sync_interval,
+              std::chrono::minutes(10));
+    auto never = config::BinanceUSConfiguration::Parse(
+        WithTables("[recording]\naccount_sync_interval_ms=0\n"), NoEnv());
+    ASSERT_OK(never);
+    EXPECT_EQ(never->GetRecording().account_sync_interval,
+              std::chrono::milliseconds::zero());
+
     for (const char* bad :
          {"[recording]\nenabled='yes'\n", "[recording]\npnl_interval_ms=-1\n",
           "[recording]\npnl_interval_ms=1.5\n", "[recording]\nenable=true\n",
           "[recording]\nlatency='yes'\n",
           "[recording]\nlatency_interval_ms=0\n",
-          "[recording]\nlatency_interval_ms=2.5\n"}) {
+          "[recording]\nlatency_interval_ms=2.5\n",
+          "[recording]\naccount_sync_interval_ms=59999\n",
+          "[recording]\naccount_sync_interval_ms=-1\n",
+          "[recording]\naccount_sync_interval_ms='1h'\n"}) {
         EXPECT_FALSE(
             config::BinanceUSConfiguration::Parse(WithTables(bad), NoEnv())
                 .has_value())
@@ -2084,6 +2102,106 @@ TEST(Factory, CreateRunnerScopesStartingAccountFillsToRecordedLiveSpotRuns) {
         });
     ASSERT_FALSE(failed.has_value());
     EXPECT_NE(failed.error().message.find("account fills"), std::string::npos);
+}
+
+// A recorded live run on a venue whose fills are account-wide gets an
+// account_fills sync bound to its own venue instance; paper and unrecorded
+// runs, other venues and a zero interval get none.
+TEST(Factory, CreateRunnerSyncsAccountFillsOnRecordedLiveRuns) {
+    const auto binance_env = NoEnv({{"KESTREL_BINANCEUS_API_KEY", "k"},
+                                    {"KESTREL_BINANCEUS_API_SECRET", "s"}});
+    using SyncResult = types::Result<strategy::RunnerOptions::AccountSync>;
+    const auto fake_log = [](const config::Configuration&, const std::string&,
+                             const std::string&) {
+        return types::Result<std::shared_ptr<trading::TradeLog>>(
+            std::make_shared<kestrel::testing::FakeTradeLog>());
+    };
+    const auto no_state = [](const config::Configuration&, const std::string&) {
+        return types::Result<std::shared_ptr<strategy::StateStore>>(
+            types::MakeError(types::ErrorCategory::kInternal, "not asked"));
+    };
+    const auto no_fills = [](const config::Configuration&, const std::string&) {
+        return types::Result<strategy::RunnerOptions::StartingFillsLoader>(
+            types::MakeError(types::ErrorCategory::kNotFound, "no database"));
+    };
+    struct Asked {
+        int times = 0;
+        std::shared_ptr<trading::TradingVenue> venue;
+    };
+    const auto sync_for = [](Asked& asked) {
+        return [&asked](const config::Configuration&,
+                        const std::shared_ptr<trading::TradingVenue>& venue) {
+            ++asked.times;
+            asked.venue = venue;
+            return SyncResult(strategy::RunnerOptions::AccountSync([] {
+                return types::Result<types::FillSync>(types::FillSync{});
+            }));
+        };
+    };
+    const auto parse = [&](const std::string& extra, const char* mode) {
+        return config::BinanceUSConfiguration::Parse(
+            WithTables(std::string(kSmaParams) +
+                           "[risk]\nmax_open_orders=1\n" + extra,
+                       mode),
+            std::string(mode) == "live" ? binance_env : NoEnv());
+    };
+    const std::string recorded = "[recording]\nenabled=true\n";
+
+    // Recorded, live, account-wide fills: asked once, with the run's venue.
+    auto live = parse(recorded, "live");
+    ASSERT_OK(live);
+    FakeComponents shared;
+    shared.venue->shared_account_fills = true;
+    Asked asked;
+    ASSERT_OK(CreateRunner("ma_crossover", *live, shared.Factory(), fake_log,
+                           no_state, no_fills, sync_for(asked)));
+    EXPECT_EQ(asked.times, 1);
+    ASSERT_NE(asked.venue, nullptr);
+    EXPECT_EQ(asked.venue->Name(), "recording");
+    const int calls_before = shared.venue->get_fills_calls;
+    ASSERT_OK(asked.venue->GetFills(types::Timestamp{}));
+    EXPECT_EQ(shared.venue->get_fills_calls, calls_before + 1);
+
+    // A venue whose fills are only its own, a zero interval, paper mode and
+    // an unrecorded run are never asked.
+    for (const auto& [extra, mode, account_wide] :
+         std::vector<std::tuple<std::string, const char*, bool>>{
+             {recorded, "live", false},
+             {recorded + "account_sync_interval_ms=0\n", "live", true},
+             {recorded, "paper", true},
+             {"", "live", true}}) {
+        auto cfg = parse(extra, mode);
+        ASSERT_OK(cfg);
+        FakeComponents fake;
+        fake.venue->shared_account_fills = account_wide;
+        Asked never;
+        ASSERT_OK(CreateRunner("ma_crossover", *cfg, fake.Factory(), fake_log,
+                               no_state, no_fills, sync_for(never)));
+        EXPECT_EQ(never.times, 0) << extra << mode;
+    }
+
+    // No [database] (kNotFound) runs without the sync; any other failure to
+    // set it up is fatal, as recording is.
+    FakeComponents no_db;
+    no_db.venue->shared_account_fills = true;
+    ASSERT_OK(CreateRunner(
+        "ma_crossover", *live, no_db.Factory(), fake_log, no_state, no_fills,
+        [](const config::Configuration&,
+           const std::shared_ptr<trading::TradingVenue>&) {
+            return SyncResult(
+                types::MakeError(types::ErrorCategory::kNotFound, "none"));
+        }));
+    FakeComponents broken;
+    broken.venue->shared_account_fills = true;
+    auto failed = CreateRunner(
+        "ma_crossover", *live, broken.Factory(), fake_log, no_state, no_fills,
+        [](const config::Configuration&,
+           const std::shared_ptr<trading::TradingVenue>&) {
+            return SyncResult(
+                types::MakeError(types::ErrorCategory::kNetwork, "db down"));
+        });
+    ASSERT_FALSE(failed.has_value());
+    EXPECT_NE(failed.error().message.find("account sync"), std::string::npos);
 }
 
 TEST(Factory, ValidateForRunRefusesUnsafeLiveModes) {

@@ -53,6 +53,10 @@ class SessionGatedVenue final : public TradingVenue {
         types::Timestamp since) override {
         return mVenue->GetFills(since);
     }
+    types::Result<std::vector<types::Fill>> GetFillsUntilStopped(
+        types::Timestamp since, const std::stop_token& stop) override {
+        return mVenue->GetFillsUntilStopped(since, stop);
+    }
     types::Result<std::vector<types::Position>> GetPositions() override {
         return mVenue->GetPositions();
     }

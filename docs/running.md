@@ -54,7 +54,7 @@ for the config file.
 | `trades --from <date> --to <date> [--store]` | the venue's public trades per symbol, a day at a time (Binance.US); `--store` saves them for `backtest --quotes-from-trades` |
 | `run <strategy>` | trades a strategy on live data, through the paper or live venue; with `[alerts]` configured, posts error lines, notices and start/stop messages to Discord and pings a dead-man's-switch heartbeat while the runner's loop turns (see [configuration.md](configuration.md#alerts)) |
 | `alert [message] [--heartbeat]` | sends a test message to the Discord webhook, a test ping to the configured heartbeat (`--heartbeat`), or both, to check `[alerts]` before a run |
-| `account [--days N] [--order ID] [--store] [--backfill-orders]` | the venue's balances, positions, open orders and the fills of the last `N` days (default 7), and one order by ID; on Kraken, also the account's maker and taker fees on the `[general] symbols`; `--store` syncs fills into `account_fills`; `--backfill-orders` looks up unchecked Binance.US `account_fills` orders (`GET /api/v3/order`, weight 4 each) and records Kestrel's orders in `run_orders`; read-only on the venue |
+| `account [--days N] [--order ID] [--store] [--backfill-orders] [--check-run RUN_ID]` | the venue's balances, positions, open orders and the fills of the last `N` days (default 7), and one order by ID; on Kraken, also the account's maker and taker fees on the `[general] symbols`; `--store` syncs fills into `account_fills`; `--backfill-orders` looks up unchecked Binance.US `account_fills` orders (`GET /api/v3/order`, weight 4 each) and records Kestrel's orders in `run_orders`; `--check-run` checks a live run's fills against `account_fills` (alone, it reads only the database); read-only on the venue |
 | `order <buy\|sell> <symbol> <quantity> [--limit P \| --stop P] [--tif gtc\|ioc\|fok\|day] [--post-only] [--client-id ID] [--no-risk] (--test \| --confirm)` | one order on the live venue, checked against the `[risk]` limits that apply to one order; Binance.US refuses `day`, and a stop order must be `gtc` (the default); `--post-only` makes a limit order refused rather than take liquidity; `--confirm` with a `[database]` also records the order in `run_orders` (`run_id` NULL) |
 | `cancel <order_id> \| --all --confirm` | cancels one order, or every open order on the configured symbols, on the live venue |
 | `authorize [--status]` | Schwab only: authorizes Kestrel to use the account and saves its tokens; `--status` shows when they expire |
@@ -524,6 +524,7 @@ way to check that live credentials work:
 ./build/kestrel_app -c live.toml account --order 412845258
 ./build/kestrel_app -c live.toml account --store            # also sync fills into account_fills
 ./build/kestrel_app -c live.toml account --backfill-orders  # look up older Binance.US orders once
+./build/kestrel_app -c live.toml account --check-run 42      # check run 42's fills (database only)
 ```
 
 `account --backfill-orders` (Binance.US, live mode, with `[database]`) looks up
@@ -538,6 +539,46 @@ zero locks on `bars`/`quotes`), and run
 `build/kestrel_app -c config/kestrel.toml account --backfill-orders` (or `-c
 live.toml`) once to backfill the ~197 historical orders stored so far; see
 [database.md](database.md#telling-kestrels-fills-from-manual-ones-run_orders).
+
+### Checking a run against the account
+
+A recorded live run keeps `account_fills` synced as it goes (every
+`[recording] account_sync_interval_ms`, an hour by default, and once more as
+it ends; see [database.md](database.md#keeping-it-current-during-a-run)).
+Afterwards, `account --check-run <run_id>` sets the run's `fills` against the
+venue's fills of the run's orders, to catch fills the runner missed:
+
+```text
+run 42: ma_crossover on kraken, 2026-12-01T10:00:00.000Z .. 2026-12-01T18:00:00.000Z
+fills recorded by the run: 12; account_fills of its orders: 13
+account_fills on BTC/USD synced through 2026-12-01T18:00:01.000Z
+matched: 11
+mismatched: 1
+  fill=TXID1 order=OID1: fee 0.01 (run) vs 0.02 (venue)
+missed by the run (on the venue, not in the run's fills): 1
+  2026-12-01T17:59:58.000Z BTC/USD sell 0.01 @ 97000 fee=0.25 USD order=OID2 fill=TXID2
+not on the venue (in the run's fills, not in account_fills): 0
+not synced yet (in the run's fills, after its symbol's last sync): 0
+after the run ended (not counted): 0
+the run's fills disagree with the venue's
+```
+
+It exits 0 when the fills agree (fills after the run ended aside) and
+`account_fills` was synced through the run's end on every symbol it configured
+or traded, 1 when they disagree, and 3 when they agree only as far as they were
+synced: the run died, or its last sync failed or was given up on, or it has
+only just ended (a sync marks its symbols 5 minutes before it started, so the
+run's own last sync leaves its final minutes unchecked), so a fill made after
+the last sync is not there to check. The last line then says which period is not
+checked; `account --store` later makes the run verifiable. Alone it reads only
+the database: no credentials, and no private call, so it is safe while a
+Kraken run holds the key's nonces. Add `--store` (live mode, with the run's
+venue and symbols configured) to sync first, or `--backfill-orders` on
+Binance.US to look up unchecked orders first; `--store` warns if the
+configuration does not cover the run. With `--store` the command also reads
+the balances, positions, open orders and fills, and if any of those reads
+fails it exits 1 whatever the check found. The matching rules are in
+[database.md](database.md#checking-a-run-against-it).
 
 On Kraken, `account` also prints the fees the account pays on each of the
 `[general] symbols` (from `TradeVolume`), in percent and in basis points, the

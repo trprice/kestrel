@@ -1033,9 +1033,10 @@ Result<std::shared_ptr<trading::TradeLog>> OpenTradeLog(
         return std::unexpected(migrated.error());
     }
     auto store = db::TradeStore::StartRun(
-        database, db::RunInfo{strategy, venue,
-                              std::string(config::ToString(cfg.GetMode())),
-                              types::Now()});
+        database,
+        db::RunInfo{strategy, venue,
+                    std::string(config::ToString(cfg.GetMode())), types::Now(),
+                    cfg.GetSymbols()});
     if (!store) {
         return std::unexpected(store.error());
     }
@@ -1100,11 +1101,46 @@ Result<strategy::RunnerOptions::StartingFillsLoader> OpenAccountFills(
         });
 }
 
+Result<strategy::RunnerOptions::AccountSync> OpenAccountSync(
+    const config::Configuration& cfg,
+    const std::shared_ptr<trading::TradingVenue>& venue) {
+    const auto& options = cfg.GetDatabase();
+    if (!options) {
+        return MakeError(ErrorCategory::kNotFound,
+                         "syncing account_fills needs a [database] section");
+    }
+    auto connected = db::Database::Connect(*options);
+    if (!connected) {
+        return std::unexpected(connected.error());
+    }
+    std::shared_ptr<db::Database> database = std::move(*connected);
+    if (auto migrated = database->Migrate(); !migrated) {
+        return std::unexpected(migrated.error());
+    }
+    auto store = std::make_shared<db::AccountFillStore>(std::move(database));
+    return strategy::RunnerOptions::AccountSync(
+        [store = std::move(store),
+         weak_venue = std::weak_ptr<trading::TradingVenue>(venue),
+         symbols = cfg.GetSymbols()](
+            const std::stop_token& stop) -> Result<types::FillSync> {
+            const auto locked = weak_venue.lock();
+            if (!locked) {
+                return MakeError(ErrorCategory::kInternal,
+                                 "the run's venue is gone");
+            }
+            return db::SyncAccountFills(
+                *locked, *store, symbols,
+                types::Now() - std::chrono::days(db::kFirstSyncDays),
+                types::Now, stop);
+        });
+}
+
 Result<std::unique_ptr<strategy::Runner>> CreateRunner(
     const std::string& strategy_name, const config::Configuration& cfg,
     const ComponentsFactory& make_components, const TradeLogFactory& make_log,
     const StateStoreFactory& make_state,
-    const AccountFillsFactory& make_account_fills) {
+    const AccountFillsFactory& make_account_fills,
+    const AccountSyncFactory& make_account_sync) {
     auto limits = ResolveRiskLimits(strategy_name, cfg);
     if (!limits) {
         return WithContext(limits.error(), "risk");
@@ -1118,7 +1154,7 @@ Result<std::unique_ptr<strategy::Runner>> CreateRunner(
     }
     return CreateRunner(strategy_name, cfg, std::move(*strategy), *limits,
                         make_components, make_log, make_state,
-                        make_account_fills);
+                        make_account_fills, make_account_sync);
 }
 
 Result<std::unique_ptr<strategy::Runner>> CreateRunner(
@@ -1127,7 +1163,8 @@ Result<std::unique_ptr<strategy::Runner>> CreateRunner(
     const std::optional<trading::RiskLimits>& limits,
     const ComponentsFactory& make_components, const TradeLogFactory& make_log,
     const StateStoreFactory& make_state,
-    const AccountFillsFactory& make_account_fills) {
+    const AccountFillsFactory& make_account_fills,
+    const AccountSyncFactory& make_account_sync) {
     if (!strategy) {
         return MakeError(ErrorCategory::kInvalidArgument,
                          "strategy: null strategy");
@@ -1225,10 +1262,27 @@ Result<std::unique_ptr<strategy::Runner>> CreateRunner(
             return WithContext(fills.error(), "account fills");
         }
     }
+    std::shared_ptr<trading::TradingVenue> venue(std::move(components->venue));
+    // Through the run's own venue instance: Kraken orders its private calls'
+    // nonces with one lock per instance, and its rate counter is per
+    // instance too. A paper venue has no account (HasSharedAccountFills is
+    // false).
+    if (options.trade_log && cfg.GetMode() == config::Mode::kLive &&
+        venue->HasSharedAccountFills() &&
+        cfg.GetRecording().account_sync_interval >
+            std::chrono::milliseconds::zero()) {
+        auto sync = make_account_sync(cfg, venue);
+        if (sync) {
+            options.account_sync = std::move(*sync);
+            options.account_sync_interval =
+                cfg.GetRecording().account_sync_interval;
+        } else if (sync.error().category != ErrorCategory::kNotFound) {
+            return WithContext(sync.error(), "account sync");
+        }
+    }
     auto runner = std::make_unique<strategy::Runner>(
-        components->data_source,
-        std::shared_ptr<trading::TradingVenue>(std::move(components->venue)),
-        std::move(strategy), options);
+        components->data_source, std::move(venue), std::move(strategy),
+        options);
     if (const auto gate = runner->RiskGate()) {
         // The loss count starts here. If it cannot, trading without it would
         // be trading without the limit.

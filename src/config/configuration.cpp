@@ -39,6 +39,9 @@ std::string_view ToString(Provider p) {
 
 namespace {
 
+// The shortest [recording] account_sync_interval_ms other than 0.
+constexpr std::int64_t kMinAccountSyncMs = 60'000;
+
 Result<std::string> ReadFile(const std::filesystem::path& path) {
     std::ifstream in(path);
     if (!in) {
@@ -256,6 +259,23 @@ class ConfigParser {
                                          "at least 1");
                     }
                     c.recording.latency_interval =
+                        std::chrono::milliseconds(*v);
+                } else if (key.str() == "account_sync_interval_ms") {
+                    // Each sync reads the account's trade history, which
+                    // draws on the venue's rate limits (Kraken's
+                    // TradesHistory costs 2 of a counter that decays at
+                    // 0.33/s), so no more than once a minute.
+                    const auto v = node.is_integer()
+                                       ? node.value<std::int64_t>()
+                                       : std::nullopt;
+                    if (!v || (*v != 0 && *v < kMinAccountSyncMs)) {
+                        return MakeError(
+                            ErrorCategory::kInvalidArgument,
+                            "[recording] account_sync_interval_ms must be 0 "
+                            "(never) or a whole number of milliseconds, at "
+                            "least 60000");
+                    }
+                    c.recording.account_sync_interval =
                         std::chrono::milliseconds(*v);
                 } else {
                     return MakeError(ErrorCategory::kInvalidArgument,

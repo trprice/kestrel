@@ -1,11 +1,18 @@
 #pragma once
 
+#include <concepts>
+#include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <optional>
+#include <stop_token>
 #include <string>
+#include <type_traits>
+#include <utility>
 #include <vector>
 
 #include "kestrel/types/decimal.hpp"
+#include "kestrel/types/error.hpp"
 #include "kestrel/types/symbol.hpp"
 #include "kestrel/types/time.hpp"
 
@@ -136,6 +143,64 @@ struct Position {
 struct StartingFills {
     Timestamp since;  // stamped after the sync; the cutoff of `fills`
     std::vector<Fill> fills;
+};
+
+// What one sync of the account's fills into `account_fills` did
+// (db::SyncAccountFills, RunnerOptions::account_sync).
+struct FillSync {
+    Timestamp since;  // the earliest fill time fetched
+    // Every fill before this is stored: when the fetch started, less
+    // db::kLateFillMargin (the mark db::AccountFillStore::MarkSynced keeps).
+    Timestamp through;
+    std::size_t fetched = 0;
+    std::size_t stored = 0;  // of those, new to the table
+};
+
+// A sync of `account_fills` (db::SyncAccountFills), accepting a stop token so
+// a timed-out final sync or a stopping recorder can cut off remaining pages
+// and batches; a 0-argument function is wrapped to ignore the token.
+class AccountSync {
+   public:
+    AccountSync() = default;
+    AccountSync(std::nullptr_t) {}
+
+    template <typename F>
+        requires (!std::same_as<std::remove_cvref_t<F>, AccountSync> &&
+                  std::is_invocable_r_v<Result<FillSync>, std::decay_t<F>&,
+                                        const std::stop_token&>)
+    AccountSync(F&& fn) {
+        if constexpr (requires { static_cast<bool>(fn); }) {
+            if (!fn) {
+                return;
+            }
+        }
+        mFn = std::forward<F>(fn);
+    }
+
+    template <typename F>
+        requires (!std::same_as<std::remove_cvref_t<F>, AccountSync> &&
+                  !std::is_invocable_r_v<Result<FillSync>, std::decay_t<F>&,
+                                         const std::stop_token&> &&
+                  std::is_invocable_r_v<Result<FillSync>, std::decay_t<F>&>)
+    AccountSync(F&& fn) {
+        if constexpr (requires { static_cast<bool>(fn); }) {
+            if (!fn) {
+                return;
+            }
+        }
+        mFn = [f = std::forward<F>(fn)](const std::stop_token&) mutable {
+            return f();
+        };
+    }
+
+    explicit operator bool() const noexcept { return static_cast<bool>(mFn); }
+
+    Result<FillSync> operator()(const std::stop_token& stop = {}) const {
+        return mFn(stop);
+    }
+
+   private:
+    std::function<Result<FillSync>(const std::stop_token&)> mFn;
 };
 
 struct Balance {

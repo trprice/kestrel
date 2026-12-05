@@ -189,6 +189,8 @@ class KrakenTradingVenue : public TradingVenue {
     // stalls, so callers do not advance their `since` cursor past unread fills.
     types::Result<std::vector<types::Fill>> GetFills(
         types::Timestamp since) override;
+    types::Result<std::vector<types::Fill>> GetFillsUntilStopped(
+        types::Timestamp since, const std::stop_token& stop) override;
     types::Result<std::vector<types::Position>> GetPositions() override;
     types::Result<std::vector<types::Balance>> GetBalances() override;
     types::Result<std::unique_ptr<data::Subscription>> StreamExecutions(

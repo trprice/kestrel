@@ -1,6 +1,9 @@
 #include "kestrel/strategy/run_recorder.hpp"
 
+#include <exception>
 #include <set>
+#include <system_error>
+#include <thread>
 #include <utility>
 
 #include "kestrel/net/timed_http_client.hpp"
@@ -9,12 +12,35 @@ namespace kestrel::strategy {
 
 using types::Decimal;
 
+namespace {
+
+// A sync function that throws (a database or allocation failure the store
+// did not catch) is a failed sync like any other, not the end of the run.
+template <typename F>
+types::Result<types::FillSync> Caught(F&& sync) {
+    try {
+        return std::forward<F>(sync)();
+    } catch (const std::exception& e) {
+        return types::MakeError(types::ErrorCategory::kInternal,
+                                std::string("account sync threw: ") + e.what());
+    }
+}
+
+}  // namespace
+
 RunRecorder::RunRecorder(std::shared_ptr<trading::TradeLog> log,
                          std::chrono::milliseconds interval,
                          LogContext log_context)
     : mLog(std::move(log)),
       mInterval(interval),
       mLogContext(std::move(log_context)) {}
+
+RunRecorder::~RunRecorder() {
+    if (mAccountSyncThread.joinable()) {
+        mAccountSyncStop.request_stop();
+        mAccountSyncThread.join();
+    }
+}
 
 void RunRecorder::RecordLatency(std::chrono::milliseconds interval,
                                 LatencySource source) {
@@ -29,9 +55,37 @@ void RunRecorder::RecordOrderLatency(std::chrono::milliseconds interval,
     mOrderLatencySource = std::move(source);
 }
 
+void RunRecorder::SyncAccountFills(std::chrono::milliseconds interval,
+                                   AccountSync sync,
+                                   std::chrono::milliseconds final_wait) {
+    if (mAccountSyncThread.joinable()) {
+        mAccountSyncStop.request_stop();
+        mAccountSyncThread.join();
+    }
+    mAccountSyncRunning.reset();
+    mAccountSyncInterval = interval;
+    mAccountSync = std::move(sync);
+    mFinalAccountSyncWait = final_wait;
+}
+
+std::optional<types::Timestamp> RunRecorder::AccountSyncDue(
+    types::Timestamp now) const {
+    if (!SyncsAccount()) {
+        return std::nullopt;
+    }
+    if (mAccountSyncRunning) {
+        return now + kAccountSyncCollect;
+    }
+    return mLastAccountSync + mAccountSyncInterval;
+}
+
 void RunRecorder::Start(const std::vector<types::Position>& positions,
                         types::Timestamp now) {
     mPnl.Reset(positions);
+    // The first sync is an interval away: a live spot run has just synced
+    // at startup (to work out `positions`). A Schwab run has not, but its
+    // positions come from the venue, so nothing waits on that sync.
+    mLastAccountSync = now;
     mLastOrderFlush = now;
     mLastSnapshot = now;
     mLatencyStart = now;
@@ -179,6 +233,114 @@ void RunRecorder::Tick(types::Timestamp now) {
         now - mOrderLatencyStart >= mOrderLatencyInterval) {
         WriteOrderLatencyWindow(now);
     }
+    if (SyncsAccount()) {
+        if (mAccountSyncRunning && AccountSyncEnded()) {
+            WaitForAccountSync();
+        }
+        if (now < mLastAccountSync) {
+            mLastAccountSync = now;  // the clock stepped back
+        }
+        if (!mAccountSyncRunning &&
+            now - mLastAccountSync >= mAccountSyncInterval) {
+            mLastAccountSync = now;
+            StartAccountSync();
+        }
+    }
+}
+
+bool RunRecorder::SyncsAccount() const {
+    return mAccountSync &&
+           mAccountSyncInterval > std::chrono::milliseconds::zero();
+}
+
+void RunRecorder::StartAccountSync() {
+    try {
+        if (mAccountSyncThread.joinable()) {
+            mAccountSyncStop.request_stop();
+            mAccountSyncThread.join();
+        }
+        mAccountSyncStop = std::stop_source{};
+        auto task = std::make_shared<AccountSyncTask>();
+        mAccountSyncThread = std::thread(
+            [task, sync = mAccountSync,
+             stop = mAccountSyncStop.get_token()]() mutable {
+                auto result = Caught([&] { return sync(stop); });
+                {
+                    std::lock_guard lock(task->mutex);
+                    task->result = std::move(result);
+                }
+                task->done.notify_all();
+            });
+        mAccountSyncRunning = std::move(task);
+    } catch (const std::system_error& e) {
+        mLogContext.Warn("account_fills: cannot start a sync, trying again in "
+                         "{}: {}",
+                         std::chrono::duration_cast<std::chrono::minutes>(
+                             mAccountSyncInterval),
+                         e.what());
+    }
+}
+
+bool RunRecorder::AccountSyncEnded() const {
+    std::lock_guard lock(mAccountSyncRunning->mutex);
+    return mAccountSyncRunning->result.has_value();
+}
+
+bool RunRecorder::AccountSyncEndsBy(
+    std::chrono::steady_clock::time_point deadline) {
+    std::unique_lock lock(mAccountSyncRunning->mutex);
+    return mAccountSyncRunning->done.wait_until(lock, deadline, [this] {
+        return mAccountSyncRunning->result.has_value();
+    });
+}
+
+types::Result<types::FillSync> RunRecorder::TakeAccountSync() {
+    const auto task = std::exchange(mAccountSyncRunning, nullptr);
+    types::Result<types::FillSync> result = types::FillSync{};
+    {
+        std::unique_lock lock(task->mutex);
+        task->done.wait(lock, [&] { return task->result.has_value(); });
+        result = std::move(*task->result);
+    }
+    if (mAccountSyncThread.joinable()) {
+        mAccountSyncThread.join();
+    }
+    return result;
+}
+
+void RunRecorder::WaitForAccountSync() {
+    if (!mAccountSyncRunning) {
+        return;
+    }
+    LogAccountSync(TakeAccountSync(), /*last=*/false);
+}
+
+void RunRecorder::LogAccountSync(const types::Result<types::FillSync>& sync,
+                                 bool last) {
+    if (sync) {
+        // Only new fills are news; an hourly "nothing new" is noise.
+        if (sync->stored > 0) {
+            mLogContext.Info("account_fills: synced {} fills from {} ({} new)",
+                             sync->fetched, types::FormatIso8601(sync->since),
+                             sync->stored);
+        } else {
+            mLogContext.Debug(
+                "account_fills: synced {} fills from {}, none new",
+                sync->fetched, types::FormatIso8601(sync->since));
+        }
+        return;
+    }
+    if (last) {
+        mLogContext.Warn(
+            "account_fills: the sync at the end of the run failed ({}); run "
+            "`account --store` before checking the run against it",
+            sync.error().ToString());
+        return;
+    }
+    mLogContext.Warn(
+        "account_fills: sync failed, trying again in {}: {}",
+        std::chrono::duration_cast<std::chrono::minutes>(mAccountSyncInterval),
+        sync.error().ToString());
 }
 
 void RunRecorder::WriteLatencyWindow(types::Timestamp now) {
@@ -276,6 +438,48 @@ void RunRecorder::Finish(types::Timestamp now) {
         mLogContext.Error("cannot mark the run finished: {}",
                           done.error().ToString());
     }
+    if (SyncsAccount()) {
+        // After the run's last fill poll, so account_fills covers every fill
+        // the run could have seen. The run is marked finished first: a
+        // process killed during a slow sync still leaves a finished run.
+        FinishAccountSync();
+    }
+}
+
+void RunRecorder::FinishAccountSync() {
+    // Bounded, so a slow venue or database cannot hold up the end of the run
+    // (Run returning, the heartbeat stopping). On timeout the sync is asked
+    // to stop, which it does between pages and batches without writing a
+    // sync mark; ~RunRecorder joins mAccountSyncThread before the live run
+    // lock or static state is torn down, so the process can still wait for
+    // the HTTP request or database statement under way to end or time out.
+    const auto deadline =
+        std::chrono::steady_clock::now() + mFinalAccountSyncWait;
+    const auto give_up = [this](std::string_view which) {
+        mAccountSyncStop.request_stop();
+        mLogContext.Warn(
+            "account_fills: gave up waiting for the {} sync after {}; run "
+            "`account --store` before checking the run against it",
+            which,
+            std::chrono::duration_cast<std::chrono::seconds>(
+                mFinalAccountSyncWait));
+    };
+    if (mAccountSyncRunning) {
+        if (!AccountSyncEndsBy(deadline)) {
+            give_up("running");
+            return;
+        }
+        WaitForAccountSync();
+    }
+    StartAccountSync();
+    if (!mAccountSyncRunning) {
+        return;  // could not start one (logged)
+    }
+    if (!AccountSyncEndsBy(deadline)) {
+        give_up("last");
+        return;
+    }
+    LogAccountSync(TakeAccountSync(), /*last=*/true);
 }
 
 }  // namespace kestrel::strategy

@@ -1353,6 +1353,11 @@ Result<std::optional<types::Fill>> KrakenTradingVenue::ParseTrade(
 
 Result<std::vector<types::Fill>> KrakenTradingVenue::GetFills(
     types::Timestamp since) {
+    return GetFillsUntilStopped(since, {});
+}
+
+Result<std::vector<types::Fill>> KrakenTradingVenue::GetFillsUntilStopped(
+    types::Timestamp since, const std::stop_token& stop) {
     // TradesHistory `start` is in whole seconds (and exclusive for txids); step
     // back 1 second so fractional-second fills at `since` are never cut off,
     // then filter precisely by `fill.time >= since`.
@@ -1364,6 +1369,9 @@ Result<std::vector<types::Fill>> KrakenTradingVenue::GetFills(
     std::set<std::string> seen_cursors;
     std::string cursor;
     for (;;) {
+        if (stop.stop_requested()) {
+            return MakeError(ErrorCategory::kInternal, "kraken: cancelled");
+        }
         Params params = {{"start", std::to_string(start_sec)},
                          {"limit", std::to_string(kTradesPageSize)},
                          {"with_cursor", "true"}};

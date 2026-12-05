@@ -4,6 +4,7 @@
 #include <functional>
 #include <memory>
 #include <optional>
+#include <stop_token>
 #include <string>
 #include <string_view>
 #include <unordered_set>
@@ -134,6 +135,16 @@ class TradingVenue {
     // Every fill, partial fills included, with fill time >= since.
     virtual types::Result<std::vector<types::Fill>> GetFills(
         types::Timestamp since) = 0;
+    // Like GetFills, stopping early between pages or symbols if `stop` is
+    // requested.
+    virtual types::Result<std::vector<types::Fill>> GetFillsUntilStopped(
+        types::Timestamp since, const std::stop_token& stop) {
+        if (stop.stop_requested()) {
+            return types::MakeError(types::ErrorCategory::kInternal,
+                                    "cancelled");
+        }
+        return GetFills(since);
+    }
 
     virtual types::Result<std::vector<types::Position>> GetPositions() = 0;
     virtual types::Result<std::vector<types::Balance>> GetBalances() = 0;

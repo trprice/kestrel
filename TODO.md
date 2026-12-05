@@ -91,7 +91,6 @@ Sections in priority order: safety first, then what is in use.
 - [#12](https://github.com/trprice/kestrel/issues/12) Record crypto quotes continuously under systemd
 - [#13](https://github.com/trprice/kestrel/issues/13) Quote retention by venue
 - [#14](https://github.com/trprice/kestrel/issues/14) A daily P&L report on Discord
-- [#15](https://github.com/trprice/kestrel/issues/15) Sync `account_fills` during live runs and check runs against it
 - [#16](https://github.com/trprice/kestrel/issues/16) Roll out migration 14 on `cpp-dev` and backfill older orders
 - [#17](https://github.com/trprice/kestrel/issues/17) Persist orders' final state and strategy decisions
 - [#19](https://github.com/trprice/kestrel/issues/19) Run several strategies in one process, sharing data subscriptions
@@ -490,7 +489,8 @@ the header of the code concerned.
 
 ### Run recording (`strategy/run_recorder.hpp`)
 - Fills are recorded as the runner delivers them (pushed, or polled), so a
-  fill the venue reports after the final poll at shutdown is missed. Orders,
+  fill the venue reports after the final poll at shutdown is missed
+  (`account --check-run` lists it). Orders,
   fills and snapshots are written on the strategy thread, so a slow database
   delays the strategy.
 - Unwritten orders and fills are kept in memory (up to 100k each) while the
@@ -501,11 +501,23 @@ the header of the code concerned.
   and counts from zero, and coins older than the stored `account_fills` are
   valued at the startup reference price. The sync at startup fetches 7 days
   for a symbol never synced; run `account --store --days N` first for a
-  longer history. Coins received as the quote of another pair (BTC from
-  selling ZEC/BTC) have no cost in the run's quote currency and are valued
-  like a transfer in, as are coins bought on any pair not in `[general]
-  symbols` (even ZEC/USD beside a ZEC/USDT run, so their real USD cost is
-  lost): list such pairs in `[general] symbols` to keep their cost. In paper mode a starting balance in
+  longer history.
+- `account_fills` is synced every `account_sync_interval_ms` (an hour) and as
+  the run ends (waiting at most 60 s); a run that dies, or whose last sync
+  fails, leaves the fills since its last sync out until `account --store`, and
+  `account --check-run` exits 3 (not verifiable) until then, as it does
+  straight after a clean end (a sync marks its symbols 5 minutes before it
+  started). A fill the venue shows more than 5 minutes late can pass a
+  check. The check pairs fills by fill ID: a Schwab fill whose execution has
+  no `activityId` is keyed by its time and place in the list, which can
+  differ between the push and the trade history. A final sync given up on
+  after 60 s is asked to stop and joined before the process exits, leaving
+  its mark unwritten.
+- Coins received as the quote of another pair (BTC from selling ZEC/BTC) have
+  no cost in the run's quote currency and are valued like a transfer in, as
+  are coins bought on any pair not in `[general] symbols` (even ZEC/USD beside
+  a ZEC/USDT run, so their real USD cost is lost): list such pairs in
+  `[general] symbols` to keep their cost. In paper mode a starting balance in
   `[paper] initial_balances` has no position, so selling it realizes nothing.
 - Snapshot values in the market maker's own protection P&L and the recorder
   are computed separately and can differ (the strategy's covers only the
@@ -531,7 +543,10 @@ the header of the code concerned.
     pays in the base asset by default.
   - Private calls take one lock per venue instance to keep nonces in order,
     so `account` or `order` during `run` needs a separate API key or a
-    non-zero nonce window on Kraken.
+    non-zero nonce window on Kraken (`account --check-run` alone makes no
+    venue call). A recorded live run's `account_fills` sync shares the run's
+    instance, and its `TradesHistory` pages (2 each) come out of the same
+    counter as the fill poll.
   - As on Binance.US, a placement that times out and is not found by the two
     `cl_ord_id` lookups may still appear on the account, untracked, until the
     next `run` cancels it at startup or a manual `cancel`.
@@ -1249,6 +1264,12 @@ the header of the code concerned.
       fill model
 
 ### Operations
+- [x] `account_fills` synced during recorded live runs (every
+      `[recording] account_sync_interval_ms`, an hour, and as the run ends;
+      sync marks in `account_fill_syncs` and `runs.symbols`, migration 16),
+      and `account --check-run RUN_ID` to compare a run's fills with the
+      venue's (exit 0 clean, 1 disagreement, 3 not verifiable)
+      ([#15](https://github.com/trprice/kestrel/issues/15)).
 - [x] Stream reconnect counts (`Subscription::ReconnectCount`, deduplicated
       for shared streams) and a 5 s live clock-skew warning
       ([#18](https://github.com/trprice/kestrel/issues/18)).

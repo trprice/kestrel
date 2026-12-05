@@ -125,6 +125,23 @@ using AccountFillsFactory =
 types::Result<strategy::RunnerOptions::StartingFillsLoader> OpenAccountFills(
     const config::Configuration& configuration, const std::string& venue);
 
+// How a recorded live run keeps account_fills up to date while it runs
+// (RunnerOptions::account_sync): given the configuration and the run's own
+// venue instance, returns the sync. The default, OpenAccountSync, connects to
+// the [database] on a connection of its own (so a sync never holds up the
+// recorder's writes) and applies the migrations; its sync brings the
+// [general] symbols' fills up to date through that venue
+// (db::SyncAccountFills, from db::kFirstSyncDays back for a symbol never
+// synced). The sync holds the venue weakly, so the run still owns it. It
+// fails with kNotFound without a [database]. Tests pass a fake.
+using AccountSyncFactory =
+    std::function<types::Result<strategy::RunnerOptions::AccountSync>(
+        const config::Configuration&,
+        const std::shared_ptr<trading::TradingVenue>& venue)>;
+types::Result<strategy::RunnerOptions::AccountSync> OpenAccountSync(
+    const config::Configuration& configuration,
+    const std::shared_ptr<trading::TradingVenue>& venue);
+
 // Builds everything `kestrel_app run` needs, ready for Runner::Run(): checks
 // the configuration may trade (ValidateForRun), resolves the strategy's risk
 // limits, builds the strategy, the provider connection (CreateComponents) and
@@ -135,7 +152,10 @@ types::Result<strategy::RunnerOptions::StartingFillsLoader> OpenAccountFills(
 // an error: a run that was asked to be recorded does not start unrecorded).
 // A strategy that keeps state gets a store from `make_state`; without a
 // [database] a live run is refused (its loss caps would restart from zero
-// on each restart), and a paper run warns and keeps none.
+// on each restart), and a paper run warns and keeps none. A recorded live
+// run on a venue whose fills are account-wide (HasSharedAccountFills) syncs
+// account_fills every [recording] account_sync_interval_ms through the sync
+// from `make_account_sync` (failing to set it up fails, as recording does).
 // The runner has no risk gate (see
 // Runner::RiskGate) when no limits apply, which is allowed only in paper mode.
 types::Result<std::unique_ptr<strategy::Runner>> CreateRunner(
@@ -144,7 +164,8 @@ types::Result<std::unique_ptr<strategy::Runner>> CreateRunner(
     const ComponentsFactory& make_components = CreateComponents,
     const TradeLogFactory& make_log = OpenTradeLog,
     const StateStoreFactory& make_state = OpenStateStore,
-    const AccountFillsFactory& make_account_fills = OpenAccountFills);
+    const AccountFillsFactory& make_account_fills = OpenAccountFills,
+    const AccountSyncFactory& make_account_sync = OpenAccountSync);
 
 // Overload accepting an already-built `strategy` and pre-validated `limits`
 // (from ResolveRiskLimits + ValidateForRun), so `kestrel_app run` validates
@@ -157,7 +178,8 @@ types::Result<std::unique_ptr<strategy::Runner>> CreateRunner(
     const ComponentsFactory& make_components = CreateComponents,
     const TradeLogFactory& make_log = OpenTradeLog,
     const StateStoreFactory& make_state = OpenStateStore,
-    const AccountFillsFactory& make_account_fills = OpenAccountFills);
+    const AccountFillsFactory& make_account_fills = OpenAccountFills,
+    const AccountSyncFactory& make_account_sync = OpenAccountSync);
 
 // Host-local advisory OS file locks (flock) held for the lifetime of a live
 // `run` on each `(provider, account, symbol)` and pair base asset the strategy

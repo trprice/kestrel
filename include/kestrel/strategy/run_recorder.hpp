@@ -1,12 +1,16 @@
 #pragma once
 
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <deque>
 #include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
+#include <stop_token>
+#include <thread>
 #include <vector>
 
 #include "kestrel/strategy/log_context.hpp"
@@ -29,13 +33,21 @@ namespace kestrel::strategy {
 // (net::HttpLatency().TakeWindow()). A window that cannot be written is lost
 // (logged once), since the next call reports only the next window.
 //
+// With an account sync (SyncAccountFills) it also keeps the account's fills
+// (account_fills) up to date while the run goes on, so the run's fills can be
+// checked against the venue's afterwards (`account --check-run`).
+//
 // Writing must never hurt trading: a failed write is logged once and retried
 // at the next Flush (fills are kept, up to kMaxQueued, after which the oldest
 // are dropped); a failed snapshot is skipped, since the next one supersedes it.
 // Writes happen on the caller's thread, so a slow database delays the
-// strategy; the runner calls Flush from its fill poll, not per event.
+// strategy; the runner calls Flush from its fill poll, not per event. The
+// account sync is the exception: it reads the venue, so it runs on a thread
+// of its own.
 //
-// Not thread-safe: used from the runner's strategy thread only.
+// Not thread-safe: used from the runner's strategy thread only (NoteOrder
+// aside). The account sync's thread runs only the sync function; its result
+// is logged on the strategy thread.
 class RunRecorder {
    public:
     static constexpr std::size_t kMaxQueued = 100'000;
@@ -43,10 +55,14 @@ class RunRecorder {
     using LatencySource = std::function<std::vector<types::EndpointLatency>()>;
     using OrderLatencySource =
         std::function<std::vector<types::OrderLatency>()>;
+    using AccountSync = types::AccountSync;
 
     RunRecorder(std::shared_ptr<trading::TradeLog> log,
                 std::chrono::milliseconds interval,
                 LogContext log_context = LogContext("run_recorder"));
+    ~RunRecorder();
+    RunRecorder(const RunRecorder&) = delete;
+    RunRecorder& operator=(const RunRecorder&) = delete;
 
     void SetLog(LogContext log_context) {
         mLogContext = std::move(log_context);
@@ -60,6 +76,31 @@ class RunRecorder {
     // (zero keeps them off).
     void RecordOrderLatency(std::chrono::milliseconds interval,
                             OrderLatencySource source);
+    // How long Finish waits for the account sync running and the last one,
+    // together, before giving up on them.
+    static constexpr std::chrono::seconds kFinalAccountSyncWait{60};
+    // How soon AccountSyncDue asks to be ticked while a sync is running, to
+    // log it once it ends.
+    static constexpr std::chrono::seconds kAccountSyncCollect{5};
+
+    // Turns on syncing the account's fills: `sync` runs every `interval`
+    // after Start (zero, or an empty `sync`, keeps it off) on a thread of
+    // its own, so Tick never waits for the venue, and once more in Finish,
+    // after the run's last fill poll, so account_fills covers the whole run
+    // (Finish waits at most `final_wait` for it). One runs at a time: one due
+    // while the last is still running starts at the first Tick after that
+    // one ends. A failed sync is logged as a warning and tried again an
+    // interval later; the run goes on either way.
+    void SyncAccountFills(
+        std::chrono::milliseconds interval, AccountSync sync,
+        std::chrono::milliseconds final_wait = kFinalAccountSyncWait);
+    // When Tick next has account sync work: the next sync's start, or soon
+    // while one runs (to log it). nullopt with no account sync. The runner
+    // wakes for it, so a quiet market does not delay a sync.
+    std::optional<types::Timestamp> AccountSyncDue(types::Timestamp now) const;
+    // Waits for the account sync running, if any, and logs how it went.
+    // Finish calls it first; tests use it to see a sync through.
+    void WaitForAccountSync();
 
     // Takes `positions` as the cost basis and zeroes the realized P&L.
     void Start(const std::vector<types::Position>& positions,
@@ -84,7 +125,8 @@ class RunRecorder {
     // Writes a snapshot if `interval` has passed since the last (an interval
     // of zero never does, apart from Finish's).
     void Tick(types::Timestamp now);
-    // Flush, a final snapshot, and marks the run finished.
+    // Flush, a final snapshot, marks the run finished, then the last account
+    // sync, waiting at most the final wait for it and any still running.
     void Finish(types::Timestamp now);
 
    private:
@@ -93,6 +135,10 @@ class RunRecorder {
     void Snapshot(types::Timestamp now);
     void WriteLatencyWindow(types::Timestamp now);
     void WriteOrderLatencyWindow(types::Timestamp now);
+    bool SyncsAccount() const;
+    void StartAccountSync();
+    void LogAccountSync(const types::Result<types::FillSync>& sync, bool last);
+    void FinishAccountSync();
 
     std::shared_ptr<trading::TradeLog> mLog;
     std::chrono::milliseconds mInterval;
@@ -116,6 +162,29 @@ class RunRecorder {
     OrderLatencySource mOrderLatencySource;
     types::Timestamp mOrderLatencyStart;
     bool mOrderLatencyFailing = false;
+    std::chrono::milliseconds mAccountSyncInterval{0};
+    AccountSync mAccountSync;
+    std::chrono::milliseconds mFinalAccountSyncWait{kFinalAccountSyncWait};
+    types::Timestamp mLastAccountSync;
+    // A sync running on mAccountSyncThread, and its result once it ends.
+    // On a Finish timeout, mAccountSyncStop requests cooperative cancellation
+    // (cutting off remaining pages and batches without writing a sync mark),
+    // and ~RunRecorder joins mAccountSyncThread so no background thread
+    // outlives the run's lock or static state.
+    struct AccountSyncTask {
+        std::mutex mutex;
+        std::condition_variable done;
+        std::optional<types::Result<types::FillSync>> result;
+    };
+    std::stop_source mAccountSyncStop;
+    // Null when no sync is running or waiting to be logged.
+    std::shared_ptr<AccountSyncTask> mAccountSyncRunning;
+    std::thread mAccountSyncThread;
+    bool AccountSyncEnded() const;
+    // Whether the sync running ended by `deadline`.
+    bool AccountSyncEndsBy(std::chrono::steady_clock::time_point deadline);
+    // Waits for the sync running and takes its result.
+    types::Result<types::FillSync> TakeAccountSync();
 };
 
 }  // namespace kestrel::strategy

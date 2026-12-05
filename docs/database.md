@@ -92,7 +92,8 @@ FROM show_chunks('quotes', older_than => INTERVAL '2 days') c;
 | `bar_flags` | `scripts/bar_flags.sql`, by hand (checked by `scripts/scan_bad_bars.sh`) | known bad bars, wick spikes and gaps in `bars`, kept beside them: one row per range of one series (venue, symbol, timeframe, start and end), `bad`, `wick` or `missing`, with the reason; see [Bad bars](#bad-bars) |
 | `quotes` | `stream --store`, `databento --store` (`bbo-1s`, `bbo-1m`, `tbbo`, `mbp-1`) | hypertable chunked per day: one row per delivered quote |
 | `runs`, `run_orders`, `fills`, `pnl_snapshots`, `pnl_totals`, `venue_latency`, `order_latency` | `run` with `[recording]` (and `order --confirm`, `account --backfill-orders` for `run_orders`) | one run's record, and every order Kestrel placed; see below |
-| `account_fills` | `account --store`, `account --backfill-orders`, and live spot `run` with `[recording]` (synced, then read, at startup) | the account's whole trade history; see below |
+| `account_fills` | `account --store`, `account --backfill-orders`, and live `run` with `[recording]` (on spot, synced and then read at startup; every `account_sync_interval_ms` and as it ends, synced) | the account's whole trade history; see below |
+| `account_fill_syncs` | every sync of `account_fills` | per venue and symbol, through when `account_fills` is known complete (`synced_through`, 5 minutes before the newest successful sync started fetching) and when that sync ran; see below |
 | `strategy_state` | `run`, for a strategy that keeps state | one row per key (provider, mode, strategy and symbol, e.g. `binanceus/live/market_maker/ZEC/USDT`): the strategy's saved state as JSON, and when it was saved. `DELETE` a row, or set the strategy's `reset_state`, to start it afresh |
 | `market_trades` | `trades --store`, `databento --store` (`trades`) | hypertable chunked per week: every public trade on the venue, keyed by venue, symbol, trade ID; see below |
 | `databento_imports` | `databento --store` over HTTP | the import ledger: one row per finished slice, keyed by venue, dataset, symbol, target (the schema, or `rollup:` and a timeframe) and the slice's start and end; a resumed import skips what it records. Delete its rows along with the bars, quotes or trades they cover, or the import will not fetch them again (see [venues/databento.md](venues/databento.md)) |
@@ -243,7 +244,7 @@ studied afterwards:
 
 | Table / view | Contents |
 |---|---|
-| `runs` | one row per run: strategy, venue, mode, `started_at`, `ended_at` (NULL until a clean stop, so NULL on an old run means the process died) |
+| `runs` | one row per run: strategy, venue, mode, `symbols`, `started_at`, `ended_at` (NULL until a clean stop, so NULL on an old run means the process died) |
 | `run_orders` | every acknowledged order Kestrel placed, keyed by `(venue, symbol, order_id)`: `run_id` (NULL for one-shot `order --confirm` and unmatched historical backfills), `client_order_id` (`kst-<run_id>-<tag4>-<n>` on recorded Binance.US and Kraken runs), symbol, side, `order_type` (`market`, `limit`, `stop`) and `placed_at` |
 | `fills` | every fill of the run, with fee, fee asset and maker/taker |
 | `pnl_snapshots` | every `pnl_interval_ms` (default 60 s) and at the end: per symbol, the position, average price, mark price, realized and unrealized P&L |
@@ -313,9 +314,10 @@ FROM order_latency WHERE run_id = 4 ORDER BY window_start, metric;
 `account_fills`, keyed by venue and fill ID: every fill on the account,
 whatever placed the order, where `fills` holds only what a run saw. The first
 sync of a symbol reaches back `--days` (default 7, at most 90); later ones
-carry on from an hour before its newest stored fill (a venue can report a fill
-late), so running it again only tops up, and a fill stored twice is kept
-once. The listing and the sync share one fetch.
+carry on from an hour before its last sync's `synced_through` mark (or before
+its newest stored fill, once, if synced only before `account_fill_syncs`
+existed), as a venue can report a fill late, so running it again only tops up,
+and a fill stored twice is kept once. The listing and the sync share one fetch.
 
 On Binance.US the fills are fetched per configured symbol, in 24 hour windows
 of weight 20 each, so a first sync costs 20 × days × symbols: 1800 for 90 days
@@ -391,6 +393,104 @@ machine's database never mis-link to an unrelated local run) and copied onto
 keep the venue's true `clientOrderId` (remaining `''` when the venue order had
 none) with `order_checked = TRUE`, so re-running `--backfill-orders` is
 idempotent and never re-queries manual orders.
+
+### Keeping it current during a run
+
+A live `run` with `[recording]` on Binance.US, Kraken or Schwab also syncs
+`account_fills` while it goes on: every `[recording] account_sync_interval_ms`
+(default an hour) and once more as it ends, after its last fill poll, so a
+finished run's fills are all in the table. Each sync is the same incremental
+one `account --store` makes, through the run's own venue (one Kraken key's
+nonces stay in order, and the venue's rate limits count it), on a thread of
+its own, so the strategy never waits for it. A failed sync is logged as a
+warning and tried again an interval later; it never stops the run. The run
+waits 60 seconds, in all, for the last sync (and one still running) before
+it gives up on it with a warning to run `account --store`. It then asks the
+sync to stop, which it does between pages and batches without writing a sync
+mark, and joins the thread before releasing the live run lock or exiting. So
+the run ends within 60 seconds, but the process can take longer to exit: as
+long as the request or statement under way takes to finish or time out (an
+HTTP request 15 seconds, with the venue's retries and rate-limit waits; a
+database statement up to `statement_timeout_ms`, default 5 minutes). A
+process killed then (systemd's stop timeout) loses nothing: fills are stored
+idempotently and the mark is written only after them. Paper runs have no
+account to sync.
+
+Every successful sync (at a run's start, during it, at its end, or `account
+--store`) records in `account_fill_syncs`, per venue and symbol, through when
+`account_fills` holds every fill on that symbol (`synced_through`, which never
+moves back): 5 minutes before the sync started fetching, since a venue can
+show a fill in its trade history a little after the fill's time (Kraken's
+lag, Schwab's transactions) or stamp it by a clock a little off ours. A fill
+shown later than that is still missed until the next sync. A sync starts an
+hour before a symbol's `synced_through` (the earliest over the `[general]
+symbols`), so a symbol that rarely trades no longer pulls every sync back to
+its last fill, or 7 days back when it has none. A symbol synced only before
+`account_fill_syncs` existed starts, once, an hour before its newest stored
+fill instead. That fallback misses older fills a partly failed earlier sync
+lost (fills are saved in batches), which the mark avoids: it is written only
+once a whole sync is saved.
+
+Because of the 5 minutes, a run checked straight after its final sync is not
+yet verifiable (exit 3): its symbols are synced to 5 minutes before its end.
+The next sync, during a later run or by `account --store`, makes it so.
+
+```sql
+SELECT * FROM account_fill_syncs ORDER BY venue, symbol;
+```
+
+### Checking a run against it
+
+`kestrel_app account --check-run <run_id>` checks a live run's `fills` against
+`account_fills` (on the run's venue). Alone it reads only the database; with
+`--store` it syncs first (live mode, with the run's venue and symbols
+configured), and with `--backfill-orders` on Binance.US it looks up unchecked
+orders first. It exits 0 when the fills agree and every symbol the run
+configured or traded was synced through the run's end, 1 when they disagree,
+and 3 when they agree as far as they were synced but not through the end, or
+the run has no end (running, or died): a fill the venue made after the last
+sync, and the run missed, would not be in `account_fills` to find. A script
+can sync and check again on 3. See
+[running.md](running.md#checking-a-run-against-the-account) for what it
+prints.
+
+The venue fills it checks are those of the run's orders: orders in
+`run_orders` under its `run_id`; orders of its own `fills` (same symbol and
+order ID), whose fills count from 5 minutes before the run started, or from
+the start for an order recorded under another run (one the run adopted), so
+the earlier run's fills of it are left out; and orders with no `run_id` whose
+client order ID is `kst-<run_id>-...`, placed
+(by `run_orders.placed_at`, or failing a row, by the fill's time) from 5
+minutes before the run started to a day after it ended, the window `account
+--backfill-orders` uses, so another database's run of the same number is left
+out. An order the run adopted but recorded no fill of is not among them, as
+`run_orders` keeps the run that placed it: if the run missed every fill of
+such an order, the check cannot tell. On Binance.US, whose `myTrades` has no client
+order ID, that last way finds an order only once `account --backfill-orders`
+has looked it up. A fill the run recorded is also looked up by fill ID,
+whatever its order. Then:
+
+- Fills are paired by fill ID, which keys both tables. A pair is matched when
+  the symbol, order ID, side, quantity, price, fee and fee asset agree
+  (numbers by value: `1.50` is `1.5`), and mismatched otherwise. Fill times,
+  maker/taker and the client order ID are not compared: a pushed fill and the
+  venue's trade history may stamp or label the same trade differently.
+- A venue fill with no pair was **missed by the run** if it filled before the
+  run ended (or the run has no end), and is listed as **after the run ended**,
+  not counted, otherwise: an order left open as the run stopped, such as a
+  protective stop, can fill later.
+- A run fill with no pair is **not on the venue** if its symbol was synced
+  past it, and **not synced yet** otherwise (which makes the check
+  incomplete, exit 3, rather than failed).
+
+```sql
+-- One run's fills next to the venue's, by fill ID
+SELECT f.fill_id, f.quantity, af.quantity, f.price, af.price, f.fee, af.fee
+FROM fills f
+JOIN runs r USING (run_id)
+LEFT JOIN account_fills af ON af.venue = r.venue AND af.fill_id = f.fill_id
+WHERE f.run_id = 42 ORDER BY f.fill_time;
+```
 
 ### Rolling out Migration 14 on `cpp-dev`
 

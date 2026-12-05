@@ -1807,9 +1807,12 @@ Result<net::HttpResponse> SchwabTradingVenue::SendOrderRequest(
     return mApi->Send(std::move(request));
 }
 
-Result<json> SchwabTradingVenue::FetchOrders(const std::string& hash,
-                                             types::Timestamp from,
-                                             types::Timestamp to) const {
+Result<json> SchwabTradingVenue::FetchOrders(
+    const std::string& hash, types::Timestamp from, types::Timestamp to,
+    const std::stop_token& stop) const {
+    if (stop.stop_requested()) {
+        return MakeError(ErrorCategory::kInternal, "schwab: cancelled");
+    }
     auto parsed = ParseOrdersResponse(
         SendGet(AccountUrl(hash, "/orders"),
                 {{"fromEnteredTime", types::FormatIso8601(from)},
@@ -1836,11 +1839,11 @@ Result<json> SchwabTradingVenue::FetchOrders(const std::string& hash,
                              " to " + types::FormatIso8601(to));
     }
     const auto middle = from + (to - from) / 2;
-    auto newer = FetchOrders(hash, middle, to);
+    auto newer = FetchOrders(hash, middle, to, stop);
     if (!newer) {
         return newer;
     }
-    auto older = FetchOrders(hash, from, middle);
+    auto older = FetchOrders(hash, from, middle, stop);
     if (!older) {
         return older;
     }
@@ -3154,24 +3157,39 @@ SchwabTradingVenue::TradedOrderIds(const std::string& hash,
 
 Result<std::vector<types::Fill>> SchwabTradingVenue::GetFills(
     types::Timestamp since) {
+    return GetFillsUntilStopped(since, {});
+}
+
+Result<std::vector<types::Fill>> SchwabTradingVenue::GetFillsUntilStopped(
+    types::Timestamp since, const std::stop_token& stop) {
+    if (stop.stop_requested()) {
+        return MakeError(ErrorCategory::kInternal, "schwab: cancelled");
+    }
     auto hash = AccountHash();
     if (!hash) {
         return std::unexpected(hash.error());
     }
+    if (stop.stop_requested()) {
+        return MakeError(ErrorCategory::kInternal, "schwab: cancelled");
+    }
     const auto now = mOptions.clock();
     if (!OldestWorkingSince(since) && since < now &&
         since > now - kMaxOrderQuerySpan) {
-        if (auto fills = FillsInWindow(*hash, since, now)) {
+        if (auto fills = FillsInWindow(*hash, since, now, stop)) {
             return std::move(*fills);
         }
+        if (stop.stop_requested()) {
+            return MakeError(ErrorCategory::kInternal, "schwab: cancelled");
+        }
     }
-    return FillsFromOrders(*hash, since, now);
+    return FillsFromOrders(*hash, since, now, stop);
 }
 
 std::optional<Result<std::vector<types::Fill>>>
 SchwabTradingVenue::FillsInWindow(const std::string& hash,
                                   types::Timestamp since,
-                                  types::Timestamp now) {
+                                  types::Timestamp now,
+                                  const std::stop_token& stop) {
     auto traded = TradedOrderIds(hash, since, now);
     if (!traded || !*traded) {
         if (!traded) {
@@ -3180,8 +3198,11 @@ SchwabTradingVenue::FillsInWindow(const std::string& hash,
         }
         return std::nullopt;
     }
+    if (stop.stop_requested()) {
+        return MakeError(ErrorCategory::kInternal, "schwab: cancelled");
+    }
     auto orders = FetchOrders(hash, since - kQueryClockSkew,
-                              now + kQueryClockSkew);
+                              now + kQueryClockSkew, stop);
     if (!orders) {
         return std::unexpected(orders.error());
     }
@@ -3199,6 +3220,9 @@ SchwabTradingVenue::FillsInWindow(const std::string& hash,
         return std::nullopt;
     }
     for (const auto& id : older) {
+        if (stop.stop_requested()) {
+            return MakeError(ErrorCategory::kInternal, "schwab: cancelled");
+        }
         auto order = FetchOrder(hash, id);
         if (!order) {
             spdlog::warn("schwab: reading fills from the orders instead: {}",
@@ -3233,10 +3257,14 @@ std::vector<types::Fill> SchwabTradingVenue::OurFillsInOrder(
 }
 
 Result<std::vector<types::Fill>> SchwabTradingVenue::FillsFromOrders(
-    const std::string& hash, types::Timestamp since, types::Timestamp now) {
+    const std::string& hash, types::Timestamp since, types::Timestamp now,
+    const std::stop_token& stop) {
+    if (stop.stop_requested()) {
+        return MakeError(ErrorCategory::kInternal, "schwab: cancelled");
+    }
     const auto from = OrdersFrom(since, now);
-    auto parsed =
-        FetchOrders(hash, from, std::max(now, since) + kQueryClockSkew);
+    auto parsed = FetchOrders(hash, from,
+                              std::max(now, since) + kQueryClockSkew, stop);
     if (!parsed) {
         return std::unexpected(parsed.error());
     }

@@ -71,6 +71,15 @@ struct RunnerOptions {
     // Where order-side figures come from; null uses this runner's own
     // OrderLatencyStats.
     std::function<std::vector<types::OrderLatency>()> order_latency_source;
+    // With a trade_log: brings the account's fills (account_fills) up to date
+    // every account_sync_interval and once more as the run ends, on a thread
+    // of the recorder's, so trading never waits for the venue; a failure is
+    // logged, never fatal (see RunRecorder::SyncAccountFills). CreateRunner
+    // sets it on recorded live runs, bound to the run's own venue instance.
+    // Empty, or a zero interval: never.
+    using AccountSync = types::AccountSync;
+    AccountSync account_sync;
+    std::chrono::milliseconds account_sync_interval{std::chrono::hours(1)};
     // Monotonic clock for timing order_ack and cancel_ack; null uses
     // std::chrono::steady_clock::now.
     std::function<std::chrono::steady_clock::time_point()> steady_clock;

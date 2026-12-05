@@ -3,9 +3,12 @@
 #include <chrono>
 #include <cstdint>
 #include <functional>
+#include <map>
 #include <memory>
 #include <optional>
+#include <set>
 #include <span>
+#include <stop_token>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -31,6 +34,104 @@ struct AccountFill {
     std::optional<std::int64_t> run_id;
 };
 
+// The fields of a fill CompareRunFills compares.
+enum class FillField {
+    kSymbol,
+    kOrderId,
+    kSide,
+    kQuantity,
+    kPrice,
+    kFee,
+    kFeeAsset,
+};
+
+// The column's name: "symbol", "order_id", "side", "quantity", "price",
+// "fee" or "fee_asset".
+std::string_view ToString(FillField field);
+
+// A recorded run's fills set against the venue's fills of the run's orders
+// (CompareRunFills). Fills are paired by fill ID, which both tables key on.
+struct RunFillComparison {
+    // A pair whose symbol, order ID, side, quantity, price, fee or fee asset
+    // differ (compared as numbers, so 1.50 is 1.5); `fields` lists them.
+    struct Mismatch {
+        types::Fill run;
+        types::Fill venue;
+        std::vector<FillField> fields;
+    };
+
+    std::size_t matched = 0;  // pairs that agree
+    std::vector<Mismatch> mismatched;
+    // Venue fills of the run's orders the run did not record, up to its end
+    // (or all of them while it runs).
+    std::vector<types::Fill> missed;
+    // Venue fills of the run's orders after it ended, which it could not
+    // have seen (an order left open, such as a protective stop).
+    std::vector<types::Fill> after_end;
+    // Fills the run recorded that account_fills does not have, though their
+    // symbol was synced past them.
+    std::vector<types::Fill> not_on_venue;
+    // Fills the run recorded, not in account_fills, on a symbol not synced
+    // past them: the venue may have them all the same.
+    std::vector<types::Fill> unsynced;
+
+    // Nothing mismatched, missed or unknown to the venue. Fills after the
+    // end are not counted, nor unsynced ones: those leave the check
+    // incomplete rather than failed (RunFillCheck::Verifiable).
+    bool Clean() const {
+        return mismatched.empty() && missed.empty() && not_on_venue.empty();
+    }
+};
+
+// Pairs `run_fills` (one run's `fills`) with `venue_fills` (account_fills
+// rows of the run's orders) by fill ID; see RunFillComparison for where each
+// fill lands. `ended_at` is the run's end (nullopt while it runs, or if it
+// died); `synced_through` is through when each symbol's account_fills are
+// known complete (AccountFillStore::MarkSynced), which tells a fill the venue
+// lacks from one not synced yet. Fill times, the client order ID and
+// maker/taker are not compared: a pushed fill and the venue's trade history
+// may stamp or label one trade differently.
+RunFillComparison CompareRunFills(
+    std::span<const types::Fill> run_fills,
+    std::span<const types::Fill> venue_fills,
+    std::optional<types::Timestamp> ended_at,
+    const std::map<types::Symbol, types::Timestamp>& synced_through);
+
+// A recorded run's `runs` row.
+struct RecordedRun {
+    std::int64_t run_id = 0;
+    std::string strategy;
+    std::string venue;
+    std::string mode;
+    types::Timestamp started_at;
+    std::optional<types::Timestamp> ended_at;
+    std::vector<types::Symbol> symbols;
+};
+
+// What AccountFillStore::CheckRun found.
+struct RunFillCheck {
+    RecordedRun run;
+    std::size_t run_fills = 0;    // rows in `fills`
+    std::size_t venue_fills = 0;  // account_fills rows of the run's orders
+    // The symbols the run was configured to trade or touched: from
+    // `runs.symbols`, `pnl_snapshots`, `run_orders` and the fills compared.
+    std::set<types::Symbol> symbols;
+    // Through when each of `symbols` is known synced; absent if never.
+    std::map<types::Symbol, types::Timestamp> synced_through;
+    RunFillComparison comparison;
+
+    // The earliest synced_through over `symbols`: fills of the run's orders
+    // after it are not checked. nullopt if a symbol was never synced (or
+    // the run recorded no symbols).
+    std::optional<types::Timestamp> CheckedThrough() const;
+    // Whether a clean comparison shows that nothing was missed: the run
+    // ended, recorded at least one symbol, every symbol was synced through
+    // its end, and no run fill is unsynced. Otherwise a fill the venue made
+    // after the last sync, and the run missed, would not be in account_fills
+    // to compare.
+    bool Verifiable() const;
+};
+
 // The account's own trade history, as the venue reports it, in the
 // `account_fills` table keyed by (venue, fill_id): every fill on the account,
 // whether a Kestrel run, another program or a person placed the order. Unlike
@@ -44,7 +145,8 @@ class AccountFillStore {
 
     // Returns how many of `fills` were new.
     types::Result<std::size_t> Save(const std::string& venue,
-                                    std::span<const types::Fill> fills);
+                                    std::span<const types::Fill> fills,
+                                    const std::stop_token& stop = {});
 
     // The newest fill time stored for `venue` and `symbol`; nullopt if none.
     types::Result<std::optional<types::Timestamp>> Newest(
@@ -56,6 +158,20 @@ class AccountFillStore {
     types::Result<std::vector<types::Fill>> Load(
         const std::string& venue, types::Timestamp from, types::Timestamp to,
         const std::optional<types::Symbol>& symbol = std::nullopt) const;
+
+    // Records that a sync of `venue`'s `symbols` that started fetching at
+    // `fetch_started` stored all it fetched: every fill before
+    // `fetch_started - kLateFillMargin` is taken to be stored (the margin is
+    // for a fill the venue shows late). A symbol's mark never moves back.
+    // Returns the mark.
+    types::Result<types::Timestamp> MarkSynced(
+        const std::string& venue, std::span<const types::Symbol> symbols,
+        types::Timestamp fetch_started);
+
+    // The MarkSynced marks of `venue`'s `symbols`; a symbol never marked is
+    // absent.
+    types::Result<std::map<types::Symbol, types::Timestamp>> SyncedThrough(
+        const std::string& venue, std::span<const types::Symbol> symbols) const;
 
     // Like Load, also reporting whether Kestrel placed each fill's order and
     // which `runs.run_id` it belonged to.
@@ -71,31 +187,64 @@ class AccountFillStore {
         const std::string& venue, types::Timestamp up_to,
         std::span<const std::string> assets = {}) const;
 
+    // Checks live run `run_id`'s `fills` against this table (on the run's
+    // venue) with CompareRunFills. The run's orders are those in
+    // `run_orders` under its run_id, those of its own fills (their fills from
+    // 5 minutes before the run started, or from the start for an order
+    // recorded under another run, which the run adopted, so the earlier
+    // run's fills of it are not counted against this one), and those with
+    // no run_id whose client order ID is `kst-<run_id>-...`,
+    // placed (by `run_orders.placed_at`, or failing a row, filled) from 5
+    // minutes before the run started to a day after it ended, as account
+    // --backfill-orders matches them, so another database's run of the same
+    // number is not this one. A fill the run recorded is also looked up by
+    // its fill ID, whatever its order. kNotFound for no such run;
+    // kInvalidArgument for a paper run, which has no account to check
+    // against.
+    types::Result<RunFillCheck> CheckRun(std::int64_t run_id) const;
+
    private:
     std::shared_ptr<Database> mDatabase;
 };
 
-struct FillSync {
-    types::Timestamp since;  // where the fetch started
-    std::size_t fetched = 0;
-    std::size_t stored = 0;  // of those, new to the table
-};
+using FillSync = types::FillSync;
 
-// Where a sync of `venue`'s `symbols` has to start: an hour before the oldest
-// of the symbols' newest stored fills (for fills reported late; those already
-// stored come back and are skipped as duplicates), or `first_since` for a
-// symbol with none stored yet.
+// How long before a sync started fetching its mark is put: a fill the venue
+// stamped just before the fetch may show in its trade history only later
+// (Kraken's lag, Schwab's transactions), or be stamped by a clock a little
+// off ours. A fill shown later than this is still missed until the next
+// sync, whose start overlaps by kSyncOverlap.
+inline constexpr std::chrono::minutes kLateFillMargin{5};
+// How far before a symbol's mark (or newest stored fill) a sync starts
+// fetching again, for fills reported late; those already stored come back
+// and are skipped as duplicates.
+inline constexpr std::chrono::hours kSyncOverlap{1};
+
+// Where a sync of `venue`'s `symbols` has to start: the earliest, over the
+// symbols, of kSyncOverlap before the symbol's MarkSynced mark, or failing a
+// mark (a symbol last synced before the marks existed) before its newest
+// stored fill, or `first_since` for a symbol with neither. The mark, not the
+// newest fill, because Save writes in batches: a sync that failed part way
+// may have stored newer fills than older ones it lost, and left no mark, so
+// the next one must start where the last whole sync left off. The fallback
+// to the newest fill has that weakness, once, for a symbol never marked.
 types::Result<types::Timestamp> SyncStart(
     const AccountFillStore& store, const std::string& venue,
-    const std::vector<types::Symbol>& symbols, types::Timestamp first_since);
+    const std::vector<types::Symbol>& symbols, types::Timestamp first_since,
+    const std::stop_token& stop = {});
 
 // Brings `store` up to date with `venue`'s fills for `symbols`: GetFills from
-// SyncStart, saved under venue.Name(). Run it again to top up; every run is
-// incremental. A caller that fetches the fills anyway can fetch from
-// SyncStart (or earlier) itself and Save them, instead of fetching twice.
+// SyncStart, saved under venue.Name(), then MarkSynced through the time the
+// fetch started (by `clock`). Run it again to top up; every run is
+// incremental. If `stop` is requested, remaining pages and batches are cut
+// off without calling MarkSynced. A caller that fetches the fills anyway can
+// fetch from SyncStart (or earlier) itself, Save them and MarkSynced, instead
+// of fetching twice.
 types::Result<FillSync> SyncAccountFills(
     trading::TradingVenue& venue, AccountFillStore& store,
-    const std::vector<types::Symbol>& symbols, types::Timestamp first_since);
+    const std::vector<types::Symbol>& symbols, types::Timestamp first_since,
+    const std::function<types::Timestamp()>& clock = types::Now,
+    const std::stop_token& stop = {});
 
 using StartingFills = types::StartingFills;
 

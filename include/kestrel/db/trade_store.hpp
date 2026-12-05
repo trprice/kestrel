@@ -15,6 +15,7 @@ struct RunInfo {
     std::string venue;
     std::string mode;  // "paper" | "live"
     types::Timestamp started;
+    std::vector<types::Symbol> symbols = {};
 };
 
 // What a run leaves in the database, while it runs and afterwards:

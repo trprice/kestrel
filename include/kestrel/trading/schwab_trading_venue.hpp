@@ -111,6 +111,8 @@ class SchwabTradingVenue : public TradingVenue {
         const std::string& order_id) override;
     types::Result<std::vector<types::Fill>> GetFills(
         types::Timestamp since) override;
+    types::Result<std::vector<types::Fill>> GetFillsUntilStopped(
+        types::Timestamp since, const std::stop_token& stop) override;
     types::Result<std::vector<types::Position>> GetPositions() override;
     types::Result<std::vector<types::Balance>> GetBalances() override;
     types::Result<std::unique_ptr<data::Subscription>> StreamExecutions(
@@ -168,9 +170,9 @@ class SchwabTradingVenue : public TradingVenue {
     types::Result<net::HttpResponse> SendOrderRequest(net::HttpMethod method,
                                                       std::string url,
                                                       std::string body = {});
-    types::Result<nlohmann::json> FetchOrders(const std::string& hash,
-                                              types::Timestamp from,
-                                              types::Timestamp to) const;
+    types::Result<nlohmann::json> FetchOrders(
+        const std::string& hash, types::Timestamp from, types::Timestamp to,
+        const std::stop_token& stop = {}) const;
     // The orders entered from shortly before `placed_at` until now, for
     // finding an order whose placement ended without an answer. The second
     // attempt waits a moment first.
@@ -190,10 +192,12 @@ class SchwabTradingVenue : public TradingVenue {
     // since then; nullopt (for FillsFromOrders instead) when those are not
     // all known: the transactions or a lookup failed, or too many lookups.
     std::optional<types::Result<std::vector<types::Fill>>> FillsInWindow(
-        const std::string& hash, types::Timestamp since, types::Timestamp now);
+        const std::string& hash, types::Timestamp since, types::Timestamp now,
+        const std::stop_token& stop = {});
     // Fills from a fetch starting at OrdersFrom, recorded as a scan.
     types::Result<std::vector<types::Fill>> FillsFromOrders(
-        const std::string& hash, types::Timestamp since, types::Timestamp now);
+        const std::string& hash, types::Timestamp since, types::Timestamp now,
+        const std::stop_token& stop = {});
     // `fills` on our symbols, oldest first.
     std::vector<types::Fill> OurFillsInOrder(
         std::vector<types::Fill> fills) const;
