@@ -542,11 +542,12 @@ the header of the code concerned.
     order to an entry, not an OCO pair on a held spot position.
   - `GetPositions` is empty on spot, and `BalanceEx` keeps reward and staking
     suffixes (`.F`, `.S`, `.B`, `.M`) apart from the base asset.
-- The Binance.US venue runs live under `run`, polled for fills (no user-data
-  stream yet). Its `GetPositions` returns nothing; a recorded live `run`
-  works out starting holdings and their cost basis for its P&L from
-  `account_fills` and `GetBalances()`, but the risk gate counts only what
-  fills during the run (see Risk gate above).
+- The Binance.US venue runs live under `run`, its fills pushed over the
+  WebSocket API's user-data stream with a 30 s REST backstop (checked on a
+  real account on Dec 5 2026, #60). Its `GetPositions` returns nothing; a
+  recorded live `run` works out starting holdings and their cost basis for
+  its P&L from `account_fills` and `GetBalances()`, but the risk gate counts
+  only what fills during the run (see Risk gate above).
 - A Binance.US placement that times out and cannot be found afterwards is
   reported as an error, but the order may still appear later; it would then
   rest on the account untracked by the runner until the next `run` cancels
@@ -936,7 +937,8 @@ the header of the code concerned.
       minute advertised. Checked live (a resting order placed and cancelled
       on 2026-10-29), and `market_maker` traded live on ZEC/USDT in Oct-Nov
       2026. `run` cancels every open order on its symbols before starting.
-      Fills are polled; the user-data stream is under Venues in Projects.
+      Fills are pushed over the user-data stream since 29b1d75, checked live
+      on Dec 5 2026 (#60).
 - [x] Shared `Error::MayHaveTakenEffect()` (`kNetwork`, `kTimeout`,
       `kServer`, `kParse`) across Binance.US, Kraken, Schwab and `breakout`;
       Binance.US `PlaceOrder`, `PlaceOco` and `CancelOrder` now look up 2xx
