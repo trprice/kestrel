@@ -1195,6 +1195,113 @@ own costs):
   What they leave out (fees, and fill prices against those closes) is
   +23 USD of Kraken's 2022–2024 equity change of +293 USD.
 
+### The 10-day breakout on high volume (planned and run Dec 6 2026)
+
+Day-trading guides ask for a breakout on high "relative volume": a day that
+trades well above its recent average. `breakout` has this filter
+(`volume_ratio`), but it has been tried only on the 1-hour range breakout
+(see [Breakout on crypto, May–Oct
+2026](#breakout-on-crypto-mayoct-2026)), where it made less than the plain
+entry. It has not been run on the 10-day breakout, the strongest
+single-symbol result here, on any data. This test is written down before
+any run, and no setting changes after the results are seen.
+
+**Why three runs, not two.** A buy-stop fills before its day's volume is
+known, so the filter needs an entry at a close: buy at market after a close
+above the 10-day high, if that day traded `volume_ratio` times its 20-day
+average. That changes the entry as well as adding the filter, so each pair
+is run three ways:
+
+| Run | Settings, beside the 10-day breakout's own (see [Crypto on Kraken](#crypto-on-kraken-20152021-planned-nov-24-2026-run-nov-25)) |
+|---|---|
+| S, the stop entry as traded | `confirm = "none"`, `entry = "stop"` |
+| C, entry after a close above | `confirm = "closes"`, `confirm_closes = 1` |
+| V, the same on high volume | C with `volume_ratio = 1.5`, `volume_bars = 20` |
+| V2, reported only | C with `volume_ratio = 2`, `volume_bars = 20` |
+
+V's trades are the C trades whose breakout day traded on high volume, so
+V against C, and V's trades against the C trades it skipped, measure what
+volume adds; V against S measures whether it is worth trading.
+
+**Data, periods and costs.** No new data. Each period is run as before:
+- **D**, Binance.US, Jan 1 2022 – Nov 1 2026: BTC/USDT, SOL/USDT,
+  ZEC/USDT, ETH/USD, ADA/USD, XRP/USD and HYPE/USD, filled on 1-hour bars
+  (`--fill-timeframe 1h`), 2 bps taker fee and 5 bps slippage.
+- **A8**, Kraken, Jan 1 2015 – Dec 31 2017: BTC, ETH, LTC, XRP, XMR, ETC,
+  ZEC and DASH against USD.
+- **B**, Kraken, Jan 1 2018 – Dec 31 2021: those eight and XLM, REP and
+  EOS.
+- Kraken's runs use daily bars only (filled at the next price after each
+  close), at 10 bps a side (5 fee, 5 slippage) and 35 bps (30 and 5).
+  Bars come from the database (`--bars-from-database`).
+
+**Measures.** Each trade's return is from its fills, net of fees, and its
+drift is the pair's average daily close-to-close return over the period
+times the days held ("over drift", as in [Daily stock
+setups](#daily-stock-setups-against-holding)). Results are pooled over the
+pairs of a period. Trades held across a gap of more than 7 days are listed
+and left out, as before. A trade whose entry or exit fill is at a bar that
+`bar_flags` marks bad, or at the Jan 13 2018 XMR and ZEC opens (see Found
+while running above), is left out and listed.
+
+**Check first.** S on D should give about the earlier 697 trades and
++0.82% a trade. If the count is off by more than 2% or the average by more
+than 0.05%, the difference is found and noted before anything else is
+read.
+
+**Pass.** Volume confirmation goes into the paper run's settings only if
+all of these hold, at 10 bps for Kraken:
+1. V beats C over drift in each of D, A8 and B.
+2. V's trades beat the C trades it skipped, pooled over the three periods,
+   with t ≥ 2 (Welch).
+3. V beats S over drift in each of D, A8 and B, and is still positive over
+   drift in B at 35 bps.
+
+If 1 and 2 hold but not 3, volume carries information on this breakout but
+the stop entry stays, and that is noted. V2 is reported beside V and not
+judged: one threshold, chosen before the runs, is the test.
+
+**Found while running.** The check was off: S on D gave 701 trades and
++0.76% a trade. With `--keep-flagged-bars` it gives exactly 697 and +0.82%,
+so the difference is the bad-print handling added since Nov 24 (wicks cut,
+bad bars dropped; see [Bad prints in the stored
+bars](#bad-prints-in-the-stored-bars-planned-nov-25-2026)), not the runs.
+The test keeps the default handling. One ZEC trade in each of S and C
+filled on the bad 1-minute bars of Nov 7 2025 and is left out; LTC's
+16-day trade of Mar 2015 is left out of A8's S under the gap rule. On
+Kraken, S matches the earlier test where they overlap (B: 1,275 trades,
++0.68% over drift, against 1,277 and +0.67%).
+
+**Results (run Dec 6 2026). Fails.** Volume helped on Binance.US and not
+on Kraken's bars, where the trades it skipped did as well as those it took.
+Each cell gives the trades and the average a trade over drift (t), pooled
+over the pairs:
+
+| Run | D (7 bps) | A8 (10 bps) | B (10 bps) | A8 (35 bps) | B (35 bps) |
+|---|---|---|---|---|---|
+| S | 701, +0.58% (2.12) | 419, +2.32% (3.64) | 1,275, +0.68% (2.43) | +1.80% | +0.18% |
+| C | 409, +0.39% (1.04) | 265, +1.84% (1.86) | 730, +0.24% (0.75) | +1.33% | −0.26% |
+| V | 231, +1.37% (2.44) | 167, +1.08% (0.82) | 460, +0.04% (0.09) | +0.57% | −0.46% |
+| V2 | 157, +1.39% (1.85) | 119, +2.52% (1.32) | 321, +0.22% (0.34) | +2.00% | −0.28% |
+| C's trades V took | 179, +1.59% | 124, +1.48% | 338, +0.22% | | |
+| C's trades V skipped | 230, −0.55% | 141, +2.16% | 392, +0.26% | | |
+| Welch t, took against skipped | 2.71 | −0.34 | −0.06 | | |
+
+- **1 fails:** V beats C on D only; it is behind C in A8 and B.
+- **2 fails:** pooled over the three periods, the trades V took made
+  +0.85% over drift against +0.37% for those it skipped, t = 0.85.
+- **3 fails:** V is behind S in A8 and B, and negative over drift in B at
+  35 bps (−0.46%).
+- **D's gain is mostly ZEC and XRP:** V made +3.10% a trade over drift on
+  ZEC (50 trades) and +3.87% on XRP (11), against +1.22% and +1.32% for C.
+- **The close entry itself costs:** C trails S in every period, by 0.2 to
+  0.5 points a trade. Waiting for the close buys later, after much of the
+  breakout day's move.
+- V2 is reported only. It is ahead of V in A8 and B but behind S in both.
+- `volume_ratio` stays off for the 10-day breakout, and the stop entry
+  stays. Scripts and logs are in the session scratchpad (`volbo/`), not
+  kept.
+
 ## Summary
 
 | Strategy | Market | Verdict |
@@ -1222,6 +1329,7 @@ own costs):
 | `trend_ensemble` (Zarattini, Pagani and Barbon's rules) | 11 USDT pairs, daily, 2022–2026 | +32% in 2022–2024 and +3% in the 2025–2026 holdout, at 7–8% volatility; beat volatility-matched BTC and cash (+16% and −4%) in both, without ZEC too (−1.6% against −3.8%), with a little over half the fall. Paper-trading |
 | Daily stock setups against holding | 35 stocks, daily, 2016–2026 | None beats holding the same stock over the same bars with confidence: most of each trade is drift. Closest: Connors RSI(2) with the 200-day filter, +0.14% a trade over drift (t = 1.9); its entry beats random entries in an uptrend with the same exit (95th percentile +0.05%), but not in either half once they keep its same-day clusters |
 | Turtle breakout (20/10 and 55/20, 2 ATR stop) | 10 macro ETFs + BTC (2016–2026), and 11 USDT pairs (2022–2026) | No timing edge on ETFs (+1.90 to −1.91 bps/day against exposure-matched holding, \|t\| < 2); the published 5-asset result comes from up to 5.8× CFD leverage and BTC. Likely edge on BTC (t = 2.33, `breakout` PF 4.32). On 11 coins at the same ~7.8% volatility, Turtle led `trend_ensemble` in the holdout but not significantly (p ≥ 0.085), and `trend_ensemble` with `lookbacks = [20, 55]` covers it |
+| 10-day breakout on high volume (`volume_ratio = 1.5`, pre-registered) | 7 Binance.US pairs 2022–2026; Kraken A8 2015–2017 and 11 pairs 2018–2021 | Fails: ahead of the close entry and the stop entry on Binance.US (+1.37% a trade over drift against +0.58% for the stop entry, mostly ZEC and XRP), behind both on Kraken (A8 +1.08% against +2.32%, B +0.04% against +0.68%). The trades it skips do as well as those it takes (pooled t = 0.85) |
 
 ## Market maker (ZEC/USDT)
 
