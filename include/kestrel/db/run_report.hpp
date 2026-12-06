@@ -5,12 +5,14 @@
 #include <cstdint>
 #include <map>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
 
 #include "kestrel/db/database.hpp"
 #include "kestrel/types/decimal.hpp"
+#include "kestrel/types/orders.hpp"
 #include "kestrel/types/symbol.hpp"
 #include "kestrel/types/time.hpp"
 
@@ -44,11 +46,12 @@ struct ReportedSymbol {
     // The first mark the run recorded for the symbol (loaded for active/ended
     // paper runs).
     std::optional<types::Decimal> first_mark;
-    // Loaded for live runs: what the account held before the run traded
-    // (coins carried in, such as an earlier run's fee dust). The recorder's
-    // first snapshot comes an interval after the start, so this is the
-    // quantity there less the run's own fills up to it (net of fees taken in
-    // the base asset); unset when the first snapshot had no such symbol.
+    // Loaded for non-stale live runs: how much of what the account held when
+    // the run started is still held through `last_snapshot` (such as an
+    // earlier run's fee dust). Inferred from `first_snapshot` less the run's
+    // own fills up to it (see CarriedInQuantity) and capped by the minimum
+    // quantity across snapshots up to `last_snapshot`; unset when the first
+    // snapshot had no such symbol.
     std::optional<types::Decimal> carried_in;
 };
 
@@ -99,6 +102,15 @@ RunState ClassifyRun(const ReportedRun& run, const ReportOptions& options);
 // Quote currency of `symbol` ("USD" for "BTC/USD" or bare equity "AAPL",
 // "BTC" for "ETH/BTC").
 std::string QuoteCurrency(std::string_view symbol);
+
+// What remains at `last_snapshot` of a live run's starting holding in one
+// symbol, from its quantity at `first_snapshot`, the minimum quantity across
+// snapshots through `last_snapshot`, and the symbol's own fills up to
+// `first_snapshot` (oldest first, netted with PnlTracker's spot rules).
+// Clamped at >= 0; zero once the position has gone flat or short.
+types::Decimal CarriedInQuantity(const types::Decimal& first_quantity,
+                                 const types::Decimal& min_quantity,
+                                 std::span<const types::Fill> early_fills);
 
 // The runs still going at `options.now` (runs.ended_at NULL, which a crashed
 // run also leaves) and those that ended in the day before it, oldest first,

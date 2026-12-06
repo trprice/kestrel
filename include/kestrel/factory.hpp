@@ -88,10 +88,12 @@ using ComponentsFactory =
     std::function<types::Result<Components>(const config::Configuration&)>;
 
 // Where a run's fills and P&L are recorded: given the configuration, the
-// strategy's name and the venue's, returns the log the run writes to. The
-// default, OpenTradeLog, connects to the [database], applies the migrations
-// and starts a row in `runs`; it fails with kNotFound without a [database].
-// Tests pass one that returns a fake.
+// strategy's name and the venue's (on a paper run, the data source's name
+// rather than "paper", so `runs.venue` names the provider and `runs.mode`
+// tells paper from live), returns the log the run writes to. The default,
+// OpenTradeLog, connects to the [database], applies the migrations and starts
+// a row in `runs`; it fails with kNotFound without a [database]. Tests pass
+// one that returns a fake.
 using TradeLogFactory =
     std::function<types::Result<std::shared_ptr<trading::TradeLog>>(
         const config::Configuration&, const std::string& strategy,

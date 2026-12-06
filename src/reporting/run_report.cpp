@@ -144,9 +144,9 @@ std::string Title(const ReportedRun& run) {
 }
 
 // The position at the newest snapshot: "at end" for an ended run, since what
-// the account did afterwards is not the run's; on a live run, what it held at
-// its start is called out as carried in (another run's dust, say), since
-// that quantity was not the run's doing.
+// the account did afterwards is not the run's; on a live run, what remains of
+// what it held at its start is called out as carried in (another run's dust,
+// say), since that quantity was not the run's doing.
 std::string Position(const ReportedRun& run) {
     std::string out;
     for (const ReportedSymbol& s : run.symbols) {
@@ -158,9 +158,10 @@ std::string Position(const ReportedRun& run) {
             out += s.symbol + " ";
         }
         out += s.quantity.Normalized().ToString();
-        // Inferred from fill times against the local snapshot time, so a late
-        // or skewed fill can push it below zero: noted only when positive,
-        // and at most what is held (a run can sell what it carried in).
+        // `carried_in` is inferred from venue fill times against the local
+        // first-snapshot time (skew in either direction can nudge an early
+        // fill across that boundary) and clamped across snapshots in `db`;
+        // still shown only when positive and at most the current holding.
         if (run.mode == "live" && s.carried_in && *s.carried_in > Decimal{} &&
             s.quantity > Decimal{}) {
             const Decimal& carried =

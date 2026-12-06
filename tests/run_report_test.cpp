@@ -80,6 +80,19 @@ bool Contains(const std::string& text, const std::string& part) {
     return text.find(part) != std::string::npos;
 }
 
+types::Fill EarlyFill(const char* symbol, types::Side side,
+                      const char* quantity, const char* fee,
+                      const char* fee_asset) {
+    types::Fill f;
+    f.symbol = symbol;
+    f.side = side;
+    f.quantity = D(quantity);
+    f.price = D("100");
+    f.fee = D(fee);
+    f.fee_asset = fee_asset;
+    return f;
+}
+
 TEST(RunReport, AGoingPaperRunIsOneLine) {
     const auto lines = Lines({PaperRun()});
     ASSERT_EQ(lines.size(), 3u);
@@ -373,6 +386,132 @@ TEST(RunReport, ALiveRunCallsOutWhatWasCarriedIn) {
     run.symbols[0].quantity = D("0.00026985");
     run.mode = "paper";
     EXPECT_FALSE(Contains(Lines({run})[1], "carried in"));
+}
+
+TEST(RunReport, CarriedInClampsToMinimumHeldAndClearsOnceFlat) {
+    auto run = PaperRun();
+    run.mode = "live";
+
+    // Closed to 0 on Day 1 and reopened to 0.04 on Day 5: nothing carried in
+    // remains, so the new long is not mislabeled.
+    run.symbols[0].quantity = D("0.04");
+    run.symbols[0].carried_in =
+        db::CarriedInQuantity(D("0.05"), D("0"), {});
+    EXPECT_EQ(*run.symbols[0].carried_in, D("0"));
+    EXPECT_TRUE(Contains(Lines({run})[1], "pos 0.04")) << Lines({run})[1];
+    EXPECT_FALSE(Contains(Lines({run})[1], "carried in")) << Lines({run})[1];
+
+    // Partially reduced (0.05 -> 0.02) and later increased to 0.06: only 0.02
+    // is still carried in.
+    run.symbols[0].quantity = D("0.06");
+    run.symbols[0].carried_in =
+        db::CarriedInQuantity(D("0.05"), D("0.02"), {});
+    EXPECT_EQ(*run.symbols[0].carried_in, D("0.02"));
+    EXPECT_TRUE(Contains(Lines({run})[1], "pos 0.06 (0.02 carried in)"))
+        << Lines({run})[1];
+
+    // Reduced down to unsold fee dust (0.0000199) and reopened to 0.04.
+    run.symbols[0].quantity = D("0.04");
+    run.symbols[0].carried_in =
+        db::CarriedInQuantity(D("0.05"), D("0.00001990"), {});
+    EXPECT_EQ(*run.symbols[0].carried_in, D("0.00001990"));
+    EXPECT_TRUE(Contains(Lines({run})[1], "pos 0.04 (0.0000199 carried in)"))
+        << Lines({run})[1];
+
+    // Single-snapshot live run (first_snapshot == last_snapshot).
+    run.first_snapshot = run.last_snapshot;
+    run.day_start.reset();
+    run.symbols[0].quantity = D("0.05");
+    run.symbols[0].carried_in =
+        db::CarriedInQuantity(D("0.05"), D("0.05"), {});
+    EXPECT_TRUE(Contains(Lines({run})[1], "pos 0.05 (0.05 carried in)"))
+        << Lines({run})[1];
+    const std::vector<types::Fill> own_buy = {
+        EarlyFill("BTC/USD", types::Side::kBuy, "0.05", "0.10", "USD")};
+    run.symbols[0].carried_in =
+        db::CarriedInQuantity(D("0.05"), D("0.05"), own_buy);
+    EXPECT_EQ(*run.symbols[0].carried_in, D("0"));
+    EXPECT_FALSE(Contains(Lines({run})[1], "carried in")) << Lines({run})[1];
+
+    // Starting or dipping short clears carried_in to zero.
+    EXPECT_EQ(db::CarriedInQuantity(D("-0.5"), D("-0.5"), {}), D("0"));
+    EXPECT_EQ(db::CarriedInQuantity(D("0.5"), D("-0.1"), {}), D("0"));
+}
+
+TEST(RunReport, CarriedInEarlyFillsMatchPnlTrackerOnFeesEquitiesAndOversells) {
+    // Quote-asset (USD) and third-asset (BNB) fees never alter base quantity.
+    const std::vector<types::Fill> non_base_fees = {
+        EarlyFill("BTC/USD", types::Side::kBuy, "1", "0.25", "USD"),
+        EarlyFill("BTC/USD", types::Side::kSell, "0.4", "0.01", "BNB")};
+    EXPECT_EQ(db::CarriedInQuantity(D("0.85"), D("0.85"), non_base_fees),
+              D("0.25"));
+
+    // Negative base-asset maker rebates do not adjust base quantity in
+    // PnlTracker::Apply; lowercase base fee_asset with fee > 0 does.
+    const std::vector<types::Fill> rebate_and_lower = {
+        EarlyFill("BTC/USD", types::Side::kBuy, "1", "-0.002", "BTC"),
+        EarlyFill("btc-usd", types::Side::kBuy, "0.5", "0.01", "btc"),
+        EarlyFill("BTC/USD", types::Side::kSell, "0.2", "-0.001", "BTC"),
+        EarlyFill("BTC/USD", types::Side::kSell, "0.3", "0.005", "btc")};
+    // Own delta: +1 + (0.5 - 0.01) - 0.2 - (0.3 + 0.005) = +0.985; with 0.25
+    // carried in, first_snapshot holds 1.235.
+    EXPECT_EQ(db::CarriedInQuantity(D("1.235"), D("1.235"), rebate_and_lower),
+              D("0.25"));
+
+    // Pathological buy with base fee > quantity adds 0, matching PnlTracker.
+    const std::vector<types::Fill> huge_fee = {
+        EarlyFill("BTC/USD", types::Side::kBuy, "0.001", "0.002", "BTC")};
+    EXPECT_EQ(db::CarriedInQuantity(D("0.25"), D("0.25"), huge_fee), D("0.25"));
+
+    // Bare equity tickers ("AAPL", and ticker "USD" whose name matches USD)
+    // have no '/'-separated base asset, so fees never change share counts.
+    const std::vector<types::Fill> aapl_fills = {
+        EarlyFill("AAPL", types::Side::kBuy, "5", "0.50", "USD"),
+        EarlyFill("AAPL", types::Side::kBuy, "2", "0.10", "AAPL")};
+    EXPECT_EQ(db::CarriedInQuantity(D("17"), D("17"), aapl_fills), D("10"));
+    const std::vector<types::Fill> usd_equity = {
+        EarlyFill("USD", types::Side::kBuy, "5", "0.50", "USD")};
+    EXPECT_EQ(db::CarriedInQuantity(D("15"), D("15"), usd_equity), D("10"));
+
+    // Spot oversell before first_snapshot clamps at 0 in PnlTracker rather
+    // than inflating carried_in; intra-window reductions clamp carried_in too.
+    const std::vector<types::Fill> oversell_then_buy = {
+        EarlyFill("BTC/USD", types::Side::kSell, "1", "0", "USD"),
+        EarlyFill("BTC/USD", types::Side::kBuy, "0.5", "0", "USD")};
+    EXPECT_EQ(db::CarriedInQuantity(D("0.5"), D("0.5"), oversell_then_buy),
+              D("0"));
+    const std::vector<types::Fill> dip_then_buy = {
+        EarlyFill("BTC/USD", types::Side::kSell, "0.03", "0", "USD"),
+        EarlyFill("BTC/USD", types::Side::kBuy, "0.04", "0", "USD")};
+    // 0.05 carried in -> sold 0.03 (down to 0.02) -> bought 0.04 (0.06 at
+    // first_snapshot): only 0.02 carried in survived.
+    EXPECT_EQ(db::CarriedInQuantity(D("0.06"), D("0.06"), dip_then_buy),
+              D("0.02"));
+}
+
+TEST(RunReport, MultiSymbolLiveRunMixesCarriedInOwnAndFlatPositions) {
+    auto run = PaperRun();
+    run.mode = "live";
+    run.symbols = {{"BTC/USD", D("0.06"), D("105"), {}, {}, D("0.02")},
+                   {"ETH/USD", D("1.5"), D("90"), {}, {}, D("0")},
+                   {"SOL/USD", D("0"), D("20"), {}, {}, D("0")},
+                   {"ADA/USD", D("2"), D("1.5"), {}, {}, std::nullopt}};
+    const auto going = Lines({run});
+    EXPECT_TRUE(Contains(
+        going[1], "BTC/USD,ETH/USD,SOL/USD,ADA/USD (binanceus live)"))
+        << going[1];
+    EXPECT_TRUE(Contains(
+        going[1], "pos BTC/USD 0.06 (0.02 carried in), ETH/USD 1.5, ADA/USD 2"))
+        << going[1];
+    EXPECT_FALSE(Contains(going[1], "held")) << going[1];
+
+    run.ended = T("2021-06-01T18:30:00Z");
+    run.last_snapshot = run.ended;
+    const auto ended = Lines({run});
+    EXPECT_TRUE(Contains(
+        ended[1],
+        "pos at end BTC/USD 0.06 (0.02 carried in), ETH/USD 1.5, ADA/USD 2"))
+        << ended[1];
 }
 
 TEST(RunReport, SeveralSymbolsAreNamed) {
@@ -751,6 +890,9 @@ class RunReportDbTest : public ::testing::Test {
         return std::move(*store);
     }
 
+    using Rows = std::vector<trading::PnlRow>;
+    using Fills = std::vector<types::Fill>;
+
     static trading::PnlRow Row(const char* symbol, const char* quantity,
                                const char* mark, const char* realized,
                                const char* unrealized) {
@@ -863,12 +1005,14 @@ TEST_F(RunReportDbTest, ReadsAGoingRunsPnlFillsAndMarks) {
         << lines[1];
 }
 
-TEST_F(RunReportDbTest, CarriedInLeavesOutTheRunsOwnFillsBeforeItsFirstSnapshot) {
+TEST_F(RunReportDbTest,
+       CarriedInLeavesOutTheRunsOwnFillsBeforeItsFirstSnapshot) {
     auto store = Start("live", T("2021-06-01T10:00:00Z"));
     ASSERT_TRUE(store);
     // 0.25 carried in; before its first snapshot a minute in, the run buys 1
     // (0.01 of it taken as the fee) and sells 0.5 (0.005 more as the fee),
-    // then sells 0.5 after the snapshot, which does not count.
+    // then sells 0.25 after the snapshot, which does not count against the
+    // 0.25 carried in while 0.485 remains held.
     auto buy = FillAt("early-buy", types::Side::kBuy, "2021-06-01T10:00:30Z");
     buy.fee = D("0.01");
     buy.fee_asset = "BTC";
@@ -879,15 +1023,15 @@ TEST_F(RunReportDbTest, CarriedInLeavesOutTheRunsOwnFillsBeforeItsFirstSnapshot)
     early_sell.fee_asset = "BTC";
     auto late_sell =
         FillAt("late-sell", types::Side::kSell, "2021-06-01T11:00:00Z");
-    late_sell.quantity = D("0.5");
+    late_sell.quantity = D("0.25");
     const std::vector<types::Fill> fills = {buy, early_sell, late_sell};
     ASSERT_OK(store->WriteFills(fills));
     const std::vector<trading::PnlRow> first = {
         Row("BTC/USD", "0.735", "100", "0", "0")};
-    const std::vector<trading::PnlRow> latest = {
-        Row("BTC/USD", "0.235", "110", "10", "2.4")};
+    const std::vector<trading::PnlRow> mid = {
+        Row("BTC/USD", "0.485", "110", "10", "4.85")};
     ASSERT_OK(store->WritePnl(T("2021-06-01T10:01:00Z"), first));
-    ASSERT_OK(store->WritePnl(T("2021-06-01T23:30:00Z"), latest));
+    ASSERT_OK(store->WritePnl(T("2021-06-01T23:30:00Z"), mid));
 
     auto runs = Report();
     ASSERT_EQ(runs.size(), 1u);
@@ -897,11 +1041,27 @@ TEST_F(RunReportDbTest, CarriedInLeavesOutTheRunsOwnFillsBeforeItsFirstSnapshot)
     EXPECT_EQ(*run.symbols[0].carried_in, D("0.25"));
     const auto lines = reporting::FormatRunReport({run}, Options());
     ASSERT_GE(lines.size(), 2u);
-    EXPECT_TRUE(Contains(lines[1], "pos 0.235 (0.235 carried in)"))
+    EXPECT_TRUE(Contains(lines[1], "pos 0.485 (0.25 carried in)"))
         << lines[1];
+
+    // Selling another 0.25 drops the holding to 0.235, capping carried_in.
+    const std::vector<trading::PnlRow> latest = {
+        Row("BTC/USD", "0.235", "110", "12", "2.35")};
+    ASSERT_OK(store->WritePnl(T("2021-06-01T23:45:00Z"), latest));
+    auto after = Report();
+    ASSERT_EQ(after.size(), 1u);
+    const auto& updated = after.begin()->second;
+    ASSERT_EQ(updated.symbols.size(), 1u);
+    EXPECT_EQ(updated.symbols[0].carried_in, D("0.235"));
+    const auto updated_lines =
+        reporting::FormatRunReport({updated}, Options());
+    ASSERT_GE(updated_lines.size(), 2u);
+    EXPECT_TRUE(Contains(updated_lines[1], "pos 0.235 (0.235 carried in)"))
+        << updated_lines[1];
 }
 
-TEST_F(RunReportDbTest, ARunThatOnlyBoughtBeforeItsFirstSnapshotCarriedNothingIn) {
+TEST_F(RunReportDbTest,
+       ARunThatOnlyBoughtBeforeItsFirstSnapshotCarriedNothingIn) {
     auto store = Start("live", T("2021-06-01T10:00:00Z"));
     ASSERT_TRUE(store);
     const std::vector<types::Fill> fills = {
@@ -919,6 +1079,177 @@ TEST_F(RunReportDbTest, ARunThatOnlyBoughtBeforeItsFirstSnapshotCarriedNothingIn
     const auto lines = reporting::FormatRunReport({run}, Options());
     ASSERT_GE(lines.size(), 2u);
     EXPECT_FALSE(Contains(lines[1], "carried in")) << lines[1];
+}
+
+TEST_F(RunReportDbTest, CarriedInClampsAcrossSnapshotsWhenClosedOrReduced) {
+    // Closed to 0 on Day 1, reopened to 0.04 on Day 2: carried_in clears.
+    auto closed = Start("live", T("2021-05-31T00:00:00Z"));
+    // Reduced 0.05 -> 0.02, then bought up to 0.06: carried_in stays 0.02.
+    auto reduced = Start("live", T("2021-05-31T00:00:00Z"));
+    // Reduced down to 0.0000199 dust, reopened to 0.04, then ended.
+    auto dust = Start("live", T("2021-05-31T00:00:00Z"));
+    ASSERT_TRUE(closed && reduced && dust);
+
+    ASSERT_OK(closed->WritePnl(T("2021-05-31T00:01:00Z"),
+                               Rows{Row("BTC/USD", "0.05", "100", "0", "0")}));
+    ASSERT_OK(closed->WritePnl(T("2021-05-31T12:00:00Z"),
+                               Rows{Row("BTC/USD", "0", "102", "0.1", "0")}));
+    ASSERT_OK(closed->WritePnl(
+        T("2021-06-01T23:30:00Z"),
+        Rows{Row("BTC/USD", "0.04", "105", "0.1", "0.2")}));
+
+    ASSERT_OK(reduced->WritePnl(T("2021-05-31T00:01:00Z"),
+                                Rows{Row("BTC/USD", "0.05", "100", "0", "0")}));
+    ASSERT_OK(reduced->WritePnl(
+        T("2021-05-31T12:00:00Z"),
+        Rows{Row("BTC/USD", "0.02", "102", "0.06", "0")}));
+    ASSERT_OK(reduced->WritePnl(
+        T("2021-06-01T23:30:00Z"),
+        Rows{Row("BTC/USD", "0.06", "105", "0.06", "0.3")}));
+
+    ASSERT_OK(dust->WritePnl(T("2021-05-31T00:01:00Z"),
+                             Rows{Row("BTC/USD", "0.05", "100", "0", "0")}));
+    ASSERT_OK(dust->WritePnl(
+        T("2021-05-31T12:00:00Z"),
+        Rows{Row("BTC/USD", "0.00001990", "102", "0.1", "0")}));
+    ASSERT_OK(dust->WritePnl(
+        T("2021-06-01T18:00:00Z"),
+        Rows{Row("BTC/USD", "0.04", "105", "0.1", "0.2")}));
+    ASSERT_OK(dust->Finish(T("2021-06-01T18:00:00Z")));
+
+    auto runs = Report();
+    ASSERT_EQ(runs.size(), 3u);
+    EXPECT_EQ(runs.at(*closed->RunId()).symbols[0].carried_in, D("0"));
+    EXPECT_EQ(runs.at(*reduced->RunId()).symbols[0].carried_in, D("0.02"));
+    EXPECT_EQ(runs.at(*dust->RunId()).symbols[0].carried_in, D("0.00001990"));
+
+    const auto closed_line =
+        reporting::FormatRunReport({runs.at(*closed->RunId())}, Options())[1];
+    EXPECT_TRUE(Contains(closed_line, "pos 0.04")) << closed_line;
+    EXPECT_FALSE(Contains(closed_line, "carried in")) << closed_line;
+
+    const auto reduced_line =
+        reporting::FormatRunReport({runs.at(*reduced->RunId())}, Options())[1];
+    EXPECT_TRUE(Contains(reduced_line, "pos 0.06 (0.02 carried in)"))
+        << reduced_line;
+
+    const auto dust_line =
+        reporting::FormatRunReport({runs.at(*dust->RunId())}, Options())[1];
+    EXPECT_TRUE(Contains(dust_line, "pos at end 0.04 (0.0000199 carried in)"))
+        << dust_line;
+}
+
+TEST_F(RunReportDbTest, SingleSnapshotAndMultiSymbolLiveRunsReportCarriedIn) {
+    auto single = Start("live", T("2021-06-01T23:29:00Z"));
+    auto multi = Start("live", T("2021-06-01T10:00:00Z"));
+    ASSERT_TRUE(single && multi);
+
+    auto single_buy =
+        FillAt("single-buy", types::Side::kBuy, "2021-06-01T23:29:30Z");
+    single_buy.quantity = D("0.04");
+    ASSERT_OK(single->WriteFills(Fills{single_buy}));
+    ASSERT_OK(single->WritePnl(
+        T("2021-06-01T23:30:00Z"),
+        Rows{Row("BTC/USD", "0.06", "105", "0", "0.3")}));
+
+    auto eth_buy = FillAt("eth-buy", types::Side::kBuy, "2021-06-01T10:00:30Z");
+    eth_buy.symbol = "ETH/USD";
+    eth_buy.quantity = D("1.5");
+    ASSERT_OK(multi->WriteFills(Fills{eth_buy}));
+    ASSERT_OK(multi->WritePnl(T("2021-06-01T10:01:00Z"),
+                              Rows{Row("BTC/USD", "0.05", "100", "0", "0"),
+                                   Row("ETH/USD", "1.5", "90", "0", "0"),
+                                   Row("SOL/USD", "0.1", "20", "0", "0")}));
+    ASSERT_OK(multi->WritePnl(T("2021-06-01T12:00:00Z"),
+                              Rows{Row("BTC/USD", "0.02", "102", "0.1", "0"),
+                                   Row("ETH/USD", "1.5", "91", "0", "1.5"),
+                                   Row("SOL/USD", "0", "21", "0.1", "0")}));
+    ASSERT_OK(multi->WritePnl(T("2021-06-01T18:00:00Z"),
+                              Rows{Row("ADA/USD", "2", "1.5", "0", "0.1"),
+                                   Row("BTC/USD", "0.06", "105", "0.1", "0.3"),
+                                   Row("ETH/USD", "1.5", "92", "0", "3"),
+                                   Row("SOL/USD", "0", "22", "0.1", "0")}));
+    ASSERT_OK(multi->Finish(T("2021-06-01T18:00:00Z")));
+
+    auto runs = Report();
+    ASSERT_EQ(runs.size(), 2u);
+    const auto& s = runs.at(*single->RunId());
+    EXPECT_EQ(s.first_snapshot, s.last_snapshot);
+    EXPECT_EQ(s.symbols[0].carried_in, D("0.02"));
+    const auto single_line = reporting::FormatRunReport({s}, Options())[1];
+    EXPECT_TRUE(Contains(single_line, "pos 0.06 (0.02 carried in)"))
+        << single_line;
+
+    const auto& m = runs.at(*multi->RunId());
+    ASSERT_EQ(m.symbols.size(), 4u);
+    EXPECT_FALSE(m.symbols[0].carried_in);  // ADA/USD absent at first_snapshot
+    EXPECT_EQ(m.symbols[1].carried_in, D("0.02"));
+    EXPECT_EQ(m.symbols[2].carried_in, D("0"));
+    EXPECT_EQ(m.symbols[3].carried_in, D("0"));
+    const auto multi_line = reporting::FormatRunReport({m}, Options())[1];
+    EXPECT_TRUE(Contains(
+        multi_line,
+        "pos at end ADA/USD 2, BTC/USD 0.06 (0.02 carried in), ETH/USD 1.5"))
+        << multi_line;
+}
+
+TEST_F(RunReportDbTest,
+       EarlyFillFeeVariantsEquitiesAndOversellsMatchPnlTracker) {
+    auto store = Start("live", T("2021-06-01T10:00:00Z"));
+    ASSERT_TRUE(store);
+    auto usd_fee = FillAt("f1", types::Side::kBuy, "2021-06-01T10:00:10Z");
+    usd_fee.quantity = D("1");
+    usd_fee.fee = D("0.25");
+    usd_fee.fee_asset = "USD";
+    auto bnb_fee = FillAt("f2", types::Side::kSell, "2021-06-01T10:00:20Z");
+    bnb_fee.quantity = D("0.4");
+    bnb_fee.fee = D("0.01");
+    bnb_fee.fee_asset = "BNB";
+    auto rebate = FillAt("f3", types::Side::kBuy, "2021-06-01T10:00:30Z");
+    rebate.quantity = D("0.5");
+    rebate.fee = D("-0.002");
+    rebate.fee_asset = "BTC";
+    auto lower_fee = FillAt("f4", types::Side::kBuy, "2021-06-01T10:00:40Z");
+    lower_fee.quantity = D("0.5");
+    lower_fee.fee = D("0.01");
+    lower_fee.fee_asset = "btc";
+
+    auto oversell = FillAt("f5", types::Side::kSell, "2021-06-01T10:00:15Z");
+    oversell.symbol = "ETH/USD";
+    oversell.quantity = D("1");
+    auto rebuy = FillAt("f6", types::Side::kBuy, "2021-06-01T10:00:35Z");
+    rebuy.symbol = "ETH/USD";
+    rebuy.quantity = D("0.5");
+
+    auto aapl = FillAt("f7", types::Side::kBuy, "2021-06-01T10:00:25Z");
+    aapl.symbol = "AAPL";
+    aapl.quantity = D("5");
+    aapl.fee = D("0.50");
+    aapl.fee_asset = "AAPL";
+    auto usd_eq = FillAt("f8", types::Side::kBuy, "2021-06-01T10:00:26Z");
+    usd_eq.symbol = "USD";
+    usd_eq.quantity = D("5");
+    usd_eq.fee = D("0.50");
+    usd_eq.fee_asset = "USD";
+
+    ASSERT_OK(store->WriteFills(Fills{usd_fee, bnb_fee, rebate, lower_fee,
+                                      oversell, rebuy, aapl, usd_eq}));
+    const std::vector<trading::PnlRow> snap = {
+        Row("AAPL", "15", "150", "0", "0"),
+        Row("BTC/USD", "1.84", "100", "0", "0"),
+        Row("ETH/USD", "0.5", "90", "0", "0"),
+        Row("USD", "15", "50", "0", "0")};
+    ASSERT_OK(store->WritePnl(T("2021-06-01T10:01:00Z"), snap));
+    ASSERT_OK(store->WritePnl(T("2021-06-01T23:30:00Z"), snap));
+
+    auto runs = Report();
+    ASSERT_EQ(runs.size(), 1u);
+    const auto& run = runs.begin()->second;
+    ASSERT_EQ(run.symbols.size(), 4u);
+    EXPECT_EQ(run.symbols[0].carried_in, D("10"));    // AAPL
+    EXPECT_EQ(run.symbols[1].carried_in, D("0.25"));  // BTC/USD: 1.84 - 1.59
+    EXPECT_EQ(run.symbols[2].carried_in, D("0"));     // ETH/USD oversell clamp
+    EXPECT_EQ(run.symbols[3].carried_in, D("10"));    // USD bare ticker
 }
 
 TEST_F(RunReportDbTest, ListsStaleAndEndedRunsButNotOldOrFutureOnes) {

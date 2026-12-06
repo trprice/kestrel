@@ -1,7 +1,11 @@
 #include "kestrel/db/run_report.hpp"
 
+#include <algorithm>
+#include <cctype>
 #include <map>
+#include <span>
 #include <utility>
+#include <vector>
 
 #include "sql_rows.hpp"
 
@@ -12,6 +16,14 @@ using types::Result;
 using types::Timestamp;
 
 namespace {
+
+std::string AsciiUpper(std::string_view text) {
+    std::string out(text);
+    for (char& c : out) {
+        c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+    }
+    return out;
+}
 
 std::string Millis(const char* column) {
     return std::string(sql::kMillis) + column + ") * 1000)::bigint";
@@ -29,37 +41,122 @@ Result<std::optional<Timestamp>> OptionalMillis(
     return std::optional<Timestamp>(*time);
 }
 
-// The first snapshot comes an interval after the start, so it can already
-// hold the run's own early fills: takes their net quantity (buys less sells,
-// less any fee taken in the base asset) off each symbol's `carried_in`.
-Result<void> SubtractOwnFills(Database& database, ReportedRun& run,
-                              const std::string& first_text) {
+// Populates `symbol.carried_in` on a live run for symbols present in
+// `first_snapshot`: caps by `min(quantity)` across snapshots up to
+// `last_text` (so carried-in holdings closed or reduced mid-run stay cleared
+// or reduced even if the run re-enters later), and nets out the run's own
+// fills up to `first_text` using PnlTracker's rules. `fills.fill_time` uses
+// the venue clock while `snapshot_time` uses the local clock, so clock skew
+// or poll delay right around `first_snapshot` can shift a fill across that
+// boundary in either direction.
+Result<void> LoadCarriedIn(
+    Database& database, ReportedRun& run,
+    const std::map<types::Symbol, Decimal>& first_quantities,
+    const std::string& first_text, const std::string& last_text) {
+    bool any_positive = false;
+    for (ReportedSymbol& symbol : run.symbols) {
+        const auto it = first_quantities.find(symbol.symbol);
+        if (it == first_quantities.end()) {
+            continue;
+        }
+        symbol.carried_in = Decimal{};
+        if (it->second.Sign() > 0) {
+            any_positive = true;
+        }
+    }
+    if (!any_positive) {
+        return {};
+    }
+
+    std::map<types::Symbol, Decimal> min_quantities = first_quantities;
+    if (first_text != last_text) {
+        auto mins = database.Query(
+            "SELECT symbol, min(quantity) FROM pnl_snapshots "
+            "WHERE run_id = $1 AND snapshot_time <= $2::timestamptz "
+            "GROUP BY symbol",
+            {std::to_string(run.run_id), last_text});
+        if (!mins) {
+            return std::unexpected(mins.error());
+        }
+        for (const auto& row : *mins) {
+            if (row.size() < 2 || !row[0]) {
+                return types::MakeError(
+                    types::ErrorCategory::kParse,
+                    "pnl_snapshots: malformed min quantity");
+            }
+            auto qty =
+                sql::ParseDecimal(row[1], "pnl_snapshots: min quantity");
+            if (!qty) {
+                return std::unexpected(qty.error());
+            }
+            min_quantities[*row[0]] = *qty;
+        }
+        any_positive = false;
+        for (const ReportedSymbol& symbol : run.symbols) {
+            if (!symbol.carried_in) {
+                continue;
+            }
+            const auto min_it = min_quantities.find(symbol.symbol);
+            if (min_it != min_quantities.end() && min_it->second.Sign() > 0 &&
+                first_quantities.find(symbol.symbol)->second.Sign() > 0) {
+                any_positive = true;
+            }
+        }
+        if (!any_positive) {
+            return {};
+        }
+    }
+
     auto rows = database.Query(
-        "SELECT symbol, "
-        "COALESCE(SUM(CASE WHEN side = 'buy' THEN quantity "
-        "WHEN side = 'sell' THEN -quantity ELSE 0 END), 0) - "
-        "COALESCE(SUM(CASE WHEN fee_asset = split_part(symbol, '/', 1) "
-        "THEN fee ELSE 0 END), 0) "
-        "FROM fills WHERE run_id = $1 AND fill_time <= $2::timestamptz "
-        "GROUP BY symbol",
+        "SELECT symbol, side, quantity, fee, fee_asset FROM fills "
+        "WHERE run_id = $1 AND fill_time <= $2::timestamptz "
+        "ORDER BY fill_time, length(fill_id), fill_id",
         {std::to_string(run.run_id), first_text});
     if (!rows) {
         return std::unexpected(rows.error());
     }
+    std::map<types::Symbol, std::vector<types::Fill>> early_fills;
     for (const auto& row : *rows) {
-        if (row.size() < 2 || !row[0]) {
+        if (row.size() < 5 || !row[0] || !row[1] || !row[4]) {
             return types::MakeError(types::ErrorCategory::kParse,
-                                    "fills: malformed net quantity");
+                                    "fills: malformed row");
         }
-        auto net = sql::ParseDecimal(row[1], "fills: net quantity");
-        if (!net) {
-            return std::unexpected(net.error());
+        types::Fill fill;
+        fill.symbol = *row[0];
+        if (*row[1] == "buy") {
+            fill.side = types::Side::kBuy;
+        } else if (*row[1] == "sell") {
+            fill.side = types::Side::kSell;
+        } else {
+            return types::MakeError(types::ErrorCategory::kParse,
+                                    "fills: unknown side '" + *row[1] + "'");
         }
-        for (ReportedSymbol& symbol : run.symbols) {
-            if (symbol.symbol == *row[0] && symbol.carried_in) {
-                *symbol.carried_in -= *net;
-            }
+        auto quantity = sql::ParseDecimal(row[2], "fills: quantity");
+        auto fee = sql::ParseDecimal(row[3], "fills: fee");
+        if (!quantity || !fee) {
+            return std::unexpected(!quantity ? quantity.error() : fee.error());
         }
+        fill.quantity = *quantity;
+        fill.fee = *fee;
+        fill.fee_asset = *row[4];
+        early_fills[fill.symbol].push_back(std::move(fill));
+    }
+
+    for (ReportedSymbol& symbol : run.symbols) {
+        const auto first_it = first_quantities.find(symbol.symbol);
+        if (first_it == first_quantities.end()) {
+            continue;
+        }
+        const auto min_it = min_quantities.find(symbol.symbol);
+        const Decimal& min_qty =
+            min_it != min_quantities.end() ? min_it->second : first_it->second;
+        const auto fills_it = early_fills.find(symbol.symbol);
+        const std::span<const types::Fill> fills =
+            fills_it != early_fills.end()
+                ? std::span<const types::Fill>(fills_it->second)
+                : std::span<const types::Fill>{};
+        symbol.carried_in =
+            CarriedInQuantity(first_it->second, min_qty, fills);
     }
     return {};
 }
@@ -140,10 +237,6 @@ Result<void> LoadSnapshots(Database& database, ReportedRun& run,
         }
     }
     for (ReportedSymbol& symbol : run.symbols) {
-        if (const auto it = first_quantities.find(symbol.symbol);
-            load_carried_in && it != first_quantities.end()) {
-            symbol.carried_in = it->second;
-        }
         if (const auto it = day_start_marks.find(symbol.symbol);
             it != day_start_marks.end()) {
             symbol.day_start_mark = it->second;
@@ -177,9 +270,10 @@ Result<void> LoadSnapshots(Database& database, ReportedRun& run,
         }
     }
     if (load_carried_in && first_text && !first_quantities.empty()) {
-        if (auto netted = SubtractOwnFills(database, run, *first_text);
-            !netted) {
-            return netted;
+        if (auto loaded = LoadCarriedIn(database, run, first_quantities,
+                                        *first_text, last_text);
+            !loaded) {
+            return loaded;
         }
     }
     return {};
@@ -242,6 +336,34 @@ std::string QuoteCurrency(std::string_view symbol) {
         return norm.substr(slash + 1);
     }
     return "USD";
+}
+
+Decimal CarriedInQuantity(const Decimal& first_quantity,
+                          const Decimal& min_quantity,
+                          std::span<const types::Fill> early_fills) {
+    const Decimal cap = std::max(min_quantity, Decimal{});
+    if (first_quantity.Sign() <= 0 || cap.IsZero()) {
+        return Decimal{};
+    }
+    Decimal own;
+    for (const types::Fill& fill : early_fills) {
+        const types::Symbol norm =
+            types::NormalizeSymbol(fill.symbol).value_or(fill.symbol);
+        const auto parts = types::SplitSymbol(norm);
+        const bool base_fee = parts && parts->quote.has_value() &&
+                              !fill.fee_asset.empty() &&
+                              AsciiUpper(fill.fee_asset) == parts->base &&
+                              fill.fee.Sign() > 0;
+        if (fill.side == types::Side::kBuy) {
+            own += base_fee ? std::max(fill.quantity - fill.fee, Decimal{})
+                            : fill.quantity;
+        } else {
+            const Decimal taken =
+                base_fee ? fill.quantity + fill.fee : fill.quantity;
+            own = std::max(own - taken, Decimal{});
+        }
+    }
+    return std::min(std::max(first_quantity - own, Decimal{}), cap);
 }
 
 Result<std::vector<ReportedRun>> LoadReportedRuns(
