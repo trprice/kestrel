@@ -1196,8 +1196,14 @@ Result<std::unique_ptr<strategy::Runner>> CreateRunner(
         }
     }
     if (cfg.GetRecording().enabled) {
-        auto log = make_log(cfg, strategy_name,
-                            std::string(components->venue->Name()));
+        // A paper run is recorded under the provider whose data it trades on
+        // (the paper venue's own name is "paper"), so `runs.venue` tells
+        // Binance.US paper runs from Kraken ones; mode tells paper from live.
+        const std::string_view run_venue =
+            cfg.GetMode() == config::Mode::kPaper
+                ? components->data_source->Name()
+                : components->venue->Name();
+        auto log = make_log(cfg, strategy_name, std::string(run_venue));
         if (!log) {
             return WithContext(log.error(), "recording");
         }

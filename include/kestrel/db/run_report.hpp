@@ -44,6 +44,12 @@ struct ReportedSymbol {
     // The first mark the run recorded for the symbol (loaded for active/ended
     // paper runs).
     std::optional<types::Decimal> first_mark;
+    // Loaded for live runs: what the account held before the run traded
+    // (coins carried in, such as an earlier run's fee dust). The recorder's
+    // first snapshot comes an interval after the start, so this is the
+    // quantity there less the run's own fills up to it (net of fees taken in
+    // the base asset); unset when the first snapshot had no such symbol.
+    std::optional<types::Decimal> carried_in;
 };
 
 // A run the report covers, as recorded in PostgreSQL.

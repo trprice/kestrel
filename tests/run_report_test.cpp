@@ -68,7 +68,7 @@ db::ReportedRun PaperRun() {
     run.buys = 2;
     run.sells = 1;
     run.symbols.push_back(
-        {"BTC/USD", D("0.015"), D("105"), D("100"), D("84")});
+        {"BTC/USD", D("0.015"), D("105"), D("100"), D("84"), {}});
     return run;
 }
 
@@ -189,7 +189,7 @@ TEST(RunReport, MultiCurrencyPnlGroupsQuotesAndPreservesCryptoPrecision) {
     // Single non-fiat pair: preserves fractional BTC and names BTC.
     auto btc_only = PaperRun();
     btc_only.mode = "live";
-    btc_only.symbols = {{"ETH/BTC", D("2"), D("0.06"), D("0.059"), {}}};
+    btc_only.symbols = {{"ETH/BTC", D("2"), D("0.06"), D("0.059"), {}, {}}};
     btc_only.first = {{"BTC", {D("0"), D("0")}}};
     btc_only.day_start = {{"BTC", {D("0"), D("0")}}};
     btc_only.latest = {{"BTC", {D("0.003"), D("0.001")}}};
@@ -203,9 +203,9 @@ TEST(RunReport, MultiCurrencyPnlGroupsQuotesAndPreservesCryptoPrecision) {
     // Multi-currency run: BTC, USD, and USDT stay separate, never summed.
     auto mixed = PaperRun();
     mixed.mode = "live";
-    mixed.symbols = {{"BTC/USD", D("0.01"), D("105"), {}, {}},
-                     {"ETH/BTC", D("1"), D("0.06"), {}, {}},
-                     {"ZEC/USDT", D("2"), D("50"), {}, {}}};
+    mixed.symbols = {{"BTC/USD", D("0.01"), D("105"), {}, {}, {}},
+                     {"ETH/BTC", D("1"), D("0.06"), {}, {}, {}},
+                     {"ZEC/USDT", D("2"), D("50"), {}, {}, {}}};
     mixed.first = {{"BTC", {D("0"), D("0")}},
                    {"USD", {D("0"), D("0")}},
                    {"USDT", {D("0"), D("0")}}};
@@ -335,12 +335,50 @@ TEST(RunReport, EndedRunsSayWhen) {
     EXPECT_TRUE(lines[2].starts_with(
         "#41 trend_ensemble BTC/USD (binanceus paper), ended 2021-06-01 "
         "18:30Z: day +15.76"));
+    // What it held is as of its end, not the account's since.
+    EXPECT_TRUE(Contains(lines[2], "3 fills (2 buy 1 sell), pos at end 0.015,"))
+        << lines[2];
+    EXPECT_TRUE(Contains(lines[1], "3 fills (2 buy 1 sell), pos 0.015,"))
+        << lines[1];
+
+    run.symbols[0].quantity = D("0");
+    EXPECT_TRUE(Contains(Lines({run})[1], "fills (2 buy 1 sell), flat at end"));
+}
+
+TEST(RunReport, ALiveRunCallsOutWhatWasCarriedIn) {
+    auto run = PaperRun();
+    run.mode = "live";
+    run.symbols[0].quantity = D("0.00026985");
+    run.symbols[0].carried_in = D("0.00001990");
+    EXPECT_TRUE(Contains(Lines({run})[1],
+                         "pos 0.00026985 (0.0000199 carried in)"))
+        << Lines({run})[1];
+
+    // Nothing carried in, or a paper run's (whose first snapshot is its own):
+    // no note.
+    run.symbols[0].carried_in = D("0");
+    EXPECT_FALSE(Contains(Lines({run})[1], "carried in"));
+    // Below zero (a fill applied after the snapshot it was timed before):
+    // no note.
+    run.symbols[0].carried_in = D("-0.00000005");
+    EXPECT_FALSE(Contains(Lines({run})[1], "carried in"));
+    // More than is held, after the run sold some of it: at most what is held.
+    run.symbols[0].carried_in = D("0.5");
+    EXPECT_TRUE(Contains(Lines({run})[1],
+                         "pos 0.00026985 (0.00026985 carried in)"))
+        << Lines({run})[1];
+    // A short position: no note.
+    run.symbols[0].quantity = D("-0.1");
+    EXPECT_FALSE(Contains(Lines({run})[1], "carried in"));
+    run.symbols[0].quantity = D("0.00026985");
+    run.mode = "paper";
+    EXPECT_FALSE(Contains(Lines({run})[1], "carried in"));
 }
 
 TEST(RunReport, SeveralSymbolsAreNamed) {
     auto run = PaperRun();
-    run.symbols.push_back({"ETH/USD", D("-0.25"), D("90"), {}, D("100")});
-    run.symbols.push_back({"SOL/USD", D("0"), {}, {}, {}});
+    run.symbols.push_back({"ETH/USD", D("-0.25"), D("90"), {}, D("100"), {}});
+    run.symbols.push_back({"SOL/USD", D("0"), {}, {}, {}, {}});
     const auto lines = Lines({run});
     EXPECT_TRUE(Contains(lines[1], "BTC/USD,ETH/USD,SOL/USD (binanceus"));
     EXPECT_TRUE(Contains(lines[1], "pos BTC/USD 0.015, ETH/USD -0.25,"));
@@ -398,6 +436,19 @@ TEST(RunReport, AStaleRunNamesItsRestart) {
 
     // No later run like it: just stale.
     EXPECT_FALSE(Contains(Lines({crashed, other_pair})[2], "replaced"));
+
+    // A paper run recorded before Dec 6 2026 under the paper venue's name is
+    // matched with its restart on the provider; a live run never is.
+    auto legacy = crashed;
+    legacy.venue = "paper";
+    const auto legacy_lines = Lines({legacy, restart});
+    EXPECT_TRUE(Contains(legacy_lines[2], "replaced by #9")) << legacy_lines[2];
+    auto live_crash = legacy;
+    live_crash.mode = "live";
+    auto live_restart = restart;
+    live_restart.mode = "live";
+    const auto live_lines = Lines({live_crash, live_restart});
+    EXPECT_FALSE(Contains(live_lines[2], "replaced")) << live_lines[2];
 }
 
 TEST(RunReport, AFlatRunSaysSo) {
@@ -797,6 +848,7 @@ TEST_F(RunReportDbTest, ReadsAGoingRunsPnlFillsAndMarks) {
     EXPECT_EQ(run.symbols[0].mark, D("121"));
     EXPECT_EQ(run.symbols[0].day_start_mark, D("110"));
     EXPECT_EQ(run.symbols[0].first_mark, D("80"));
+    EXPECT_FALSE(run.symbols[0].carried_in);  // paper: not loaded
     EXPECT_EQ(run.symbols[2].symbol, "ETH/USD");
     EXPECT_FALSE(run.symbols[2].day_start_mark);
     EXPECT_EQ(run.symbols[2].first_mark, D("50"));
@@ -809,6 +861,64 @@ TEST_F(RunReportDbTest, ReadsAGoingRunsPnlFillsAndMarks) {
         "start +0.004 BTC (r +0.004 u 0.00); +25.00 USD (r +5.00 u +20.00), "
         "3 fills (1 buy 2 sell), pos BTC/USD 1"))
         << lines[1];
+}
+
+TEST_F(RunReportDbTest, CarriedInLeavesOutTheRunsOwnFillsBeforeItsFirstSnapshot) {
+    auto store = Start("live", T("2021-06-01T10:00:00Z"));
+    ASSERT_TRUE(store);
+    // 0.25 carried in; before its first snapshot a minute in, the run buys 1
+    // (0.01 of it taken as the fee) and sells 0.5 (0.005 more as the fee),
+    // then sells 0.5 after the snapshot, which does not count.
+    auto buy = FillAt("early-buy", types::Side::kBuy, "2021-06-01T10:00:30Z");
+    buy.fee = D("0.01");
+    buy.fee_asset = "BTC";
+    auto early_sell =
+        FillAt("early-sell", types::Side::kSell, "2021-06-01T10:00:45Z");
+    early_sell.quantity = D("0.5");
+    early_sell.fee = D("0.005");
+    early_sell.fee_asset = "BTC";
+    auto late_sell =
+        FillAt("late-sell", types::Side::kSell, "2021-06-01T11:00:00Z");
+    late_sell.quantity = D("0.5");
+    const std::vector<types::Fill> fills = {buy, early_sell, late_sell};
+    ASSERT_OK(store->WriteFills(fills));
+    const std::vector<trading::PnlRow> first = {
+        Row("BTC/USD", "0.735", "100", "0", "0")};
+    const std::vector<trading::PnlRow> latest = {
+        Row("BTC/USD", "0.235", "110", "10", "2.4")};
+    ASSERT_OK(store->WritePnl(T("2021-06-01T10:01:00Z"), first));
+    ASSERT_OK(store->WritePnl(T("2021-06-01T23:30:00Z"), latest));
+
+    auto runs = Report();
+    ASSERT_EQ(runs.size(), 1u);
+    const auto& run = runs.begin()->second;
+    ASSERT_EQ(run.symbols.size(), 1u);
+    ASSERT_TRUE(run.symbols[0].carried_in);
+    EXPECT_EQ(*run.symbols[0].carried_in, D("0.25"));
+    const auto lines = reporting::FormatRunReport({run}, Options());
+    ASSERT_GE(lines.size(), 2u);
+    EXPECT_TRUE(Contains(lines[1], "pos 0.235 (0.235 carried in)"))
+        << lines[1];
+}
+
+TEST_F(RunReportDbTest, ARunThatOnlyBoughtBeforeItsFirstSnapshotCarriedNothingIn) {
+    auto store = Start("live", T("2021-06-01T10:00:00Z"));
+    ASSERT_TRUE(store);
+    const std::vector<types::Fill> fills = {
+        FillAt("own", types::Side::kBuy, "2021-06-01T10:00:30Z")};
+    ASSERT_OK(store->WriteFills(fills));
+    const std::vector<trading::PnlRow> held = {
+        Row("BTC/USD", "1", "100", "0", "0")};
+    ASSERT_OK(store->WritePnl(T("2021-06-01T10:01:00Z"), held));
+    ASSERT_OK(store->WritePnl(T("2021-06-01T23:30:00Z"), held));
+    auto runs = Report();
+    ASSERT_EQ(runs.size(), 1u);
+    const auto& run = runs.begin()->second;
+    ASSERT_EQ(run.symbols.size(), 1u);
+    EXPECT_EQ(run.symbols[0].carried_in, D("0"));
+    const auto lines = reporting::FormatRunReport({run}, Options());
+    ASSERT_GE(lines.size(), 2u);
+    EXPECT_FALSE(Contains(lines[1], "carried in")) << lines[1];
 }
 
 TEST_F(RunReportDbTest, ListsStaleAndEndedRunsButNotOldOrFutureOnes) {

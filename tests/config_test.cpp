@@ -1883,6 +1883,31 @@ TEST(Factory, CreateRunnerRecordsThroughTheLogWhenEnabled) {
                      });
     ASSERT_OK(runner);
     EXPECT_EQ(strategy_seen, "ma_crossover");
+    // Paper: the provider (the data source's name), not the paper venue's.
+    EXPECT_EQ(venue_seen, "replay");
+}
+
+TEST(Factory, CreateRunnerRecordsALiveRunUnderTheVenuesName) {
+    auto cfg = config::BinanceUSConfiguration::Parse(
+        WithTables(std::string(kSmaParams) +
+                       "[recording]\nenabled=true\npnl_interval_ms=0\n"
+                       "[risk]\nmax_open_orders=5\n",
+                   "live"),
+        NoEnv({{"KESTREL_BINANCEUS_API_KEY", "k"},
+               {"KESTREL_BINANCEUS_API_SECRET", "s"}}));
+    ASSERT_OK(cfg);
+    FakeComponents fake;
+    auto log = std::make_shared<kestrel::testing::FakeTradeLog>();
+    std::string venue_seen;
+    auto runner =
+        CreateRunner("ma_crossover", *cfg, fake.Factory(),
+                     [&](const config::Configuration&, const std::string&,
+                         const std::string& venue)
+                         -> types::Result<std::shared_ptr<trading::TradeLog>> {
+                         venue_seen = venue;
+                         return log;
+                     });
+    ASSERT_OK(runner);
     EXPECT_EQ(venue_seen, "recording");
 }
 

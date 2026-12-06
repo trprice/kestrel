@@ -456,6 +456,11 @@ kestrel: daily P&L report
 r realized, u unrealized, in the quote currency; held: the pair's own price change (paper runs)
 ```
 
+- **Venue.** A live run's venue, or for a `paper` run the provider whose
+  data it trades on (`binanceus paper`, `kraken paper`). Paper runs recorded
+  before Dec 6 2026 show `paper paper`: they recorded the paper venue's own
+  name. A stale one of those is still matched with its restart (`replaced
+  by`) on any provider.
 - **Which runs.** Every run whose `runs.ended_at` is NULL, and every run that
   ended in the 24 hours (`, ended <time>` after its name), so a run's last day
   is still reported. Going runs come first, then the ended ones, then the
@@ -493,7 +498,15 @@ r realized, u unrealized, in the quote currency; held: the pair's own price chan
   into the change once marked.
 - **Fills**: the run's fills in the 24 hours. **Position** (`pos`): the
   quantity held at the last snapshot, per symbol when there are several, or
-  `flat`.
+  `flat`; for an ended run, `pos at end` or `flat at end`, since what the
+  account did after the run stopped (a closing order placed by hand, say) is
+  not the run's. On a `live` run, what the account already held when the run
+  started is noted, as in `pos at end 0.00026985 (0.0000199 carried in)`: an
+  earlier run's fee dust, or coins bought by hand. It is the quantity at the
+  run's first snapshot (an interval after the start) less the run's own fills
+  up to then, net of fees taken in the coin itself. That leans on the fills'
+  times against the local snapshot time, so it is noted only when positive,
+  and never as more than is held.
 - **Held**, for paper runs: the pair's own price change over the day and since
   the run's first mark, to compare the strategy with holding the pair. The
   marks are the run's own (`pnl_snapshots.mark_price`). The day runs from the

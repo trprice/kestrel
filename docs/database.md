@@ -244,7 +244,7 @@ studied afterwards:
 
 | Table / view | Contents |
 |---|---|
-| `runs` | one row per run: strategy, venue, mode, `symbols`, `started_at`, `ended_at` (NULL until a clean stop, so NULL on an old run means the process died) |
+| `runs` | one row per run: strategy, venue (on a paper run, the provider whose data it trades on; `paper` on paper runs recorded before Dec 6 2026, and always `paper` in `run_orders.venue`, so join a paper run's orders by `run_id`, not venue), mode, `symbols`, `started_at`, `ended_at` (NULL until a clean stop, so NULL on an old run means the process died) |
 | `run_orders` | every acknowledged order Kestrel placed, keyed by `(venue, symbol, order_id)`: `run_id` (NULL for one-shot `order --confirm` and unmatched historical backfills), `client_order_id` (`kst-<run_id>-<tag4>-<n>` on recorded Binance.US and Kraken runs), symbol, side, `order_type` (`market`, `limit`, `stop`) and `placed_at` |
 | `fills` | every fill of the run, with fee, fee asset and maker/taker |
 | `pnl_snapshots` | every `pnl_interval_ms` (default 60 s) and at the end: per symbol, the position, average price, mark price, realized and unrealized P&L |

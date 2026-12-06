@@ -143,19 +143,35 @@ std::string Title(const ReportedRun& run) {
     return out + " (" + run.venue + " " + run.mode + ")";
 }
 
+// The position at the newest snapshot: "at end" for an ended run, since what
+// the account did afterwards is not the run's; on a live run, what it held at
+// its start is called out as carried in (another run's dust, say), since
+// that quantity was not the run's doing.
 std::string Position(const ReportedRun& run) {
     std::string out;
     for (const ReportedSymbol& s : run.symbols) {
         if (s.quantity.IsZero()) {
             continue;
         }
-        out += out.empty() ? "pos " : ", ";
+        out += out.empty() ? (run.ended ? "pos at end " : "pos ") : ", ";
         if (run.symbols.size() > 1) {
             out += s.symbol + " ";
         }
         out += s.quantity.Normalized().ToString();
+        // Inferred from fill times against the local snapshot time, so a late
+        // or skewed fill can push it below zero: noted only when positive,
+        // and at most what is held (a run can sell what it carried in).
+        if (run.mode == "live" && s.carried_in && *s.carried_in > Decimal{} &&
+            s.quantity > Decimal{}) {
+            const Decimal& carried =
+                *s.carried_in < s.quantity ? *s.carried_in : s.quantity;
+            out += " (" + carried.Normalized().ToString() + " carried in)";
+        }
     }
-    return out.empty() ? "flat" : out;
+    if (out.empty()) {
+        return run.ended ? "flat at end" : "flat";
+    }
+    return out;
 }
 
 // For a paper run: each pair's own price change over the day and since the
@@ -210,6 +226,14 @@ std::string RunLine(const ReportedRun& run) {
     return out;
 }
 
+// Paper runs recorded before Dec 6 2026 have the paper venue's own name,
+// "paper", for their venue; later ones the provider's. A stale old one is
+// still matched with its restart on any provider.
+bool SameVenue(const ReportedRun& later, const ReportedRun& stale) {
+    return later.venue == stale.venue ||
+           (stale.mode == "paper" && stale.venue == "paper");
+}
+
 // The newest later run of the same strategy, venue, mode and symbols that
 // started after `stale` last showed it was alive: most likely its restart.
 // Nothing for a run with no snapshot, whose symbols are unknown. The symbols
@@ -225,7 +249,7 @@ std::optional<std::int64_t> ReplacedBy(const ReportedRun& stale,
     std::optional<std::int64_t> newest;
     for (const ReportedRun& run : runs) {
         if (run.run_id > stale.run_id && run.strategy == stale.strategy &&
-            run.venue == stale.venue && run.mode == stale.mode &&
+            SameVenue(run, stale) && run.mode == stale.mode &&
             run.started >= db::LastSeen(stale) &&
             Symbols(run) == Symbols(stale) &&
             db::ClassifyRun(run, options) != RunState::kForgotten) {

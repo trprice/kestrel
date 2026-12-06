@@ -29,6 +29,41 @@ Result<std::optional<Timestamp>> OptionalMillis(
     return std::optional<Timestamp>(*time);
 }
 
+// The first snapshot comes an interval after the start, so it can already
+// hold the run's own early fills: takes their net quantity (buys less sells,
+// less any fee taken in the base asset) off each symbol's `carried_in`.
+Result<void> SubtractOwnFills(Database& database, ReportedRun& run,
+                              const std::string& first_text) {
+    auto rows = database.Query(
+        "SELECT symbol, "
+        "COALESCE(SUM(CASE WHEN side = 'buy' THEN quantity "
+        "WHEN side = 'sell' THEN -quantity ELSE 0 END), 0) - "
+        "COALESCE(SUM(CASE WHEN fee_asset = split_part(symbol, '/', 1) "
+        "THEN fee ELSE 0 END), 0) "
+        "FROM fills WHERE run_id = $1 AND fill_time <= $2::timestamptz "
+        "GROUP BY symbol",
+        {std::to_string(run.run_id), first_text});
+    if (!rows) {
+        return std::unexpected(rows.error());
+    }
+    for (const auto& row : *rows) {
+        if (row.size() < 2 || !row[0]) {
+            return types::MakeError(types::ErrorCategory::kParse,
+                                    "fills: malformed net quantity");
+        }
+        auto net = sql::ParseDecimal(row[1], "fills: net quantity");
+        if (!net) {
+            return std::unexpected(net.error());
+        }
+        for (ReportedSymbol& symbol : run.symbols) {
+            if (symbol.symbol == *row[0] && symbol.carried_in) {
+                *symbol.carried_in -= *net;
+            }
+        }
+    }
+    return {};
+}
+
 // Loads per-symbol rows at the run's first, newest, and (for non-stale runs)
 // day-start snapshots in one indexed query using the exact TIMESTAMPTZ text
 // returned by PostgreSQL, avoiding millisecond round-tripping. Sums P&L per
@@ -37,7 +72,7 @@ Result<void> LoadSnapshots(Database& database, ReportedRun& run,
                            const std::optional<std::string>& first_text,
                            const std::string& last_text,
                            const std::optional<std::string>& day_text,
-                           bool load_first_marks) {
+                           bool load_first_marks, bool load_carried_in) {
     auto rows = database.Query(
         "SELECT snapshot_time = $2::timestamptz, "
         "snapshot_time = $3::timestamptz, "
@@ -54,6 +89,7 @@ Result<void> LoadSnapshots(Database& database, ReportedRun& run,
     }
     std::map<types::Symbol, std::optional<Decimal>> day_start_marks;
     std::map<types::Symbol, Decimal> first_marks;
+    std::map<types::Symbol, Decimal> first_quantities;
     if (first_text) {
         run.first.emplace();
     }
@@ -89,13 +125,14 @@ Result<void> LoadSnapshots(Database& database, ReportedRun& run,
         };
         if (is_first && run.first) {
             add(*run.first);
+            first_quantities[symbol] = *quantity;
             if (*mark) {
                 first_marks[symbol] = **mark;
             }
         }
         if (is_last && run.latest) {
             add(*run.latest);
-            run.symbols.push_back({symbol, *quantity, *mark, {}, {}});
+            run.symbols.push_back({symbol, *quantity, *mark, {}, {}, {}});
         }
         if (is_day && run.day_start) {
             add(*run.day_start);
@@ -103,6 +140,10 @@ Result<void> LoadSnapshots(Database& database, ReportedRun& run,
         }
     }
     for (ReportedSymbol& symbol : run.symbols) {
+        if (const auto it = first_quantities.find(symbol.symbol);
+            load_carried_in && it != first_quantities.end()) {
+            symbol.carried_in = it->second;
+        }
         if (const auto it = day_start_marks.find(symbol.symbol);
             it != day_start_marks.end()) {
             symbol.day_start_mark = it->second;
@@ -133,6 +174,12 @@ Result<void> LoadSnapshots(Database& database, ReportedRun& run,
                 return std::unexpected(mark.error());
             }
             symbol.first_mark = *mark;
+        }
+    }
+    if (load_carried_in && first_text && !first_quantities.empty()) {
+        if (auto netted = SubtractOwnFills(database, run, *first_text);
+            !netted) {
+            return netted;
         }
     }
     return {};
@@ -262,10 +309,12 @@ Result<std::vector<ReportedRun>> LoadReportedRuns(
         const bool stale = state == RunState::kStale;
         if (run.last_snapshot && row[9]) {
             const bool load_first_marks = !stale && run.mode == "paper";
+            const bool load_carried_in = !stale && run.mode == "live";
             const std::optional<std::string>& day_text =
                 stale ? std::nullopt : row[10];
-            if (auto loaded = LoadSnapshots(database, run, row[8], *row[9],
-                                            day_text, load_first_marks);
+            if (auto loaded =
+                    LoadSnapshots(database, run, row[8], *row[9], day_text,
+                                  load_first_marks, load_carried_in);
                 !loaded) {
                 return std::unexpected(loaded.error());
             }
