@@ -1,7 +1,6 @@
 #include "kestrel/db/run_report.hpp"
 
 #include <algorithm>
-#include <cctype>
 #include <map>
 #include <span>
 #include <utility>
@@ -16,14 +15,6 @@ using types::Result;
 using types::Timestamp;
 
 namespace {
-
-std::string AsciiUpper(std::string_view text) {
-    std::string out(text);
-    for (char& c : out) {
-        c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
-    }
-    return out;
-}
 
 std::string Millis(const char* column) {
     return std::string(sql::kMillis) + column + ") * 1000)::bigint";
@@ -350,9 +341,10 @@ Decimal CarriedInQuantity(const Decimal& first_quantity,
         const types::Symbol norm =
             types::NormalizeSymbol(fill.symbol).value_or(fill.symbol);
         const auto parts = types::SplitSymbol(norm);
-        const bool base_fee = parts && parts->quote.has_value() &&
-                              !fill.fee_asset.empty() &&
-                              AsciiUpper(fill.fee_asset) == parts->base &&
+        // PnlTracker::Apply's own test, so the netting removes exactly what
+        // the tracker added to the first snapshot's quantity.
+        const bool base_fee = parts && !fill.fee_asset.empty() &&
+                              fill.fee_asset == parts->base &&
                               fill.fee.Sign() > 0;
         if (fill.side == types::Side::kBuy) {
             own += base_fee ? std::max(fill.quantity - fill.fee, Decimal{})

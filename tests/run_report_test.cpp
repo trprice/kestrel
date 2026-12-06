@@ -22,6 +22,7 @@
 #include "kestrel/config/configuration.hpp"
 #include "kestrel/db/trade_store.hpp"
 #include "kestrel/net/alerts.hpp"
+#include "kestrel/trading/pnl_tracker.hpp"
 
 namespace {
 
@@ -91,6 +92,19 @@ types::Fill EarlyFill(const char* symbol, types::Side side,
     f.fee = D(fee);
     f.fee_asset = fee_asset;
     return f;
+}
+
+// What the recorder's tracker holds after taking over `carried` of the fills'
+// symbol and applying them: the first snapshot's quantity for those fills.
+types::Decimal TrackerHeld(const char* carried,
+                           const std::vector<types::Fill>& fills) {
+    trading::PnlTracker tracker;
+    const types::Symbol& symbol = fills.front().symbol;
+    tracker.Add({symbol, D(carried), D("100"), {}});
+    for (const types::Fill& fill : fills) {
+        tracker.Apply(fill);
+    }
+    return tracker.Held(symbol);
 }
 
 TEST(RunReport, AGoingPaperRunIsOneLine) {
@@ -446,32 +460,39 @@ TEST(RunReport, CarriedInEarlyFillsMatchPnlTrackerOnFeesEquitiesAndOversells) {
     EXPECT_EQ(db::CarriedInQuantity(D("0.85"), D("0.85"), non_base_fees),
               D("0.25"));
 
-    // Negative base-asset maker rebates do not adjust base quantity in
-    // PnlTracker::Apply; lowercase base fee_asset with fee > 0 does.
+    // Fees in the base asset are netted exactly as PnlTracker::Apply nets
+    // them: only when positive (a rebate leaves the quantity alone) and only
+    // when fee_asset is the base asset as written ("btc" is not "BTC"), bare
+    // tickers included. Each case checks against a real tracker too.
     const std::vector<types::Fill> rebate_and_lower = {
         EarlyFill("BTC/USD", types::Side::kBuy, "1", "-0.002", "BTC"),
-        EarlyFill("btc-usd", types::Side::kBuy, "0.5", "0.01", "btc"),
+        EarlyFill("BTC/USD", types::Side::kBuy, "0.5", "0.01", "BTC"),
+        EarlyFill("BTC/USD", types::Side::kBuy, "0.5", "0.01", "btc"),
         EarlyFill("BTC/USD", types::Side::kSell, "0.2", "-0.001", "BTC"),
-        EarlyFill("BTC/USD", types::Side::kSell, "0.3", "0.005", "btc")};
-    // Own delta: +1 + (0.5 - 0.01) - 0.2 - (0.3 + 0.005) = +0.985; with 0.25
-    // carried in, first_snapshot holds 1.235.
-    EXPECT_EQ(db::CarriedInQuantity(D("1.235"), D("1.235"), rebate_and_lower),
+        EarlyFill("BTC/USD", types::Side::kSell, "0.3", "0.005", "BTC")};
+    // Own: +1 + (0.5 - 0.01) + 0.5 - 0.2 - (0.3 + 0.005) = 1.485; with 0.25
+    // carried in, the first snapshot holds 1.735.
+    EXPECT_EQ(TrackerHeld("0.25", rebate_and_lower), D("1.735"));
+    EXPECT_EQ(db::CarriedInQuantity(D("1.735"), D("1.735"), rebate_and_lower),
               D("0.25"));
 
     // Pathological buy with base fee > quantity adds 0, matching PnlTracker.
     const std::vector<types::Fill> huge_fee = {
         EarlyFill("BTC/USD", types::Side::kBuy, "0.001", "0.002", "BTC")};
+    EXPECT_EQ(TrackerHeld("0.25", huge_fee), D("0.25"));
     EXPECT_EQ(db::CarriedInQuantity(D("0.25"), D("0.25"), huge_fee), D("0.25"));
 
-    // Bare equity tickers ("AAPL", and ticker "USD" whose name matches USD)
-    // have no '/'-separated base asset, so fees never change share counts.
+    // A bare ticker's base is the ticker itself, so a fee in it ("AAPL", or
+    // "USD" on the ticker USD) comes off the shares, in the tracker as here.
     const std::vector<types::Fill> aapl_fills = {
         EarlyFill("AAPL", types::Side::kBuy, "5", "0.50", "USD"),
         EarlyFill("AAPL", types::Side::kBuy, "2", "0.10", "AAPL")};
-    EXPECT_EQ(db::CarriedInQuantity(D("17"), D("17"), aapl_fills), D("10"));
+    EXPECT_EQ(TrackerHeld("10", aapl_fills), D("16.9"));
+    EXPECT_EQ(db::CarriedInQuantity(D("16.9"), D("16.9"), aapl_fills), D("10"));
     const std::vector<types::Fill> usd_equity = {
         EarlyFill("USD", types::Side::kBuy, "5", "0.50", "USD")};
-    EXPECT_EQ(db::CarriedInQuantity(D("15"), D("15"), usd_equity), D("10"));
+    EXPECT_EQ(TrackerHeld("10", usd_equity), D("14.5"));
+    EXPECT_EQ(db::CarriedInQuantity(D("14.5"), D("14.5"), usd_equity), D("10"));
 
     // Spot oversell before first_snapshot clamps at 0 in PnlTracker rather
     // than inflating carried_in; intra-window reductions clamp carried_in too.
@@ -1235,10 +1256,10 @@ TEST_F(RunReportDbTest,
     ASSERT_OK(store->WriteFills(Fills{usd_fee, bnb_fee, rebate, lower_fee,
                                       oversell, rebuy, aapl, usd_eq}));
     const std::vector<trading::PnlRow> snap = {
-        Row("AAPL", "15", "150", "0", "0"),
-        Row("BTC/USD", "1.84", "100", "0", "0"),
+        Row("AAPL", "14.5", "150", "0", "0"),
+        Row("BTC/USD", "1.85", "100", "0", "0"),
         Row("ETH/USD", "0.5", "90", "0", "0"),
-        Row("USD", "15", "50", "0", "0")};
+        Row("USD", "14.5", "50", "0", "0")};
     ASSERT_OK(store->WritePnl(T("2021-06-01T10:01:00Z"), snap));
     ASSERT_OK(store->WritePnl(T("2021-06-01T23:30:00Z"), snap));
 
@@ -1246,8 +1267,11 @@ TEST_F(RunReportDbTest,
     ASSERT_EQ(runs.size(), 1u);
     const auto& run = runs.begin()->second;
     ASSERT_EQ(run.symbols.size(), 4u);
+    // AAPL and the ticker USD: 14.5 less 5 bought, net of its 0.50 fee in
+    // the ticker itself. BTC/USD: 1.85 less 1.6 (the "btc" fee is not
+    // netted, as the tracker does not net it).
     EXPECT_EQ(run.symbols[0].carried_in, D("10"));    // AAPL
-    EXPECT_EQ(run.symbols[1].carried_in, D("0.25"));  // BTC/USD: 1.84 - 1.59
+    EXPECT_EQ(run.symbols[1].carried_in, D("0.25"));  // BTC/USD
     EXPECT_EQ(run.symbols[2].carried_in, D("0"));     // ETH/USD oversell clamp
     EXPECT_EQ(run.symbols[3].carried_in, D("10"));    // USD bare ticker
 }
