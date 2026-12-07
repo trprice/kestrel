@@ -220,15 +220,15 @@ std::optional<types::Decimal> Sma(std::span<const types::Bar> bars,
 // Indicators. Like Sma, each is the value at the bar `back` bars before the
 // newest (back = 0: the newest), to 8 decimal places, and nullopt for a zero
 // period or a window too short for it. The smoothed ones (Ema, Rsi, Atr,
-// Macd) use the whole window, not just its last `period` bars: they are
-// seeded with a simple average of its first values and smoothed over the
-// rest, so they depend a little on how long it is. The seed's influence
-// fades as (1 - alpha)^bars, so give them warmup_bars of a few times the
-// period for values that match a charting package's. They carry as many
-// places between steps as the prices allow (17 under 1, 11 at six figures),
-// so nothing overflows: values are good to the 8th place up to about 10^8,
-// and to about 10^-7 at nine figures (BTC in KRW). A price-valued result
-// under about 0.01 has few significant digits in 8 places.
+// Keltner, Adx, Supertrend, Macd) use the whole window, not just its last
+// `period` bars: they are seeded with a simple average of its first values
+// and smoothed over the rest, so they depend a little on how long it is. The
+// seed's influence fades as (1 - alpha)^bars, so give them warmup_bars of a
+// few times the period for values that match a charting package's. They carry
+// as many places between steps as the prices allow (17 under 1, 11 at six
+// figures), so nothing overflows: values are good to the 8th place up to
+// about 10^8, and to about 10^-7 at nine figures (BTC in KRW). A price-valued
+// result under about 0.01 has few significant digits in 8 places.
 
 // The exponential moving average of closes, alpha = 2 / (period + 1), seeded
 // with the average of the window's first `period` closes. Needs period bars.
@@ -271,6 +271,60 @@ std::optional<BollingerBands> Bollinger(std::span<const types::Bar> bars,
                                         std::size_t period = 20,
                                         const types::Decimal& width = {2, 0},
                                         std::size_t back = 0);
+
+// Keltner channels (Chester Keltner 1960, in the EMA/ATR form of Raschke and
+// Connors, Street Smarts, 1995; StockCharts): the `ema_period` EMA of closes
+// and `multiplier` `atr_period`-bar ATRs above and below it. Needs
+// max(ema_period, atr_period + 1) bars; a negative multiplier is an error
+// (nullopt). upper and lower are middle plus and minus one rounded offset,
+// multiplier times the unrounded ATR.
+struct KeltnerChannels {
+    types::Decimal middle;
+    types::Decimal upper;
+    types::Decimal lower;
+    types::Decimal atr;  // the atr_period-bar ATR
+};
+std::optional<KeltnerChannels> Keltner(
+    std::span<const types::Bar> bars, std::size_t ema_period = 20,
+    std::size_t atr_period = 10, const types::Decimal& multiplier = {2, 0},
+    std::size_t back = 0);
+
+// Wilder's directional movement system and average directional index (New
+// Concepts in Technical Trading Systems, 1978), 0 to 100: +DM and -DM (the
+// larger of high - prev_high and prev_low - low when positive, or both zero on
+// a tie or inside bar) and TrueRange are seeded with the average of the first
+// `period` transitions and smoothed with alpha = 1 / period; +DI and -DI are
+// 100 times smoothed +DM and -DM over smoothed TrueRange (0 when TrueRange is
+// 0); DX is 100 * |+DI - -DI| / (+DI + -DI) (0 when +DI + -DI is 0); and ADX
+// smooths DX the same way over `period` values. Needs 2 * period bars
+// (2 * period - 1 transitions).
+struct AdxValue {
+    types::Decimal adx;
+    types::Decimal plus_di;
+    types::Decimal minus_di;
+};
+std::optional<AdxValue> Adx(std::span<const types::Bar> bars,
+                            std::size_t period = 14, std::size_t back = 0);
+
+// Olivier Seban's Supertrend (Tout savoir sur le trading, 2009): basic upper
+// and lower bands at (high + low) / 2 plus and minus `multiplier` `period`-bar
+// ATRs, ratcheted from the first bar with an ATR so the upper band only falls
+// until the prior close beat it and the lower band only rises until the prior
+// close fell under it. Starts bearish at that first ATR bar unless its close
+// is already above the upper band (matching TradingView's ta.supertrend inside
+// the bands), flips bullish when a close exceeds the final upper band and
+// bearish when a close falls below the final lower band; `value` is `lower`
+// when bullish and `upper` when not. Needs period + 1 bars; a negative
+// multiplier is an error (nullopt).
+struct SupertrendValue {
+    types::Decimal value;
+    types::Decimal upper;
+    types::Decimal lower;
+    bool bullish = false;
+};
+std::optional<SupertrendValue> Supertrend(
+    std::span<const types::Bar> bars, std::size_t period = 10,
+    const types::Decimal& multiplier = {3, 0}, std::size_t back = 0);
 
 // The sample standard deviation of the last `period` close-to-close
 // returns (close / previous close - 1), times the square root of

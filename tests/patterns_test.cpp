@@ -926,6 +926,262 @@ TEST(Indicators, BollingerLargePrices) {
     EXPECT_EQ(bands->deviation, D("5163.97779494"));
 }
 
+TEST(Indicators, Keltner) {
+    // Closes 9, 11, 13, 15 (EMA(3): seed 11, then 13); TRs 3, 5, 2 (ATR(2):
+    // seed 4, then 3).
+    const std::vector<types::Bar> bars = {
+        B("10", "8", "9"), B("12", "10", "11"), B("16", "11", "13"),
+        B("15", "13", "15")};
+    const auto newest = Keltner(bars, 3, 2, D("2"));
+    ASSERT_TRUE(newest);
+    EXPECT_EQ(newest->middle, D("13"));
+    EXPECT_EQ(newest->atr, D("3"));
+    EXPECT_EQ(newest->upper, D("19"));
+    EXPECT_EQ(newest->lower, D("7"));
+    const auto prev = Keltner(bars, 3, 2, D("2"), 1);
+    ASSERT_TRUE(prev);
+    EXPECT_EQ(prev->middle, D("11"));
+    EXPECT_EQ(prev->atr, D("4"));
+    EXPECT_EQ(prev->upper, D("19"));
+    EXPECT_EQ(prev->lower, D("3"));
+
+    // Unrounded ATR in the offset: TRs 2, 2, 3 give ATR(3) = 7/3, so 3 * ATR
+    // is 7 rather than 3 * 2.33333333.
+    const std::vector<types::Bar> thirds = {
+        B("10", "10", "10"), B("12", "10", "10"), B("12", "10", "10"),
+        B("13", "10", "10")};
+    const auto exact_offset = Keltner(thirds, 2, 3, D("3"));
+    ASSERT_TRUE(exact_offset);
+    EXPECT_EQ(exact_offset->middle, D("10"));
+    EXPECT_EQ(exact_offset->atr, D("2.33333333"));
+    EXPECT_EQ(exact_offset->upper, D("17"));
+    EXPECT_EQ(exact_offset->lower, D("3"));
+
+    // Zero multiplier and flat zero-range bars collapse the channels.
+    const auto zero_mult = Keltner(bars, 3, 2, D("0"));
+    ASSERT_TRUE(zero_mult);
+    EXPECT_EQ(zero_mult->upper, zero_mult->middle);
+    EXPECT_EQ(zero_mult->lower, zero_mult->middle);
+    const auto flat = Keltner(Closes({"5", "5", "5"}), 2, 2, D("2"));
+    ASSERT_TRUE(flat);
+    EXPECT_EQ(flat->atr, D("0"));
+    EXPECT_EQ(flat->upper, D("5"));
+    EXPECT_EQ(flat->lower, D("5"));
+
+    // Warmup needs max(ema_period, atr_period + 1) bars; invalid inputs fail.
+    EXPECT_FALSE(Keltner(bars, 5, 2, D("2")));     // EMA needs 5 bars
+    EXPECT_FALSE(Keltner(bars, 2, 4, D("2")));     // ATR needs 5 bars
+    EXPECT_TRUE(Keltner(bars, 4, 3, D("2")));      // both fit in 4 bars
+    EXPECT_FALSE(Keltner(bars, 3, 2, D("2"), 2));  // 2 bars left
+    EXPECT_FALSE(Keltner(bars, 0, 2, D("2")));
+    EXPECT_FALSE(Keltner(bars, 3, 0, D("2")));
+    EXPECT_FALSE(Keltner(bars, 3, 2, D("-0.5")));
+
+    const auto series = Keltner(Series());
+    ASSERT_TRUE(series);
+    ExpectNear(series->middle, "1200.37138738");
+    ExpectNear(series->upper, "1236.92423272");
+    ExpectNear(series->lower, "1163.81854204");
+    ExpectNear(series->atr, "18.27642267");
+    const auto squeeze = Keltner(Series(), 20, 20, D("1.5"), 3);
+    ASSERT_TRUE(squeeze);
+    ExpectNear(squeeze->middle, "1201.39895007");
+    ExpectNear(squeeze->upper, "1227.72323483");
+    ExpectNear(squeeze->lower, "1175.07466531");
+    ExpectNear(squeeze->atr, "17.54952318");
+}
+
+TEST(Indicators, Adx) {
+    // Period 2 (alpha = 1/2), 5 bars (4 transitions):
+    //   bar 1: +DM = 3, -DM = 0, TR = 4
+    //   bar 2: +DM = 0, -DM = 3, TR = 6 -> +DM_s = 1.5, -DM_s = 1.5, ATR = 5,
+    //          DX = 0
+    //   bar 3: +DM = 4, -DM = 0, TR = 9 -> +DM_s = 2.75, -DM_s = 0.75,
+    //          ATR = 7, +DI = 275/7, -DI = 75/7, DX = 400/7, ADX = 200/7
+    //   bar 4: outside bar with up = down = 2 (tie -> +DM = -DM = 0), TR = 13
+    //          -> +DM_s = 1.375, -DM_s = 0.375, ATR = 10, +DI = 13.75,
+    //          -DI = 3.75, DX = 400/7, ADX = 300/7
+    const std::vector<types::Bar> bars = {
+        B("10", "8", "9"), B("13", "9", "12"), B("12", "6", "7"),
+        B("16", "7", "15"), B("18", "5", "11")};
+    const auto first = Adx(bars, 2, 1);
+    ASSERT_TRUE(first);
+    EXPECT_EQ(first->adx, D("28.57142857"));
+    EXPECT_EQ(first->plus_di, D("39.28571429"));
+    EXPECT_EQ(first->minus_di, D("10.71428571"));
+    const auto second = Adx(bars, 2);
+    ASSERT_TRUE(second);
+    EXPECT_EQ(second->adx, D("42.85714286"));
+    EXPECT_EQ(second->plus_di, D("13.75"));
+    EXPECT_EQ(second->minus_di, D("3.75"));
+    EXPECT_FALSE(Adx(bars, 2, 2));  // 3 bars < 2 * period
+
+    // Pure one-way moves reach ADX = 100; flat and inside-bar series stay 0
+    // without dividing by zero.
+    const auto up = Adx(Closes({"1", "2", "3", "4"}), 2);
+    ASSERT_TRUE(up);
+    EXPECT_EQ(up->adx, D("100"));
+    EXPECT_EQ(up->plus_di, D("100"));
+    EXPECT_EQ(up->minus_di, D("0"));
+    const auto down = Adx(Closes({"4", "3", "2", "1"}), 2);
+    ASSERT_TRUE(down);
+    EXPECT_EQ(down->adx, D("100"));
+    EXPECT_EQ(down->plus_di, D("0"));
+    EXPECT_EQ(down->minus_di, D("100"));
+
+    const auto flat = Adx(Closes({"10", "10", "10", "10"}), 2);
+    ASSERT_TRUE(flat);
+    EXPECT_EQ(flat->adx, D("0"));
+    EXPECT_EQ(flat->plus_di, D("0"));
+    EXPECT_EQ(flat->minus_di, D("0"));
+    const std::vector<types::Bar> inside = {
+        B("14", "10", "12"), B("13", "11", "12"), B("12.5", "11.5", "12"),
+        B("12.2", "11.8", "12")};
+    const auto quiet = Adx(inside, 2);
+    ASSERT_TRUE(quiet);
+    EXPECT_EQ(quiet->adx, D("0"));
+    EXPECT_EQ(quiet->plus_di, D("0"));
+    EXPECT_EQ(quiet->minus_di, D("0"));
+
+    // A 9-digit initial TR (100,000,000) with an 8-digit +DM/-DM (99,999,999),
+    // followed by smaller +DM == TR / -DM == TR steps, keeps +DI and -DI
+    // within [0, 100] despite different peak digit counts.
+    {
+        const auto bar = [](const types::Decimal& high,
+                            const types::Decimal& low,
+                            const types::Decimal& close) {
+            types::Bar out;
+            out.high = high;
+            out.low = low;
+            out.open = out.close = close;
+            return out;
+        };
+        std::vector<types::Bar> spike_up = {
+            B("2", "1", "1"), B("100000001", "1", "100000001")};
+        types::Decimal level = D("100000001");
+        for (int i = 0; i < 36; ++i) {
+            const types::Decimal next = level + D("10");
+            spike_up.push_back(bar(next, level, next));
+            spike_up.push_back(bar(next, next, next));
+            level = next;
+        }
+        const auto bounded_up = Adx(spike_up, 3);
+        ASSERT_TRUE(bounded_up);
+        EXPECT_LE(bounded_up->plus_di, D("100"));
+        EXPECT_LE(bounded_up->minus_di, D("100"));
+        EXPECT_LE(bounded_up->adx, D("100"));
+
+        std::vector<types::Bar> spike_down = {
+            B("200000001", "200000000", "200000001"),
+            B("200000001", "100000001", "100000001")};
+        level = D("100000001");
+        for (int i = 0; i < 36; ++i) {
+            const types::Decimal next = level - D("10");
+            spike_down.push_back(bar(level, next, next));
+            spike_down.push_back(bar(next, next, next));
+            level = next;
+        }
+        const auto bounded_down = Adx(spike_down, 3);
+        ASSERT_TRUE(bounded_down);
+        EXPECT_LE(bounded_down->plus_di, D("100"));
+        EXPECT_LE(bounded_down->minus_di, D("100"));
+        EXPECT_LE(bounded_down->adx, D("100"));
+    }
+
+    EXPECT_FALSE(Adx(Closes({"1", "2", "3"}), 2));  // needs 2 * period bars
+    EXPECT_FALSE(Adx(bars, 0));
+
+    const auto series = Adx(Series());
+    ASSERT_TRUE(series);
+    ExpectNear(series->adx, "12.80210150");
+    ExpectNear(series->plus_di, "20.76760126");
+    ExpectNear(series->minus_di, "19.04807262");
+    const auto earlier = Adx(Series(), 14, 5);
+    ASSERT_TRUE(earlier);
+    ExpectNear(earlier->adx, "12.92102677");
+    ExpectNear(earlier->plus_di, "25.38071891");
+    ExpectNear(earlier->minus_di, "19.68668751");
+}
+
+TEST(Indicators, Supertrend) {
+    // Period 2, multiplier 2 across 10 bars: exercises bearish seed, upper
+    // clamp, downward ratchet, lower reset + bullish breakout flip, upper
+    // reset + upward ratchet, lower clamp, bearish breakdown flip, and lower
+    // reset after breakdown.
+    const std::vector<types::Bar> bars = {
+        B("20", "18", "19"), B("21", "19", "20"), B("21", "19", "20"),
+        B("22", "16", "18"), B("17", "15", "15"), B("25", "21", "24"),
+        B("27", "25", "26"), B("27", "19", "20"), B("19", "15", "16"),
+        B("17", "13", "14")};
+    const auto at = [&](std::size_t back) {
+        return Supertrend(bars, 2, D("2"), back);
+    };
+    // Seed at bar 2: ATR = 2, mid = 20 -> [16, 24], bearish.
+    ASSERT_TRUE(at(7));
+    EXPECT_FALSE(at(7)->bullish);
+    EXPECT_EQ(at(7)->value, D("24"));
+    EXPECT_EQ(at(7)->upper, D("24"));
+    EXPECT_EQ(at(7)->lower, D("16"));
+    // Bar 3: basic [11, 27] clamped to [16, 24] while prev_close = 20.
+    EXPECT_FALSE(at(6)->bullish);
+    EXPECT_EQ(at(6)->upper, D("24"));
+    EXPECT_EQ(at(6)->lower, D("16"));
+    // Bar 4: basic_upper = 23 ratchets upper down; close = 15 (< lower = 16).
+    EXPECT_FALSE(at(5)->bullish);
+    EXPECT_EQ(at(5)->value, D("23"));
+    EXPECT_EQ(at(5)->lower, D("16"));
+    // Bar 5: prev_close = 15 < 16 resets lower to 9.5; close = 24 > 23 flips
+    // bullish.
+    EXPECT_TRUE(at(4)->bullish);
+    EXPECT_EQ(at(4)->value, D("9.5"));
+    EXPECT_EQ(at(4)->upper, D("23"));
+    // Bar 6: prev_close = 24 > 23 resets upper to 35.75; lower ratchets up to
+    // 16.25.
+    EXPECT_TRUE(at(3)->bullish);
+    EXPECT_EQ(at(3)->value, D("16.25"));
+    EXPECT_EQ(at(3)->upper, D("35.75"));
+    // Bar 7: basic_lower = 10.125 clamped at 16.25; close = 20 stays bullish.
+    EXPECT_TRUE(at(2)->bullish);
+    EXPECT_EQ(at(2)->value, D("16.25"));
+    EXPECT_EQ(at(2)->upper, D("35.75"));
+    // Bar 8: close = 16 < 16.25 flips bearish; upper ratchets down to 28.4375.
+    EXPECT_FALSE(at(1)->bullish);
+    EXPECT_EQ(at(1)->value, D("28.4375"));
+    EXPECT_EQ(at(1)->lower, D("16.25"));
+    // Bar 9: prev_close = 16 < 16.25 resets lower to 5.28125; upper ratchets
+    // to 24.71875.
+    EXPECT_FALSE(at(0)->bullish);
+    EXPECT_EQ(at(0)->value, D("24.71875"));
+    EXPECT_EQ(at(0)->lower, D("5.28125"));
+    EXPECT_FALSE(at(8));  // 2 bars < period + 1
+
+    // Zero multiplier: bands equal (high + low) / 2, bullish iff close > mid.
+    const auto seed_up = Supertrend(
+        std::vector{B("10", "10", "10"), B("12", "10", "12")}, 1, D("0"));
+    ASSERT_TRUE(seed_up);
+    EXPECT_TRUE(seed_up->bullish);
+    EXPECT_EQ(seed_up->value, D("11"));
+    const auto flat = Supertrend(Closes({"7", "7", "7"}), 2, D("3"));
+    ASSERT_TRUE(flat);
+    EXPECT_FALSE(flat->bullish);
+    EXPECT_EQ(flat->value, D("7"));
+
+    EXPECT_FALSE(Supertrend(bars, 0, D("3")));
+    EXPECT_FALSE(Supertrend(bars, 2, D("-1")));
+
+    const auto series = Supertrend(Series());
+    ASSERT_TRUE(series);
+    EXPECT_TRUE(series->bullish);
+    ExpectNear(series->value, "1181.75968434");
+    ExpectNear(series->upper, "1240.83234532");
+    ExpectNear(series->lower, "1181.75968434");
+    const auto bearish_leg = Supertrend(Series(), 10, D("3"), 30);
+    ASSERT_TRUE(bearish_leg);
+    EXPECT_FALSE(bearish_leg->bullish);
+    ExpectNear(bearish_leg->value, "1215.85018237");
+    ExpectNear(bearish_leg->lower, "1136.15771606");
+}
+
 TEST(Indicators, Macd) {
     // fast 2 (alpha 2/3), slow 3 (alpha 1/2), signal 2 on closes 1..5:
     // fast EMA 1.5, 2.5, 3.5, 4.5; slow 2, 3, 4; line 0.5 three times, so
@@ -1016,6 +1272,19 @@ TEST(Indicators, PriceScales) {
         const auto macd = Macd(bars);
         ASSERT_TRUE(macd);
         ExpectNear(macd->line, "2.47872611");
+        const auto kc = Keltner(bars);
+        ASSERT_TRUE(kc);
+        ExpectNear(kc->upper, "65008.07605617");
+        ExpectNear(kc->lower, "64994.74567789");
+        const auto adx = Adx(bars);
+        ASSERT_TRUE(adx);
+        ExpectNear(adx->adx, "22.77006695");
+        ExpectNear(adx->plus_di, "25.10627748");
+        ExpectNear(adx->minus_di, "8.86538489");
+        const auto st = Supertrend(bars);
+        ASSERT_TRUE(st);
+        EXPECT_TRUE(st->bullish);
+        ExpectNear(st->value, "64996.27721629");
     }
     {
         // SHIB-like, around 0.00001 with 1e-8 ticks.
@@ -1065,6 +1334,19 @@ TEST(Indicators, PriceScales) {
         const auto macd = Macd(bars);
         ASSERT_TRUE(macd);
         ExpectNear(macd->line, "0.00000019");
+        const auto kc = Keltner(bars);
+        ASSERT_TRUE(kc);
+        ExpectNear(kc->upper, "0.00001453");
+        ExpectNear(kc->lower, "0.00001343");
+        const auto adx = Adx(bars);
+        ASSERT_TRUE(adx);
+        ExpectNear(adx->adx, "47.47262788");
+        ExpectNear(adx->plus_di, "18.04164529");
+        ExpectNear(adx->minus_di, "23.74264406");
+        const auto st = Supertrend(bars);
+        ASSERT_TRUE(st);
+        EXPECT_FALSE(st->bullish);
+        ExpectNear(st->value, "0.00001446");
     }
     {
         // BTC/KRW-like, around 140,000,000 with 1,000 ticks: good to about
@@ -1115,6 +1397,40 @@ TEST(Indicators, PriceScales) {
         const auto macd = Macd(bars);
         ASSERT_TRUE(macd);
         ExpectNear(macd->line, "41493.88754215", "0.0000001");
+        const auto kc = Keltner(bars);
+        ASSERT_TRUE(kc);
+        ExpectNear(kc->upper, "140624226.37112436", "0.0000001");
+        ExpectNear(kc->lower, "139428935.03174514", "0.0000001");
+        const auto adx = Adx(bars);
+        ASSERT_TRUE(adx);
+        ExpectNear(adx->adx, "15.05613797");
+        ExpectNear(adx->plus_di, "17.77704008");
+        ExpectNear(adx->minus_di, "18.31077324");
+        const auto st = Supertrend(bars);
+        ASSERT_TRUE(st);
+        EXPECT_TRUE(st->bullish);
+        ExpectNear(st->value, "139430690.98656753", "0.0000001");
+    }
+    {
+        // Twelve-figure prices with fractional ticks: midpoint and band math
+        // stay inside 128-bit intermediates without overflowing int64.
+        const auto bars = Hlc({{"500000000000.25", "499999999000.75",
+                                "499999999500.50"},
+                               {"500000001000.75", "499999999500.25",
+                                "500000000500.50"},
+                               {"500000002000.25", "500000000000.75",
+                                "500000001500.50"},
+                               {"500000003000.75", "500000001000.25",
+                                "500000002500.50"}});
+        EXPECT_TRUE(Keltner(bars, 2, 2));
+        const auto adx = Adx(bars, 2);
+        ASSERT_TRUE(adx);
+        EXPECT_EQ(adx->adx, D("100"));
+        const auto st = Supertrend(bars, 2, D("3"));
+        ASSERT_TRUE(st);
+        EXPECT_FALSE(st->bullish);
+        EXPECT_EQ(st->value, D("500000006250.5"));
+        EXPECT_EQ(st->lower, D("499999996374.75"));
     }
 }
 
@@ -1140,6 +1456,20 @@ TEST(Indicators, PeriodOne) {
     EXPECT_EQ(bands->deviation, D("0"));
     EXPECT_EQ(bands->upper, D("13"));
     EXPECT_EQ(bands->lower, D("13"));
+    const auto kc = Keltner(bars, 1, 1);
+    ASSERT_TRUE(kc);
+    EXPECT_EQ(kc->middle, D("13"));
+    EXPECT_EQ(kc->upper, D("21"));
+    EXPECT_EQ(kc->lower, D("5"));
+    const auto adx = Adx(bars, 1);
+    ASSERT_TRUE(adx);
+    EXPECT_EQ(adx->adx, D("100"));
+    EXPECT_EQ(adx->plus_di, D("100"));
+    EXPECT_EQ(adx->minus_di, D("0"));
+    const auto st = Supertrend(bars, 1, D("2"));
+    ASSERT_TRUE(st);
+    EXPECT_FALSE(st->bullish);
+    EXPECT_EQ(st->value, D("21"));
 }
 
 TEST(Indicators, BollingerHugeDeviation) {
@@ -1159,6 +1489,12 @@ TEST(Indicators, WindowLimits) {
     EXPECT_FALSE(Rsi(bars, 2, 6));
     EXPECT_TRUE(Bollinger(bars, 4, D("1"), 4));
     EXPECT_FALSE(Bollinger(bars, 4, D("1"), 5));
+    EXPECT_TRUE(Keltner(bars, 3, 2, D("2"), 5));
+    EXPECT_FALSE(Keltner(bars, 3, 2, D("2"), 6));
+    EXPECT_TRUE(Adx(bars, 3, 2));
+    EXPECT_FALSE(Adx(bars, 3, 3));
+    EXPECT_TRUE(Supertrend(bars, 2, D("3"), 5));
+    EXPECT_FALSE(Supertrend(bars, 2, D("3"), 6));
     // Enough bars for the slow EMA but not for the signal after it.
     EXPECT_FALSE(Macd(Closes({"1", "2", "3", "4"}), 2, 3, 3));
     // Huge periods and backs answer nullopt rather than wrapping.
@@ -1168,6 +1504,14 @@ TEST(Indicators, WindowLimits) {
     EXPECT_FALSE(Rsi(bars, kHuge));
     EXPECT_FALSE(Atr(bars, kHuge, 1));
     EXPECT_FALSE(Bollinger(bars, kHuge));
+    EXPECT_FALSE(Keltner(bars, kHuge, 2));
+    EXPECT_FALSE(Keltner(bars, 2, kHuge));
+    EXPECT_FALSE(Keltner(bars, 2, 2, D("2"), kHuge - 1));
+    EXPECT_FALSE(Adx(bars, kHuge));
+    EXPECT_FALSE(Adx(bars, (kHuge / 2) + 1));  // 2 * period would wrap
+    EXPECT_FALSE(Adx(bars, 2, kHuge - 1));
+    EXPECT_FALSE(Supertrend(bars, kHuge));
+    EXPECT_FALSE(Supertrend(bars, 2, D("3"), kHuge - 1));
     EXPECT_FALSE(Macd(bars, 2, 3, kHuge));
     EXPECT_FALSE(Macd(bars, 2, kHuge, 2));
 }

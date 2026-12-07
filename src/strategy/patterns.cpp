@@ -597,6 +597,15 @@ std::vector<Decimal> Closes(std::span<const types::Bar> bars) {
     return closes;
 }
 
+std::vector<Decimal> TrueRanges(std::span<const types::Bar> bars) {
+    std::vector<Decimal> ranges;
+    ranges.reserve(bars.size() - 1);
+    for (std::size_t i = 1; i < bars.size(); ++i) {
+        ranges.push_back(TrueRange(bars[i], bars[i - 1].close));
+    }
+    return ranges;
+}
+
 // The places a running average of `values` can carry: as many as an int64
 // mantissa holds beside the largest value's integer digits, less one for
 // headroom, and never fewer than the values' own places. 17 for prices
@@ -619,12 +628,12 @@ int WorkScale(std::span<const Decimal> values) {
                       Decimal::kMaxScale);
 }
 
-// The smoothed average of `values` (at least `period` of them): the mean of
-// the first `period`, then value += alpha * (next - value) for each one after.
-// One entry per value from the period-th on, at WorkScale(values).
+// The smoothed average of `values` (at least `period` of them) at `scale`:
+// the mean of the first `period`, then value += alpha * (next - value) for
+// each one after. One entry per value from the period-th on.
 std::vector<Decimal> Smoothed(std::span<const Decimal> values,
-                              std::size_t period, const Decimal& alpha) {
-    const int scale = WorkScale(values);
+                              std::size_t period, const Decimal& alpha,
+                              int scale) {
     Decimal sum;
     for (const Decimal& value : values.first(period)) {
         sum += value;
@@ -639,6 +648,11 @@ std::vector<Decimal> Smoothed(std::span<const Decimal> values,
         out.push_back(average);
     }
     return out;
+}
+
+std::vector<Decimal> Smoothed(std::span<const Decimal> values,
+                              std::size_t period, const Decimal& alpha) {
+    return Smoothed(values, period, alpha, WorkScale(values));
 }
 
 Decimal EmaAlpha(std::size_t period) {
@@ -673,6 +687,80 @@ Decimal Percent(const Decimal& part, const Decimal& rest) {
     const i128 denominator = a + b;
     const i128 percent = (numerator + denominator / 2) / denominator;
     return Decimal(static_cast<std::int64_t>(percent), kOutScale);
+}
+
+// 100 * num / den to `scale` places (scale <= 15), num >= 0 and den > 0, from
+// their mantissas in 128 bits so neither magnitude nor scale can overflow it.
+Decimal RatioPercent(const Decimal& num, const Decimal& den,
+                     int scale = kOutScale) {
+    if (num.IsZero()) {
+        return Decimal(0, scale);
+    }
+    i128 a = num.Mantissa();
+    i128 b = den.Mantissa();
+    for (int s = num.Scale(); s < den.Scale(); ++s) {
+        a *= 10;  // under 10^19 * 10^18
+    }
+    for (int s = den.Scale(); s < num.Scale(); ++s) {
+        b *= 10;
+    }
+    i128 factor = 100;
+    for (int s = 0; s < scale; ++s) {
+        factor *= 10;  // at most 10^17 for scale <= 15
+    }
+    constexpr i128 kMaxProduct =
+        static_cast<i128>(1'000'000'000'000'000'000) *
+        1'000'000'000'000'000'000;  // 10^36
+    const i128 limit = kMaxProduct / factor;
+    while ((a >= limit || b >= limit) && b >= 10) {
+        a /= 10;
+        b /= 10;
+    }
+    while (scale > 0 && a >= kMaxProduct / factor) {
+        factor /= 10;
+        --scale;
+    }
+    i128 percent = (a * factor + b / 2) / b;
+    constexpr auto kMax = static_cast<i128>(INT64_MAX);
+    while (scale > 0 && percent > kMax) {
+        percent = (percent + 5) / 10;
+        --scale;
+    }
+    return Decimal(static_cast<std::int64_t>(percent), scale);
+}
+
+// (a + b) / 2, exact where it fits in Decimal and rounded once to nearest
+// where it does not, in 128 bits so large prices cannot overflow the sum.
+Decimal Midpoint(const Decimal& a, const Decimal& b) {
+    int scale = std::max(a.Scale(), b.Scale());
+    i128 sum = a.Mantissa();
+    i128 rhs = b.Mantissa();
+    for (int s = a.Scale(); s < scale; ++s) {
+        sum *= 10;
+    }
+    for (int s = b.Scale(); s < scale; ++s) {
+        rhs *= 10;
+    }
+    sum += rhs;
+    if (sum % 2 != 0 && scale < Decimal::kMaxScale) {
+        sum *= 10;
+        ++scale;
+    }
+    constexpr auto kMax = static_cast<i128>(INT64_MAX);
+    constexpr auto kMin = static_cast<i128>(INT64_MIN);
+    i128 divisor = 2;
+    while (scale > 0) {
+        const i128 half = sum >= 0 ? (sum + divisor / 2) / divisor
+                                   : -((-sum + divisor / 2) / divisor);
+        if (half >= kMin && half <= kMax) {
+            return Decimal(static_cast<std::int64_t>(half), scale);
+        }
+        divisor *= 10;
+        --scale;
+    }
+    const i128 half = sum >= 0 ? (sum + divisor / 2) / divisor
+                               : -((-sum + divisor / 2) / divisor);
+    return Decimal(static_cast<std::int64_t>(half), 0);
 }
 
 // The square root of sum / count (sum at least zero, count above zero), to
@@ -764,12 +852,7 @@ std::optional<Decimal> Atr(std::span<const types::Bar> bars, std::size_t period,
         bars.size() - back == period) {
         return std::nullopt;
     }
-    const auto window = Window(bars, back);
-    std::vector<Decimal> ranges;
-    ranges.reserve(window.size() - 1);
-    for (std::size_t i = 1; i < window.size(); ++i) {
-        ranges.push_back(TrueRange(window[i], window[i - 1].close));
-    }
+    const std::vector<Decimal> ranges = TrueRanges(Window(bars, back));
     return Out(Smoothed(ranges, period, WilderAlpha(period)).back());
 }
 
@@ -801,6 +884,141 @@ std::optional<BollingerBands> Bollinger(std::span<const types::Bar> bars,
                           .upper = middle + offset,
                           .lower = middle - offset,
                           .deviation = Out(deviation)};
+}
+
+std::optional<KeltnerChannels> Keltner(std::span<const types::Bar> bars,
+                                       std::size_t ema_period,
+                                       std::size_t atr_period,
+                                       const Decimal& multiplier,
+                                       std::size_t back) {
+    // Needs max(ema_period, atr_period + 1) bars, written without wrapping.
+    if (ema_period == 0 || atr_period == 0 || multiplier.IsNegative() ||
+        !Holds(bars, ema_period, back) || !Holds(bars, atr_period, back) ||
+        bars.size() - back == atr_period) {
+        return std::nullopt;
+    }
+    const auto window = Window(bars, back);
+    const std::vector<Decimal> closes = Closes(window);
+    const std::vector<Decimal> ranges = TrueRanges(window);
+    const Decimal ema =
+        Smoothed(closes, ema_period, EmaAlpha(ema_period)).back();
+    const Decimal atr =
+        Smoothed(ranges, atr_period, WilderAlpha(atr_period)).back();
+    // Keltner (1960) in Raschke and Connors's EMA/ATR form (1995): the offset
+    // comes from the unrounded ATR, as Bollinger's does from the deviation.
+    const Decimal middle = Out(ema);
+    const Decimal offset = Out(multiplier * atr);
+    return KeltnerChannels{.middle = middle,
+                           .upper = middle + offset,
+                           .lower = middle - offset,
+                           .atr = Out(atr)};
+}
+
+std::optional<AdxValue> Adx(std::span<const types::Bar> bars,
+                            std::size_t period, std::size_t back) {
+    // Wilder (1978): period transitions seed +DM, -DM and TR (period + 1
+    // bars), and period DX values seed ADX (2 * period bars in all).
+    if (period == 0 || !Holds(bars, period, back) ||
+        bars.size() - back - period < period) {
+        return std::nullopt;
+    }
+    const auto window = Window(bars, back);
+    std::vector<Decimal> ranges;
+    std::vector<Decimal> plus_dm;
+    std::vector<Decimal> minus_dm;
+    ranges.reserve(window.size() - 1);
+    plus_dm.reserve(window.size() - 1);
+    minus_dm.reserve(window.size() - 1);
+    for (std::size_t i = 1; i < window.size(); ++i) {
+        const types::Bar& prev = window[i - 1];
+        const types::Bar& curr = window[i];
+        ranges.push_back(TrueRange(curr, prev.close));
+        const Decimal up = curr.high - prev.high;
+        const Decimal down = prev.low - curr.low;
+        plus_dm.push_back(up > down && up.Sign() > 0 ? up : Decimal());
+        minus_dm.push_back(down > up && down.Sign() > 0 ? down : Decimal());
+    }
+    const Decimal alpha = WilderAlpha(period);
+    // One working scale across TR, +DM and -DM keeps 0 <= plus, minus <= atr
+    // and rounds +DM and -DM symmetrically when their peak magnitudes differ.
+    const int scale =
+        std::min({WorkScale(ranges), WorkScale(plus_dm), WorkScale(minus_dm)});
+    const std::vector<Decimal> atr = Smoothed(ranges, period, alpha, scale);
+    const std::vector<Decimal> plus = Smoothed(plus_dm, period, alpha, scale);
+    const std::vector<Decimal> minus =
+        Smoothed(minus_dm, period, alpha, scale);
+    // 100 / ATR cancels out of 100 * |+DI - -DI| / (+DI + -DI) whenever ATR
+    // is positive; 14 fractional places match WorkScale on [0, 100].
+    constexpr int kDxScale = 14;
+    std::vector<Decimal> dx;
+    dx.reserve(atr.size());
+    for (std::size_t i = 0; i < atr.size(); ++i) {
+        const Decimal sum = plus[i] + minus[i];
+        dx.push_back(
+            atr[i].Sign() > 0 && sum.Sign() > 0
+                ? RatioPercent((plus[i] - minus[i]).Abs(), sum, kDxScale)
+                : Decimal(0, kDxScale));
+    }
+    const Decimal& last_atr = atr.back();
+    const Decimal plus_di =
+        last_atr.Sign() > 0 ? RatioPercent(plus.back(), last_atr) : Decimal();
+    const Decimal minus_di =
+        last_atr.Sign() > 0 ? RatioPercent(minus.back(), last_atr) : Decimal();
+    return AdxValue{
+        .adx = Out(Smoothed(dx, period, alpha).back()),
+        .plus_di = plus_di,
+        .minus_di = minus_di,
+    };
+}
+
+std::optional<SupertrendValue> Supertrend(std::span<const types::Bar> bars,
+                                          std::size_t period,
+                                          const Decimal& multiplier,
+                                          std::size_t back) {
+    if (period == 0 || multiplier.IsNegative() || !Holds(bars, period, back) ||
+        bars.size() - back == period) {
+        return std::nullopt;
+    }
+    const auto window = Window(bars, back);
+    const std::vector<Decimal> atr =
+        Smoothed(TrueRanges(window), period, WilderAlpha(period));
+    // Seban (2009): atr[k] belongs to window[period + k]. Start bearish at
+    // k = 0 unless that close already exceeds the basic upper band.
+    Decimal final_upper;
+    Decimal final_lower;
+    bool bullish = false;
+    for (std::size_t k = 0; k < atr.size(); ++k) {
+        const types::Bar& bar = window[period + k];
+        const Decimal mid = Midpoint(bar.high, bar.low);
+        const Decimal offset = multiplier * atr[k];
+        const Decimal basic_upper = mid + offset;
+        const Decimal basic_lower = mid - offset;
+        if (k == 0) {
+            final_upper = basic_upper;
+            final_lower = basic_lower;
+        } else {
+            const Decimal& prev_close = window[period + k - 1].close;
+            if (basic_upper < final_upper || prev_close > final_upper) {
+                final_upper = basic_upper;
+            }
+            if (basic_lower > final_lower || prev_close < final_lower) {
+                final_lower = basic_lower;
+            }
+        }
+        if (bullish) {
+            if (bar.close < final_lower) {
+                bullish = false;
+            }
+        } else if (bar.close > final_upper) {
+            bullish = true;
+        }
+    }
+    const Decimal upper = Out(final_upper);
+    const Decimal lower = Out(final_lower);
+    return SupertrendValue{.value = bullish ? lower : upper,
+                           .upper = upper,
+                           .lower = lower,
+                           .bullish = bullish};
 }
 
 std::optional<Decimal> Volatility(std::span<const types::Bar> bars,
