@@ -440,9 +440,14 @@ class RiskGatedVenue : public TradingVenue {
                const std::string& reason, types::Timestamp now);
     // What is held of each symbol: the venue's position, or what the loss
     // count has seen fill if that is more (with shorts, the larger either
-    // way). `fills` says whether the loss count is up to date.
+    // way), leaving out positive holdings that are dust. `fills` says whether
+    // the loss count is up to date.
     std::map<types::Symbol, types::Decimal> Holdings(
-        const std::vector<types::Position>& positions, bool fills) const;
+        const std::vector<types::Position>& positions, bool fills,
+        types::Timestamp now) const;
+    bool IsDustLocked(const types::Symbol& symbol,
+                      const types::Decimal& quantity,
+                      std::optional<types::Decimal> price) const;
     // max_position_notional, max_total_notional and max_symbol_share for
     // `request`, an order that adds to a position, valued at `price`.
     types::Result<void> CheckSize(

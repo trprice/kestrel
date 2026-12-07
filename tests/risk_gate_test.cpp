@@ -1928,4 +1928,131 @@ TEST_F(RiskGateTest, AFillFromYesterdayReadAfterMidnightKeepsTodaysLoss) {
     ExpectRejected(Market(Side::kBuy, "1"));  // 15: today's 10 not reset
 }
 
+TEST_F(RiskGateTest, AdoptedDustIsIgnoredByLimitsHaltAndPositionCloses) {
+    limits.max_loss_per_position = D("0.0001");
+    limits.max_drawdown_close = D("0.0001");
+    limits.max_position_notional = D("100");
+    Build();
+    types::SymbolInfo info;
+    info.symbol = kSymbol;
+    info.lot_size = D("0.00001");
+    info.min_order_size = D("0.0001");
+    info.min_notional = D("10");
+    gate->SetSymbolInfo([info](const types::Symbol&) {
+        return types::Result<types::SymbolInfo>(info);
+    });
+    gate->ResetDailyBaseline({}, now);
+    gate->NoteReferencePrice(kSymbol, D("90000"));
+
+    // Below lot_size (0.00000995), below min_order_size (0.00005), and below
+    // min_notional at current price 90000 (0.0001 * 90000 = 9 < 10, even with
+    // higher historical cost 200000).
+    for (const char* qty : {"0.00000995", "0.00005", "0.0001"}) {
+        ASSERT_OK(gate->AdoptPositions({HoldingOf(qty, "200000")}));
+    }
+
+    // Price drop triggers neither max_loss_per_position nor max_drawdown_close.
+    now += std::chrono::seconds(2);
+    gate->NoteReferencePrice(kSymbol, D("10000"));
+    EXPECT_FALSE(gate->IsHalted());
+    EXPECT_TRUE(venue->orders.empty());
+
+    // Dust was not added to position notional (0.01 * 10000 == 100 limit).
+    ASSERT_OK(gate->PlaceOrder(Market(Side::kBuy, "0.01")));
+    EXPECT_EQ(venue->orders.size(), 1u);
+
+    // While halted, adopted dust does not authorize a position-reducing sell.
+    ASSERT_OK(gate->Halt("test"));
+    ExpectRejected(Market(Side::kSell, "0.0001"));
+}
+
+TEST_F(RiskGateTest, StartingAndPostExitDustAreIgnoredByCloseChecks) {
+    limits.max_loss_per_position = D("0.01");
+    limits.max_drawdown_close = D("0.01");
+    venue->positions = {HoldingOf("0.00005", "90000")};
+    Build();
+    types::SymbolInfo info;
+    info.symbol = kSymbol;
+    info.lot_size = D("0.00001");
+    info.min_order_size = D("0.0001");
+    info.min_notional = D("10");
+    gate->SetSymbolInfo([info](const types::Symbol&) {
+        return types::Result<types::SymbolInfo>(info);
+    });
+    gate->NoteReferencePrice(kSymbol, D("90000"));
+    ASSERT_OK(gate->ResetDailyBaseline());
+
+    now += std::chrono::seconds(2);
+    gate->NoteReferencePrice(kSymbol, D("10000"));
+    EXPECT_FALSE(gate->IsHalted());
+    EXPECT_TRUE(venue->orders.empty());
+}
+
+TEST_F(RiskGateTest, MinNotionalDustIsIgnoredBeforeAnyReferencePriceIsNoted) {
+    for (const bool via_adopt : {false, true}) {
+        limits = RiskLimits{};
+        limits.max_drawdown = D("50");
+        venue = std::make_shared<kestrel::testing::RecordingVenue>();
+        Build();
+        types::SymbolInfo info;
+        info.symbol = kSymbol;
+        info.lot_size = D("0.00001");
+        info.min_order_size = D("0.0001");
+        info.min_notional = D("10");
+        gate->SetSymbolInfo([info](const types::Symbol&) {
+            return types::Result<types::SymbolInfo>(info);
+        });
+
+        // 0.0001 * 90000 = 9 < 10 min_notional, before NoteReferencePrice runs
+        // on kSymbol.
+        if (via_adopt) {
+            gate->ResetDailyBaseline({}, now);
+            ASSERT_OK(gate->AdoptPositions({HoldingOf("0.0001", "90000")}));
+        } else {
+            gate->ResetDailyBaseline({HoldingOf("0.0001", "90000")}, now);
+        }
+
+        // Another symbol can still trade under max_drawdown even while kSymbol
+        // has no reference price in mPrices.
+        gate->NoteReferencePrice("ETH/USD", D("2000"));
+        types::OrderRequest eth_buy;
+        eth_buy.symbol = "ETH/USD";
+        eth_buy.side = Side::kBuy;
+        eth_buy.type = OrderType::kMarket;
+        eth_buy.quantity = D("0.1");
+        ASSERT_OK(gate->PlaceOrder(eth_buy));
+
+        ASSERT_OK(gate->Halt("test"));
+        ExpectRejected(Market(Side::kSell, "0.0001"));
+    }
+}
+
+TEST_F(RiskGateTest, EntryHoldDoesNotTreatDustAsAReduciblePosition) {
+    limits.shorts = true;
+    venue->positions = {HoldingOf("0.00005", "90000")};
+    Build();
+    types::SymbolInfo info;
+    info.symbol = kSymbol;
+    info.lot_size = D("0.00001");
+    info.min_order_size = D("0.0001");
+    info.min_notional = D("10");
+    gate->SetSymbolInfo([info](const types::Symbol&) {
+        return types::Result<types::SymbolInfo>(info);
+    });
+    gate->NoteReferencePrice(kSymbol, D("90000"));
+    ASSERT_OK(gate->ResetDailyBaseline());
+
+    // Trigger an unanswered-order entry hold on kSymbol.
+    venue->reject_category = ErrorCategory::kTimeout;
+    EXPECT_FALSE(gate->PlaceOrder(Market(Side::kBuy, "1")));
+    venue->reject_category.reset();
+    ASSERT_TRUE(gate->IsEntryHeld(kSymbol));
+
+    // Dust on the venue does not let a sell bypass the unanswered-order hold,
+    // whereas a non-dust long position still allows a reducing exit.
+    ExpectRejected(Market(Side::kSell, "0.00005"));
+    venue->positions = {HoldingOf("1", "90000")};
+    ASSERT_OK(gate->PlaceOrder(Market(Side::kSell, "1")));
+}
+
 }  // namespace

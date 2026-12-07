@@ -181,7 +181,22 @@ void RiskGatedVenue::ResetBaseline(
     const std::vector<types::Position>& positions, types::Timestamp since,
     std::span<const std::string> seen_fill_ids,
     std::chrono::milliseconds lead) {
-    mPnl.Reset(positions);
+    std::vector<types::Position> filtered;
+    filtered.reserve(positions.size());
+    for (const auto& position : positions) {
+        const types::Symbol norm =
+            types::NormalizeSymbol(position.symbol).value_or(position.symbol);
+        std::optional<Decimal> price = ReferencePriceFor(norm, since);
+        if (!price && position.average_price.Sign() > 0) {
+            price = position.average_price;
+        }
+        if (position.quantity.Sign() > 0 &&
+            IsDustLocked(norm, position.quantity, price)) {
+            continue;
+        }
+        filtered.push_back(position);
+    }
+    mPnl.Reset(filtered);
     mDay = DayOf(since);
     mCountStart = since;
     mCountLead = std::max(lead, std::chrono::milliseconds::zero());
@@ -229,12 +244,20 @@ types::Result<void> RiskGatedVenue::AdoptPositions(
             return started;
         }
     }
+    const types::Timestamp now = mClock();
     for (const auto& position : positions) {
         types::Position adopted = position;
         adopted.symbol =
             types::NormalizeSymbol(position.symbol).value_or(position.symbol);
         adopted.realized_pnl = Decimal();
         if (adopted.quantity.Sign() <= 0) {
+            continue;
+        }
+        std::optional<Decimal> price = ReferencePriceFor(adopted.symbol, now);
+        if (!price && adopted.average_price.Sign() > 0) {
+            price = adopted.average_price;
+        }
+        if (IsDustLocked(adopted.symbol, adopted.quantity, price)) {
             continue;
         }
         if (!mPnl.Add(adopted)) {
@@ -346,7 +369,16 @@ std::optional<Decimal> RiskGatedVenue::Unrealized(types::Timestamp now) const {
         }
         const auto price = ReferencePriceFor(position.symbol, now);
         if (!price) {
+            if (position.quantity.Sign() > 0 &&
+                IsDustLocked(position.symbol, position.quantity,
+                             std::nullopt)) {
+                continue;
+            }
             return std::nullopt;
+        }
+        if (position.quantity.Sign() > 0 &&
+            IsDustLocked(position.symbol, position.quantity, price)) {
+            continue;
         }
         total += position.quantity * (*price - position.average_price);
     }
@@ -525,8 +557,27 @@ std::optional<Decimal> RiskGatedVenue::Drawdown(types::Timestamp now) {
     return mPeakEquity - equity;
 }
 
+bool RiskGatedVenue::IsDustLocked(
+    const types::Symbol& symbol, const Decimal& quantity,
+    std::optional<Decimal> price) const {
+    if (quantity.Sign() <= 0) {
+        return false;
+    }
+    std::function<types::Result<types::SymbolInfo>(const types::Symbol&)> info;
+    {
+        std::lock_guard lock(mPriceMutex);
+        info = mSymbolInfo;
+    }
+    if (!info) {
+        return false;
+    }
+    const auto rules = info(symbol);
+    return rules && rules->IsDust(quantity, price);
+}
+
 std::map<types::Symbol, Decimal> RiskGatedVenue::Holdings(
-    const std::vector<types::Position>& positions, bool fills) const {
+    const std::vector<types::Position>& positions, bool fills,
+    types::Timestamp now) const {
     std::map<types::Symbol, Decimal> held;
     for (const auto& position : positions) {
         held[position.symbol] = position.quantity;
@@ -543,7 +594,12 @@ std::map<types::Symbol, Decimal> RiskGatedVenue::Holdings(
             }
         }
     }
-    std::erase_if(held, [](const auto& h) { return h.second.Sign() == 0; });
+    std::erase_if(held, [this, now](const auto& h) {
+        return h.second.Sign() == 0 ||
+               (h.second.Sign() > 0 &&
+                IsDustLocked(h.first, h.second,
+                             ReferencePriceFor(h.first, now)));
+    });
     return held;
 }
 
@@ -587,12 +643,24 @@ void RiskGatedVenue::Close(const types::Symbol& symbol, const Decimal& held,
         std::lock_guard lock(mPriceMutex);
         info = mSymbolInfo;
     }
+    const auto price = ReferencePriceFor(symbol, now);
+    std::optional<types::SymbolInfo> rules;
     if (info) {
-        // Fees taken in the coin can leave less than a lot over.
-        if (auto rules = info(symbol); rules && rules->lot_size.Sign() > 0) {
-            quantity = quantity.RoundToIncrement(rules->lot_size,
-                                                 types::Rounding::kDown);
+        if (auto fetched = info(symbol)) {
+            rules = std::move(*fetched);
         }
+    }
+    if (held.Sign() > 0 && rules && rules->IsDust(quantity, price)) {
+        return;
+    }
+    if (rules && rules->lot_size.Sign() > 0) {
+        // Fees taken in the coin can leave less than a lot over.
+        quantity = quantity.RoundToIncrement(rules->lot_size,
+                                             types::Rounding::kDown);
+    }
+    if (held.Sign() > 0 && rules &&
+        (quantity.Sign() <= 0 || rules->IsDust(quantity, price))) {
+        return;
     }
     if (quantity.Sign() <= 0) {
         spdlog::warn("risk: cannot close {} {}: less than one lot",
@@ -729,6 +797,10 @@ types::Result<void> RiskGatedVenue::Watch(types::Timestamp now) {
             if (!price) {
                 continue;  // not known: the strategy's own stop stands
             }
+            if (position.quantity.Sign() > 0 &&
+                IsDustLocked(position.symbol, position.quantity, price)) {
+                continue;
+            }
             const Decimal loss =
                 position.quantity * (position.average_price - *price);
             if (loss < *mLimits.max_loss_per_position) {
@@ -787,8 +859,8 @@ void RiskGatedVenue::CloseHeld(
         spdlog::warn("risk: could not read positions; closing what filled: {}",
                      positions.error().ToString());
     }
-    const auto held =
-        Holdings(positions ? *positions : std::vector<types::Position>{}, true);
+    const auto held = Holdings(
+        positions ? *positions : std::vector<types::Position>{}, true, now);
     for (const auto& [symbol, quantity] : held) {
         if (!mLimits.shorts && quantity.Sign() < 0) {
             continue;
@@ -1150,6 +1222,7 @@ types::Result<bool> RiskGatedVenue::ReducesHeldEntryLocked(
         it == mHeldEntries.end() || it->second.empty()) {
         return true;
     }
+    const auto price = ReferencePriceFor(request.symbol, now);
     Decimal long_held;
     Decimal short_held;
     if (caught_up || mCounting) {
@@ -1158,7 +1231,9 @@ types::Result<bool> RiskGatedVenue::ReducesHeldEntryLocked(
                 types::NormalizeSymbol(pos.symbol).value_or(pos.symbol);
             if (sym == request.symbol) {
                 if (pos.quantity.Sign() > 0) {
-                    long_held = std::max(long_held, pos.quantity);
+                    if (!IsDustLocked(request.symbol, pos.quantity, price)) {
+                        long_held = std::max(long_held, pos.quantity);
+                    }
                 } else if (mLimits.shorts && pos.quantity.Sign() < 0) {
                     short_held = std::max(short_held, -pos.quantity);
                 }
@@ -1186,7 +1261,9 @@ types::Result<bool> RiskGatedVenue::ReducesHeldEntryLocked(
                 types::NormalizeSymbol(pos.symbol).value_or(pos.symbol);
             if (sym == request.symbol) {
                 if (pos.quantity.Sign() > 0) {
-                    long_held = std::max(long_held, pos.quantity);
+                    if (!IsDustLocked(request.symbol, pos.quantity, price)) {
+                        long_held = std::max(long_held, pos.quantity);
+                    }
                 } else if (pos.quantity.Sign() < 0) {
                     short_held = std::max(short_held, -pos.quantity);
                 }
@@ -1206,7 +1283,8 @@ types::Result<bool> RiskGatedVenue::ReducesHeldEntryLocked(
                                   balances.error().ToString());
                 }
                 for (const auto& bal : *balances) {
-                    if (bal.asset == parts->base && bal.total.Sign() > 0) {
+                    if (bal.asset == parts->base && bal.total.Sign() > 0 &&
+                        !IsDustLocked(request.symbol, bal.total, price)) {
                         long_held = std::max(long_held, bal.total);
                     }
                 }
@@ -1338,7 +1416,7 @@ types::Result<void> RiskGatedVenue::Admit(const types::OrderRequest& request,
                 "position counts as held: {}",
                 caught.error().ToString());
         }
-        holdings = Holdings(*cached_positions, caught.has_value());
+        holdings = Holdings(*cached_positions, caught.has_value(), now);
     }
     const auto found = holdings.find(request.symbol);
     const Decimal held = found != holdings.end() ? found->second : Decimal();

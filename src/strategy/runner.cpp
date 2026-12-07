@@ -2640,6 +2640,8 @@ types::Result<void> Runner::Begin() {
     // symbol stops the run before it starts (its bars and quotes would just
     // never come), and the orders do not wait on the request. Another
     // failure (a timeout, say) only warns; the first order asks again.
+    mSymbolInfos.clear();
+    mStopDust.clear();
     for (const auto& symbol : requirements.symbols) {
         auto info = mData->GetSymbolInfo(symbol);
         if (!info && info.error().category == ErrorCategory::kNotFound) {
@@ -2651,6 +2653,9 @@ types::Result<void> Runner::Begin() {
         if (!info) {
             mLog.Warn("no symbol info for {} yet: {}", symbol,
                       info.error().ToString());
+        } else {
+            mSymbolInfos[types::NormalizeSymbol(symbol).value_or(symbol)] =
+                *info;
         }
     }
 
@@ -2678,6 +2683,7 @@ types::Result<void> Runner::Begin() {
         mQuoteSub = nullptr;
         mActiveStreams.clear();
         mFinishedStreamReconnects = 0;
+        mLastPrices.clear();
     }
     mReportedReconnects = 0;
     mLastQuoteExchangeTime.clear();
@@ -2742,6 +2748,9 @@ types::Result<void> Runner::Begin() {
                                 *lasted)
                                 .count());
                     }
+                }
+                if (const auto price = QuotePrice(quote)) {
+                    NoteLastPrice(quote.symbol, *price);
                 }
                 if (mPaper) {
                     mPaper->OnQuote(quote);
@@ -3477,11 +3486,13 @@ EntryCancels EntriesToCancel(
         }
         if (!from_balance && held && held->Sign() != 0 && !closing) {
             result.unprotected.push_back(symbol);
+            result.unprotected_quantities[symbol] = *held;
         }
     }
     for (const auto& [base, first_symbol] : balance_bases) {
         if (base_remaining[base].Sign() > 0 && kept_for_base[base].IsZero()) {
             result.unprotected.push_back(first_symbol);
+            result.unprotected_quantities[first_symbol] = base_remaining[base];
         }
     }
     return result;
@@ -3539,7 +3550,55 @@ void Runner::CancelEntries() {
         }
     }
     for (const auto& symbol : plan.unprotected) {
-        mLog.Warn("{} is held with no order left open to close it", symbol);
+        const auto qty_it = plan.unprotected_quantities.find(symbol);
+        const Decimal qty =
+            qty_it != plan.unprotected_quantities.end() ? qty_it->second
+                                                        : Decimal();
+        types::Symbol warn_symbol = symbol;
+        std::optional<types::SymbolInfo::Dust> dust;
+        if (qty.Sign() > 0) {
+            if (const auto info = mData->GetSymbolInfo(symbol)) {
+                dust = info->CheckDust(qty, CurrentPriceFor(symbol));
+            }
+            if (dust) {
+                const bool from_position =
+                    positions &&
+                    std::ranges::any_of(*positions, [&](const auto& pos) {
+                        return pos.symbol == symbol;
+                    });
+                if (!from_position) {
+                    if (const auto parts = types::SplitSymbol(symbol)) {
+                        for (const auto& other : mSymbols) {
+                            if (other == symbol) {
+                                continue;
+                            }
+                            const auto other_parts = types::SplitSymbol(other);
+                            if (!other_parts ||
+                                other_parts->base != parts->base) {
+                                continue;
+                            }
+                            const auto other_info = mData->GetSymbolInfo(other);
+                            if (!other_info ||
+                                !other_info->IsDust(qty,
+                                                    CurrentPriceFor(other))) {
+                                if (other_info) {
+                                    warn_symbol = other;
+                                }
+                                dust.reset();
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if (dust) {
+            mStopDust.push_back("dust: " +
+                                types::FormatDust(symbol, qty, *dust));
+        } else {
+            mLog.Warn("{} is held with no order left open to close it",
+                      warn_symbol);
+        }
     }
     if (cancelled > 0 || kept > 0) {
         mLog.Info(
@@ -3596,6 +3655,10 @@ void Runner::End() {
             "dropped bar(s)",
             final_reconnects, conflated, dropped);
     }
+    for (const std::string& dust : mStopDust) {
+        mLog.Info("{}", dust);
+    }
+    mStopDust.clear();
     {
         std::lock_guard lock(mPollerMutex);
         mSubscribingExecutions = false;
@@ -3973,8 +4036,9 @@ bool Runner::Handle(const Event& event) {
     } else if (const auto* quote = std::get_if<QuoteEvent>(&event)) {
         NoteQuote(quote->quote.symbol, mClock());
         NoteQuoteClockSkew(*quote);
-        if (mGate || mRecorder) {
-            if (auto price = QuotePrice(quote->quote)) {
+        if (auto price = QuotePrice(quote->quote)) {
+            NoteLastPrice(quote->quote.symbol, *price);
+            if (mGate || mRecorder) {
                 // The runner's own quotes reach the gate only in the hours
                 // the strategy's bars cover: a pre-market or after-hours
                 // print would otherwise pause or halt on a price the
@@ -4020,6 +4084,7 @@ types::Result<void> Runner::Warmup(const Requirements& requirements) {
                           requirements.warmup_bars);
             }
             if (!window.empty()) {
+                NoteLastPrice(symbol, window.back().close);
                 if (mGate) {
                     mGate->NoteReferencePrice(symbol, window.back().close);
                 }
@@ -4128,6 +4193,7 @@ types::Result<Runner::StartingBasis> Runner::LoadStartingBasis(
                 it->second =
                     StartupReferencePrice(sym, basis.since, quote_stream);
                 if (it->second) {
+                    NoteLastPrice(sym, it->second->price);
                     basis.marks.emplace_back(sym, *it->second);
                 } else {
                     basis.unpriceable_marks.insert(sym);
@@ -4230,6 +4296,7 @@ Runner::PendingAdoption Runner::PrepareAdoption(StartingBasis& basis,
             pending.price[sym] = marked->second.price;
         } else if (const auto mark =
                        StartupReferencePrice(sym, basis.since, quote_stream)) {
+            NoteLastPrice(sym, mark->price);
             pending.price[sym] = mark->price;
         } else {
             basis.unpriceable_marks.insert(sym);
@@ -4264,6 +4331,27 @@ void Runner::AdoptForGate() {
         if (beyond.Sign() <= 0) {
             continue;
         }
+        std::optional<Decimal> mark = CurrentPriceFor(sym);
+        if (!mark) {
+            if (const auto price_it = pending.price.find(sym);
+                price_it != pending.price.end() &&
+                price_it->second.Sign() > 0) {
+                mark = price_it->second;
+            } else if (const auto cost_it = pending.cost.find(sym);
+                       cost_it != pending.cost.end()) {
+                if (cost_it->second.startup_price &&
+                    cost_it->second.startup_price->Sign() > 0) {
+                    mark = *cost_it->second.startup_price;
+                } else if (cost_it->second.cost.Sign() > 0) {
+                    mark = cost_it->second.cost;
+                }
+            }
+        }
+        const auto info_it = mSymbolInfos.find(sym);
+        if (info_it != mSymbolInfos.end() &&
+            info_it->second.IsDust(beyond, mark)) {
+            continue;
+        }
         const std::string amount = beyond.Normalized().ToString();
         Decimal cost;
         if (const auto it = pending.cost.find(sym); it != pending.cost.end()) {
@@ -4272,6 +4360,22 @@ void Runner::AdoptForGate() {
             if (entry.has_unpriced_excess && beyond > entry.history_quantity) {
                 const Decimal counted = entry.history_quantity;
                 const Decimal unpriced = beyond - counted;
+                const auto counted_mark =
+                    mark ? mark
+                         : (cost.Sign() > 0 ? std::optional<Decimal>(cost)
+                                            : std::nullopt);
+                if (counted.Sign() <= 0 ||
+                    (info_it != mSymbolInfos.end() &&
+                     info_it->second.IsDust(counted, counted_mark))) {
+                    mLog.Warn(
+                        "risk gate: fill history explains only {} of the {} {} "
+                        "the strategy took over at its start, and there is no "
+                        "startup price for the rest: the gate does not count "
+                        "them, close them, or let them be sold while it is "
+                        "halted",
+                        counted.Normalized().ToString(), amount, sym);
+                    continue;
+                }
                 mLog.Warn(
                     "risk gate: fill history explains only {} of the {} {} the "
                     "strategy took over at its start, and there is no startup "
@@ -4349,6 +4453,52 @@ void Runner::AdoptForGate() {
             "at its start: {}",
             counted.error().ToString());
     }
+}
+
+void Runner::NoteLastPrice(const types::Symbol& symbol,
+                           const types::Decimal& price) {
+    if (price.Sign() <= 0) {
+        return;
+    }
+    const types::Symbol norm = types::NormalizeSymbol(symbol).value_or(symbol);
+    std::lock_guard lock(mMutex);
+    mLastPrices[norm] = price;
+}
+
+std::optional<types::Decimal> Runner::CurrentPriceFor(
+    const types::Symbol& symbol) const {
+    const types::Symbol norm = types::NormalizeSymbol(symbol).value_or(symbol);
+    {
+        std::lock_guard lock(mMutex);
+        for (const types::Symbol* candidate : {&symbol, &norm}) {
+            if (const auto pq = mPendingQuotes.find(*candidate);
+                pq != mPendingQuotes.end()) {
+                if (const auto price = QuotePrice(pq->second.quote);
+                    price && price->Sign() > 0) {
+                    return price;
+                }
+            }
+        }
+        if (const auto it = mLastPrices.find(norm);
+            it != mLastPrices.end() && it->second.Sign() > 0) {
+            return it->second;
+        }
+    }
+    std::optional<std::pair<types::Timestamp, Decimal>> newest;
+    for (const auto& [series, window] : mBars) {
+        if ((series.first != symbol && series.first != norm) ||
+            window.empty() || window.back().close.Sign() <= 0) {
+            continue;
+        }
+        const auto close_time = BarCloseTime(window.back(), series.second);
+        if (!newest || close_time >= newest->first) {
+            newest.emplace(close_time, window.back().close);
+        }
+    }
+    if (newest) {
+        return newest->second;
+    }
+    return std::nullopt;
 }
 
 std::optional<Runner::StartupMark> Runner::StartupReferencePrice(
@@ -4475,6 +4625,7 @@ void Runner::DeliverBar(const types::Symbol& symbol, types::Timeframe timeframe,
             mNextBarDue = NextBarDue();
         }
     }
+    NoteLastPrice(symbol, bar.close);
     if (mGate) {
         mGate->NoteReferencePrice(symbol, bar.close);
     }
@@ -5172,6 +5323,7 @@ bool Runner::DeliverFill(const types::Fill& fill,
             fill.order_id, fill.symbol, overfill->first.ToString(),
             overfill->second.ToString());
     }
+    NoteLastPrice(fill.symbol, fill.price);
     RecordBaseFill(fill);
     if (mRecorder) {
         mRecorder->NoteFill(fill);
@@ -5325,13 +5477,23 @@ void Runner::CheckHoldings(types::Timestamp now) {
             expected = mHoldingsStart[base] + mNetBaseFills[base];
         }
         const Decimal on_account = (*actual)[base];
-        const Decimal drift = (on_account - expected).Abs();
+        Decimal drift = (on_account - expected).Abs();
 
         Decimal lot;
+        const Decimal excess = on_account - expected;
+        bool own_dust =
+            strategy_held && excess.Sign() > 0 && !info.symbols.empty();
         for (const auto& sym : info.symbols) {
-            if (auto sym_info = mData->GetSymbolInfo(sym);
-                sym_info && sym_info->lot_size > lot) {
-                lot = sym_info->lot_size;
+            if (auto sym_info = mData->GetSymbolInfo(sym)) {
+                if (sym_info->lot_size > lot) {
+                    lot = sym_info->lot_size;
+                }
+                if (own_dust &&
+                    !sym_info->IsDust(excess, CurrentPriceFor(sym))) {
+                    own_dust = false;
+                }
+            } else {
+                own_dust = false;
             }
         }
         Decimal fee_slack;
@@ -5345,6 +5507,11 @@ void Runner::CheckHoldings(types::Timestamp now) {
             }
         }
         const Decimal tolerance = lot + fee_slack;
+        if (own_dust &&
+            (on_account - (mHoldingsStart[base] + mNetBaseFills[base]))
+                    .Abs() <= tolerance) {
+            drift = Decimal();
+        }
         if (drift > tolerance) {
             any_drift = true;
         }

@@ -7975,4 +7975,312 @@ TEST_F(RunnerTest,
     runner->End();
 }
 
+TEST(SymbolInfoDustTest, ClassifiesAndFormatsLotMinOrderAndMinNotionalDust) {
+    using kestrel::testing::D;
+    const types::Symbol sym = "BTC/USDT";
+    const types::SymbolInfo info{sym, D("0.01"), D("0.00001"), D("0.0001"),
+                                 D("10")};
+
+    EXPECT_FALSE(info.IsDust(D("0"), D("90000")));
+    EXPECT_FALSE(info.IsDust(D("-0.000001"), D("90000")));
+
+    const auto lot_dust = info.CheckDust(D("0.00000995"), D("90000"));
+    ASSERT_TRUE(lot_dust.has_value());
+    EXPECT_EQ(lot_dust->reason, types::SymbolInfo::DustReason::kLotSize);
+    EXPECT_EQ(types::FormatDust(sym, D("0.00000995"), *lot_dust),
+              "0.00000995 BTC on BTC/USDT, below the 0.00001 lot");
+
+    const auto min_order_dust = info.CheckDust(D("0.00005"), D("90000"));
+    ASSERT_TRUE(min_order_dust.has_value());
+    EXPECT_EQ(min_order_dust->reason,
+              types::SymbolInfo::DustReason::kMinOrderSize);
+    EXPECT_EQ(types::FormatDust(sym, D("0.00005"), *min_order_dust),
+              "0.00005 BTC on BTC/USDT, below the 0.0001 minimum order size");
+
+    const auto notional_dust = info.CheckDust(D("0.0001"), D("90000"));
+    ASSERT_TRUE(notional_dust.has_value());
+    EXPECT_EQ(notional_dust->reason,
+              types::SymbolInfo::DustReason::kMinNotional);
+    EXPECT_EQ(
+        types::FormatDust(sym, D("0.0001"), *notional_dust),
+        "0.0001 BTC on BTC/USDT, below the 10 USDT minimum notional "
+        "(9 at 90000)");
+
+    // Exact thresholds and missing/non-positive price are not dust.
+    EXPECT_FALSE(info.IsDust(D("0.0002"), D("50000")));
+    EXPECT_FALSE(info.IsDust(D("0.0001"), std::nullopt));
+    EXPECT_FALSE(info.IsDust(D("0.0001"), D("0")));
+}
+
+TEST_F(RunnerTest, WarnsWhenNonDustHoldingHasNoClosingOrderOnStop) {
+    using kestrel::testing::D;
+    // 1. Venue-reported position with no closing order left open.
+    {
+        LogCapture captured;
+        options.cancel_entries_on_stop = true;
+        Build();
+        ASSERT_OK(runner->Begin());
+        venue->open_orders = {
+            OpenOrder("entry", Side::kBuy, OrderType::kStop, "1")};
+        venue->positions = {PositionOf("1")};
+        runner->End();
+        EXPECT_EQ(venue->cancels, (Ids{"entry"}));
+        EXPECT_TRUE(captured.SawAt(
+            spdlog::level::warn,
+            "BTC/USD is held with no order left open to close it"));
+        EXPECT_FALSE(captured.Saw("dust:"));
+    }
+
+    // 2. Spot balance with no closing order left open.
+    {
+        LogCapture captured;
+        auto spot_venue = std::make_shared<kestrel::testing::RecordingVenue>();
+        auto strat = std::make_unique<RecordingStrategy>();
+        strat->requirements.symbols = {kSymbol};
+        strat->requirements.bar_timeframes = {Timeframe::kH1};
+        strat->requirements.warmup_bars = 3;
+        strategy::RunnerOptions opts;
+        opts.cancel_entries_on_stop = true;
+        strategy::Runner r(data, spot_venue, std::move(strat), opts,
+                           [] { return Hour(5); });
+        ASSERT_OK(r.Begin());
+        spot_venue->balances = {types::Balance{"BTC", D("1"), D("1"), {}}};
+        r.End();
+        EXPECT_TRUE(captured.SawAt(
+            spdlog::level::warn,
+            "BTC/USD is held with no order left open to close it"));
+        EXPECT_FALSE(captured.Saw("dust:"));
+    }
+}
+
+TEST_F(RunnerTest, DustSuppressesUnprotectedWarningAndLogsSummaryOnStop) {
+    using kestrel::testing::D;
+    class DustDataSource : public FakeDataSource {
+       public:
+        types::SymbolInfo info{"BTC/USDT", D("0.01"), D("0.00001"),
+                               D("0.0001"), D("10")};
+        types::Result<types::SymbolInfo> GetSymbolInfo(
+            const types::Symbol&) override {
+            return info;
+        }
+    };
+
+    const auto run_case = [&](const char* qty, types::SymbolInfo rules,
+                              const char* bar_close,
+                              const std::string& expected_summary) {
+        LogCapture captured;
+        auto custom_data = std::make_shared<DustDataSource>();
+        custom_data->info = std::move(rules);
+        types::Bar bar = BarAt(3);
+        bar.close = D(bar_close);
+        custom_data->history = {bar};
+
+        auto custom_venue =
+            std::make_shared<kestrel::testing::RecordingVenue>();
+        custom_venue->balances = {
+            types::Balance{"BTC", D(qty), D(qty), {}},
+        };
+        auto strat = std::make_unique<RecordingStrategy>();
+        strat->requirements.symbols = {"BTC/USDT"};
+        strat->requirements.bar_timeframes = {Timeframe::kH1};
+        strat->requirements.warmup_bars = 1;
+
+        strategy::RunnerOptions opts;
+        opts.cancel_entries_on_stop = true;
+        strategy::Runner r(custom_data, custom_venue, std::move(strat), opts,
+                           [] { return Hour(4); });
+        ASSERT_OK(r.Begin());
+        r.End();
+
+        EXPECT_FALSE(captured.Saw("held with no order left open to close it"))
+            << expected_summary;
+        EXPECT_TRUE(captured.SawAt(spdlog::level::info, expected_summary))
+            << expected_summary;
+    };
+
+    run_case("0.00000995",
+             {"BTC/USDT", D("0.01"), D("0.00001"), D("0.0001"), D("10")},
+             "90000",
+             "dust: 0.00000995 BTC on BTC/USDT, below the 0.00001 lot");
+    run_case("0.00005",
+             {"BTC/USDT", D("0.01"), D("0.00001"), D("0.0001"), D("10")},
+             "90000",
+             "dust: 0.00005 BTC on BTC/USDT, below the 0.0001 minimum order "
+             "size");
+    run_case("0.00005",
+             {"BTC/USDT", D("0.01"), D("0.00001"), D("0.00001"), D("10")},
+             "90000",
+             "dust: 0.00005 BTC on BTC/USDT, below the 10 USDT minimum "
+             "notional (4.5 at 90000)");
+}
+
+TEST_F(RunnerTest, AdoptForGateIgnoresDustHoldings) {
+    using kestrel::testing::D;
+    LogCapture captured;
+    trading::RiskLimits limits;
+    limits.max_loss_per_position = D("0.01");
+    options.risk = limits;
+    venue->balances = {types::Balance{"BTC", D("0.0005"), D("0.0005"), {}}};
+    strategy->adopted =
+        std::map<types::Symbol, types::Decimal>{{kSymbol, D("0.0005")}};
+
+    // FakeDataSource has lot_size = 0.001, min_order_size = 0.001, so 0.0005
+    // is dust: neither logged as taken over nor closed by the gate.
+    Build();
+    ASSERT_OK(runner->Begin());
+    EXPECT_FALSE(captured.Saw("the strategy took over at its start"));
+    runner->RiskGate()->NoteReferencePrice(kSymbol, D("0.01"));
+    EXPECT_TRUE(venue->orders.empty());
+    runner->End();
+}
+
+TEST_F(RunnerTest,
+       SharedBaseStopDustCheckFailsClosedWhenSiblingSymbolInfoFails) {
+    using kestrel::testing::D;
+    class FlakySiblingDataSource : public FakeDataSource {
+       public:
+        bool fail_sibling = false;
+        types::Result<types::SymbolInfo> GetSymbolInfo(
+            const types::Symbol& sym) override {
+            if (fail_sibling && sym == "BTC/USD") {
+                return types::MakeError(ErrorCategory::kNetwork, "down");
+            }
+            return types::SymbolInfo{sym, D("0.01"), D("0.0001"), D("0.0001"),
+                                     {}};
+        }
+    };
+
+    LogCapture captured;
+    auto custom_data = std::make_shared<FlakySiblingDataSource>();
+    custom_data->history = {BarAt(3)};
+    auto custom_venue = std::make_shared<kestrel::testing::RecordingVenue>();
+    custom_venue->balances = {
+        types::Balance{"BTC", D("0.00005"), D("0.00005"), {}},
+    };
+    auto strat = std::make_unique<RecordingStrategy>();
+    strat->requirements.symbols = {"BTC/USDT", "BTC/USD"};
+    strat->requirements.bar_timeframes = {Timeframe::kH1};
+    strat->requirements.warmup_bars = 1;
+
+    strategy::RunnerOptions opts;
+    opts.cancel_entries_on_stop = true;
+    strategy::Runner r(custom_data, custom_venue, std::move(strat), opts,
+                       [] { return Hour(4); });
+    ASSERT_OK(r.Begin());
+    custom_data->fail_sibling = true;
+    r.End();
+
+    EXPECT_TRUE(captured.SawAt(
+        spdlog::level::warn,
+        "BTC/USDT is held with no order left open to close it"));
+    EXPECT_FALSE(captured.Saw("dust:"));
+}
+
+TEST_F(RunnerTest,
+       AdoptForGateDoesNotCountDustHistoryWhenUnpricedExcessRemains) {
+    using kestrel::testing::D;
+    using Clock = strategy::RunnerOptions::Clock;
+    using StartingFills = strategy::RunnerOptions::StartingFills;
+    LogCapture captured;
+    data->history.clear();
+    strategy->requirements.warmup_bars = 0;
+    options.risk = trading::RiskLimits{};
+    options.starting_fills = [](trading::TradingVenue&, const Clock& clock) {
+        types::Fill tiny;
+        tiny.fill_id = "tiny-1";
+        tiny.symbol = kSymbol;
+        tiny.side = Side::kBuy;
+        tiny.quantity = D("0.0005");  // below FakeDataSource 0.001 lot_size
+        tiny.price = D("100");
+        tiny.time = Hour(1);
+        return types::Result<StartingFills>(StartingFills{clock(), {tiny}});
+    };
+    venue->balances = {types::Balance{"BTC", D("2"), D("2"), {}}};
+    strategy->adopted =
+        std::map<types::Symbol, types::Decimal>{{kSymbol, D("2")}};
+
+    Build();
+    ASSERT_OK(runner->Begin());
+    EXPECT_TRUE(captured.SawAt(spdlog::level::warn,
+                               "the gate does not count them, close them"));
+    EXPECT_FALSE(captured.Saw("counting 0.0005"));
+    ASSERT_OK(runner->RiskGate()->Halt("test"));
+    types::OrderRequest sell_dust;
+    sell_dust.symbol = kSymbol;
+    sell_dust.side = Side::kSell;
+    sell_dust.type = OrderType::kMarket;
+    sell_dust.quantity = D("0.0005");
+    EXPECT_FALSE(runner->RiskGate()->PlaceOrder(sell_dust));
+    runner->End();
+}
+
+TEST_F(RunnerTest, BareTickerOwnDustTreatedAsFlatDoesNotTriggerHoldingsDrift) {
+    using kestrel::testing::D;
+    class BareTickerDataSource : public FakeDataSource {
+       public:
+        types::Result<types::SymbolInfo> GetSymbolInfo(
+            const types::Symbol& sym) override {
+            // lot_size = 0.01, min_order_size = 1 -> 0.2 shares is > lot_size
+            // tolerance (0.01, 0 fee slack on bare ticker) yet is dust (< 1).
+            return types::SymbolInfo{sym, D("0.01"), D("0.01"), D("1"), {}};
+        }
+    };
+
+    LogCapture captured;
+    std::atomic<std::int64_t> sim_ms{
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            Hour(5).time_since_epoch())
+            .count()};
+    auto custom_data = std::make_shared<BareTickerDataSource>();
+    custom_data->history = {BarAt(4)};
+    auto custom_venue = std::make_shared<kestrel::testing::RecordingVenue>();
+    custom_venue->pushes = true;
+    auto strat_owner = std::make_unique<RecordingStrategy>();
+    auto* strat = strat_owner.get();
+    strat->requirements.symbols = {"AAPL"};
+    strat->requirements.bar_timeframes = {Timeframe::kH1};
+    strat->requirements.warmup_bars = 1;
+    strat->held = std::map<types::Symbol, types::Decimal>{{"AAPL", D("0")}};
+
+    strategy::RunnerOptions opts;
+    opts.fill_poll_interval = std::chrono::milliseconds::zero();
+    opts.fill_backstop_interval = std::chrono::milliseconds::zero();
+    opts.stale_quote_warning = std::chrono::milliseconds::zero();
+    opts.late_bar_error = std::chrono::milliseconds::zero();
+    opts.holdings_check_interval = std::chrono::seconds(10);
+    opts.max_idle_sleep = std::chrono::milliseconds(1);
+
+    std::unique_ptr<strategy::Runner> r;
+    int step = 0;
+    opts.on_loop_turn = [&] {
+        ++step;
+        if (step == 1) {
+            const auto now_ts = types::FromEpochMillis(sim_ms.load());
+            types::Fill buy;
+            buy.fill_id = "aapl-dust-1";
+            buy.order_id = "ord-1";
+            buy.symbol = "AAPL";
+            buy.side = Side::kBuy;
+            buy.quantity = D("0.2");
+            buy.price = D("150");
+            buy.time = now_ts;
+            custom_venue->fills = {buy};
+            custom_venue->balances = {
+                types::Balance{"AAPL", D("0.2"), D("0.2"), {}}};
+            custom_venue->Push(trading::ExecutionUpdate{.fill = buy});
+        } else if (step <= 3) {
+            sim_ms.fetch_add(15'000);
+        } else {
+            r->Stop();
+        }
+    };
+
+    r = std::make_unique<strategy::Runner>(
+        custom_data, custom_venue, std::move(strat_owner), opts,
+        [&sim_ms] { return types::FromEpochMillis(sim_ms.load()); });
+    ASSERT_OK(r->Run());
+    EXPECT_EQ(strat->fills, (Ids{"aapl-dust-1"}));
+    EXPECT_FALSE(captured.Saw("holdings mismatch"));
+}
+
 }  // namespace

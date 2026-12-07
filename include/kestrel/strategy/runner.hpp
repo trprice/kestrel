@@ -210,6 +210,7 @@ struct RunnerOptions {
 struct EntryCancels {
     std::vector<std::string> ids;
     std::vector<types::Symbol> unprotected;
+    std::map<types::Symbol, types::Decimal> unprotected_quantities;
 };
 EntryCancels EntriesToCancel(
     const std::vector<types::OrderStatus>& open,
@@ -483,6 +484,10 @@ class Runner : private Context {
     void AdoptForGate();
     std::optional<StartupMark> StartupReferencePrice(
         const types::Symbol& symbol, types::Timestamp now, bool quote_stream);
+    void NoteLastPrice(const types::Symbol& symbol,
+                       const types::Decimal& price);
+    std::optional<types::Decimal> CurrentPriceFor(
+        const types::Symbol& symbol) const;
     void HandleBar(const BarEvent& event);
     // Records the bar in its window and hands it to the strategy; ignores
     // bars at or before the newest one already seen (reconnect duplicates).
@@ -648,6 +653,7 @@ class Runner : private Context {
         bool skew_advanced = false;
     };
     std::map<types::Symbol, PendingQuote> mPendingQuotes;
+    std::map<types::Symbol, types::Decimal> mLastPrices;
     const data::Subscription* mQuoteSub = nullptr;
     std::vector<const data::Subscription*> mActiveStreams;
     std::uint64_t mFinishedStreamReconnects = 0;
@@ -726,6 +732,8 @@ class Runner : private Context {
     std::optional<types::Timestamp> mLastHoldingsCheck;
     bool mReconcileHoldings = false;
     bool mHoldingsBaselineReady = false;
+    std::map<types::Symbol, types::SymbolInfo> mSymbolInfos;
+    std::vector<std::string> mStopDust;
     // Set in Begin() for AdoptForGate, until it has run. Touched only on the
     // thread driving the strategy (OnStart, and order calls made in it).
     std::optional<PendingAdoption> mPendingAdoption;

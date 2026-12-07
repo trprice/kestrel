@@ -158,7 +158,18 @@ needs `confirm = "closes"` or `entry = "throwback"`.
   through would open a long. A base balance that holds more than the trade
   (coins bought outside it) counts as still held.
 - An entry whose cancel fails stays armed, and the cancel is retried each bar.
+- A market exit whose `PlaceOrder` delivers fills or a terminal order update
+  synchronously before returning (as in paper trading or an immediate execution
+  callback) records the exit order at once and counts those fills against both
+  what is held and what remains on the exit.
 - When the stop or the exit sells out the position, the other is cancelled.
+
+**Dust.** A positive long holding below the symbol's `lot_size`,
+`min_order_size`, or `min_notional` at the current price cannot be sold on its
+own (`SymbolInfo::IsDust`). `breakout` ignores starting dust on the account
+(never adopting it or changing the entry size) and treats any dust remnant from
+a base-asset fee, partly filled entry, or exit as flat, placing no protective
+stop and allowing new setups to arm.
 
 ## Markets that close
 

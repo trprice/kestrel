@@ -217,6 +217,14 @@ class Breakout : public Strategy {
     // position, or for a long spot pair the base asset's balance. kSold when
     // flat or below the expected holding; kUnknown when the read fails.
     Holding StillHeld(Context& context) const;
+    std::optional<types::Decimal> CurrentPrice(
+        Context& context,
+        std::optional<types::Decimal> hint = std::nullopt) const;
+    bool IsHeldDust(Context& context,
+                    std::optional<types::Decimal> price = std::nullopt) const;
+    types::Decimal ClosingQuantity(Context& context) const;
+    bool DropDustToFlat(Context& context,
+                        std::optional<types::Decimal> price = std::nullopt);
     void SettlePartFilledExit(Context& context);
     // kExiting on an unanswered exit judged already sold: after a couple of
     // bars without its fill, goes by StillHeld (sold: flat; held: exit again;
@@ -355,6 +363,8 @@ class Breakout : public Strategy {
     bool mTargetHit = false;       // the target has sold some of the position
     bool mTargetRefused = false;   // refused this trade: the close checks it
     bool mExitPartFilled = false;  // kExiting without mExitId: part filled
+    bool mPlacingExit = false;     // inside Exit's PlaceOrder call
+    std::optional<types::OrderState> mExitClosedInPlace;
     // Bars spent in kExiting waiting for an unanswered exit's fill.
     std::size_t mUnansweredExitBars = 0;
     bool mNoOco = false;           // the venue has no one-cancels-other

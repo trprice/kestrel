@@ -750,6 +750,9 @@ void Breakout::EnterAtMarket(Context& context,
 }
 
 void Breakout::GoLong(Context& context) {
+    if (DropDustToFlat(context)) {
+        return;
+    }
     if (mClosingSession) {
         mFlattenTrade = true;
     }
@@ -806,6 +809,7 @@ void Breakout::GoFlat() {
     mTargetHit = false;
     mTargetRefused = false;
     mExitPartFilled = false;
+    mExitClosedInPlace.reset();
     mUnansweredExitBars = 0;
 }
 
@@ -1122,6 +1126,9 @@ Breakout::StopPlacement Breakout::PlaceStop(Context& context,
         }
         return StopPlacement::kPlaced;
     }
+    if (DropDustToFlat(context)) {
+        return StopPlacement::kPlaced;
+    }
     if (!context.MarketOpen()) {
         // Every order is refused while closed (SessionGatedVenue): the
         // stop, or a due exit instead, goes at the open (OnSessionOpen).
@@ -1132,13 +1139,7 @@ Breakout::StopPlacement Breakout::PlaceStop(Context& context,
         return StopPlacement::kDeferred;
     }
     mStopMoved = false;  // placed at mLevels->stop, or retried next bar
-    if (mBaseFeePaid) {
-        if (const Decimal rounded =
-                RoundDownToLot(context, mParams.symbol, mHeld);
-            rounded.Sign() > 0) {
-            mHeld = rounded;
-        }
-    }
+    const Decimal quantity = ClosingQuantity(context);
     // With an exit due or the target partly hit, the stop rests alone: a
     // pair's target would only be cancelled by the exit.
     if (mParams.resting_target && mTarget && !mNoOco && !mTargetRefused &&
@@ -1146,7 +1147,7 @@ Breakout::StopPlacement Breakout::PlaceStop(Context& context,
         types::OcoRequest pair;
         pair.symbol = mParams.symbol;
         pair.side = mShort ? Side::kBuy : Side::kSell;
-        pair.quantity = mHeld;
+        pair.quantity = quantity;
         pair.limit_price = Mirror(*mTarget);
         pair.stop_price = Mirror(mLevels->stop);
         auto ack = context.Venue().PlaceOco(pair);
@@ -1209,7 +1210,7 @@ Breakout::StopPlacement Breakout::PlaceStop(Context& context,
     request.symbol = mParams.symbol;
     request.side = Side::kSell;
     request.type = types::OrderType::kStop;
-    request.quantity = mHeld;
+    request.quantity = quantity;
     request.stop_price = mLevels->stop;
     auto ack = context.Venue().PlaceOrder(ToVenueTerms(request));
     if (!ack) {
@@ -1366,33 +1367,79 @@ void Breakout::Exit(Context& context, const char* why) {
         mStopId.clear();
         mTargetId.clear();  // cancelled with its stop
     }
-    if (mBaseFeePaid) {
-        if (const Decimal rounded =
-                RoundDownToLot(context, mParams.symbol, mHeld);
-            rounded.Sign() > 0) {
-            mHeld = rounded;
-        }
+    if (DropDustToFlat(context)) {
+        return;
     }
     types::OrderRequest request;
     request.symbol = mParams.symbol;
     request.side = Side::kSell;
     request.type = types::OrderType::kMarket;
-    request.quantity = mHeld;
+    request.quantity = ClosingQuantity(context);
+
+    const std::size_t trade = mTrade;
+    const char* prev_due = std::exchange(mExitDue, nullptr);
+    mExitId.clear();
+    mExitRemaining = request.quantity;
+    mExitPartFilled = false;
+    mUnansweredExit = false;
+    mExitClosedInPlace.reset();
+    mState = State::kExiting;
+    struct PlacingGuard {
+        bool& flag;
+        explicit PlacingGuard(bool& f) : flag(f) { flag = true; }
+        ~PlacingGuard() { flag = false; }
+    } placing(mPlacingExit);
     Log(context).Info("exit ({})", why);
     auto ack = context.Venue().PlaceOrder(ToVenueTerms(request));
-    if (mState != State::kLong) {
+    mPlacingExit = false;
+    const auto closed_in_place =
+        std::exchange(mExitClosedInPlace, std::nullopt);
+    if (mTrade != trade || mState != State::kExiting) {
         return;  // synchronous fill callback already settled the trade
     }
-    if (ack && !ClosedUnfilled(ack->state)) {
-        mExitDue = nullptr;
-        mExitId = ack->order_id;
-        mExitRemaining = request.quantity;
-        mExitPartFilled = false;
-        mUnansweredExit = false;
-        mClosers[mExitId] = "the exit";
-        mState = State::kExiting;
+    if (ack && !ClosedUnfilled(ack->state) && !closed_in_place) {
+        if (!ack->order_id.empty()) {
+            mExitId = ack->order_id;
+            mClosers[mExitId] = "the exit";
+        }
+        mExitRemaining =
+            std::min(mExitRemaining, std::min(request.quantity, mHeld));
+        if (mExitRemaining.IsZero()) {
+            if (mHeld.IsZero() || DropDustToFlat(context)) {
+                if (mState != State::kFlat) {
+                    GoFlat();
+                }
+                return;
+            }
+            mExitId.clear();
+            mState = State::kLong;
+            if (mClosingSession) {
+                mFlattenTrade = true;
+            }
+            const char* rest_why =
+                mFlattenTrade ? "session closing" : "exit, the rest";
+            if (context.MarketOpen()) {
+                Exit(context, rest_why);
+            } else {
+                mExitDue = rest_why;
+                PlaceStop(context);
+            }
+        }
         return;
     }
+    const std::string closed_id =
+        ack && !ack->order_id.empty() ? ack->order_id : mExitId;
+    const bool part_filled = mExitRemaining < request.quantity;
+    mExitId.clear();
+    mExitRemaining = Decimal();
+    if (mHeld.IsZero() || DropDustToFlat(context)) {
+        if (mState != State::kFlat) {
+            GoFlat();
+        }
+        return;
+    }
+    mState = State::kLong;
+    mExitDue = prev_due;
     if (!ack) {
         Log(context).Warn("exit failed: {}", ack.error().ToString());
         if (MayHavePlaced(context.Venue(), ack.error())) {
@@ -1431,8 +1478,15 @@ void Breakout::Exit(Context& context, const char* why) {
             mExitDue = why;
         }
     } else {
-        Log(context).Warn("exit closed without a fill: {}",
-                          types::ToString(ack->state));
+        const OrderState unfilled =
+            closed_in_place ? *closed_in_place : ack->state;
+        if (part_filled && !closed_id.empty()) {
+            Log(context).Warn("exit {} closed: {}; {} still held", closed_id,
+                              types::ToString(unfilled), mHeld.ToString());
+        } else {
+            Log(context).Warn("exit closed without a fill: {}",
+                              types::ToString(unfilled));
+        }
         if (mFlattenTrade) {
             mExitDue = why;
         }
@@ -1442,23 +1496,78 @@ void Breakout::Exit(Context& context, const char* why) {
     }
 }
 
+std::optional<Decimal> Breakout::CurrentPrice(Context& context,
+                                              std::optional<Decimal> hint)
+    const {
+    if (hint && hint->Sign() > 0) {
+        return hint;
+    }
+    const auto raw_bars = context.Bars(mParams.symbol, mParams.timeframe);
+    if (!raw_bars.empty() && raw_bars.back().close.Sign() > 0) {
+        return raw_bars.back().close;
+    }
+    const Decimal entry = Mirror(mEntryPrice);
+    if (entry.Sign() > 0) {
+        return entry;
+    }
+    return std::nullopt;
+}
+
+bool Breakout::IsHeldDust(Context& context,
+                          std::optional<Decimal> price) const {
+    if (mShort || mHeld.Sign() <= 0) {
+        return false;
+    }
+    auto info = context.SymbolInfo(mParams.symbol);
+    if (!info) {
+        return false;
+    }
+    return info->IsDust(mHeld, CurrentPrice(context, price));
+}
+
+Decimal Breakout::ClosingQuantity(Context& context) const {
+    if (!mShort) {
+        const Decimal rounded = RoundDownToLot(context, mParams.symbol, mHeld);
+        if (rounded.Sign() > 0) {
+            return rounded;
+        }
+    }
+    return mHeld;
+}
+
+bool Breakout::DropDustToFlat(Context& context, std::optional<Decimal> price) {
+    if (!IsHeldDust(context, price)) {
+        return false;
+    }
+    CancelOther(context, mStopId, "protective stop");
+    CancelOther(context, mTargetId, "target");
+    CancelOther(context, mExitId, "exit");
+    Log(context).Info("holding {} is dust; treating as flat",
+                      mHeld.Normalized().ToString());
+    mHeld = Decimal();
+    GoFlat();
+    return true;
+}
+
 Breakout::Holding Breakout::StillHeld(Context& context) const {
-    if (mHeld.Sign() <= 0) {
+    if (mHeld.Sign() <= 0 || IsHeldDust(context)) {
         return Holding::kSold;
     }
-    Decimal expected = RoundDownToLot(context, mParams.symbol, mHeld);
-    if (expected.Sign() <= 0) {
-        expected = mHeld;
-    }
+    const Decimal expected = ClosingQuantity(context);
     auto positions = context.Venue().GetPositions();
     if (!positions) {
         return Holding::kUnknown;
     }
+    auto info = context.SymbolInfo(mParams.symbol);
+    const auto mark = CurrentPrice(context);
     for (const auto& position : *positions) {
         if (position.symbol == mParams.symbol) {
             if (mShort) {
                 return position.quantity <= -expected ? Holding::kHeld
                                                       : Holding::kSold;
+            }
+            if (info && info->IsDust(position.quantity, mark)) {
+                return Holding::kSold;
             }
             return position.quantity >= expected ? Holding::kHeld
                                                  : Holding::kSold;
@@ -1479,6 +1588,9 @@ Breakout::Holding Breakout::StillHeld(Context& context) const {
     }
     for (const auto& balance : *balances) {
         if (balance.asset == parts->base) {
+            if (info && info->IsDust(balance.total, mark)) {
+                return Holding::kSold;
+            }
             return balance.total >= expected ? Holding::kHeld : Holding::kSold;
         }
     }
@@ -1759,7 +1871,21 @@ void Breakout::OnFill(Context& context, const types::Fill& raw) {
                            fill.quantity.ToString(), fill.order_id,
                            StateName());
     }
+    if (mPlacingExit && mExitId.empty() && !raw.order_id.empty() &&
+        !mClosers.contains(raw.order_id) &&
+        std::ranges::find(mStrays, raw.order_id, &Stray::id) == mStrays.end()) {
+        mExitId = raw.order_id;
+        mClosers[mExitId] = "the exit";
+    }
     mHeld = std::max(mHeld - fill.quantity, Decimal());
+    if (!mShort && FeeInBase(raw, mBaseAsset) && raw.fee.Sign() > 0) {
+        mBaseFeePaid = true;
+        mHeld = std::max(mHeld - raw.fee, Decimal());
+    }
+    if (selling && !mShort && mBaseFeePaid && mHeld.Sign() > 0 &&
+        RoundDownToLot(context, mParams.symbol, mHeld).Sign() <= 0) {
+        mHeld = Decimal();
+    }
     if (mState == State::kExiting && mExitId.empty() && mHeld.Sign() > 0) {
         mExitPartFilled = true;
     }
@@ -1767,10 +1893,9 @@ void Breakout::OnFill(Context& context, const types::Fill& raw) {
         fill.order_id == mExitId) {
         mExitRemaining = std::max(mExitRemaining - fill.quantity, Decimal());
         if (mExitRemaining.IsZero() && mHeld.Sign() > 0) {
-            if (mBaseFeePaid &&
-                RoundDownToLot(context, mParams.symbol, mHeld).Sign() <= 0) {
+            if (IsHeldDust(context, raw.price)) {
                 mHeld = Decimal();
-            } else {
+            } else if (!mPlacingExit) {
                 // A late entry fill arrived while mExitId was out: mExitId has
                 // filled in full, leaving the late fill's shares still held.
                 mExitId.clear();
@@ -1802,8 +1927,12 @@ void Breakout::OnFill(Context& context, const types::Fill& raw) {
                 return;  // it sold the rest too; that fill makes us flat
             }
             mTargetId.clear();
-            Exit(context, "target, the rest");
-            return;
+            if (IsHeldDust(context, raw.price)) {
+                mHeld = Decimal();
+            } else {
+                Exit(context, "target, the rest");
+                return;
+            }
         }
     }
     if (selling && mHeld.Sign() == 0) {
@@ -2014,6 +2143,23 @@ void Breakout::OnOrderUpdate(Context& context,
             }
         }
     }
+    if (mPlacingExit && mState == State::kExiting &&
+        (status.symbol.empty() || status.symbol == mParams.symbol) &&
+        status.side == (mShort ? Side::kBuy : Side::kSell) &&
+        (mExitId.empty()
+             ? (!mClosers.contains(status.order_id) &&
+                std::ranges::find(mStrays, status.order_id, &Stray::id) ==
+                    mStrays.end())
+             : status.order_id == mExitId)) {
+        if (!status.order_id.empty() && mExitId.empty()) {
+            mExitId = status.order_id;
+            mClosers[mExitId] = "the exit";
+        }
+        if (ClosedUnfilled(status.state)) {
+            mExitClosedInPlace = status.state;
+        }
+        return;
+    }
     if (!ClosedUnfilled(status.state)) {
         return;
     }
@@ -2057,6 +2203,12 @@ void Breakout::OnOrderUpdate(Context& context,
             }
             mTargetId.clear();
         }
+        if (mHeld.IsZero() || DropDustToFlat(context)) {
+            if (mState != State::kFlat) {
+                GoFlat();
+            }
+            return;
+        }
         if (mTargetHit) {
             // The target sold part: the price got there, so sell the rest.
             Exit(context, "target, the rest");
@@ -2078,8 +2230,10 @@ void Breakout::OnOrderUpdate(Context& context,
                           types::ToString(status.state), mHeld.ToString());
         mExitId.clear();
         mExitRemaining = Decimal();
-        if (mHeld.IsZero()) {
-            GoFlat();
+        if (mHeld.IsZero() || DropDustToFlat(context)) {
+            if (mState != State::kFlat) {
+                GoFlat();
+            }
             return;
         }
         mState = State::kLong;

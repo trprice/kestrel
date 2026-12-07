@@ -62,6 +62,18 @@ struct MarketTrade {
 };
 
 struct SymbolInfo {
+    enum class DustReason {
+        kLotSize,
+        kMinOrderSize,
+        kMinNotional,
+    };
+    struct Dust {
+        DustReason reason = DustReason::kLotSize;
+        Decimal limit;
+        std::optional<Decimal> price;
+        std::optional<Decimal> notional;
+    };
+
     Symbol symbol;
     Decimal tick_size;       // price increment
     Decimal lot_size;        // quantity increment
@@ -69,6 +81,24 @@ struct SymbolInfo {
     // Minimum price × quantity, in the quote asset; zero when the venue sets
     // none (or it is not known).
     Decimal min_notional;
+
+    // Classifies a positive holding (`quantity > 0`) that cannot be sold on
+    // its own: below `lot_size`, below `min_order_size`, or (when a positive
+    // `price` is given) worth less than `min_notional` at `price`. Zero and
+    // negative quantities are not dust.
+    std::optional<Dust> CheckDust(
+        const Decimal& quantity,
+        std::optional<Decimal> price = std::nullopt) const;
+
+    bool IsDust(const Decimal& quantity,
+                std::optional<Decimal> price = std::nullopt) const {
+        return CheckDust(quantity, price).has_value();
+    }
 };
+
+// Formats a dust holding for a run's stop summary, e.g.
+// "0.00000995 BTC on BTC/USDT, below the 0.00001 lot".
+std::string FormatDust(const Symbol& symbol, const Decimal& quantity,
+                       const SymbolInfo::Dust& dust);
 
 }  // namespace kestrel::types

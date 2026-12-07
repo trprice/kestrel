@@ -4866,4 +4866,297 @@ TEST(Breakout, AnExitDueAfterTheTargetSoldIsSentWhenThePairCloses) {
     EXPECT_EQ(ctx.venue.orders[3].quantity, D("1"));
 }
 
+class SyncExitVenue : public kestrel::testing::RecordingVenue {
+   public:
+    using Hook = std::function<void(const types::OrderRequest&,
+                                    const std::string&)>;
+    Hook on_place;
+
+    types::Result<types::OrderAcknowledgement> PlaceOrder(
+        const types::OrderRequest& request) override {
+        auto ack = RecordingVenue::PlaceOrder(request);
+        if (ack && on_place) {
+            Hook hook = on_place;
+            hook(request, ack->order_id);
+        }
+        return ack;
+    }
+};
+
+class ConfigurableContext : public FakeContext {
+   public:
+    types::SymbolInfo symbol_info{
+        kSymbol, D("0.01"), D("0.0001"), D("0.0001"), {}};
+    SyncExitVenue sync_venue;
+
+    trading::TradingVenue& Venue() override { return sync_venue; }
+    types::Result<types::SymbolInfo> SymbolInfo(
+        const types::Symbol&) override {
+        return symbol_info;
+    }
+};
+
+TEST(Breakout, SynchronousPartialExitFillUpdatesRemainingAndExitsRest) {
+    ConfigurableContext ctx;
+    ctx.sync_venue.cancel_result = trading::CancelOutcome::kCancelled;
+    Breakout strategy(FlattenAtClose());
+    Feed(strategy, ctx);  // order-1 armed
+    strategy.OnFill(ctx, FillOf("order-1", Side::kBuy, "0.6", "13.01"));
+    types::OrderStatus partial;
+    partial.order_id = "order-1";
+    partial.symbol = kSymbol;
+    partial.side = Side::kBuy;
+    partial.type = types::OrderType::kStop;
+    partial.time_in_force = types::TimeInForce::kGtc;
+    partial.quantity = D("1");
+    partial.filled_quantity = D("0.6");
+    partial.stop_price = D("13.01");
+    partial.state = types::OrderState::kPartiallyFilled;
+    strategy.OnOrderUpdate(ctx, partial);
+
+    // At session close: Disarm cancels order-1, GoLong enters kLong (0.6) and
+    // immediately exits at market (order-2). Inside PlaceOrder, 0.25 fills
+    // synchronously before PlaceOrder returns kPartiallyFilled.
+    ctx.sync_venue.ack_state = types::OrderState::kPartiallyFilled;
+    ctx.sync_venue.on_place = [&](const types::OrderRequest& req,
+                                  const std::string& id) {
+        if (req.type == types::OrderType::kMarket && req.side == Side::kSell) {
+            ctx.sync_venue.on_place = nullptr;
+            strategy.OnFill(ctx, FillOf(id.c_str(), Side::kSell, "0.25", "13"));
+        }
+    };
+    strategy.OnSessionClosing(ctx, Hour(6));
+    ctx.sync_venue.ack_state = types::OrderState::kNew;
+    ASSERT_EQ(ctx.sync_venue.orders.size(), 2u);
+    EXPECT_EQ(ctx.sync_venue.orders[1].quantity, D("0.6"));
+    EXPECT_EQ(strategy.HeldPositions()->at(kSymbol), D("0.35"));
+    EXPECT_TRUE(strategy.BusyWithOrders());
+
+    // A crossing late buy fill (0.4) arrives while order-2 still has 0.35
+    // left to fill.
+    strategy.OnFill(ctx, FillOf("order-1", Side::kBuy, "0.4", "13.01"));
+    EXPECT_EQ(strategy.HeldPositions()->at(kSymbol), D("0.75"));
+
+    // When order-2 finishes its remaining 0.35, mExitRemaining reaches 0 (not
+    // stuck at 0.25) and Breakout immediately sells the uncovered 0.4.
+    strategy.OnFill(ctx, FillOf("order-2", Side::kSell, "0.35", "13"));
+    ASSERT_EQ(ctx.sync_venue.orders.size(), 3u);
+    EXPECT_EQ(ctx.sync_venue.orders[2].type, types::OrderType::kMarket);
+    EXPECT_EQ(ctx.sync_venue.orders[2].side, Side::kSell);
+    EXPECT_EQ(ctx.sync_venue.orders[2].quantity, D("0.4"));
+
+    strategy.OnFill(ctx, FillOf("order-3", Side::kSell, "0.4", "13"));
+    EXPECT_EQ(strategy.HeldPositions()->at(kSymbol), D("0"));
+    EXPECT_FALSE(strategy.BusyWithOrders());
+}
+
+TEST(Breakout, SynchronousFullExitFillInsidePlaceOrderSettlesCleanly) {
+    // Full synchronous fill inside PlaceOrder logs "the exit", leaves the
+    // strategy flat, and lets the next setup arm.
+    {
+        std::vector<std::string> lines;
+        ConfigurableContext ctx;
+        ctx.log = LogContext(
+            "breakout", [&](LogContext::Level level, std::string_view line) {
+                if (level == LogContext::Level::kInfo) {
+                    lines.emplace_back(line);
+                }
+            });
+        ctx.sync_venue.cancel_result = trading::CancelOutcome::kCancelled;
+        Breakout strategy(Params());
+        Feed(strategy, ctx);  // order-1
+        strategy.OnFill(ctx, FillOf("order-1", Side::kBuy, "1", "13.01"));
+        ASSERT_EQ(ctx.sync_venue.orders.size(), 2u);  // stop order-2
+
+        ctx.sync_venue.on_place = [&](const types::OrderRequest& req,
+                                      const std::string& id) {
+            if (req.type == types::OrderType::kMarket &&
+                req.side == Side::kSell) {
+                ctx.sync_venue.ack_state = types::OrderState::kFilled;
+                strategy.OnFill(ctx,
+                                FillOf(id.c_str(), Side::kSell, "1", "15.2"));
+            }
+        };
+        Feed(strategy, ctx, {"13.8", "15.5", "13.5", "15.2"});  // target exit
+        ctx.sync_venue.on_place = nullptr;
+        ctx.sync_venue.ack_state = types::OrderState::kNew;
+
+        EXPECT_EQ(strategy.HeldPositions()->at(kSymbol), D("0"));
+        EXPECT_FALSE(strategy.BusyWithOrders());
+        const bool logged_exit = std::ranges::any_of(lines, [](const auto& l) {
+            return l.find("long closed by the exit at 15.2") !=
+                   std::string::npos;
+        });
+        EXPECT_TRUE(logged_exit);
+    }
+
+    // Synchronous partial fill + synchronous ClosedUnfilled OnOrderUpdate
+    // inside PlaceOrder returns to kLong and re-protects the remainder.
+    {
+        ConfigurableContext ctx;
+        ctx.sync_venue.cancel_result = trading::CancelOutcome::kCancelled;
+        Breakout strategy(Params());
+        Feed(strategy, ctx);  // order-1
+        strategy.OnFill(ctx, FillOf("order-1", Side::kBuy, "1", "13.01"));
+        ASSERT_EQ(ctx.sync_venue.orders.size(), 2u);  // stop order-2
+
+        ctx.sync_venue.on_place = [&](const types::OrderRequest& req,
+                                      const std::string& id) {
+            if (req.type == types::OrderType::kMarket &&
+                req.side == Side::kSell) {
+                ctx.sync_venue.on_place = nullptr;
+                strategy.OnFill(ctx,
+                                FillOf(id.c_str(), Side::kSell, "0.4", "15.2"));
+                types::OrderStatus cancelled;
+                cancelled.order_id = id;
+                cancelled.symbol = kSymbol;
+                cancelled.side = Side::kSell;
+                cancelled.state = types::OrderState::kCancelled;
+                strategy.OnOrderUpdate(ctx, cancelled);
+            }
+        };
+        Feed(strategy, ctx, {"13.8", "15.5", "13.5", "15.2"});
+        EXPECT_EQ(strategy.HeldPositions()->at(kSymbol), D("0.6"));
+        ASSERT_EQ(ctx.sync_venue.orders.size(), 4u);
+        EXPECT_EQ(ctx.sync_venue.orders[3].type, types::OrderType::kStop);
+        EXPECT_EQ(ctx.sync_venue.orders[3].quantity, D("0.6"));
+    }
+}
+
+TEST(Breakout, StartingDustIsIgnoredWithoutAdoptingOrChangingEntrySize) {
+    ConfigurableContext ctx;
+    ctx.symbol_info = {kSymbol, D("0.01"), D("0.00001"), D("0.0001"), D("10")};
+    ctx.sync_venue.balances = {
+        {"BTC", D("0.00000995"), D("0.00000995"), {}},
+        {"USD", D("1000"), D("1000"), {}},
+    };
+    ctx.sync_venue.positions = {
+        {kSymbol, D("0.00000995"), D("12"), D("0")}};
+
+    Breakout strategy(Params());
+    strategy.OnStart(ctx);
+    EXPECT_FALSE(strategy.MayAdopt());
+    EXPECT_TRUE(strategy.AdoptedPositions().empty());
+    EXPECT_EQ(strategy.HeldPositions()->at(kSymbol), D("0"));
+    EXPECT_TRUE(ctx.sync_venue.orders.empty());
+
+    Feed(strategy, ctx);  // NR4 arms full entry size without a stop first
+    ASSERT_EQ(ctx.sync_venue.orders.size(), 1u);
+    EXPECT_EQ(ctx.sync_venue.orders[0].side, Side::kBuy);
+    EXPECT_EQ(ctx.sync_venue.orders[0].type, types::OrderType::kStop);
+    EXPECT_EQ(ctx.sync_venue.orders[0].quantity, D("1"));
+}
+
+TEST(Breakout, PostEntryAndPostExitDustAreTreatedAsFlatWithoutAStop) {
+    // 1. Entry partial fill below min_order_size disarmed -> treated as flat,
+    // no protective stop placed, next setup can arm.
+    {
+        ConfigurableContext ctx;
+        ctx.symbol_info = {kSymbol, D("0.01"), D("0.001"), D("0.01"), {}};
+        ctx.sync_venue.cancel_result = trading::CancelOutcome::kCancelled;
+        Breakout strategy(Params());
+        Feed(strategy, ctx);  // order-1 armed
+        strategy.OnFill(ctx, FillOf("order-1", Side::kBuy, "0.005", "13.01"));
+        Feed(strategy, ctx, kQuietBar);  // arm_bars expires -> Disarm
+
+        EXPECT_EQ(strategy.HeldPositions()->at(kSymbol), D("0"));
+        // No protective sell-stop was placed on the 0.005 dust; instead
+        // kQuietBar (itself an NR4) immediately armed the next buy-stop entry.
+        ASSERT_EQ(ctx.sync_venue.orders.size(), 2u);
+        EXPECT_EQ(ctx.sync_venue.orders[1].side, Side::kBuy);
+        EXPECT_EQ(ctx.sync_venue.orders[1].type, types::OrderType::kStop);
+        EXPECT_EQ(ctx.sync_venue.orders[1].quantity, D("1"));
+    }
+
+    // 2. Post-exit remnant below min_notional (0.5 * 15.2 = 7.6 < 10) after an
+    // exit closes unfilled -> treated as flat with no protective stop, and a
+    // subsequent NR4 setup arms normally.
+    {
+        ConfigurableContext ctx;
+        ctx.symbol_info = {kSymbol, D("0.01"), D("0.01"), D("0.01"), D("10")};
+        ctx.sync_venue.cancel_result = trading::CancelOutcome::kCancelled;
+        Breakout strategy(Params());
+        Feed(strategy, ctx);  // order-1
+        strategy.OnFill(ctx, FillOf("order-1", Side::kBuy, "1", "13.01"));
+        ASSERT_EQ(ctx.sync_venue.orders.size(), 2u);  // stop order-2
+
+        Feed(strategy, ctx, {"13.8", "15.5", "13.5", "15.2"});  // exit order-3
+        ASSERT_EQ(ctx.sync_venue.orders.size(), 3u);
+        strategy.OnFill(ctx, FillOf("order-3", Side::kSell, "0.5", "15.2"));
+        types::OrderStatus closed;
+        closed.order_id = "order-3";
+        closed.symbol = kSymbol;
+        closed.side = Side::kSell;
+        closed.state = types::OrderState::kCancelled;
+        strategy.OnOrderUpdate(ctx, closed);
+
+        EXPECT_EQ(strategy.HeldPositions()->at(kSymbol), D("0"));
+        EXPECT_FALSE(strategy.BusyWithOrders());
+        // No protective stop placed for the 0.5 dust remnant.
+        EXPECT_EQ(ctx.sync_venue.orders.size(), 3u);
+
+        // Feed wide bars then an NR4 -> arms a new entry cleanly.
+        Feed(strategy, ctx, {"15", "19", "14", "16"});
+        Feed(strategy, ctx, {"16", "19", "15", "16"});
+        Feed(strategy, ctx, {"16", "20", "14", "16"});
+        Feed(strategy, ctx, {"16", "16.5", "15.5", "16"});  // NR4
+        ASSERT_EQ(ctx.sync_venue.orders.size(), 4u);
+        EXPECT_EQ(ctx.sync_venue.orders[3].side, Side::kBuy);
+        EXPECT_EQ(ctx.sync_venue.orders[3].quantity, D("1"));
+    }
+
+    // 3. Base-asset fee dust after a lot-rounded market exit is treated as
+    // flat with no protective stop.
+    {
+        ConfigurableContext ctx;
+        ctx.symbol_info = {kSymbol, D("0.01"), D("0.0001"), D("0.0001"), {}};
+        ctx.sync_venue.cancel_result = trading::CancelOutcome::kCancelled;
+        Breakout strategy(Params());
+        Feed(strategy, ctx);  // order-1
+        types::Fill buy = FillOf("order-1", Side::kBuy, "1", "13.01");
+        buy.fee = D("0.00005");
+        buy.fee_asset = "BTC";
+        strategy.OnFill(ctx, buy);  // mHeld = 0.99995, stop order-2 = 0.9999
+        ASSERT_EQ(ctx.sync_venue.orders.size(), 2u);
+        EXPECT_EQ(ctx.sync_venue.orders[1].quantity, D("0.9999"));
+
+        Feed(strategy, ctx, {"13.8", "15.5", "13.5", "15.2"});  // exit order-3
+        ASSERT_EQ(ctx.sync_venue.orders.size(), 3u);
+        EXPECT_EQ(ctx.sync_venue.orders[2].quantity, D("0.9999"));
+        strategy.OnFill(ctx, FillOf("order-3", Side::kSell, "0.9999", "15.2"));
+
+        EXPECT_EQ(strategy.HeldPositions()->at(kSymbol), D("0"));
+        EXPECT_FALSE(strategy.BusyWithOrders());
+        EXPECT_EQ(ctx.sync_venue.orders.size(), 3u);
+    }
+
+    // 4. Without a base-asset fee, a sub-lot partial remainder on an active
+    // exit is not prematurely zeroed before the final partial fill arrives.
+    {
+        std::vector<std::string> errors;
+        ConfigurableContext ctx;
+        ctx.symbol_info = {kSymbol, D("0.01"), D("0.01"), D("0.01"), {}};
+        ctx.log = LogContext(
+            "breakout", [&](LogContext::Level level, std::string_view line) {
+                if (level == LogContext::Level::kError) {
+                    errors.emplace_back(line);
+                }
+            });
+        ctx.sync_venue.cancel_result = trading::CancelOutcome::kCancelled;
+        Breakout strategy(Params());
+        Feed(strategy, ctx);  // order-1
+        strategy.OnFill(ctx, FillOf("order-1", Side::kBuy, "1", "13.01"));
+        Feed(strategy, ctx, {"13.8", "15.5", "13.5", "15.2"});  // exit order-3
+
+        strategy.OnFill(ctx, FillOf("order-3", Side::kSell, "0.995", "15.2"));
+        EXPECT_EQ(strategy.HeldPositions()->at(kSymbol), D("0.005"));
+        EXPECT_TRUE(strategy.BusyWithOrders());
+
+        strategy.OnFill(ctx, FillOf("order-3", Side::kSell, "0.005", "15.2"));
+        EXPECT_EQ(strategy.HeldPositions()->at(kSymbol), D("0"));
+        EXPECT_FALSE(strategy.BusyWithOrders());
+        EXPECT_TRUE(errors.empty());
+    }
+}
+
 }  // namespace kestrel::strategy

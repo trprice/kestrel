@@ -319,7 +319,10 @@ refresh token had expired or been refused); there is no need to restart them.
   go through the risk gate, and the daily-loss count starts at startup. The
   gate is fed quotes as well as bar closes, whether or not the strategy
   takes quotes; for a bar strategy, only in the hours its bars cover (a
-  backtest of a bar strategy feeds it bar closes only).
+  backtest of a bar strategy feeds it bar closes only). Positive holdings that
+  are dust (below the symbol's `lot_size`, `min_order_size`, or `min_notional`
+  at the current price) are ignored by the gate's adopted/starting holdings and
+  position-closing checks.
   Without `[risk]` it warns and trades unchecked in paper mode. Live mode is
   refused without `[risk]`, on Schwab unless `[schwab] live_trading = true` is
   set, and on Kraken if `[kraken] live_trading = false` is set; Binance.US and
@@ -339,7 +342,12 @@ refresh token had expired or been refused); there is no need to restart them.
   while nothing runs, and no entry fills unwatched. An entry that filled first
   still reaches the strategy's `OnFill`, which places its stop, before
   `OnStop`. It logs what it cancelled and what it left, and warns about a
-  symbol held with no closing order left. A sell beyond what is held is
+  symbol held with no closing order left—unless that positive holding is dust
+  (below `lot_size`, `min_order_size`, or `min_notional` at the current price),
+  in which case the warning is suppressed and the stop summary reports a
+  `dust: ...` line instead (for example,
+  `dust: 0.00000995 BTC on BTC/USDT, below the 0.00001 lot`). A sell beyond
+  what is held is
   cancelled. If the holdings cannot be read, it keeps every sell and cancels
   every buy. The next `run` cancels what was left before it starts, and does
   not know the position it protected: close that position or watch it.
@@ -414,7 +422,8 @@ refresh token had expired or been refused); there is no need to restart them.
   a heartbeat, for 60 s. `run` logs stream reconnects as they happen and logs
   a stop summary of reconnects, conflated quotes and dropped bars (counting a
   shared `SchwabStreamer` connection once across its quote, bar and execution
-  subscriptions); `stream` and `stream-bars` log their reconnect count when
+  subscriptions), followed by any `dust: ...` holdings left on its symbols;
+  `stream` and `stream-bars` log their reconnect count when
   they stop.
 
 The strategies, with their parameters, are described in
