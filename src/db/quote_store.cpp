@@ -3,6 +3,8 @@
 #include <spdlog/spdlog.h>
 
 #include <algorithm>
+#include <cstdio>
+#include <limits>
 
 #include "sql_rows.hpp"
 
@@ -17,6 +19,10 @@ namespace {
 constexpr std::size_t kColumns = 12;
 // PostgreSQL allows 65535 bind parameters per statement.
 constexpr std::size_t kRowsPerInsert = 1000;
+// Serialises quote numbering across processes; disjoint from Migrate's
+// advisory lock (7452135901) and the test harness's (7452135902).
+constexpr const char* kLockQuoteSeqSql =
+    "SELECT pg_advisory_xact_lock(7452135903)";
 
 std::string InsertSql(std::size_t rows) {
     std::string sql =
@@ -80,6 +86,77 @@ Result<std::size_t> QuoteStore::Save(std::span<const types::Quote> quotes) {
         written += batch.size();
     }
     return stored;
+}
+
+Result<std::size_t> QuoteStore::Append(std::span<const types::Quote> quotes) {
+    if (quotes.empty()) {
+        return 0;
+    }
+    if (auto begun = mDatabase->Query("BEGIN"); !begun) {
+        return std::unexpected(begun.error());
+    }
+    bool done = false;
+    struct Rollback {
+        Database& db;
+        bool& done;
+        ~Rollback() {
+            if (!done) {
+                try {
+                    if (auto r = db.Query("ROLLBACK"); !r) {
+                        spdlog::debug("quotes: rollback failed: {}",
+                                      r.error().ToString());
+                    }
+                } catch (...) {
+                    std::fputs("quotes: rollback failed\n", stderr);
+                }
+            }
+        }
+    } rollback{*mDatabase, done};
+
+    if (auto locked = mDatabase->Query(kLockQuoteSeqSql); !locked) {
+        return std::unexpected(locked.error());
+    }
+    std::map<std::pair<std::string, types::Symbol>, std::int64_t> next_seq;
+    std::vector<types::Quote> numbered;
+    numbered.reserve(quotes.size());
+    for (const auto& q : quotes) {
+        const auto key = std::make_pair(q.venue, q.symbol);
+        auto it = next_seq.find(key);
+        if (it == next_seq.end()) {
+            auto stored = LastSeq(q.venue, q.symbol);
+            if (!stored) {
+                return std::unexpected(stored.error());
+            }
+            const auto floor_it = mLastSeq.find(key);
+            const std::int64_t floor =
+                floor_it != mLastSeq.end() ? floor_it->second : 0;
+            const std::int64_t base =
+                std::max({std::int64_t{0}, floor, *stored});
+            it = next_seq.emplace(key, base).first;
+        }
+        if (it->second == std::numeric_limits<std::int64_t>::max()) {
+            return MakeError(ErrorCategory::kInternal,
+                             "quotes: seq overflow for " + q.symbol);
+        }
+        types::Quote copy = q;
+        copy.seq = ++it->second;
+        numbered.push_back(std::move(copy));
+    }
+    auto saved = Save(numbered);
+    if (!saved) {
+        return std::unexpected(saved.error());
+    }
+    if (auto committed = mDatabase->Query("COMMIT"); !committed) {
+        if (committed.error().provider_code.has_value()) {
+            done = true;  // PostgreSQL already ended the transaction block
+        }
+        return std::unexpected(committed.error());
+    }
+    done = true;
+    for (const auto& [key, seq] : next_seq) {
+        mLastSeq[key] = seq;
+    }
+    return *saved;
 }
 
 Result<std::vector<types::Quote>> QuoteStore::Load(const std::string& venue,
@@ -148,14 +225,15 @@ Result<std::vector<types::Quote>> QuoteStore::Load(const std::string& venue,
 Result<std::int64_t> QuoteStore::LastSeq(const std::string& venue,
                                          const types::Symbol& symbol) {
     // Find the newest timestamp first via ordered ChunkAppend (stops at the
-    // newest chunk for this symbol), then take MAX(seq) over its last hour so
-    // older compressed chunks are pruned instead of decompressed, while small
-    // clock steps across quotes or restarts still count. A clock step > 1 h
-    // could restart seq below an older maximum; rows are still kept (the
-    // conflict key includes received_time), only seq's global monotonicity
-    // across that jump is lost.
+    // newest chunk for this symbol), then take MAX(seq) from the previous UTC
+    // day's midnight (24-48 h back, inside `compress_after = 2 days` and on a
+    // 1-day chunk edge) so older compressed chunks are pruned instead of
+    // decompressed while delayed flushes and clock steps up to a day still
+    // count. After a multi-day gap (e.g. a weekend), ChunkAppend stops at the
+    // newest pre-gap chunk once.
     auto latest = mDatabase->Query(
-        "SELECT received_time - INTERVAL '1 hour', received_time FROM quotes "
+        "SELECT (date_trunc('day', received_time AT TIME ZONE 'UTC') - "
+        "INTERVAL '1 day') AT TIME ZONE 'UTC', received_time FROM quotes "
         "WHERE venue = $1 AND symbol = $2 "
         "ORDER BY received_time DESC, seq DESC LIMIT 1",
         {venue, symbol});
@@ -173,7 +251,7 @@ Result<std::int64_t> QuoteStore::LastSeq(const std::string& venue,
         "SELECT COALESCE(MAX(seq), 0) FROM quotes WHERE venue = $1 AND "
         "symbol = $2 AND received_time >= $3::timestamptz AND "
         "received_time <= $4::timestamptz",
-        {venue, symbol, *(*latest)[0][0], *(*latest)[0][1]});
+        {venue, symbol, (*latest)[0][0], (*latest)[0][1]});
     if (!rows) {
         return std::unexpected(rows.error());
     }
@@ -207,38 +285,21 @@ bool QuoteWriter::Close() {
 
 Result<void> QuoteWriter::Prime(const std::string& venue,
                                 const std::vector<types::Symbol>& symbols) {
+    std::lock_guard flush_lock(mFlushMutex);
     for (const types::Symbol& symbol : symbols) {
         auto last = mStore.LastSeq(venue, symbol);
         if (!last) {
             return std::unexpected(last.error());
         }
-        std::lock_guard seq_lock(mSeqMutex);
-        mLastSeq.emplace(std::make_pair(venue, symbol), *last);
     }
     return {};
 }
 
 void QuoteWriter::Push(const types::Quote& quote) {
-    // Held across numbering and buffering so seq order is buffer order.
-    std::lock_guard seq_lock(mSeqMutex);
-    const auto key = std::make_pair(quote.venue, quote.symbol);
-    auto it = mLastSeq.find(key);
-    if (it == mLastSeq.end()) {
-        auto last = mStore.LastSeq(quote.venue, quote.symbol);
-        if (!last) {
-            spdlog::error("store quote {}: cannot read last seq: {}",
-                          quote.symbol, last.error().ToString());
-            return;  // dropped; the next quote retries the lookup
-        }
-        it = mLastSeq.emplace(key, *last).first;
-    }
-    auto numbered = quote;
-    numbered.seq = ++it->second;
-
     bool full = false;
     {
         std::lock_guard lock(mMutex);
-        mBuffer.push_back(std::move(numbered));
+        mBuffer.push_back(quote);
         full = mBuffer.size() >= kMaxBatch;
     }
     if (full) {
@@ -266,7 +327,7 @@ bool QuoteWriter::Flush() {
     if (batch.empty()) {
         return true;
     }
-    auto saved = mStore.Save(batch);
+    auto saved = mStore.Append(batch);
     if (saved) {
         return true;
     }

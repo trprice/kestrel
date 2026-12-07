@@ -3,8 +3,10 @@
 
 #include "kestrel/db/quote_store.hpp"
 
+#include <barrier>
 #include <cstdlib>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "db_fixture.hpp"
@@ -261,6 +263,336 @@ TEST_F(QuoteStoreTest, LastSeqFindsTheNewestAcrossChunksAndClockSkew) {
     EXPECT_EQ(*last, 5);
 }
 
+TEST_F(QuoteStoreTest, TwoConnectionsFlushAlternatelyWithoutInterleavingSeq) {
+    auto db2 = kestrel::testing::ConnectTestDatabase();
+    ASSERT_OK(db2);
+    ASSERT_NE(db2->get(), mDatabase.get());
+
+    db::QuoteWriter writer1(mDatabase, std::chrono::hours(1));
+    db::QuoteWriter writer2(*db2, std::chrono::hours(1));
+    ASSERT_OK(writer1.Prime(kVenue, {"BTC/USD"}));
+    ASSERT_OK(writer2.Prime(kVenue, {"BTC/USD"}));
+
+    int next_bid = 0;
+    const auto push_n = [&](db::QuoteWriter& writer, int count) {
+        for (int i = 0; i < count; ++i) {
+            // Same received_time across both recorders: seq alone orders them.
+            auto q = MakeQuote(0);
+            const auto bid = std::to_string(next_bid++);
+            q.bid = D(bid.c_str());
+            writer.Push(q);
+        }
+        EXPECT_TRUE(writer.Flush());
+    };
+
+    push_n(writer1, 3);
+    push_n(writer2, 2);
+    push_n(writer1, 4);
+    push_n(writer2, 3);
+    EXPECT_TRUE(writer1.Close());
+    EXPECT_TRUE(writer2.Close());
+
+    db::QuoteStore reader(mDatabase);
+    auto loaded = reader.Load(kVenue, "BTC/USD", MakeQuote(0).received_time,
+                              MakeQuote(1).received_time);
+    ASSERT_OK(loaded);
+    ASSERT_EQ(loaded->size(), 12U);
+    for (std::size_t i = 0; i < loaded->size(); ++i) {
+        EXPECT_EQ((*loaded)[i].seq, static_cast<std::int64_t>(i + 1));
+        const auto want = std::to_string(i);
+        EXPECT_EQ((*loaded)[i].bid, D(want.c_str()));
+    }
+}
+
+TEST_F(QuoteStoreTest, ConcurrentFlushesAcrossConnectionsNeverCollideOnSeq) {
+    constexpr std::size_t kWorkers = 4;
+    constexpr std::size_t kFlushesPerWorker = 20;
+    constexpr std::size_t kQuotesPerFlush = 3;
+
+    std::vector<std::shared_ptr<db::Database>> dbs;
+    dbs.reserve(kWorkers);
+    for (std::size_t w = 0; w < kWorkers; ++w) {
+        auto conn = kestrel::testing::ConnectTestDatabase();
+        ASSERT_OK(conn);
+        dbs.push_back(std::move(*conn));
+    }
+
+    std::barrier start_gate(static_cast<std::ptrdiff_t>(kWorkers));
+    std::vector<std::thread> threads;
+    std::vector<bool> ok(kWorkers, true);
+    threads.reserve(kWorkers);
+
+    for (std::size_t w = 0; w < kWorkers; ++w) {
+        threads.emplace_back([&, w] {
+            const auto make_batch = [&](std::size_t f) {
+                std::vector<types::Quote> batch;
+                batch.reserve(kQuotesPerFlush);
+                for (std::size_t i = 0; i < kQuotesPerFlush; ++i) {
+                    const auto ms = static_cast<std::int64_t>(
+                        w * 1000 + f * 10 + i);
+                    auto q = MakeQuote(ms);
+                    const auto bid = std::to_string(w * 100 + i);
+                    q.bid = D(bid.c_str());
+                    batch.push_back(std::move(q));
+                }
+                return batch;
+            };
+            // Half the workers drive QuoteStore::Append directly, half drive
+            // QuoteWriter::Push + Flush, each owning its own Database.
+            if (w % 2 == 0) {
+                db::QuoteStore store(dbs[w]);
+                start_gate.arrive_and_wait();
+                for (std::size_t f = 0; f < kFlushesPerWorker; ++f) {
+                    if (!store.Append(make_batch(f))) {
+                        ok[w] = false;
+                        return;
+                    }
+                }
+            } else {
+                db::QuoteWriter writer(dbs[w], std::chrono::hours(1));
+                start_gate.arrive_and_wait();
+                for (std::size_t f = 0; f < kFlushesPerWorker; ++f) {
+                    for (const auto& q : make_batch(f)) {
+                        writer.Push(q);
+                    }
+                    if (!writer.Flush()) {
+                        ok[w] = false;
+                        return;
+                    }
+                }
+                if (!writer.Close()) {
+                    ok[w] = false;
+                }
+            }
+        });
+    }
+    for (auto& t : threads) {
+        t.join();
+    }
+    for (std::size_t w = 0; w < kWorkers; ++w) {
+        EXPECT_TRUE(ok[w]) << "worker " << w;
+    }
+
+    db::QuoteStore reader(mDatabase);
+    auto loaded = reader.Load(kVenue, "BTC/USD", MakeQuote(0).received_time,
+                              MakeQuote(10'000).received_time);
+    ASSERT_OK(loaded);
+    constexpr std::size_t kTotal =
+        kWorkers * kFlushesPerWorker * kQuotesPerFlush;
+    ASSERT_EQ(loaded->size(), kTotal);
+    for (std::size_t i = 0; i < loaded->size(); ++i) {
+        EXPECT_EQ((*loaded)[i].seq, static_cast<std::int64_t>(i + 1));
+    }
+    for (std::size_t off = 0; off < loaded->size(); off += kQuotesPerFlush) {
+        const auto first_bid = (*loaded)[off].bid;
+        ASSERT_TRUE(first_bid.has_value());
+        for (std::size_t i = 1; i < kQuotesPerFlush; ++i) {
+            const auto delta = std::to_string(i);
+            EXPECT_EQ((*loaded)[off + i].bid, *first_bid + D(delta.c_str()));
+        }
+    }
+}
+
+TEST_F(QuoteStoreTest, ConcurrentMultiSymbolFlushesAcrossConnectionsSucceed) {
+    auto db1 = kestrel::testing::ConnectTestDatabase();
+    auto db2 = kestrel::testing::ConnectTestDatabase();
+    ASSERT_OK(db1);
+    ASSERT_OK(db2);
+
+    db::QuoteStore store1(*db1);
+    db::QuoteStore store2(*db2);
+
+    constexpr std::int64_t kRounds = 25;
+    std::barrier round_gate(2);
+    bool ok1 = true;
+    bool ok2 = true;
+
+    const auto make_sym = [this](const char* sym, std::int64_t ms) {
+        auto q = MakeQuote(ms);
+        q.symbol = sym;
+        return q;
+    };
+
+    std::thread t1([&] {
+        for (std::int64_t r = 0; r < kRounds; ++r) {
+            const std::vector<types::Quote> batch = {
+                make_sym("SOL/USD", r * 2),
+                make_sym("ETH/USD", r * 2),
+                make_sym("BTC/USD", r * 2),
+            };
+            round_gate.arrive_and_wait();
+            if (!store1.Append(batch)) {
+                ok1 = false;
+                break;
+            }
+        }
+    });
+    std::thread t2([&] {
+        for (std::int64_t r = 0; r < kRounds; ++r) {
+            const std::vector<types::Quote> batch = {
+                make_sym("BTC/USD", r * 2 + 1),
+                make_sym("ETH/USD", r * 2 + 1),
+                make_sym("SOL/USD", r * 2 + 1),
+            };
+            round_gate.arrive_and_wait();
+            if (!store2.Append(batch)) {
+                ok2 = false;
+                break;
+            }
+        }
+    });
+    t1.join();
+    t2.join();
+    ASSERT_TRUE(ok1);
+    ASSERT_TRUE(ok2);
+
+    db::QuoteStore reader(mDatabase);
+    for (const char* sym : {"BTC/USD", "ETH/USD", "SOL/USD"}) {
+        auto loaded = reader.Load(kVenue, sym, MakeQuote(0).received_time,
+                                  MakeQuote(1000).received_time);
+        ASSERT_OK(loaded);
+        ASSERT_EQ(loaded->size(), static_cast<std::size_t>(kRounds * 2)) << sym;
+        for (std::size_t i = 0; i < loaded->size(); ++i) {
+            EXPECT_EQ((*loaded)[i].seq, static_cast<std::int64_t>(i + 1))
+                << sym;
+        }
+    }
+}
+
+TEST_F(QuoteStoreTest, FailedAppendRollsBackCleanlyWithoutAdvancingSeqFloor) {
+    auto db2 = kestrel::testing::ConnectTestDatabase();
+    ASSERT_OK(db2);
+
+    struct ReadOnlyGuard {
+        std::shared_ptr<db::Database> db;
+        ~ReadOnlyGuard() {
+            if (db) {
+                auto reset =
+                    db->Query("SET default_transaction_read_only = off");
+                EXPECT_TRUE(reset.has_value());
+            }
+        }
+    } guard{*db2};
+
+    db::QuoteStore store2(*db2);
+    ASSERT_OK((*db2)->Query("SET default_transaction_read_only = on"));
+
+    const std::vector<types::Quote> batch = {MakeQuote(0), MakeQuote(1)};
+    EXPECT_FALSE(store2.Append(batch).has_value());
+
+    // Connection must be back in PQTRANS_IDLE (not PQTRANS_INERROR) and must
+    // have released its transaction advisory lock.
+    ASSERT_OK((*db2)->Query("SELECT 1"));
+    ASSERT_OK((*db2)->Query("SET default_transaction_read_only = off"));
+
+    auto retried = store2.Append(batch);
+    ASSERT_OK(retried);
+    EXPECT_EQ(*retried, 2U);
+
+    auto loaded = store2.Load(kVenue, "BTC/USD", MakeQuote(0).received_time,
+                              MakeQuote(10).received_time);
+    ASSERT_OK(loaded);
+    ASSERT_EQ(loaded->size(), 2U);
+    EXPECT_EQ((*loaded)[0].seq, 1);
+    EXPECT_EQ((*loaded)[1].seq, 2);
+}
+
+TEST_F(QuoteStoreTest, MonotonicFloorHoldsWhenStoredRowsWereDropped) {
+    db::QuoteStore store(mDatabase);
+    const std::vector<types::Quote> first = {MakeQuote(0), MakeQuote(1),
+                                             MakeQuote(2)};
+    ASSERT_OK(store.Append(first));
+    ASSERT_OK(
+        mDatabase->Query("DELETE FROM quotes WHERE venue = $1", {kVenue}));
+
+    const std::vector<types::Quote> after_drop = {MakeQuote(10), MakeQuote(11)};
+    ASSERT_OK(store.Append(after_drop));
+
+    auto loaded = store.Load(kVenue, "BTC/USD", MakeQuote(0).received_time,
+                             MakeQuote(20).received_time);
+    ASSERT_OK(loaded);
+    ASSERT_EQ(loaded->size(), 2U);
+    EXPECT_EQ((*loaded)[0].seq, 4);
+    EXPECT_EQ((*loaded)[1].seq, 5);
+}
+
+TEST_F(QuoteStoreTest, PrimedWriterContinuesPastPeerQuotesAcrossWeekendGap) {
+    auto db2 = kestrel::testing::ConnectTestDatabase();
+    ASSERT_OK(db2);
+
+    db::QuoteWriter writer1(mDatabase, std::chrono::hours(1));
+    db::QuoteWriter writer2(*db2, std::chrono::hours(1));
+    ASSERT_OK(writer1.Prime(kVenue, {"BTC/USD"}));
+    ASSERT_OK(writer2.Prime(kVenue, {"BTC/USD"}));
+
+    writer2.Push(MakeQuote(0));
+    writer2.Push(MakeQuote(1));
+    ASSERT_TRUE(writer2.Flush());
+
+    writer1.Push(MakeQuote(2));
+    writer1.Push(MakeQuote(3));
+    writer1.Push(MakeQuote(4));
+    ASSERT_TRUE(writer1.Flush());
+
+    constexpr std::int64_t kThreeDaysMs = 72LL * 3600 * 1000;
+    writer2.Push(MakeQuote(kThreeDaysMs));
+    writer2.Push(MakeQuote(kThreeDaysMs + 1));
+    ASSERT_TRUE(writer2.Flush());
+
+    EXPECT_TRUE(writer1.Close());
+    EXPECT_TRUE(writer2.Close());
+
+    db::QuoteStore reader(mDatabase);
+    auto loaded = reader.Load(kVenue, "BTC/USD", MakeQuote(0).received_time,
+                              MakeQuote(kThreeDaysMs + 10).received_time);
+    ASSERT_OK(loaded);
+    ASSERT_EQ(loaded->size(), 7U);
+    for (std::size_t i = 0; i < loaded->size(); ++i) {
+        EXPECT_EQ((*loaded)[i].seq, static_cast<std::int64_t>(i + 1));
+    }
+}
+
+TEST_F(QuoteStoreTest, DelayedBatchOverOneHourBehindDoesNotDuplicateSeq) {
+    auto db2 = kestrel::testing::ConnectTestDatabase();
+    ASSERT_OK(db2);
+
+    db::QuoteWriter writer1(mDatabase, std::chrono::hours(1));
+    db::QuoteWriter writer2(*db2, std::chrono::hours(1));
+
+    // mBaseMs is 2023-11-14T22:13:20Z, so +2 h crosses UTC midnight into
+    // 2023-11-15T00:13:20Z.
+    constexpr std::int64_t kTwoHoursMs = 2LL * 3600 * 1000;
+    auto q1 = MakeQuote(kTwoHoursMs);
+    q1.bid = D("101");
+    writer1.Push(q1);
+    ASSERT_TRUE(writer1.Flush());
+
+    auto q2_delayed = MakeQuote(0);
+    q2_delayed.bid = D("102");
+    writer2.Push(q2_delayed);
+    ASSERT_TRUE(writer2.Flush());
+
+    auto q3 = MakeQuote(kTwoHoursMs + 1);
+    q3.bid = D("103");
+    writer1.Push(q3);
+    ASSERT_TRUE(writer1.Flush());
+
+    EXPECT_TRUE(writer1.Close());
+    EXPECT_TRUE(writer2.Close());
+
+    db::QuoteStore reader(mDatabase);
+    auto loaded = reader.Load(kVenue, "BTC/USD", MakeQuote(0).received_time,
+                              MakeQuote(kTwoHoursMs + 10).received_time);
+    ASSERT_OK(loaded);
+    ASSERT_EQ(loaded->size(), 3U);
+    EXPECT_EQ((*loaded)[0].seq, 1);
+    EXPECT_EQ((*loaded)[0].bid, D("101"));
+    EXPECT_EQ((*loaded)[1].seq, 2);
+    EXPECT_EQ((*loaded)[1].bid, D("102"));
+    EXPECT_EQ((*loaded)[2].seq, 3);
+    EXPECT_EQ((*loaded)[2].bid, D("103"));
+}
+
 class CompressedQuoteStoreTest : public QuoteStoreTest {
    protected:
     void SetUp() override {
@@ -415,6 +747,71 @@ TEST_F(CompressedQuoteStoreTest, CompressedBarsUpsertAndLoad) {
     EXPECT_EQ((*loaded)[0].close, D("104"));
     EXPECT_EQ((*loaded)[0].volume, D("12"));
     EXPECT_EQ((*loaded)[1].close, D("105"));
+}
+
+TEST_F(CompressedQuoteStoreTest,
+       AppendContinuesWithoutUnpackingCompressedChunk) {
+    // Dedicated 2015-07-01 chunk inside [2015, 2017).
+    UseDedicatedChunk("quotes", "2015-07-01T00:00:00Z", 1'435'708'800'000);
+    db::QuoteStore store1(mDatabase);
+    const std::vector<types::Quote> old_rows = {MakeQuote(0), MakeQuote(1),
+                                                MakeQuote(2)};
+    ASSERT_OK(store1.Save(old_rows));
+    CompressTestChunk("quotes");
+    if (HasFatalFailure()) {
+        return;
+    }
+
+    constexpr std::int64_t kFourDaysMs = 4LL * 24 * 3600 * 1000;
+    db::QuoteStore fresh1(mDatabase);
+    ASSERT_OK(fresh1.Append(std::vector<types::Quote>{MakeQuote(kFourDaysMs)}));
+
+    auto db2 = kestrel::testing::ConnectTestDatabase();
+    ASSERT_OK(db2);
+    db::QuoteStore fresh2(*db2);
+    ASSERT_OK(
+        fresh2.Append(std::vector<types::Quote>{MakeQuote(kFourDaysMs + 1)}));
+
+    auto chunks = mDatabase->Query(
+        "SELECT chunk_name, is_compressed FROM timescaledb_information.chunks "
+        "WHERE hypertable_schema = current_schema() "
+        "AND hypertable_name = 'quotes' "
+        "AND range_start <= $1::timestamptz AND range_end > $1::timestamptz",
+        {mChunkIso});
+    ASSERT_OK(chunks);
+    ASSERT_EQ(chunks->size(), 1U);
+    ASSERT_GE((*chunks)[0].size(), 2U);
+    const std::string compressed_name = (*chunks)[0][0].value_or("");
+    ASSERT_FALSE(compressed_name.empty());
+    EXPECT_EQ((*chunks)[0][1], "t");
+
+    auto plan = mDatabase->Query(
+        "EXPLAIN (COSTS OFF) SELECT COALESCE(MAX(seq), 0) FROM quotes "
+        "WHERE venue = $1 AND symbol = $2 "
+        "AND received_time >= $3::timestamptz "
+        "AND received_time <= $4::timestamptz",
+        {kVenue, "BTC/USD", "2015-07-04T00:00:00.000Z",
+         "2015-07-05T00:00:00.001Z"});
+    ASSERT_OK(plan);
+    std::string plan_text;
+    for (const auto& row : *plan) {
+        if (!row.empty() && row[0]) {
+            plan_text += *row[0];
+            plan_text += '\n';
+        }
+    }
+    EXPECT_EQ(plan_text.find("DecompressChunk"), std::string::npos)
+        << plan_text;
+    EXPECT_EQ(plan_text.find(compressed_name), std::string::npos)
+        << plan_text;
+
+    auto loaded = fresh1.Load(kVenue, "BTC/USD",
+                              MakeQuote(kFourDaysMs).received_time,
+                              MakeQuote(kFourDaysMs + 10).received_time);
+    ASSERT_OK(loaded);
+    ASSERT_EQ(loaded->size(), 2U);
+    EXPECT_EQ((*loaded)[0].seq, 4);
+    EXPECT_EQ((*loaded)[1].seq, 5);
 }
 
 }  // namespace

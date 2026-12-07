@@ -7,7 +7,9 @@
 #include <memory>
 #include <mutex>
 #include <span>
+#include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include "kestrel/data/data_source.hpp"
@@ -18,8 +20,9 @@ namespace kestrel::db {
 
 // Quotes in the `quotes` TimescaleDB hypertable, one row per delivered Quote
 // (each already carries the latest known value of every field). Rows are
-// keyed by (venue, symbol, seq); QuoteWriter assigns seq, so Save callers that
-// bypass it must supply unique values.
+// keyed by (venue, symbol, received_time, seq); Append (used by QuoteWriter)
+// assigns seq monotonically in PostgreSQL, while Save keeps caller-supplied
+// seq values as given (for deterministic imports such as Databento).
 class QuoteStore {
    public:
     explicit QuoteStore(std::shared_ptr<Database> database)
@@ -29,6 +32,11 @@ class QuoteStore {
     // symbol, received_time and seq) is skipped, so a retried save is
     // harmless.
     types::Result<std::size_t> Save(std::span<const types::Quote> quotes);
+
+    // Numbers `quotes` per (venue, symbol) past PostgreSQL's highest stored
+    // seq (and this store's floor if retention dropped all rows) and saves
+    // them in one locked transaction, so concurrent writers do not interleave.
+    types::Result<std::size_t> Append(std::span<const types::Quote> quotes);
 
     // Highest stored seq for the symbol, 0 if there are no quotes yet.
     types::Result<std::int64_t> LastSeq(const std::string& venue,
@@ -42,6 +50,7 @@ class QuoteStore {
 
    private:
     std::shared_ptr<Database> mDatabase;
+    std::map<std::pair<std::string, types::Symbol>, std::int64_t> mLastSeq;
 };
 
 // Decouples the WebSocket thread from the database: Push() only appends to a
@@ -60,14 +69,12 @@ class QuoteWriter {
     QuoteWriter(const QuoteWriter&) = delete;
     QuoteWriter& operator=(const QuoteWriter&) = delete;
 
-    // Looks up where each symbol's seq continues from, before the stream
-    // starts, so the first Push of each does not wait on the database on the
-    // stream's thread. Optional: Push looks up one it has not seen.
+    // Checks that each symbol's stored seq can be read before the stream
+    // starts. Optional: Flush() reads the stored maximum on each batch.
     types::Result<void> Prime(const std::string& venue,
                               const std::vector<types::Symbol>& symbols);
-    // Assigns the quote's seq (continuing from the database after a restart),
-    // overwriting whatever the caller set. If the seq cannot be looked up, the
-    // quote is dropped (logged) without using a seq.
+    // Buffers `quote` without touching the database; Flush() assigns its seq
+    // monotonically from PostgreSQL, overwriting whatever the caller set.
     void Push(const types::Quote& quote);
     // Callback for DataSource::StreamQuotes.
     data::QuoteCallback MakeStreamSink();
@@ -87,8 +94,6 @@ class QuoteWriter {
     std::chrono::milliseconds mInterval;
     std::mutex mMutex;
     std::condition_variable mWake;
-    std::mutex mSeqMutex;
-    std::map<std::pair<std::string, types::Symbol>, std::int64_t> mLastSeq;
     std::vector<types::Quote> mBuffer;
     bool mStopping = false;
     std::mutex mFlushMutex;  // one writer at a time keeps batches in order

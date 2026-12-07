@@ -129,15 +129,23 @@ WHERE q.last_taker_side IS NULL AND q.venue = t.venue AND q.symbol = t.symbol
   AND q.exchange_time = t.trade_time AND q.last = t.price;
 ```
 
-`QuoteWriter` buffers on the
-WebSocket thread and a background thread inserts in batches every 500 ms; a
-failed batch is retried, with at most 100,000 quotes buffered. Each quote gets
-a `seq`, counted per venue and symbol by `QuoteWriter` and continued from the
-database after a restart, so arrival order survives quotes that share a
-millisecond; reads are ordered by it. `bookTicker` updates are frequent:
-expect many rows per symbol per minute. Quotes are the one table that grows
-fast (about 10 MB a session per stock symbol uncompressed, more on busy crypto
-pairs); see [#13](https://github.com/trprice/kestrel/issues/13), quote retention by venue.
+`QuoteWriter` buffers on the WebSocket thread without touching the database,
+and a background thread flushes batches every 500 ms through
+`QuoteStore::Append`; a failed batch is retried, with at most 100,000 quotes
+buffered. At each flush, `QuoteStore::Append` takes a transaction-level
+advisory lock (`pg_advisory_xact_lock`), looks up each `(venue, symbol)`'s
+highest stored `seq` via `QuoteStore::LastSeq` (over the newest stored chunk's
+24–48 h UTC-midnight window inside `compress_after = 2 days`, with an
+in-process floor if retention dropped all rows, so steady-state flushes prune
+compressed chunks), and numbers the rows monotonically before committing. Two
+recorders of the same symbol therefore serialize per flush instead of
+interleaving `seq` values, and arrival order survives quotes that share a
+millisecond; reads (`QuoteStore::Load`) are ordered by `seq` (`QuoteStore::Save`
+keeps caller-supplied `seq` values as given for deterministic imports such as
+`databento --store`). `bookTicker` updates are frequent: expect many rows per
+symbol per minute. Quotes are the one table that grows fast (about 10 MB a
+session per stock symbol uncompressed, more on busy crypto pairs); see
+[#13](https://github.com/trprice/kestrel/issues/13), quote retention by venue.
 
 ### Bad bars
 
