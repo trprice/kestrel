@@ -10,11 +10,15 @@ Source: `include/kestrel/strategy/ma_crossover.hpp`,
 
 ## How it works
 
-It buys at market when the fast average crosses above the slow one, and sells
-at market when it crosses back below. The averages are simple, or with
-`average = "ema"` exponential, which turn sooner. The warmup is the slow
-period and a bar for simple averages, and four slow periods and a bar for
-exponential ones, so the exponential average has settled from its seed.
+On each closed bar, it buys at market when flat with the fast average above the
+slow one, sells at market when long with the fast average below the slow one,
+and does nothing when they are equal. A run started in an up-trend enters on
+its first bar, and a signal missed while an order was working, or an order the
+venue refused or closed without filling, is tried again on the next bar while
+the signal stands. The averages are simple, or with `average = "ema"`
+exponential, which turn sooner. The warmup is the slow period and a bar for
+simple averages, and four slow periods and a bar for exponential ones, so the
+exponential average has settled from its seed.
 
 Its orders go through `SingleOrderPosition` (see
 [writing-strategies.md](../writing-strategies.md)). It goes long or flat when
@@ -54,9 +58,9 @@ futures, from 1984, none beat the benchmark.
 
 | | The research | Kestrel |
 |---|---|---|
-| Holding | variable length: in the market while the fast average is above the slow | it buys and sells only on the bar of a cross. A cross that comes while an order is working, or an order the venue refuses, is not tried again until the averages cross back and over again: a missed buy can sit flat through a whole up-trend, a missed sell stay long through a down-trend (see [#42](https://github.com/trprice/kestrel/issues/42)) |
+| Holding | variable length: in the market while the fast average is above the slow | the same: it buys when flat with the fast average above the slow, sells when long with it below, and does nothing when they are equal; a missed or refused order is tried again on the next bar while the signal stands |
 | Sides | the returns after buy signals against those after sell signals | long or flat: a sell signal sells what it bought |
-| Band | none, or the fast average 1% beyond the slow | none: any cross trades |
+| Band | none, or the fast average 1% beyond the slow | none: any difference trades |
 | Averages | simple, on daily closes | simple or exponential, on any `timeframe` (default `1h`, with 10 and 30 bars) |
 | Size | not set by the research | a fixed `quantity` a trade |
 

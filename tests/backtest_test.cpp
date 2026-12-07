@@ -336,12 +336,34 @@ TEST(BacktestTest, IsRepeatable) {
 }
 
 TEST(BacktestTest, OnlyReplaysTheRequestedRange) {
-    auto options = Options();
-    options.start = Hour(6);  // the up-cross at hour 5 happens before this
-    auto result = RunBacktest(Data(kCloses), Sma(), options);
-    ASSERT_OK(result);
-    EXPECT_EQ(result->bars_replayed, 2u);
-    EXPECT_TRUE(result->fills.empty());
+    // Hours 5 and 6 have fast > slow in warmup; starting at hour 7 (fast <
+    // slow) never trades those warmup bars.
+    auto after_trend = Options();
+    after_trend.start = Hour(7);
+    auto late = RunBacktest(Data(kCloses), Sma(), after_trend);
+    ASSERT_OK(late);
+    EXPECT_EQ(late->bars_replayed, 1u);
+    EXPECT_TRUE(late->fills.empty());
+
+    // Starting mid-trend at hour 6 skips hour 5's cross (no fill at hour 6)
+    // and enters on hour 6's close, filling at hour 7's open.
+    auto mid_trend = Options();
+    mid_trend.start = Hour(6);
+    auto mid = RunBacktest(Data(kCloses), Sma(), mid_trend);
+    ASSERT_OK(mid);
+    EXPECT_EQ(mid->bars_replayed, 2u);
+    ASSERT_EQ(mid->fills.size(), 1u);
+    EXPECT_EQ(mid->fills[0].side, Side::kBuy);
+    EXPECT_EQ(mid->fills[0].time, Hour(7));
+    EXPECT_EQ(mid->fills[0].price, D("5"));
+
+    // Stopping at hour 5 excludes hour 5's rise and later bars.
+    auto before_trend = Options();
+    before_trend.end = Hour(5);
+    auto early = RunBacktest(Data(kCloses), Sma(), before_trend);
+    ASSERT_OK(early);
+    EXPECT_EQ(early->bars_replayed, 1u);
+    EXPECT_TRUE(early->fills.empty());
 }
 
 TEST(BacktestTest, TheRiskGateAppliesInBacktests) {
