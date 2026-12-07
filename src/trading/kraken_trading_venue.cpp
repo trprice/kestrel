@@ -10,6 +10,7 @@
 #include <random>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 
 #include "kestrel/data/guarded_callback.hpp"
 #include "kestrel/data/kraken_data_source.hpp"
@@ -35,6 +36,9 @@ constexpr auto kLookupPause = std::chrono::seconds(1);
 // Rounds of lookups by client ID after an unknown outcome.
 constexpr int kLookups = 2;
 constexpr auto kClosedLookupSlack = std::chrono::minutes(5);
+constexpr std::size_t kClosedOrdersPageSize = 50;
+constexpr std::size_t kMaxClosedOrdersPages = 20;
+constexpr std::size_t kMaxCancelBatchSize = 50;
 constexpr std::size_t kMaxClientOrderIdLen = 18;
 // Asked for as `limit` alongside `with_cursor=true` (Kraken's maximum is 100).
 constexpr std::size_t kTradesPageSize = 100;
@@ -212,6 +216,35 @@ Result<types::Timestamp> TimestampFromSeconds(const json& value,
                                 .Rescale(0, types::Rounding::kNearest)
                                 .Mantissa();
     return types::FromEpochMillis(ms);
+}
+
+// Kraken sorts ClosedOrders newest-first by `closetm` (`closetime` fallback).
+// An old resting order cancelled just now has an old `opentm` and a recent
+// `closetm`, so window coverage checks `closetm` (with `opentm` as fallback).
+Result<types::Timestamp> ClosedEntryTime(const json& order) {
+    types::Timestamp best{};
+    for (const char* close_key : {"closetm", "closetime"}) {
+        if (order.contains(close_key) && !order[close_key].is_null()) {
+            auto closed = TimestampFromSeconds(order[close_key], close_key);
+            if (!closed) {
+                return std::unexpected(closed.error());
+            }
+            if (closed->time_since_epoch().count() > 0) {
+                best = *closed;
+                break;
+            }
+        }
+    }
+    if (order.contains("opentm") && !order["opentm"].is_null()) {
+        auto opened = TimestampFromSeconds(order["opentm"], "opentm");
+        if (!opened) {
+            return std::unexpected(opened.error());
+        }
+        if (*opened > best) {
+            best = *opened;
+        }
+    }
+    return best;
 }
 
 Result<types::Side> SideFrom(const std::string& side) {
@@ -499,8 +532,11 @@ std::string KrakenTradingVenue::NextClientOrderId() {
     return "kst" + mClientTag + std::to_string(seq);
 }
 
-Result<json> KrakenTradingVenue::SendOnce(const std::string& method,
-                                          const Params& params, CallCost cost) {
+Result<json> KrakenTradingVenue::SendSigned(
+    const std::string& method, const char* content_type,
+    const std::function<std::string(std::uint64_t, const std::string&)>&
+        encode_body,
+    CallCost cost) {
     if (mCredentials.api_key.empty()) {
         return MakeError(ErrorCategory::kAuth, "kraken: empty API key");
     }
@@ -524,12 +560,7 @@ Result<json> KrakenTradingVenue::SendOnce(const std::string& method,
                    .count()));
         mLastNonce = std::max(micros, mLastNonce + 1);
         const std::string nonce = std::to_string(mLastNonce);
-
-        Params all;
-        all.reserve(params.size() + 1);
-        all.emplace_back("nonce", nonce);
-        all.insert(all.end(), params.begin(), params.end());
-        const std::string post_data = FormEncode(all);
+        const std::string post_data = encode_body(mLastNonce, nonce);
         const std::string sign =
             SignWithDecodedSecret(uri_path, nonce, post_data, *mDecodedSecret);
 
@@ -537,7 +568,7 @@ Result<json> KrakenTradingVenue::SendOnce(const std::string& method,
         request.method = net::HttpMethod::kPost;
         request.url = mOptions.rest_base_url + uri_path;
         request.body = post_data;
-        request.headers["Content-Type"] = "application/x-www-form-urlencoded";
+        request.headers["Content-Type"] = content_type;
         request.headers["API-Key"] = mCredentials.api_key;
         request.headers["API-Sign"] = sign;
         response = mHttp->Send(request);
@@ -583,10 +614,44 @@ Result<json> KrakenTradingVenue::SendOnce(const std::string& method,
     return *result;
 }
 
+Result<json> KrakenTradingVenue::SendOnce(const std::string& method,
+                                          const Params& params, CallCost cost) {
+    return SendSigned(
+        method, "application/x-www-form-urlencoded",
+        [&](std::uint64_t, const std::string& nonce) {
+            Params all;
+            all.reserve(params.size() + 1);
+            all.emplace_back("nonce", nonce);
+            all.insert(all.end(), params.begin(), params.end());
+            return FormEncode(all);
+        },
+        cost);
+}
+
 Result<json> KrakenTradingVenue::PostPrivate(const std::string& method,
                                              const Params& params,
                                              CallCost cost, bool idempotent) {
     auto call = [&] { return SendOnce(method, params, cost); };
+    if (!idempotent) {
+        return call();
+    }
+    return util::Retry(mOptions.retry, call, mOptions.sleeper);
+}
+
+Result<json> KrakenTradingVenue::PostPrivateJson(const std::string& method,
+                                                 const json& params,
+                                                 CallCost cost,
+                                                 bool idempotent) {
+    auto call = [&] {
+        return SendSigned(
+            method, "application/json",
+            [&](std::uint64_t nonce_num, const std::string&) {
+                json all = params;
+                all["nonce"] = nonce_num;
+                return all.dump();
+            },
+            cost);
+    };
     if (!idempotent) {
         return call();
     }
@@ -725,22 +790,104 @@ Result<types::OrderStatus> KrakenTradingVenue::LookupClientOrderIn(
                      "kraken: no order with cl_ord_id " + client_id);
 }
 
+Result<types::OrderStatus> KrakenTradingVenue::LookupClosedClientOrder(
+    const std::string& client_id, std::optional<types::Timestamp> not_before,
+    std::optional<types::Timestamp> window_start) {
+    std::unordered_set<std::string> seen_orders;
+    std::size_t ofs = 0;
+    for (std::size_t page = 0; page < kMaxClosedOrdersPages; ++page) {
+        Params params = {{"cl_ord_id", client_id},
+                         {"ofs", std::to_string(ofs)}};
+        if (not_before) {
+            const std::int64_t start_sec =
+                std::max<std::int64_t>(0, types::ToEpochSeconds(*not_before));
+            params.emplace_back("start", std::to_string(start_sec));
+        }
+        auto result =
+            PostPrivate("ClosedOrders", params, kClosedOrdersCall, true);
+        if (!result) {
+            return std::unexpected(result.error());
+        }
+        const auto map = result->find("closed");
+        if (!result->is_object() || map == result->end() || !map->is_object()) {
+            return std::unexpected(
+                Malformed("ClosedOrders: missing \"closed\""));
+        }
+        std::optional<std::size_t> total_count;
+        if (const auto count_it = result->find("count");
+            count_it != result->end() && !count_it->is_null()) {
+            auto count = util::JsonDecimal(*count_it);
+            if (!count || count->IsNegative() ||
+                count->Normalized().Scale() > 0) {
+                return std::unexpected(
+                    Malformed("ClosedOrders: bad \"count\""));
+            }
+            total_count = static_cast<std::size_t>(
+                count->Rescale(0, types::Rounding::kDown).Mantissa());
+        }
+        if (map->empty()) {
+            break;
+        }
+
+        bool any_new = false;
+        bool window_covered = false;
+        for (const auto& [order_id, entry] : map->items()) {
+            any_new |= seen_orders.insert(order_id).second;
+            if (!entry.is_object()) {
+                return std::unexpected(
+                    Malformed("ClosedOrders: entry is not an object"));
+            }
+            // Require an exact cl_ord_id match so a manual order without
+            // cl_ord_id (or a response that ignored the filter) is never
+            // mistaken for ours.
+            if (OptionalText(entry, "cl_ord_id") == client_id) {
+                auto parsed = ParseOrder(order_id, entry);
+                if (!parsed) {
+                    return std::unexpected(parsed.error());
+                }
+                // Kraken keeps cl_ord_id unique only among open orders; skip an
+                // older closed order that reused a caller-supplied ID.
+                if (!not_before ||
+                    parsed->created_time.time_since_epoch().count() <= 0 ||
+                    parsed->created_time >= *not_before) {
+                    Remember(parsed->order_id, parsed->client_order_id);
+                    return parsed;
+                }
+            }
+            if (window_start) {
+                auto entry_time = ClosedEntryTime(entry);
+                if (!entry_time) {
+                    return std::unexpected(entry_time.error());
+                }
+                if (entry_time->time_since_epoch().count() > 0 &&
+                    *entry_time < *window_start) {
+                    window_covered = true;
+                }
+            }
+        }
+
+        ofs += map->size();
+        if (!any_new || window_covered ||
+            map->size() < kClosedOrdersPageSize ||
+            (total_count && *total_count > 0 && ofs >= *total_count)) {
+            break;
+        }
+    }
+    return MakeError(ErrorCategory::kNotFound,
+                     "kraken: no order with cl_ord_id " + client_id);
+}
+
 Result<types::OrderStatus> KrakenTradingVenue::LookupClientOrder(
-    const std::string& client_id, std::optional<types::Timestamp> not_before) {
+    const std::string& client_id, std::optional<types::Timestamp> not_before,
+    std::optional<types::Timestamp> window_start) {
     auto open =
         LookupClientOrderIn("OpenOrders", "open", {{"cl_ord_id", client_id}},
                             kOpenOrdersCall, client_id, not_before);
     if (open || open.error().category != ErrorCategory::kNotFound) {
         return open;
     }
-    Params closed_params = {{"cl_ord_id", client_id}};
-    if (not_before) {
-        const std::int64_t start_sec =
-            std::max<std::int64_t>(0, types::ToEpochSeconds(*not_before));
-        closed_params.emplace_back("start", std::to_string(start_sec));
-    }
-    return LookupClientOrderIn("ClosedOrders", "closed", closed_params,
-                               kClosedOrdersCall, client_id, not_before);
+    return LookupClosedClientOrder(client_id, not_before,
+                                   window_start ? window_start : not_before);
 }
 
 Result<types::OrderAcknowledgement> KrakenTradingVenue::PlaceOrder(
@@ -754,14 +901,16 @@ Result<types::OrderAcknowledgement> KrakenTradingVenue::PlaceOrder(
     }
     // Generated `kst-<run_id>-<tag4>-<seq>` (or `kst<tag><seq>`) IDs carry a
     // per-process random tag plus a monotonic counter so they cannot collide
-    // with an older closed order; bound ClosedOrders by time only when the
+    // with an older closed order; pass `start` / `not_before` only when the
     // caller supplied `client_order_id`, avoiding false misses if the local
-    // clock runs ahead of Kraken's.
+    // clock runs ahead of Kraken's, while still bounding later ClosedOrders
+    // pages to the 5-minute lookup window.
     const types::Timestamp placed_at = mOptions.clock();
+    const types::Timestamp window_start = placed_at - kClosedLookupSlack;
     const std::optional<types::Timestamp> not_before =
         request.client_order_id.empty()
             ? std::nullopt
-            : std::optional<types::Timestamp>(placed_at - kClosedLookupSlack);
+            : std::optional<types::Timestamp>(window_start);
     auto result = PostPrivate("AddOrder", *params, kOrderCall, false);
     std::optional<types::Error> send_error;
     if (!result) {
@@ -843,7 +992,7 @@ Result<types::OrderAcknowledgement> KrakenTradingVenue::PlaceOrder(
     auto looked = LookUpPlaced(
         {client_id},
         [&](const std::string& id) {
-            return LookupClientOrder(id, not_before);
+            return LookupClientOrder(id, not_before, window_start);
         },
         kLookups, [&] { mOptions.sleeper(kLookupPause); });
     if (const auto& found = looked.found[0]) {
@@ -886,13 +1035,15 @@ Result<PendingLookupResult> KrakenTradingVenue::LookupPendingPlacement(
         return PendingLookupResult{};
     }
     const auto& leg = pending.legs[0];
-    const std::optional<types::Timestamp> not_before =
-        leg.caller_client_id &&
-                pending.placed_at.time_since_epoch().count() > 0
+    const std::optional<types::Timestamp> window_start =
+        pending.placed_at.time_since_epoch().count() > 0
             ? std::optional<types::Timestamp>(pending.placed_at -
                                               kClosedLookupSlack)
             : std::nullopt;
-    auto found = LookupClientOrder(leg.client_order_id, not_before);
+    const std::optional<types::Timestamp> not_before =
+        leg.caller_client_id ? window_start : std::nullopt;
+    auto found =
+        LookupClientOrder(leg.client_order_id, not_before, window_start);
     if (!found) {
         if (found.error().category == ErrorCategory::kNotFound) {
             return PendingLookupResult{};
@@ -1187,22 +1338,134 @@ Result<std::vector<std::string>> KrakenTradingVenue::CancelAll() {
     if (!open) {
         return std::unexpected(open.error());
     }
+    if (open->empty()) {
+        return std::vector<std::string>{};
+    }
+
     std::vector<std::string> cancelled;
     std::optional<types::Error> first_error;
     std::size_t failed = 0;
-    for (const auto& order : *open) {
-        auto outcome = CancelOrder(order.order_id);
+
+    const auto record_outcome = [&](const std::string& order_id,
+                                    Result<CancelOutcome> outcome) {
         if (!outcome) {
             ++failed;
             if (!first_error) {
-                first_error = outcome.error();
+                first_error = std::move(outcome.error());
+            }
+            return;
+        }
+        if (*outcome == CancelOutcome::kCancelled) {
+            cancelled.push_back(order_id);
+        }
+    };
+
+    const auto cancel_one_by_one = [&](std::size_t begin, std::size_t end) {
+        for (std::size_t i = begin; i < end; ++i) {
+            const std::string& id = (*open)[i].order_id;
+            record_outcome(id, CancelOrder(id));
+        }
+    };
+
+    for (std::size_t start = 0; start < open->size();
+         start += kMaxCancelBatchSize) {
+        const std::size_t end =
+            std::min(start + kMaxCancelBatchSize, open->size());
+        const std::size_t batch_size = end - start;
+
+        json orders_json = json::array();
+        for (std::size_t i = start; i < end; ++i) {
+            orders_json.push_back((*open)[i].order_id);
+        }
+        auto result = PostPrivateJson(
+            "CancelOrderBatch", json{{"orders", std::move(orders_json)}},
+            kOrderCall, false);
+        if (!result || !result->is_object()) {
+            spdlog::warn(
+                "kraken: CancelOrderBatch for {} order(s) failed ({}); "
+                "cancelling one by one",
+                batch_size,
+                !result ? result.error().ToString()
+                        : "result is not an object");
+            cancel_one_by_one(start, end);
+            continue;
+        }
+
+        if (const auto pending = result->find("pending");
+            pending != result->end() && !pending->is_null()) {
+            if (!pending->is_boolean()) {
+                spdlog::warn(
+                    "kraken: CancelOrderBatch returned non-boolean "
+                    "\"pending\"; cancelling one by one");
+                cancel_one_by_one(start, end);
+                continue;
+            }
+            if (pending->get<bool>()) {
+                for (std::size_t i = start; i < end; ++i) {
+                    const std::string& id = (*open)[i].order_id;
+                    record_outcome(id, ConfirmPendingCancel(id));
+                }
+                continue;
+            }
+        }
+
+        const auto count_it = result->find("count");
+        if (count_it == result->end() || count_it->is_null()) {
+            spdlog::warn(
+                "kraken: CancelOrderBatch missing \"count\"; "
+                "cancelling one by one");
+            cancel_one_by_one(start, end);
+            continue;
+        }
+        auto count = util::JsonDecimal(*count_it);
+        if (!count || count->IsNegative() || count->Normalized().Scale() > 0) {
+            spdlog::warn(
+                "kraken: CancelOrderBatch returned bad \"count\"; "
+                "cancelling one by one");
+            cancel_one_by_one(start, end);
+            continue;
+        }
+        const auto cancelled_count = static_cast<std::size_t>(
+            count->Rescale(0, types::Rounding::kDown).Mantissa());
+        if (cancelled_count > batch_size) {
+            spdlog::warn(
+                "kraken: CancelOrderBatch count {} exceeds batch size {}; "
+                "cancelling one by one",
+                cancelled_count, batch_size);
+            cancel_one_by_one(start, end);
+            continue;
+        }
+        if (cancelled_count == batch_size) {
+            for (std::size_t i = start; i < end; ++i) {
+                cancelled.push_back((*open)[i].order_id);
             }
             continue;
         }
-        if (*outcome == CancelOutcome::kCancelled) {
-            cancelled.push_back(order.order_id);
+
+        // Partial batch (`0 <= count < batch_size`): inspect each order so
+        // orders cancelled by the batch are credited, already-filled/closed
+        // orders are skipped without error, and any order still active is
+        // cancelled individually.
+        std::size_t credited = 0;
+        for (std::size_t i = start; i < end; ++i) {
+            const std::string& id = (*open)[i].order_id;
+            auto order = GetOrder(id);
+            if (!order) {
+                record_outcome(id, std::unexpected(order.error()));
+                continue;
+            }
+            if (types::IsActive(order->state)) {
+                record_outcome(id, CancelOrder(id));
+                continue;
+            }
+            if (order->state == types::OrderState::kCancelled &&
+                credited < cancelled_count) {
+                ++credited;
+                cancelled.push_back(id);
+            }
         }
     }
+
     if (first_error) {
         first_error->message +=
             " (" + std::to_string(failed) + " of " +

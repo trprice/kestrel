@@ -39,14 +39,14 @@ types::Result<std::string> SignKrakenRequest(std::string_view uri_path,
 // Kraken spot trading over the private REST API (https://api.kraken.com).
 //
 // Authentication: every private call is a POST to /0/private/<Method>
-// (application/x-www-form-urlencoded) carrying a strictly increasing `nonce`
-// in the body and `API-Key` / `API-Sign` headers. Nonce assignment and HTTP
-// transmission are serialized under one lock so concurrent callers in this
-// process (the runner thread and the fill poller) never deliver nonces out of
-// order when the API key's nonce window is zero; a slow poll can hold up a
-// placement for one round trip. Running a second process (`account`, `order`)
-// at the same time needs a separate API key or a non-zero nonce window on
-// Kraken.
+// (application/x-www-form-urlencoded, or application/json for
+// CancelOrderBatch) carrying a strictly increasing `nonce` in the body and
+// `API-Key` / `API-Sign` headers. Nonce assignment and HTTP transmission are
+// serialized under one lock so concurrent callers in this process (the runner
+// thread and the fill poller) never deliver nonces out of order when the API
+// key's nonce window is zero; a slow poll can hold up a placement for one round
+// trip. Running a second process (`account`, `order`) at the same time needs a
+// separate API key or a non-zero nonce window on Kraken.
 //
 // Orders: PlaceOrder sends /0/private/AddOrder after ApplySymbolRules:
 //   market  ordertype=market
@@ -68,12 +68,14 @@ types::Result<std::string> SignKrakenRequest(std::string_view uri_path,
 //
 // A placement or cancel is never retried. When AddOrder ends with an unknown
 // outcome (timeout, network error, 5xx, or an unparseable 2xx), the order is
-// looked up by `cl_ord_id` in OpenOrders and ClosedOrders before reporting an
-// error.
+// looked up by `cl_ord_id` in OpenOrders and ClosedOrders (paging with `ofs`
+// across the 5-minute window) before reporting an error.
 //
 // Only the configured `symbols` ([general] symbols) belong to Kestrel:
 // GetOpenOrders, GetFills and CancelAll filter to them (when non-empty),
-// leaving orders on other pairs alone.
+// leaving orders on other pairs alone. CancelAll sends CancelOrderBatch in
+// batches of up to 50 IDs, falling back to CancelOrder one by one for any batch
+// that fails.
 //
 // Rate limits: private account calls draw from `counter_per_second` /
 // `counter_burst` (sized for Kraken's Starter tier: max 15, decay 0.33/s;
@@ -135,7 +137,8 @@ class KrakenTradingVenue : public TradingVenue {
         // Account call counter: Starter tier is max 15, decaying 0.33/s.
         double counter_per_second = 0.3;
         double counter_burst = 12.0;
-        // Matching-engine pacing for AddOrder and CancelOrder.
+        // Matching-engine pacing for AddOrder, CancelOrder and
+        // CancelOrderBatch.
         double orders_per_second = 1.0;
         double order_burst = 5.0;
         std::function<types::Timestamp()> clock = types::Now;
@@ -225,8 +228,17 @@ class KrakenTradingVenue : public TradingVenue {
     types::Result<nlohmann::json> PostPrivate(const std::string& method,
                                               const Params& params,
                                               CallCost cost, bool idempotent);
+    types::Result<nlohmann::json> PostPrivateJson(const std::string& method,
+                                                  const nlohmann::json& params,
+                                                  CallCost cost,
+                                                  bool idempotent);
     types::Result<nlohmann::json> SendOnce(const std::string& method,
                                            const Params& params, CallCost cost);
+    types::Result<nlohmann::json> SendSigned(
+        const std::string& method, const char* content_type,
+        const std::function<std::string(std::uint64_t, const std::string&)>&
+            encode_body,
+        CallCost cost);
 
     types::Result<Params> OrderParams(const types::OrderRequest& request,
                                       std::string& client_id,
@@ -237,7 +249,12 @@ class KrakenTradingVenue : public TradingVenue {
     std::string NextClientOrderId();
     types::Result<types::OrderStatus> LookupClientOrder(
         const std::string& client_id,
-        std::optional<types::Timestamp> not_before);
+        std::optional<types::Timestamp> not_before,
+        std::optional<types::Timestamp> window_start = std::nullopt);
+    types::Result<types::OrderStatus> LookupClosedClientOrder(
+        const std::string& client_id,
+        std::optional<types::Timestamp> not_before,
+        std::optional<types::Timestamp> window_start);
     types::Result<types::OrderStatus> LookupClientOrderIn(
         const std::string& method, const char* bucket, const Params& params,
         CallCost cost, const std::string& client_id,

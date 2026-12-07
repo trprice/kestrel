@@ -602,6 +602,7 @@ TEST_F(KrakenTradingVenueTest,
                     "descr":{"pair":"BONKSOL","type":"buy","ordertype":"limit","price":"0.01"},
                     "vol":"100","vol_exec":"0"}
     }}})");
+    http->Push(R"({"error":["EOrder:Unknown order"]})");  // batch -> fallback
     http->Push(R"({"error":[],"result":{"count":1}})");   // O-BTC-1 cancelled
     http->Push(R"({"error":["EOrder:Unknown order"]})");  // O-BTC-2 filled!
     http->Push(R"({"error":[],"result":{"O-BTC-2":{
@@ -613,8 +614,16 @@ TEST_F(KrakenTradingVenueTest,
     auto cancelled = venue->CancelAll();
     ASSERT_OK(cancelled);
     EXPECT_EQ(*cancelled, std::vector<std::string>{"O-BTC-1"});
+    ASSERT_GE(http->Requests().size(), 2u);
+    EXPECT_EQ(http->Requests()[1].url,
+              "https://api.kraken.test/0/private/CancelOrderBatch");
+    auto batch_body = util::ParseJson(http->Requests()[1].body);
+    ASSERT_OK(batch_body);
+    EXPECT_EQ((*batch_body)["orders"],
+              (nlohmann::json::array({"O-BTC-1", "O-BTC-2"})));
 
-    // Partial failure: first cancel fails, second still runs and succeeds.
+    // Partial failure: batch fails, first fallback cancel fails, second still
+    // runs and succeeds.
     http->Push(R"({"error":[],"result":{"open":{
         "O-A":{"status":"open","opentm":1700000000,
                "descr":{"pair":"XBTUSD","type":"buy","ordertype":"limit","price":"49000.0"},
@@ -623,6 +632,7 @@ TEST_F(KrakenTradingVenueTest,
                "descr":{"pair":"XBTUSD","type":"sell","ordertype":"limit","price":"51000.0"},
                "vol":"0.1","vol_exec":"0"}
     }}})");
+    http->Push(R"({"error":["EService:Unavailable"]})");
     http->Push(R"({"error":["EOrder:Rate limit exceeded"]})");
     http->Push(R"({"error":[],"result":{"count":1}})");
     auto partial = venue->CancelAll();
@@ -805,14 +815,12 @@ TEST_F(KrakenTradingVenueTest,
                  "price":"49000.0"},
         "vol":"0.1","vol_exec":"0"
     }}})");
-    http->Push(R"({"error":[],"result":{"count":0,"pending":true}})");
     http->Push(R"({"error":[],"result":{"O-ALL-2-FILL":{
         "status":"closed","opentm":1700000001,"closetm":1700000003,
         "descr":{"pair":"XBTUSD","type":"sell","ordertype":"limit",
                  "price":"51000.0"},
         "vol":"0.1","vol_exec":"0.1","cost":"5100.0"
     }}})");
-    http->Push(R"({"error":[],"result":{"count":0,"pending":true}})");
     http->Push(R"({"error":[],"result":{"O-ALL-3-POST":{
         "status":"canceled","reason":"Post only order","opentm":1700000002,
         "descr":{"pair":"XBTUSD","type":"buy","ordertype":"limit",
@@ -833,6 +841,7 @@ TEST_F(KrakenTradingVenueTest,
                                  "ordertype":"limit","price":"51000.0"},
                         "vol":"0.1","vol_exec":"0"}
     }}})");
+    http->Push(R"({"error":["EService:Unavailable"]})");
     http->Push(R"({"error":[],"result":{"count":0,"pending":true}})");
     for (int i = 0; i < 3; ++i) {
         http->Push(R"({"error":[],"result":{"O-ALL-1-STUCK":{
@@ -1014,6 +1023,408 @@ TEST_F(KrakenTradingVenueTest,
     auto bad_recovered = venue->CancelOrder("O-BAD-REC");
     ASSERT_OK(bad_recovered);
     EXPECT_EQ(*bad_recovered, trading::CancelOutcome::kCancelled);
+}
+
+TEST_F(KrakenTradingVenueTest,
+       UnknownOutcomeLookupPagesClosedOrdersWithOfsAndStopsAtWindowOrEnd) {
+    auto venue = Make();
+
+    const auto make_closed_entry = [](const std::string& id,
+                                      const std::string& cid,
+                                      const std::string& opentm,
+                                      const std::string& closetm) {
+        std::string row = "\"" + id + R"(":{"status":"closed","opentm":)" +
+                          opentm + R"(,"closetm":)" + closetm;
+        if (!cid.empty()) {
+            row += R"(,"cl_ord_id":")" + cid + '"';
+        }
+        row += R"(,"descr":{"pair":"XBTUSD","type":"buy","ordertype":"market",)"
+               R"("price":"0"},"vol":"0.01","vol_exec":"0.01",)"
+               R"("price":"50000.0"})";
+        return row;
+    };
+
+    const auto make_closed_page = [&](const std::string& prefix, int count,
+                                      const std::string& opentm,
+                                      const std::string& closetm,
+                                      const std::string& extra = {},
+                                      std::optional<int> total = std::nullopt) {
+        std::string body = R"({"error":[],"result":{"closed":{)";
+        for (int i = 0; i < count; ++i) {
+            if (i > 0) body += ',';
+            body += make_closed_entry(prefix + std::to_string(i),
+                                      "other-" + std::to_string(i), opentm,
+                                      closetm);
+        }
+        if (!extra.empty()) {
+            if (count > 0) body += ',';
+            body += extra;
+        }
+        body += '}';
+        if (total) {
+            body += R"(,"count":)" + std::to_string(*total);
+        }
+        body += "}}";
+        return body;
+    };
+
+    // 1. Order found on Page 2 (`ofs=50`): Page 1 has 50 old resting orders
+    // (`opentm` 2 hours ago, `< now - 5m`) that were cancelled 10 s ago
+    // (`closetm >= now - 5m`), proving pagination checks Kraken's `closetm`
+    // sort key rather than stopping prematurely on `opentm`. Page 2 also has an
+    // older entry ("O-AAA-OLD") sorting alphabetically ahead of "O-ZZZ-FOUND"
+    // to verify the whole page is scanned before stopping.
+    sleeps.clear();
+    http->ClearRequests();
+    http->PushError({types::ErrorCategory::kTimeout, "timed out", std::nullopt,
+                     std::nullopt, std::nullopt});
+    http->Push(R"({"error":[],"result":{"open":{}}})");
+    http->Push(
+        make_closed_page("O-P1-", 50, "1699992800.0", "1699999990.0", {}, 75));
+    const std::string page2_extra =
+        make_closed_entry("O-AAA-OLD", "other-old", "1699999000.0",
+                          "1699999001.0") +
+        "," +
+        make_closed_entry("O-ZZZ-FOUND", "kst-page2-1", "1700000000.2",
+                          "1700000000.8");
+    http->Push(make_closed_page("O-P2-", 10, "1699999980.0", "1699999985.0",
+                                page2_extra, 75));
+
+    types::OrderRequest req;
+    req.symbol = "BTC/USD";
+    req.side = types::Side::kBuy;
+    req.type = types::OrderType::kMarket;
+    req.quantity = D("0.01");
+    req.client_order_id = "kst-page2-1";
+    auto found_p2 = venue->PlaceOrder(req);
+    ASSERT_OK(found_p2);
+    EXPECT_EQ(found_p2->order_id, "O-ZZZ-FOUND");
+    EXPECT_EQ(found_p2->client_order_id, "kst-page2-1");
+    EXPECT_EQ(found_p2->state, types::OrderState::kFilled);
+    EXPECT_TRUE(sleeps.empty());
+    const auto p2_reqs = http->Requests();
+    ASSERT_EQ(p2_reqs.size(), 4u);
+    EXPECT_EQ(p2_reqs[2].url, "https://api.kraken.test/0/private/ClosedOrders");
+    EXPECT_EQ(p2_reqs[3].url, "https://api.kraken.test/0/private/ClosedOrders");
+    const auto cf0 = ParseForm(p2_reqs[2].body);
+    const auto cf1 = ParseForm(p2_reqs[3].body);
+    EXPECT_EQ(cf0.at("ofs"), "0");
+    EXPECT_EQ(cf0.at("start"), "1699999700");
+    EXPECT_EQ(cf0.at("cl_ord_id"), "kst-page2-1");
+    EXPECT_EQ(cf1.at("ofs"), "50");
+    EXPECT_EQ(cf1.at("start"), "1699999700");
+    EXPECT_EQ(cf1.at("cl_ord_id"), "kst-page2-1");
+
+    // Helper for single-round LookupPendingPlacement pagination checks.
+    trading::PendingPlacement pending;
+    pending.symbol = "BTC/USD";
+    pending.placed_at = now;
+    pending.legs.push_back(trading::PendingOrderLeg{req, "kst-miss-1", true});
+
+    // 2. Stops once the 5-minute window (`now - 5m` = 1699999700.123) is
+    // covered, even when `count` reports 500 total orders (both for
+    // caller-supplied and generated client order IDs).
+    http->ClearRequests();
+    http->Push(R"({"error":[],"result":{"open":{}}})");
+    const std::string past_window = make_closed_entry(
+        "O-PAST-WIN", "other-past", "1699999500.0", "1699999600.0");
+    http->Push(make_closed_page("O-WIN-", 49, "1699999900.0", "1699999950.0",
+                                past_window, 500));
+    auto win_stop = venue->LookupPendingPlacement(pending);
+    ASSERT_OK(win_stop);
+    EXPECT_TRUE(win_stop->found.empty());
+    EXPECT_EQ(http->Requests().size(), 2u);
+
+    trading::PendingPlacement gen_pending = pending;
+    gen_pending.legs[0].client_order_id = "kstabcde99";
+    gen_pending.legs[0].caller_client_id = false;
+    http->ClearRequests();
+    http->Push(R"({"error":[],"result":{"open":{}}})");
+    http->Push(make_closed_page("O-GENW-", 49, "1699999900.0", "1699999950.0",
+                                past_window, 500));
+    auto gen_win_stop = venue->LookupPendingPlacement(gen_pending);
+    ASSERT_OK(gen_win_stop);
+    EXPECT_TRUE(gen_win_stop->found.empty());
+    ASSERT_EQ(http->Requests().size(), 2u);
+    EXPECT_FALSE(ParseForm(http->Requests()[1].body).contains("start"));
+
+    // 3. Stops when no orders remain:
+    // (a) short page (`< 50` entries) on Page 2 without `count`;
+    http->ClearRequests();
+    http->Push(R"({"error":[],"result":{"open":{}}})");
+    http->Push(make_closed_page("O-S1-", 50, "1699999900.0", "1699999950.0"));
+    http->Push(make_closed_page("O-S2-", 12, "1699999800.0", "1699999850.0"));
+    auto short_stop = venue->LookupPendingPlacement(pending);
+    ASSERT_OK(short_stop);
+    EXPECT_TRUE(short_stop->found.empty());
+    ASSERT_EQ(http->Requests().size(), 3u);
+    EXPECT_EQ(ParseForm(http->Requests()[1].body).at("ofs"), "0");
+    EXPECT_EQ(ParseForm(http->Requests()[2].body).at("ofs"), "50");
+
+    // (b) exact `count: 50` boundary stops after Page 1 without fetching
+    // `ofs=50`;
+    http->ClearRequests();
+    http->Push(R"({"error":[],"result":{"open":{}}})");
+    http->Push(make_closed_page("O-CNT-", 50, "1699999900.0", "1699999950.0",
+                                {}, 50));
+    auto count_stop = venue->LookupPendingPlacement(pending);
+    ASSERT_OK(count_stop);
+    EXPECT_TRUE(count_stop->found.empty());
+    EXPECT_EQ(http->Requests().size(), 2u);
+
+    // (c) empty Page 2 stops cleanly.
+    http->ClearRequests();
+    http->Push(R"({"error":[],"result":{"open":{}}})");
+    http->Push(make_closed_page("O-E1-", 50, "1699999900.0", "1699999950.0"));
+    http->Push(R"({"error":[],"result":{"closed":{}}})");
+    auto empty_stop = venue->LookupPendingPlacement(pending);
+    ASSERT_OK(empty_stop);
+    EXPECT_TRUE(empty_stop->found.empty());
+    EXPECT_EQ(http->Requests().size(), 3u);
+
+    // 4. Loop-termination guards against stalled pages and runaway responses:
+    // (a) duplicate order IDs on Page 2 (`!any_new`) stop immediately;
+    http->ClearRequests();
+    const std::string dup_page =
+        make_closed_page("O-DUP-", 50, "1699999900.0", "1699999950.0");
+    http->Push(R"({"error":[],"result":{"open":{}}})");
+    http->Push(dup_page);
+    http->Push(dup_page);
+    auto stalled = venue->LookupPendingPlacement(pending);
+    ASSERT_OK(stalled);
+    EXPECT_TRUE(stalled->found.empty());
+    EXPECT_EQ(http->Requests().size(), 3u);
+
+    // (b) max-page cap (`kMaxClosedOrdersPages = 20`) stops boundedly even if
+    // a mock returns endless fresh pages.
+    http->ClearRequests();
+    http->Push(R"({"error":[],"result":{"open":{}}})");
+    for (int p = 0; p < 25; ++p) {
+        http->Push(make_closed_page("O-INF-" + std::to_string(p) + "-", 50,
+                                    "1699999900.0", "1699999950.0"));
+    }
+    auto capped = venue->LookupPendingPlacement(pending);
+    ASSERT_OK(capped);
+    EXPECT_TRUE(capped->found.empty());
+    EXPECT_EQ(http->Requests().size(), 21u);  // 1 OpenOrders + 20 ClosedOrders
+}
+
+TEST_F(KrakenTradingVenueTest,
+       CancelAllBatchesOneHundredTwentyOpenOrdersIntoFiftyFiftyTwenty) {
+    auto venue = Make({"BTC/USD"});
+
+    // 0 open orders makes no CancelOrderBatch call.
+    http->ClearRequests();
+    http->Push(R"({"error":[],"result":{"open":{}}})");
+    auto none = venue->CancelAll();
+    ASSERT_OK(none);
+    EXPECT_TRUE(none->empty());
+    EXPECT_EQ(http->Requests().size(), 1u);
+
+    // 120 open BTC/USD orders (plus 1 unconfigured ETH/USD order) cancel in
+    // 3 CancelOrderBatch calls of 50 + 50 + 20 IDs.
+    std::string open_json = R"({"error":[],"result":{"open":{)";
+    std::vector<std::string> expected_ids;
+    expected_ids.reserve(120);
+    for (int i = 0; i < 120; ++i) {
+        char buf[16];
+        std::snprintf(buf, sizeof buf, "O-BATCH-%03d", i);
+        expected_ids.emplace_back(buf);
+        if (i > 0) open_json += ',';
+        open_json += "\"" + expected_ids.back() +
+                     R"(":{"status":"open","opentm":1700000000,)"
+                     R"("descr":{"pair":"XBTUSD","type":"buy",)"
+                     R"("ordertype":"limit","price":"49000.0"},)"
+                     R"("vol":"0.01","vol_exec":"0"})";
+    }
+    open_json +=
+        R"(,"O-ETH-SKIP":{"status":"open","opentm":1700000000,)"
+        R"("descr":{"pair":"XETHZUSD","type":"buy","ordertype":"limit",)"
+        R"("price":"2000.0"},"vol":"1.0","vol_exec":"0"}}}})";
+
+    http->ClearRequests();
+    http->Push(open_json);
+    http->Push(R"({"error":[],"result":{"count":50}})");
+    http->Push(R"({"error":[],"result":{"count":50}})");
+    http->Push(R"({"error":[],"result":{"count":20}})");
+
+    auto cancelled = venue->CancelAll();
+    ASSERT_OK(cancelled);
+    EXPECT_EQ(*cancelled, expected_ids);
+
+    const auto reqs = http->Requests();
+    ASSERT_EQ(reqs.size(), 4u);
+    EXPECT_EQ(reqs[0].url, "https://api.kraken.test/0/private/OpenOrders");
+    std::uint64_t prev_nonce =
+        std::stoull(ParseForm(reqs[0].body).at("nonce"));
+
+    const std::size_t batch_sizes[3] = {50, 50, 20};
+    std::size_t offset = 0;
+    for (std::size_t b = 0; b < 3; ++b) {
+        const auto& r = reqs[b + 1];
+        EXPECT_EQ(r.method, net::HttpMethod::kPost);
+        EXPECT_EQ(r.url,
+                  "https://api.kraken.test/0/private/CancelOrderBatch");
+        EXPECT_EQ(r.headers.at("Content-Type"), "application/json");
+        EXPECT_EQ(r.headers.at("API-Key"), kTestKey);
+        ExpectNoSecretsIn(r.body);
+
+        auto parsed = util::ParseJson(r.body);
+        ASSERT_OK(parsed);
+        ASSERT_TRUE(parsed->is_object());
+        ASSERT_TRUE((*parsed)["nonce"].is_number_integer());
+        const auto nonce = (*parsed)["nonce"].get<std::uint64_t>();
+        EXPECT_GT(nonce, prev_nonce);
+        prev_nonce = nonce;
+
+        auto expected_sig = trading::SignKrakenRequest(
+            "/0/private/CancelOrderBatch", std::to_string(nonce), r.body,
+            kTestSecret);
+        ASSERT_OK(expected_sig);
+        EXPECT_EQ(r.headers.at("API-Sign"), *expected_sig);
+
+        const auto& orders = (*parsed)["orders"];
+        ASSERT_TRUE(orders.is_array());
+        ASSERT_EQ(orders.size(), batch_sizes[b]);
+        for (std::size_t j = 0; j < batch_sizes[b]; ++j) {
+            EXPECT_EQ(orders[j].get<std::string>(), expected_ids[offset + j]);
+        }
+        offset += batch_sizes[b];
+    }
+}
+
+TEST_F(KrakenTradingVenueTest,
+       CancelAllBatchFailureFallsBackToSingleCancelsAndReportsOutcomes) {
+    auto venue = Make({"BTC/USD"});
+
+    const auto make_open_list = [](int count, const std::string& extra = {}) {
+        std::string out = R"({"error":[],"result":{"open":{)";
+        for (int i = 0; i < count; ++i) {
+            char buf[16];
+            std::snprintf(buf, sizeof buf, "O-B1-%03d", i);
+            if (i > 0) out += ',';
+            out += std::string("\"") + buf +
+                   R"(":{"status":"open","opentm":1700000000,)"
+                   R"("descr":{"pair":"XBTUSD","type":"buy",)"
+                   R"("ordertype":"limit","price":"49000.0"},)"
+                   R"("vol":"0.01","vol_exec":"0"})";
+        }
+        if (!extra.empty()) {
+            if (count > 0) out += ',';
+            out += extra;
+        }
+        out += "}}}";
+        return out;
+    };
+
+    // 1. 54 open orders (`50 + 4`): Batch 1 (50) succeeds via CancelOrderBatch;
+    // Batch 2 (4: cancelled, already-filled, post-only-closed, rate-limited)
+    // fails CancelOrderBatch with a network error and falls back to 4
+    // individual CancelOrder calls, reporting 51 cancelled and 1 failure.
+    const std::string batch2_entries = R"(
+        "O-Z1-OK":{"status":"open","opentm":1700000001,
+                   "descr":{"pair":"XBTUSD","type":"buy","ordertype":"limit",
+                            "price":"49000.0"},"vol":"0.01","vol_exec":"0"},
+        "O-Z2-FILL":{"status":"open","opentm":1700000002,
+                     "descr":{"pair":"XBTUSD","type":"sell","ordertype":"limit",
+                              "price":"51000.0"},"vol":"0.01","vol_exec":"0"},
+        "O-Z3-POST":{"status":"open","opentm":1700000003,
+                     "descr":{"pair":"XBTUSD","type":"buy","ordertype":"limit",
+                              "price":"50000.0"},"vol":"0.01","vol_exec":"0"},
+        "O-Z4-FAIL":{"status":"open","opentm":1700000004,
+                     "descr":{"pair":"XBTUSD","type":"sell","ordertype":"limit",
+                              "price":"52000.0"},"vol":"0.01","vol_exec":"0"})";
+    http->ClearRequests();
+    http->Push(make_open_list(50, batch2_entries));
+    http->Push(R"({"error":[],"result":{"count":50}})");  // Batch 1 ok
+    http->PushError({types::ErrorCategory::kNetwork, "connection reset",
+                     std::nullopt, std::nullopt, std::nullopt});  // Batch 2 err
+    http->Push(R"({"error":[],"result":{"count":1}})");           // O-Z1-OK
+    http->Push(R"({"error":["EOrder:Unknown order"]})");          // O-Z2-FILL
+    http->Push(R"({"error":[],"result":{"O-Z2-FILL":{
+        "status":"closed","opentm":1700000002,"closetm":1700000005,
+        "descr":{"pair":"XBTUSD","type":"sell","ordertype":"limit",
+                 "price":"51000.0"},
+        "vol":"0.01","vol_exec":"0.01","cost":"510.0"
+    }}})");
+    http->Push(R"({"error":[],"result":{"count":0}})");  // O-Z3-POST
+    http->Push(R"({"error":[],"result":{"O-Z3-POST":{
+        "status":"canceled","reason":"Post only order","opentm":1700000003,
+        "closetm":1700000003.1,
+        "descr":{"pair":"XBTUSD","type":"buy","ordertype":"limit",
+                 "price":"50000.0"},
+        "vol":"0.01","vol_exec":"0"
+    }}})");
+    http->Push(R"({"error":["EOrder:Rate limit exceeded"]})");  // O-Z4-FAIL
+
+    auto mixed = venue->CancelAll();
+    ASSERT_FALSE(mixed);
+    EXPECT_EQ(mixed.error().category, types::ErrorCategory::kRateLimit);
+    EXPECT_NE(
+        mixed.error().message.find("1 of 54 cancels failed; 51 cancelled"),
+        std::string::npos);
+    ExpectNoSecretsIn(mixed.error().ToString());
+
+    // 2. Unparseable 200 CancelOrderBatch replies (HTML, missing count, bad
+    // count, count > batch_size) also fall back cleanly to one-by-one
+    // CancelOrder and succeed when individual cancels succeed.
+    for (const char* bad_batch_reply : {
+             "<html>bad gateway</html>",
+             R"({"error":[],"result":{}})",
+             R"({"error":[],"result":{"count":-1}})",
+             R"({"error":[],"result":{"count":3}})",
+             R"({"error":[],"result":{"count":1,"pending":"yes"}})",
+         }) {
+        http->ClearRequests();
+        http->Push(R"({"error":[],"result":{"open":{
+            "O-F1":{"status":"open","opentm":1700000000,
+                    "descr":{"pair":"XBTUSD","type":"buy","ordertype":"limit",
+                             "price":"49000.0"},"vol":"0.01","vol_exec":"0"},
+            "O-F2":{"status":"open","opentm":1700000001,
+                    "descr":{"pair":"XBTUSD","type":"sell","ordertype":"limit",
+                             "price":"51000.0"},"vol":"0.01","vol_exec":"0"}
+        }}})");
+        http->Push(bad_batch_reply);
+        http->Push(R"({"error":[],"result":{"count":1}})");
+        http->Push(R"({"error":["EOrder:Unknown order"]})");
+        http->Push(R"({"error":[],"result":{"O-F2":{
+            "status":"closed","opentm":1700000001,"closetm":1700000002,
+            "descr":{"pair":"XBTUSD","type":"sell","ordertype":"limit",
+                     "price":"51000.0"},
+            "vol":"0.01","vol_exec":"0.01","cost":"510.0"
+        }}})");
+        auto recovered = venue->CancelAll();
+        ASSERT_OK(recovered);
+        EXPECT_EQ(*recovered, std::vector<std::string>{"O-F1"});
+    }
+
+    // 3. Partial batch count (`count: 1` for 2 orders where O-P1 cancelled and
+    // O-P2 already filled) inspects QueryOrders and credits O-P1 without error.
+    http->ClearRequests();
+    http->Push(R"({"error":[],"result":{"open":{
+        "O-P1":{"status":"open","opentm":1700000000,
+                "descr":{"pair":"XBTUSD","type":"buy","ordertype":"limit",
+                         "price":"49000.0"},"vol":"0.01","vol_exec":"0"},
+        "O-P2":{"status":"open","opentm":1700000001,
+                "descr":{"pair":"XBTUSD","type":"sell","ordertype":"limit",
+                         "price":"51000.0"},"vol":"0.01","vol_exec":"0"}
+    }}})");
+    http->Push(R"({"error":[],"result":{"count":1}})");
+    http->Push(R"({"error":[],"result":{"O-P1":{
+        "status":"canceled","opentm":1700000000,"closetm":1700000002,
+        "descr":{"pair":"XBTUSD","type":"buy","ordertype":"limit",
+                 "price":"49000.0"},
+        "vol":"0.01","vol_exec":"0"
+    }}})");
+    http->Push(R"({"error":[],"result":{"O-P2":{
+        "status":"closed","opentm":1700000001,"closetm":1700000002,
+        "descr":{"pair":"XBTUSD","type":"sell","ordertype":"limit",
+                 "price":"51000.0"},
+        "vol":"0.01","vol_exec":"0.01","cost":"510.0"
+    }}})");
+    auto partial_ok = venue->CancelAll();
+    ASSERT_OK(partial_ok);
+    EXPECT_EQ(*partial_ok, std::vector<std::string>{"O-P1"});
 }
 
 TEST_F(KrakenTradingVenueTest, ParsesOpenAndClosedOrdersViaGetOrder) {

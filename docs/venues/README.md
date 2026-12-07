@@ -264,7 +264,8 @@ kept in `[paper] default_quote_asset` (default `USD`).
   has it) over the v2 WebSocket. No public trade history.
 - **Trading** (`KrakenTradingVenue`) posts signed requests to
   `/0/private/*`: `API-Key` and `API-Sign`, an HMAC-SHA512 over the path and
-  a SHA-256 of the `nonce` and form body. Live `run` is on by default; set
+  a SHA-256 of the `nonce` and body (form-encoded, or JSON for
+  `CancelOrderBatch`). Live `run` is on by default; set
   `[kraken] live_trading = false` to turn it off.
 - **Nonces:** nonce assignment and the HTTP round trip share one lock per
   venue instance, so threads never deliver nonces out of order when the API
@@ -274,7 +275,9 @@ kept in `[paper] default_quote_asset` (default `USD`).
 - **Orders:** market, limit (GTC, IOC or FOK) and stop (`stop-loss`, GTC
   only, trigger in `price`). Kraken has no day orders and no OCO pair on a
   held spot position (`PlaceOco` returns `kNotImplemented`). `order --test`
-  sends `AddOrder` with `validate=true`.
+  sends `AddOrder` with `validate=true`. `CancelAll` cancels open orders on
+  `[general] symbols` in batches of up to 50 IDs with `CancelOrderBatch`,
+  falling back to `CancelOrder` one by one for any batch that fails.
 - **Post-only** is sent as `oflags=post`. Kraken normally accepts a crossing
   post-only order with a `txid` and cancels it at once with reason `"Post
   only order"`; Kestrel maps that cancel (`cum_qty == 0`) to `kRejected` on
@@ -305,7 +308,9 @@ kept in `[paper] default_quote_asset` (default `USD`).
 - **Client order IDs:** each order gets a `cl_ord_id`, either `kst<tag><n>`
   (at most 18 characters) or the caller's own (a UUID, or 1-18 letters,
   digits, `-` or `_`). When a placement ends without an answer, the venue
-  looks it up in `OpenOrders` and `ClosedOrders`.
+  looks it up in `OpenOrders` and `ClosedOrders`, paging `ClosedOrders` with
+  `ofs` until the order is found, the 5-minute window is covered, or no closed
+  orders remain.
 - **Rate limits:** private reads draw from a counter sized below Kraken's
   Starter tier (max 15, decaying 0.33/s). Once `StreamExecutions` confirms
   `live = true`, live `run` drops to its 30 s REST backstop poll (polling every
