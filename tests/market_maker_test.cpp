@@ -35,10 +35,28 @@ class CancelVenue : public RecordingVenue {
         cancels_before.push_back(cancelled.size());
         return RecordingVenue::PlaceOrder(request);
     }
+    using RecordingVenue::GetOrder;
+    types::Result<types::OrderStatus> GetOrder(
+        const std::string& order_id) override {
+        checked_orders.push_back(order_id);
+        if (on_get_order) {
+            on_get_order(order_id);
+        }
+        return RecordingVenue::GetOrder(order_id);
+    }
+    types::Result<std::vector<types::Balance>> GetBalances() override {
+        if (on_get_balances) {
+            on_get_balances();
+        }
+        return RecordingVenue::GetBalances();
+    }
 
     types::Result<CancelOutcome> outcome = CancelOutcome::kCancelled;
     std::map<std::string, types::Result<CancelOutcome>> outcomes;
     std::vector<std::string> cancelled;
+    std::vector<std::string> checked_orders;
+    std::function<void(const std::string&)> on_get_order;
+    std::function<void()> on_get_balances;
     // For each order placed, how many cancels had been sent before it.
     std::vector<std::size_t> cancels_before;
 };
@@ -998,18 +1016,20 @@ TEST(MarketMakerTest, NothingIsBookedWhileTheVenueCannotBeAsked) {
     }
 }
 
-TEST(MarketMakerTest, OneOrderIsCheckedPerQuote) {
-    Maker m("1");  // both sides quoted, both filled at once
+TEST(MarketMakerTest, UpToFourDueOrdersAreCheckedPerQuote) {
+    auto p = Params();
+    p.levels = 3;  // three bids and three asks, all six filled at once
+    Maker m("2", p);
     m.context.venue.ack_state = OrderState::kFilled;
     m.Quote("99.99", "100.01");
     m.context.venue.ack_state = OrderState::kNew;
     m.context.now += std::chrono::seconds(61);
     m.Quote("99.99", "100.01");
-    EXPECT_EQ(m.context.venue.get_order_calls, 1);
-    m.Quote("99.99", "100.01");  // the other, on the next quote
-    EXPECT_EQ(m.context.venue.get_order_calls, 2);
-    m.Quote("99.99", "100.01");  // both checked this minute
-    EXPECT_EQ(m.context.venue.get_order_calls, 2);
+    EXPECT_EQ(m.context.venue.get_order_calls, 4);
+    m.Quote("99.99", "100.01");  // the remaining two, on the next quote
+    EXPECT_EQ(m.context.venue.get_order_calls, 6);
+    m.Quote("99.99", "100.01");  // all six checked this minute
+    EXPECT_EQ(m.context.venue.get_order_calls, 6);
 }
 
 TEST(MarketMakerTest, AnOrderTheVenueSaysArrivedInFullIsDropped) {
@@ -2315,6 +2335,363 @@ TEST(MarketMakerProtectionTest,
     }
     ASSERT_EQ(MarketOrders(m).size(), 2u);  // 0.5 still held: sold again
     EXPECT_EQ(MarketOrders(m)[1].quantity, D("0.5"));
+}
+
+// #49: Several due unconfirmed orders are checked on one quote (not blocked
+// behind the first), while a larger burst caps GetOrder calls at 4 per quote
+// and rotates never-checked / oldest-checked orders across quotes within a
+// minute.
+TEST(MarketMakerTest,
+     DueUnconfirmedOrdersAreCheckedInCappedBatchesAndRotateWithinAMinute) {
+    // 1. Three due orders checked on a single quote: order-1 is unknown
+    // (kNotFound), order-2 cancelled unfilled, and order-3 filled 0.2 instead
+    // of 0.5 -> order-2 and order-3 reconcile immediately on that quote.
+    {
+        auto p = Params();
+        p.levels = 3;
+        p.max_inventory = D("1.5");
+        Maker m("0", p);
+        m.context.venue.ack_state = OrderState::kFilled;
+        m.Quote("99.99", "100.01");  // order-1, order-2, order-3 (1.5 held)
+        m.context.venue.ack_state = OrderState::kNew;
+        ASSERT_EQ(m.Orders().size(), 3u);
+
+        types::OrderStatus o2 = StatusOf("order-2", OrderState::kCancelled);
+        o2.side = Side::kBuy;
+        m.context.venue.order_states["order-2"] = o2;
+        types::OrderStatus o3 = StatusOf("order-3", OrderState::kFilled);
+        o3.side = Side::kBuy;
+        o3.filled_quantity = D("0.2");
+        o3.average_fill_price = D("99.80");
+        m.context.venue.order_states["order-3"] = o3;
+
+        m.context.now += seconds(61);
+        const auto before = m.Orders().size();
+        m.Quote("99.99", "100.01");
+        EXPECT_EQ(
+            m.context.venue.checked_orders,
+            (std::vector<std::string>{"order-1", "order-2", "order-3"}));
+        // Only 0.5 + 0.2 = 0.7 remains reserved (0.8 buy room left), so two
+        // bids (0.5 and 0.3) are placed on that same quote.
+        ASSERT_EQ(m.Orders().size() - before, 2u);
+        EXPECT_EQ(m.Orders()[before].quantity, D("0.5"));
+        EXPECT_EQ(m.Orders()[before + 1].quantity, D("0.3"));
+    }
+
+    // 2. Six due orders cap at 4 GetOrder calls on Quote 1, rotate the
+    // remaining 2 never-checked orders on Quote 2 one second later, throttle
+    // all 6 until a minute has passed, and sort oldest-checked first.
+    {
+        auto p = Params();
+        p.levels = 6;
+        p.max_inventory = D("3");
+        Maker m("0", p);
+        m.context.venue.ack_state = OrderState::kFilled;
+        m.Quote("99.99", "100.01");  // order-1 .. order-6 (all 3.0 room held)
+        m.context.venue.ack_state = OrderState::kNew;
+        ASSERT_EQ(m.Orders().size(), 6u);
+
+        m.context.now += seconds(61);
+        m.Quote("99.99", "100.01");
+        EXPECT_EQ(m.context.venue.checked_orders,
+                  (std::vector<std::string>{"order-1", "order-2", "order-3",
+                                            "order-4"}));
+
+        m.context.venue.checked_orders.clear();
+        m.context.now += seconds(1);  // t = 62 s: order-5 and order-6 due
+        m.Quote("99.99", "100.01");
+        EXPECT_EQ(m.context.venue.checked_orders,
+                  (std::vector<std::string>{"order-5", "order-6"}));
+
+        m.context.venue.checked_orders.clear();
+        m.context.now += seconds(1);  // t = 63 s: all 6 throttled (< 60 s)
+        m.Quote("99.99", "100.01");
+        EXPECT_TRUE(m.context.venue.checked_orders.empty());
+
+        // Advance to t = 121 s: order-1..4 due (checked at 61 s), order-5..6
+        // still 1 s shy of 60 s (checked at 62 s).
+        m.context.now += seconds(58);
+        m.Quote("99.99", "100.01");
+        EXPECT_EQ(m.context.venue.checked_orders,
+                  (std::vector<std::string>{"order-1", "order-2", "order-3",
+                                            "order-4"}));
+
+        // Silence until t = 200 s: all 6 due again, with order-5..6 oldest
+        // (checked at 62 s vs 121 s), so order-5..6 go ahead of order-1..2.
+        m.context.venue.checked_orders.clear();
+        m.context.now += seconds(79);
+        m.Quote("99.99", "100.01");
+        EXPECT_EQ(m.context.venue.checked_orders,
+                  (std::vector<std::string>{"order-5", "order-6", "order-1",
+                                            "order-2"}));
+
+        m.context.venue.checked_orders.clear();
+        m.context.now += seconds(1);
+        m.Quote("99.99", "100.01");
+        EXPECT_EQ(m.context.venue.checked_orders,
+                  (std::vector<std::string>{"order-3", "order-4"}));
+    }
+}
+
+// Helper for #48: starts with 1 ZEC, buys 1 ZEC (mInventory = 2, Position =
+// +1 @ 100), has a 0.5 ask quote closed kFilled with no OnFill and GetOrder
+// answering kNotFound, then triggers stop_loss to send a 0.5 market sell exit
+// whose GetOrder also answers kNotFound.
+struct LostExitAndSameSideAsk : Maker {
+    explicit LostExitAndSameSideAsk(
+        OrderState exit_ack_state = OrderState::kNew)
+        : Maker("1", [] {
+              auto p = Params();
+              p.protection.stop_loss = true;
+              return p;
+          }()) {
+        strategy.OnFill(context, FillOf(Side::kBuy, "1", "setup-buy"));
+        Quote("99.99", "100.01");  // order-1 bid 0.5, order-2 ask 0.5
+        types::OrderStatus ask_filled =
+            StatusOf("order-2", OrderState::kFilled);
+        ask_filled.side = Side::kSell;
+        ask_filled.filled_quantity = D("0.5");
+        ask_filled.average_fill_price = D("100.10");
+        strategy.OnOrderUpdate(context, ask_filled);
+
+        context.now += seconds(5);
+        context.venue.ack_state = exit_ack_state;
+        Quote("99.50", "99.52");  // pulls order-1, exits remaining 0.5: order-3
+        context.venue.ack_state = OrderState::kNew;
+    }
+
+    types::Decimal Held() const {
+        return strategy.HeldPositions()->at(kSymbol);
+    }
+};
+
+TEST(MarketMakerProtectionTest,
+     LostExitAndLostSameSideQuoteSettleFromBalanceWithoutDoubleCount) {
+    // 1. Ambiguous 1.5 balance (either the 0.5 ask quote or the 0.5 exit
+    // filled): holds off until 30 min, settles inventory to 1.5, re-exits the
+    // remaining +0.5 position at once, and skips a late OnFill on either order.
+    for (const auto exit_ack : {OrderState::kNew, OrderState::kFilled}) {
+        for (const char* late_id : {"order-2", "order-3"}) {
+            LostExitAndSameSideAsk m(exit_ack);
+            ASSERT_EQ(MarketOrders(m).size(), 1u);
+            EXPECT_EQ(MarketOrders(m)[0].quantity, D("0.5"));
+            m.context.venue.balances = {
+                {"ZEC", D("1.5"), D("1.5"), D("0")},
+                {"USDT", D("1000"), D("1000"), D("0")}};
+
+            for (int i = 0; i < 29; ++i) {
+                m.context.now += minutes(1);
+                m.Quote("99.50", "99.52");
+            }
+            EXPECT_EQ(MarketOrders(m).size(), 1u);
+            EXPECT_EQ(m.Held(), D("2"));
+
+            m.context.now += minutes(2);
+            m.Quote("99.50", "99.52");
+            EXPECT_EQ(m.Held(), D("1.5"));
+            ASSERT_EQ(MarketOrders(m).size(), 2u);
+            EXPECT_EQ(MarketOrders(m)[1].quantity, D("0.5"));
+
+            // Late OnFill for the quote or the exit is skipped, not double
+            // counted!
+            types::Fill late = FillOf(Side::kSell, "0.5", late_id);
+            late.price = D("100.10");
+            m.strategy.OnFill(m.context, late);
+            EXPECT_EQ(m.Held(), D("1.5"));
+
+            // Replacement exit order-4 fills -> ends flat at venue's 1.0.
+            m.context.venue.balances[0].total = D("1");
+            m.strategy.OnFill(m.context, FillOf(Side::kSell, "0.5", "order-4"));
+            EXPECT_EQ(m.Held(), D("1"));
+            EXPECT_FALSE(m.strategy.BusyWithOrders());
+        }
+    }
+
+    // 2. Both filled (balance 1.0) and neither filled (balance 2.0), plus
+    // combined delta > remaining_exit (balance 1.2 while an opposite-side
+    // unconfirmed bid holds settlement until 30 min).
+    {
+        LostExitAndSameSideAsk both;
+        both.context.venue.balances = {{"ZEC", D("1"), D("1"), D("0")},
+                                       {"USDT", D("1000"), D("1000"), D("0")}};
+        both.context.now += minutes(12);
+        both.Quote("99.50", "99.52");
+        EXPECT_EQ(both.Held(), D("1"));
+        EXPECT_EQ(MarketOrders(both).size(), 1u);
+        both.strategy.OnFill(both.context,
+                             FillOf(Side::kSell, "0.5", "order-2"));
+        both.strategy.OnFill(both.context,
+                             FillOf(Side::kSell, "0.5", "order-3"));
+        EXPECT_EQ(both.Held(), D("1"));
+
+        LostExitAndSameSideAsk neither;
+        neither.context.venue.balances = {
+            {"ZEC", D("2"), D("2"), D("0")},
+            {"USDT", D("1000"), D("1000"), D("0")}};
+        neither.context.now += minutes(12);
+        neither.Quote("99.50", "99.52");
+        EXPECT_EQ(neither.Held(), D("2"));
+        ASSERT_EQ(MarketOrders(neither).size(), 2u);
+        EXPECT_EQ(MarketOrders(neither)[1].quantity, D("1"));
+
+        auto p = Params();
+        p.protection.stop_loss = true;
+        Maker over("1", p);
+        over.strategy.OnFill(over.context, FillOf(Side::kBuy, "1", "setup"));
+        over.context.venue.ack_state = OrderState::kFilled;
+        over.Quote("99.99", "100.01");  // order-1 bid 0.5, order-2 ask 0.5
+        over.context.venue.ack_state = OrderState::kNew;
+        over.context.now += seconds(5);
+        over.Quote("99.50", "99.52");  // order-3 market sell 0.5
+        over.context.venue.balances = {
+            {"ZEC", D("1.2"), D("1.2"), D("0")},
+            {"USDT", D("1000"), D("1000"), D("0")}};
+        over.context.now += minutes(31);
+        over.Quote("99.50", "99.52");  // books 0.5 on order-3 + 0.3 on order-2
+        EXPECT_EQ(over.strategy.HeldPositions()->at(kSymbol), D("1.2"));
+        ASSERT_EQ(MarketOrders(over).size(), 2u);
+        EXPECT_EQ(MarketOrders(over)[1].quantity, D("0.2"));
+        over.strategy.OnFill(over.context,
+                             FillOf(Side::kSell, "0.5", "order-2"));
+        over.strategy.OnFill(over.context,
+                             FillOf(Side::kSell, "0.3", "order-3"));
+        EXPECT_EQ(over.strategy.HeldPositions()->at(kSymbol), D("1.2"));
+    }
+
+    // 3. Buy-side lost exit + lost same-side bid quote with a base-asset fee
+    // (0.5 bought less 0.0005 ZEC fee -> 1.4995 held): settles to 1.4995,
+    // re-exits the remaining -0.5 short, and skips late partial OnFills.
+    for (const char* late_id : {"order-1", "order-3"}) {
+        auto p = Params();
+        p.protection.stop_loss = true;
+        Maker m("2", p);
+        m.strategy.OnFill(m.context, FillOf(Side::kSell, "1", "setup-sell"));
+        m.Quote("99.99", "100.01");  // order-1 bid 0.5, order-2 ask 0.5
+        types::OrderStatus bid_filled =
+            StatusOf("order-1", OrderState::kFilled);
+        bid_filled.side = Side::kBuy;
+        bid_filled.filled_quantity = D("0.5");
+        bid_filled.average_fill_price = D("99.90");
+        m.strategy.OnOrderUpdate(m.context, bid_filled);
+
+        m.context.now += seconds(5);
+        m.Quote("100.48", "100.50");  // pulls order-2, market buys 0.5: order-3
+        ASSERT_EQ(MarketOrders(m).size(), 1u);
+        EXPECT_EQ(MarketOrders(m)[0].side, Side::kBuy);
+        EXPECT_EQ(MarketOrders(m)[0].quantity, D("0.5"));
+
+        m.context.venue.balances = {{"ZEC", D("1.4995"), D("1.4995"), D("0")},
+                                    {"USDT", D("1000"), D("1000"), D("0")}};
+        m.context.now += minutes(31);
+        m.Quote("100.48", "100.50");
+        EXPECT_EQ(m.strategy.HeldPositions()->at(kSymbol), D("1.4995"));
+        ASSERT_EQ(MarketOrders(m).size(), 2u);
+        EXPECT_EQ(MarketOrders(m)[1].side, Side::kBuy);
+        EXPECT_EQ(MarketOrders(m)[1].quantity, D("0.5"));
+
+        types::Fill part1 = FillOf(Side::kBuy, "0.2", late_id);
+        part1.fee = D("0.0002");
+        part1.fee_asset = "ZEC";
+        types::Fill part2 = FillOf(Side::kBuy, "0.3", late_id);
+        part2.fee = D("0.0003");
+        part2.fee_asset = "ZEC";
+        m.strategy.OnFill(m.context, part1);
+        m.strategy.OnFill(m.context, part2);
+        EXPECT_EQ(m.strategy.HeldPositions()->at(kSymbol), D("1.4995"));
+    }
+}
+
+TEST(MarketMakerProtectionTest,
+     SynchronousOnFillDuringGetOrderOrGetBalancesDoesNotDangle) {
+    // 1. Synchronous OnFill inside GetOrder for an mUnconfirmed quote fill
+    // (both when GetOrder returns kFilled past 11m and when it errors).
+    for (const bool known_on_venue : {true, false}) {
+        Maker m("1");
+        m.context.venue.ack_state = OrderState::kFilled;
+        m.Quote("99.99", "100.01");  // order-1 bid 0.5, order-2 ask 0.5
+        m.context.venue.ack_state = OrderState::kNew;
+        if (known_on_venue) {
+            types::OrderStatus st = StatusOf("order-1", OrderState::kFilled);
+            st.side = Side::kBuy;
+            st.filled_quantity = D("0.5");
+            st.average_fill_price = D("99.90");
+            m.context.venue.order_states["order-1"] = st;
+        } else {
+            m.context.venue.get_order_error = types::ErrorCategory::kNetwork;
+        }
+        m.context.venue.on_get_order = [&](const std::string& id) {
+            if (id == "order-1") {
+                m.context.venue.on_get_order = nullptr;
+                m.strategy.OnFill(m.context,
+                                  FillOf(Side::kBuy, "0.5", "order-1"));
+            }
+        };
+        m.context.now += minutes(12);
+        m.Quote("99.99", "100.01");
+        m.strategy.OnFill(m.context, FillOf(Side::kSell, "0.5", "order-2"));
+        EXPECT_EQ(m.strategy.HeldPositions()->at(kSymbol), D("1"));
+    }
+
+    // 2. Synchronous OnFill inside GetOrder for an active mExit.
+    {
+        auto p = Params();
+        p.protection.stop_loss = true;
+        Maker m("1", p);
+        m.strategy.OnFill(m.context, FillOf(Side::kBuy, "0.5"));
+        m.Quote("99.50", "99.52");  // order-1 market sell 0.5 (acked kNew)
+        ASSERT_EQ(MarketOrders(m).size(), 1u);
+        types::OrderStatus st = StatusOf("order-1", OrderState::kFilled);
+        st.side = Side::kSell;
+        st.filled_quantity = D("0.5");
+        m.context.venue.order_states["order-1"] = st;
+        m.context.venue.on_get_order = [&](const std::string& id) {
+            if (id == "order-1") {
+                m.context.venue.on_get_order = nullptr;
+                m.strategy.OnFill(m.context,
+                                  FillOf(Side::kSell, "0.5", "order-1"));
+            }
+        };
+        m.context.now += minutes(12);
+        m.Quote("99.50", "99.52");
+        EXPECT_EQ(m.strategy.HeldPositions()->at(kSymbol), D("1"));
+        EXPECT_EQ(MarketOrders(m).size(), 1u);
+    }
+
+    // 3. Synchronous OnFill inside GetBalances during ResolveMissingFill and
+    // ResolveMissingExit.
+    {
+        Maker mf("0");
+        mf.context.venue.ack_state = OrderState::kFilled;
+        mf.Quote("99.99", "100.01");  // order-1 bid 0.5
+        mf.context.venue.ack_state = OrderState::kNew;
+        mf.context.venue.balances = {{"ZEC", D("0.5"), D("0.5"), D("0")},
+                                     {"USDT", D("1000"), D("1000"), D("0")}};
+        mf.context.venue.on_get_balances = [&] {
+            mf.context.venue.on_get_balances = nullptr;
+            mf.strategy.OnFill(mf.context,
+                               FillOf(Side::kBuy, "0.5", "order-1"));
+        };
+        mf.context.now += minutes(12);
+        mf.Quote("99.99", "100.01");
+        EXPECT_EQ(mf.strategy.HeldPositions()->at(kSymbol), D("0.5"));
+
+        auto p = Params();
+        p.protection.stop_loss = true;
+        Maker me("1", p);
+        me.strategy.OnFill(me.context, FillOf(Side::kBuy, "0.5"));
+        me.Quote("99.50", "99.52");  // order-1 market sell 0.5
+        me.context.venue.balances = {{"ZEC", D("1"), D("1"), D("0")},
+                                     {"USDT", D("1000"), D("1000"), D("0")}};
+        me.context.venue.on_get_balances = [&] {
+            me.context.venue.on_get_balances = nullptr;
+            me.strategy.OnFill(me.context,
+                               FillOf(Side::kSell, "0.5", "order-1"));
+        };
+        me.context.now += minutes(12);
+        me.Quote("99.50", "99.52");
+        EXPECT_EQ(me.strategy.HeldPositions()->at(kSymbol), D("1"));
+        EXPECT_EQ(MarketOrders(me).size(), 1u);
+    }
 }
 
 TEST(MarketMakerTest,

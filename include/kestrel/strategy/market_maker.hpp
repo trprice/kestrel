@@ -246,10 +246,11 @@ class MarketMaker : public Strategy {
     void ExpectFills(const std::string& order_id, types::Side side,
                      const types::Decimal& filled, const types::Decimal& seen,
                      types::Timestamp now, const types::Decimal& price);
-    // Asks the venue about fills (and exits) unconfirmed for a while: corrects
-    // what an order filled to what the venue says, and books one that has not
-    // arrived long after the runner would have delivered it (see
-    // ReconcileUnconfirmed in the .cpp).
+    // Asks the venue about fills (and exits) unconfirmed for a while: checks up
+    // to kMaxReconcilePerQuote due orders a quote (oldest-checked first, each
+    // at most once a minute), corrects what an order filled to what the venue
+    // says, and books one that has not arrived long after the runner would have
+    // delivered it (see ReconcileUnconfirmed in the .cpp).
     void ReconcileUnconfirmed(Context& context);
     // Synthesizes a Fill for the `expected - seen` units of `order_id` not
     // delivered by OnFill, records it in mBookedUnseen, and applies it. Takes
@@ -263,7 +264,8 @@ class MarketMaker : public Strategy {
     // exit stays pending) on any other lookup error, which leaves the order
     // possibly still working, if balances cannot be read either, or if the
     // other fills outstanding leave the balance's answer open (for up to
-    // kSettleExitAfter, then it takes them as not filled).
+    // kSettleExitAfter, then it settles against the balance across the exit and
+    // any same-side unconfirmed quote fills, marking them in mBookedUnseen).
     bool ResolveMissingExit(Context& context, const types::Error& lookup_error,
                             types::Timestamp now);
     // The same for an unconfirmed quote fill (`order_id` in mUnconfirmed, not
@@ -272,7 +274,7 @@ class MarketMaker : public Strategy {
     // side's room and ExitPosition's size are not held for good. Held instead
     // while the other fills outstanding leave the answer open (see
     // ConfirmedByBalance). True if the entry was erased.
-    bool ResolveMissingFill(Context& context, const std::string& order_id,
+    bool ResolveMissingFill(Context& context, std::string order_id,
                             const types::Error& lookup_error,
                             types::Timestamp now);
     // The base asset's total on the venue, or nullopt if balances cannot be

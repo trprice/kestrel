@@ -4,6 +4,7 @@
 #include <cmath>
 #include <nlohmann/json.hpp>
 #include <stdexcept>
+#include <tuple>
 
 #include "kestrel/strategy/orders.hpp"
 #include "kestrel/util/json.hpp"
@@ -33,8 +34,9 @@ constexpr std::chrono::minutes kMaxOrderRetryInterval{5};
 // How long a reported fill may go without its OnFill before it is logged.
 constexpr std::chrono::seconds kUnconfirmedWarning{30};
 // An unconfirmed fill is checked with the venue after this long, and again
-// at most this often.
+// at most this often, up to kMaxReconcilePerQuote orders on one quote.
 constexpr std::chrono::seconds kReconcileAfter{60};
+constexpr std::size_t kMaxReconcilePerQuote = 4;
 // How long a cancel answered kAlreadyFilled waits for OnFill or OnOrderUpdate
 // before clearing the quote (past the default 30 s
 // RunnerOptions::fill_backstop_interval). If a longer backstop is configured,
@@ -47,9 +49,9 @@ constexpr std::chrono::seconds kCancelRaceTimeout{60};
 // cursor on: the copy is skipped, see mBookedUnseen).
 constexpr std::chrono::minutes kBookUnseenAfter{11};
 // A lost exit the balance cannot settle (other fills outstanding leave it
-// open) is settled after this long against mInventory alone, taking the
-// others as not filled: that keeps what is held in line with the balance,
-// and a held exit would otherwise block every exit after it.
+// open) is settled after this long against mInventory across the exit and any
+// same-side unconfirmed quote fills, marking those quote fills in
+// mBookedUnseen so a late OnFill is not counted twice.
 constexpr std::chrono::minutes kSettleExitAfter{30};
 // A booked fill's late copy is watched for this long, then forgotten.
 constexpr std::chrono::minutes kBookedUnseenKept{20};
@@ -1490,9 +1492,6 @@ std::optional<Decimal> MarketMaker::ConfirmedByBalance(
         return c < mInfo.min_order_size || c < mInfo.lot_size ? Decimal() : c;
     };
     if (others_unfilled) {
-        // A lost fill on the same side then reads as this one's: if its own
-        // copy arrives after all, it counts again (logged where this is
-        // used).
         return confirmed(mInventory);
     }
     // The expected inventory's least and greatest, over any mix of them.
@@ -1510,40 +1509,61 @@ bool MarketMaker::ResolveMissingExit(Context& context,
     // Only an order the venue says it does not have is settled from the
     // balance: after a timeout or a network error the exit may still be
     // working, and clearing it would let a second one go out.
-    if (lookup_error.category != types::ErrorCategory::kNotFound) {
+    if (!mExit || lookup_error.category != types::ErrorCategory::kNotFound) {
         return false;
     }
+    const std::string id = mExit->order_id;
     types::Error balance_error;
     const auto venue_total = VenueBaseTotal(context, balance_error);
+    if (!mExit || mExit->order_id != id) {
+        return true;
+    }
     if (!venue_total) {
         if (!mExit->balance_warned) {
             mExit->balance_warned = true;
             Log(context).Error(
                 "cannot check exit {} ({}) or read balances ({}); holding off",
-                mExit->order_id, lookup_error.ToString(),
-                balance_error.ToString());
+                id, lookup_error.ToString(), balance_error.ToString());
         }
         return false;
     }
-    const std::string id = mExit->order_id;
     const Side side = mExit->side;
     const Decimal seen = mExit->filled;
-    const Decimal remaining_exit = mExit->quantity - seen;
+    const Decimal remaining_exit = std::max(Decimal(), mExit->quantity - seen);
     const Decimal price = mExit->price;
     const types::Timestamp placed = mExit->placed;
     // A base balance moved from outside (a deposit, a manual trade) in the
     // meantime reads as the exit's fill: at most its remainder is booked.
     auto settled = ConfirmedByBalance(id, side, *venue_total, remaining_exit);
+    struct AbsorbedQuote {
+        std::string order_id;
+        Decimal seen;
+        Decimal missing;
+        types::Timestamp since{};
+        Decimal price;
+    };
+    std::vector<AbsorbedQuote> same_side;
     if (!settled && now - placed >= kSettleExitAfter) {
-        settled =
-            ConfirmedByBalance(id, side, *venue_total, remaining_exit, true);
+        Decimal same_side_missing;
+        for (const auto& [oid, pending] : mUnconfirmed) {
+            if (oid != id && pending.side == side &&
+                pending.expected > pending.seen) {
+                const Decimal missing = pending.expected - pending.seen;
+                same_side.push_back(
+                    {oid, pending.seen, missing, pending.since, pending.price});
+                same_side_missing += missing;
+            }
+        }
+        settled = ConfirmedByBalance(
+            id, side, *venue_total, remaining_exit + same_side_missing, true);
         Log(context).Error(
-            "exit {} still not settled after {} s; taking the other fills "
-            "outstanding as not filled, so the {} balance of {} settles it",
+            "exit {} still not settled after {} s; settling against the {} "
+            "balance of {} across the exit and {} same-side unconfirmed "
+            "order(s)",
             id,
             std::chrono::duration_cast<std::chrono::seconds>(now - placed)
                 .count(),
-            mBaseAsset, venue_total->ToString());
+            mBaseAsset, venue_total->ToString(), same_side.size());
     }
     if (!settled) {
         if (!mExit->ambiguous_warned) {
@@ -1559,21 +1579,26 @@ bool MarketMaker::ResolveMissingExit(Context& context,
     }
     const Decimal confirmed = *settled;
     mUnconfirmed.erase(id);
+    RememberClosedOrder(id);
     const auto elapsed =
         std::chrono::duration_cast<std::chrono::seconds>(now - placed).count();
-    if (confirmed.Sign() > 0) {
+    const Decimal exit_booked = std::min(confirmed, remaining_exit);
+    if (exit_booked.Sign() > 0) {
         Log(context).Error(
             "exit {} not found after {} s ({}), but the {} balance is {}; "
             "booking {}",
             id, elapsed, lookup_error.ToString(), mBaseAsset,
-            venue_total->ToString(), confirmed.ToString());
-        if (confirmed < remaining_exit) {
+            venue_total->ToString(), exit_booked.ToString());
+        if (exit_booked < remaining_exit) {
             mExit.reset();
         } else {
-            mExit->quantity = seen + confirmed;
+            mExit->quantity = seen + exit_booked;
         }
-        BookUnseenFill(context, id, side, seen + confirmed, seen, placed, price,
-                       now);
+        BookUnseenFill(context, id, side, seen + exit_booked, seen, placed,
+                       price, now);
+        if (remaining_exit - exit_booked < mInfo.lot_size) {
+            mBookedUnseen[id].quantity += remaining_exit - exit_booked;
+        }
     } else {
         Log(context).Error(
             "exit {} not found after {} s ({}), and the {} balance is still "
@@ -1582,11 +1607,34 @@ bool MarketMaker::ResolveMissingExit(Context& context,
             venue_total->ToString());
         mExit.reset();
     }
+    Decimal rest_to_book = confirmed - exit_booked;
+    for (const auto& q : same_side) {
+        mUnconfirmed.erase(q.order_id);
+        RememberClosedOrder(q.order_id);
+        const Decimal q_booked = std::min(rest_to_book, q.missing);
+        rest_to_book -= q_booked;
+        if (q_booked.Sign() > 0) {
+            BookUnseenFill(context, q.order_id, side, q.seen + q_booked, q.seen,
+                           q.since, q.price, now);
+        }
+        // Any part of `confirmed` booked under the exit (or an earlier
+        // same-side order) may in fact belong to `q`: mark up to
+        // `min(confirmed, q.missing)` (plus any sub-lot base-fee gap) in
+        // mBookedUnseen so a late OnFill for `q` is skipped as already counted.
+        Decimal q_max = std::min(confirmed, q.missing);
+        if (q_max.Sign() > 0 && q.missing - q_max < mInfo.lot_size) {
+            q_max = q.missing;
+        }
+        if (q_max > q_booked) {
+            auto& booked = mBookedUnseen[q.order_id];
+            booked.quantity += q_max - q_booked;
+            booked.at = now;
+        }
+    }
     return true;
 }
 
-bool MarketMaker::ResolveMissingFill(Context& context,
-                                     const std::string& order_id,
+bool MarketMaker::ResolveMissingFill(Context& context, std::string order_id,
                                      const types::Error& lookup_error,
                                      types::Timestamp now) {
     auto it = mUnconfirmed.find(order_id);
@@ -1597,6 +1645,10 @@ bool MarketMaker::ResolveMissingFill(Context& context,
     }
     types::Error balance_error;
     const auto venue_total = VenueBaseTotal(context, balance_error);
+    it = mUnconfirmed.find(order_id);
+    if (it == mUnconfirmed.end()) {
+        return true;
+    }
     if (!venue_total) {
         if (!it->second.balance_warned) {
             it->second.balance_warned = true;
@@ -1607,11 +1659,10 @@ bool MarketMaker::ResolveMissingFill(Context& context,
         }
         return false;
     }
-    const std::string id = order_id;  // `order_id` may refer into the map
     const Unconfirmed pending = it->second;
     const Decimal missing = pending.expected - pending.seen;
     const auto settled =
-        ConfirmedByBalance(id, pending.side, *venue_total, missing);
+        ConfirmedByBalance(order_id, pending.side, *venue_total, missing);
     if (!settled) {
         // Booking it here could book another order's fill under this one's
         // ID, and that order's own copy would then count it again: keep the
@@ -1622,7 +1673,7 @@ bool MarketMaker::ResolveMissingFill(Context& context,
                 "order {} not found ({}), and with other fills outstanding the "
                 "{} balance of {} cannot say whether it filled; its side keeps "
                 "the room for it",
-                id, lookup_error.ToString(), mBaseAsset,
+                order_id, lookup_error.ToString(), mBaseAsset,
                 venue_total->ToString());
         }
         return false;
@@ -1636,15 +1687,16 @@ bool MarketMaker::ResolveMissingFill(Context& context,
         Log(context).Error(
             "order {} not found after {} s ({}), but the {} balance is {}; "
             "booking {} of the {} missing",
-            id, elapsed, lookup_error.ToString(), mBaseAsset,
+            order_id, elapsed, lookup_error.ToString(), mBaseAsset,
             venue_total->ToString(), confirmed.ToString(), missing.ToString());
-        BookUnseenFill(context, id, pending.side, pending.seen + confirmed,
-                       pending.seen, pending.since, pending.price, now);
+        BookUnseenFill(context, std::move(order_id), pending.side,
+                       pending.seen + confirmed, pending.seen, pending.since,
+                       pending.price, now);
     } else {
         Log(context).Error(
             "order {} not found after {} s ({}), and the {} balance is still "
             "{}; dropping the {} expected",
-            id, elapsed, lookup_error.ToString(), mBaseAsset,
+            order_id, elapsed, lookup_error.ToString(), mBaseAsset,
             venue_total->ToString(), missing.ToString());
     }
     return true;
@@ -1671,57 +1723,93 @@ void MarketMaker::ReconcileUnconfirmed(Context& context) {
                         : "that side keeps the room for it");
         }
     }
-    // At most one GetOrder per quote for the unconfirmed fills, and one for an
-    // active exit (each with a GetBalances fallback on a long-missing order),
-    // so a slow venue cannot hold up quoting for long.
-    bool asked = false;
-    for (auto it = mUnconfirmed.begin(); it != mUnconfirmed.end() && !asked;) {
-        auto& [order_id, pending] = *it;
+    // Check up to kMaxReconcilePerQuote due unconfirmed orders per quote
+    // (never-checked / oldest-checked first, quote fills ahead of a tied exit,
+    // and each at most once a minute), so later orders do not wait behind an
+    // earlier one on a slow book while a burst cannot stall OnQuote.
+    struct DueOrder {
+        std::optional<types::Timestamp> checked;
+        bool is_exit = false;
+        types::Timestamp since{};
+        std::string id;
+    };
+    std::vector<DueOrder> due;
+    for (const auto& [order_id, pending] : mUnconfirmed) {
         if (now - pending.since < kReconcileAfter ||
             (pending.checked && now - *pending.checked < kReconcileAfter)) {
-            ++it;
             continue;
         }
-        pending.checked = now;
-        asked = true;
-        auto status = context.Venue().GetOrder(order_id);
+        due.push_back({pending.checked, mExit && mExit->order_id == order_id,
+                       pending.since, order_id});
+    }
+    std::ranges::sort(due, [](const DueOrder& a, const DueOrder& b) {
+        return std::tie(a.checked, a.is_exit, a.since, a.id) <
+               std::tie(b.checked, b.is_exit, b.since, b.id);
+    });
+    std::size_t queries = 0;
+    for (const DueOrder& entry : due) {
+        if (queries >= kMaxReconcilePerQuote) {
+            break;
+        }
+        auto it = mUnconfirmed.find(entry.id);
+        if (it == mUnconfirmed.end()) {
+            continue;
+        }
+        it->second.checked = now;
+        ++queries;
+        auto status = context.Venue().GetOrder(entry.id);
         if (!status) {
-            if (mExit && mExit->order_id == order_id &&
+            if (mExit && mExit->order_id == entry.id &&
                 now - mExit->placed >= kBookUnseenAfter &&
                 ResolveMissingExit(context, status.error(), now)) {
-                break;  // ResolveMissingExit erased order_id, invalidating it
+                continue;
             }
-            if ((!mExit || mExit->order_id != order_id) &&
-                ResolveMissingFill(context, order_id, status.error(), now)) {
-                break;  // erased order_id, invalidating it
+            if ((!mExit || mExit->order_id != entry.id) &&
+                ResolveMissingFill(context, entry.id, status.error(), now)) {
+                continue;
+            }
+            it = mUnconfirmed.find(entry.id);
+            if (it == mUnconfirmed.end()) {
+                continue;
             }
             // Without the venue's word nothing is booked: the side keeps the
             // room for it (or the exit stays pending), as before.
-            if (!pending.lookup_warned) {
-                pending.lookup_warned = true;
-                const bool is_exit = mExit && mExit->order_id == order_id;
+            if (!it->second.lookup_warned) {
+                it->second.lookup_warned = true;
+                const bool is_exit = mExit && mExit->order_id == entry.id;
                 context.Log().Warn("cannot check {} {} with the venue ({}); {}",
-                                   is_exit ? "exit" : "order", order_id,
+                                   is_exit ? "exit" : "order", entry.id,
                                    status.error().ToString(),
                                    is_exit ? "holding off until it settles"
                                            : "its side keeps the room for it");
             }
-            ++it;
             continue;
         }
+        it = mUnconfirmed.find(entry.id);
+        if (it == mUnconfirmed.end()) {
+            if (mExit && mExit->order_id == entry.id &&
+                !types::IsActive(status->state)) {
+                const Decimal filled = ReportedFill(*status, mExit->quantity);
+                if (filled < mExit->quantity || mExit->filled >= filled) {
+                    mExit.reset();
+                }
+            }
+            continue;
+        }
+        Unconfirmed& pending = it->second;
         const Decimal filled = ReportedFill(*status, pending.expected);
         if (filled < pending.expected) {
             // The acknowledgement assumed the size asked for; the venue
             // filled less (rounded, or a partial fill).
             context.Log().Warn("order {} filled {}, not the {} assumed",
-                               order_id, filled.ToString(),
+                               entry.id, filled.ToString(),
                                pending.expected.ToString());
             pending.expected = filled;
         }
         if (status->average_fill_price) {
             pending.price = *status->average_fill_price;
         }
-        if (mExit && mExit->order_id == order_id &&
+        if (mExit && mExit->order_id == entry.id &&
             !types::IsActive(status->state)) {
             if (filled < mExit->quantity || mExit->filled >= filled) {
                 mExit.reset();
@@ -1730,19 +1818,17 @@ void MarketMaker::ReconcileUnconfirmed(Context& context) {
             }
         }
         if (pending.expected <= pending.seen) {
-            it = mUnconfirmed.erase(it);  // all of it has arrived
+            mUnconfirmed.erase(it);  // all of it has arrived
             continue;
         }
         if (now - pending.since < kBookUnseenAfter) {
-            ++it;
             continue;
         }
         // Long past when the runner would deliver it: book it here, and
         // skip a copy that arrives after all.
-        const std::string id = order_id;
         const Unconfirmed snapshot = pending;
-        it = mUnconfirmed.erase(it);
-        BookUnseenFill(context, id, snapshot.side, snapshot.expected,
+        mUnconfirmed.erase(it);
+        BookUnseenFill(context, entry.id, snapshot.side, snapshot.expected,
                        snapshot.seen, snapshot.since, snapshot.price, now);
     }
 
@@ -1753,8 +1839,12 @@ void MarketMaker::ReconcileUnconfirmed(Context& context) {
     if (mExit && !mUnconfirmed.contains(mExit->order_id) &&
         now - mExit->placed >= kReconcileAfter &&
         (!mExit->checked || now - *mExit->checked >= kReconcileAfter)) {
+        const std::string exit_id = mExit->order_id;
         mExit->checked = now;
-        auto status = context.Venue().GetOrder(mExit->order_id);
+        auto status = context.Venue().GetOrder(exit_id);
+        if (!mExit || mExit->order_id != exit_id) {
+            return;
+        }
         if (!status) {
             if (now - mExit->placed >= kBookUnseenAfter &&
                 ResolveMissingExit(context, status.error(), now)) {

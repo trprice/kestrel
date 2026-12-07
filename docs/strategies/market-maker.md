@@ -163,10 +163,11 @@ to 1 s. The protection rules still run only when a quote arrives.
   whose `OnFill` has not arrived counts against the room on its side and is
   excluded from a market exit on that side, so a quote that filled on arrival
   is not placed again and again before the inventory catches up, and a position
-  is not exited twice. After a minute it is checked with the venue (an active
-  exit whose closing update was missed is checked then too); still missing
-  after about 11, it is booked without a fee, and a copy arriving later is
-  skipped.
+  is not exited twice. After a minute, up to four due orders a quote are
+  checked with the venue, oldest-checked first and each at most once a minute
+  (an active exit whose closing update was missed is checked then too); still
+  missing after about 11, it is booked without a fee, and a copy arriving later
+  is skipped.
 - An order the venue answers "not found" for (a quote or an exit) is settled
   from the base asset's balance after about 11 minutes: what the balance
   shows of it is booked, and the rest dropped. This assumes nothing else on
@@ -174,11 +175,10 @@ to 1 s. The protection rules still run only when a quote arrives.
   balance settles an order only if it gives the same answer whether those
   filled or not; otherwise the order waits, as the balance cannot say which
   one moved it. An exit still waiting after 30 minutes is settled against
-  what is held alone (taking the others as not filled), so it is booked or
-  cleared and the stop can sell again; a lost sell on the same side may then
-  be counted twice if its fill arrives after all. Any other lookup error (a
-  timeout, a network error) settles nothing, as the exit may still be
-  working.
+  what is held, absorbing any unconfirmed quote fills on its side and marking
+  them as booked so a copy of either arriving later is skipped. Any other
+  lookup error (a timeout, a network error) settles nothing, as the exit may
+  still be working.
 
 ## Protection rules
 
