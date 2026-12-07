@@ -2,6 +2,7 @@
 
 #include <atomic>
 #include <condition_variable>
+#include <map>
 #include <mutex>
 #include <set>
 #include <stdexcept>
@@ -48,10 +49,13 @@ class FakeDataSource : public data::DataSource {
     }
     types::Result<types::SymbolInfo> GetSymbolInfo(
         const types::Symbol& s) override {
-        if (s != "BTC/USD") {
-            return types::MakeError(ErrorCategory::kNotFound, "unknown " + s);
+        if (s == info.symbol) {
+            return info;
         }
-        return info;
+        if (const auto it = extra_infos.find(s); it != extra_infos.end()) {
+            return it->second;
+        }
+        return types::MakeError(ErrorCategory::kNotFound, "unknown " + s);
     }
 
     std::shared_ptr<const types::MarketHours> Hours() const override {
@@ -60,6 +64,7 @@ class FakeDataSource : public data::DataSource {
 
     types::SymbolInfo info{"BTC/USD", D("0.1"), D("0.00000001"), D("0.0001"),
                            {}};
+    std::map<types::Symbol, types::SymbolInfo> extra_infos;
     data::QuoteCallback callback;
     Sub* mSub = nullptr;
     std::shared_ptr<const types::MarketHours> hours =
@@ -2697,9 +2702,10 @@ TEST(PaperShort, MarginCallCancelsRestingOrdersAndCoversWithSlippageAndFees) {
     ASSERT_OK(open_before);
     EXPECT_EQ(open_before->size(), 3u);
 
-    // One tick higher (59,970.1) triggers the margin call: cancels all 3
-    // resting orders first, then covers 0.1 BTC at 59,970.1 * 1.0005 rounded up
-    // to tick 0.1 -> 60,000.1, with 40 bps taker fee (24.00004).
+    // One tick higher (59,970.1) triggers the margin call: covers 0.1 BTC at
+    // 59,970.1 * 1.0005 rounded up to tick 0.1 -> 60,000.1, with 40 bps taker
+    // fee (24.00004), and delivers that cover fill before cancelling all 3
+    // resting orders.
     venue->OnQuote(Q("59960.0", "59970.1"));
     EXPECT_EQ(Bal(*venue, "BTC").total, D("0"));
     EXPECT_EQ(Bal(*venue, "USD").locked, D("0"));
@@ -2721,21 +2727,21 @@ TEST(PaperShort, MarginCallCancelsRestingOrdersAndCoversWithSlippageAndFees) {
     EXPECT_EQ(cash_ord->state, OrderState::kCancelled);
     EXPECT_EQ(cash_ord->reason, "margin call");
 
-    // 3 cancel updates followed by 1 forced-cover fill update.
+    // 1 forced-cover fill update followed by 3 cancel updates.
     ASSERT_EQ(updates.size(), 4u);
-    for (std::size_t i = 0; i < 3; ++i) {
+    ASSERT_TRUE(updates[0].fill.has_value());
+    ASSERT_TRUE(updates[0].order.has_value());
+    EXPECT_TRUE(updates[0].order->order_id.starts_with("PAPER-42-O"));
+    EXPECT_EQ(updates[0].order->state, OrderState::kFilled);
+    EXPECT_EQ(updates[0].order->reason, "margin call");
+    EXPECT_EQ(updates[0].fill->price, D("60000.1"));
+    EXPECT_EQ(updates[0].fill->quantity, D("0.1"));
+    EXPECT_EQ(updates[0].fill->fee, D("24.00004"));
+    for (std::size_t i = 1; i < 4; ++i) {
         EXPECT_FALSE(updates[i].fill.has_value());
         ASSERT_TRUE(updates[i].order.has_value());
         EXPECT_EQ(updates[i].order->state, OrderState::kCancelled);
     }
-    ASSERT_TRUE(updates[3].fill.has_value());
-    ASSERT_TRUE(updates[3].order.has_value());
-    EXPECT_TRUE(updates[3].order->order_id.starts_with("PAPER-42-O"));
-    EXPECT_EQ(updates[3].order->state, OrderState::kFilled);
-    EXPECT_EQ(updates[3].order->reason, "margin call");
-    EXPECT_EQ(updates[3].fill->price, D("60000.1"));
-    EXPECT_EQ(updates[3].fill->quantity, D("0.1"));
-    EXPECT_EQ(updates[3].fill->fee, D("24.00004"));
 
     // Cancelled OCO limit leg never fills as an unbacked buy if price drops.
     venue->OnQuote(Q("39000.0", "39000.0"));
@@ -3158,8 +3164,8 @@ TEST(PaperShort, DeepeningShortAndAdvancingClockDuringMarginCallConservePnl) {
         EXPECT_EQ(pnl.Realized(), Bal(*venue, "USD").total - D("10000"));
     }
 
-    // Part 2: Under a live advancing clock, CheckMarginCall stamps the forced
-    // cover >= cancelled order's updated_time and accrues borrow up to fill.
+    // Part 2: Under a live advancing clock, CheckMarginCall books the forced
+    // cover before cancelling resting orders and accrues borrow up to the fill.
     {
         auto data = std::make_shared<FakeDataSource>();
         trading::PaperOptions opts;
@@ -3197,7 +3203,7 @@ TEST(PaperShort, DeepeningShortAndAdvancingClockDuringMarginCallConservePnl) {
         ASSERT_EQ(fills->size(), 2u);
         auto forced = venue.GetOrder((*fills)[1].order_id);
         ASSERT_OK(forced);
-        EXPECT_GE(forced->created_time, cancelled->updated_time);
+        EXPECT_LE(forced->created_time, cancelled->updated_time);
         EXPECT_EQ((*fills)[1].time, forced->created_time);
 
         trading::PnlTracker pnl(/*shorts=*/true);
@@ -3206,6 +3212,351 @@ TEST(PaperShort, DeepeningShortAndAdvancingClockDuringMarginCallConservePnl) {
         }
         EXPECT_EQ(pnl.Realized(), Bal(venue, "USD").total - D("10000"));
     }
+}
+
+TEST(PaperShort, SecondSymbolShortRefusedAtPlacementAndRestingFill) {
+    const auto q_sym = [](const char* sym, const char* bid, const char* ask) {
+        types::Quote q = Q(bid, ask);
+        q.symbol = sym;
+        return q;
+    };
+    const auto ord_sym = [](const char* sym, Side side, OrderType type,
+                            const char* qty, const char* limit = nullptr,
+                            const char* stop = nullptr) {
+        OrderRequest r = Order(side, type, qty, limit, stop);
+        r.symbol = sym;
+        return r;
+    };
+
+    // Part 1: Refused at placement (market, limit, stop, and PlaceOco) while
+    // BTC is already short on BTC/USD; deepening on BTC/USD and covering buys
+    // on BTC/USDT (and same-quote BTC) remain allowed.
+    {
+        Fixture f;
+        AllowShort(f);
+        f.data->extra_infos["BTC/USDT"] = {
+            "BTC/USDT", D("0.1"), D("0.00000001"), D("0.0001"), {}};
+        f.data->extra_infos["BTC"] = {
+            "BTC", D("0.1"), D("0.00000001"), D("0.0001"), {}};
+        f.options.initial_balances = {{"USD", D("10000")},
+                                      {"USDT", D("10000")}};
+        auto venue = f.Make();
+
+        venue->OnQuote(q_sym("BTC/USD", "50000.0", "50010.0"));
+        venue->OnQuote(q_sym("BTC/USDT", "50000.0", "50010.0"));
+        venue->OnQuote(q_sym("BTC", "50000.0", "50010.0"));
+        ASSERT_OK(venue->PlaceOrder(
+            ord_sym("BTC/USD", Side::kSell, OrderType::kMarket, "0.1")));
+        EXPECT_EQ(Bal(*venue, "BTC").total, D("-0.1"));
+        EXPECT_EQ(Bal(*venue, "USD").locked, D("7500"));
+
+        auto mkt = venue->PlaceOrder(
+            ord_sym("BTC/USDT", Side::kSell, OrderType::kMarket, "0.05"));
+        ASSERT_FALSE(mkt.has_value());
+        EXPECT_EQ(mkt.error().category, ErrorCategory::kRejected);
+        EXPECT_EQ(mkt.error().message, "BTC is already short on BTC/USD");
+
+        auto lim = venue->PlaceOrder(ord_sym(
+            "BTC/USDT", Side::kSell, OrderType::kLimit, "0.05", "52000.0"));
+        ASSERT_FALSE(lim.has_value());
+        EXPECT_EQ(lim.error().category, ErrorCategory::kRejected);
+
+        auto stp = venue->PlaceOrder(ord_sym("BTC/USDT", Side::kSell,
+                                             OrderType::kStop, "0.05", nullptr,
+                                             "48000.0"));
+        ASSERT_FALSE(stp.has_value());
+        EXPECT_EQ(stp.error().category, ErrorCategory::kRejected);
+
+        types::OcoRequest oco = SellOco("0.05", "52000.0", "48000.0");
+        oco.symbol = "BTC/USDT";
+        auto oco_res = venue->PlaceOco(oco);
+        ASSERT_FALSE(oco_res.has_value());
+        EXPECT_EQ(oco_res.error().category, ErrorCategory::kRejected);
+        EXPECT_EQ(oco_res.error().message, "BTC is already short on BTC/USD");
+        EXPECT_TRUE(venue->GetOpenOrders()->empty());
+        EXPECT_EQ(Bal(*venue, "USDT").locked, D("0"));
+
+        // Deepening on the same symbol (BTC/USD) is allowed.
+        ASSERT_OK(venue->PlaceOrder(
+            ord_sym("BTC/USD", Side::kSell, OrderType::kMarket, "0.05")));
+        EXPECT_EQ(Bal(*venue, "BTC").total, D("-0.15"));
+        EXPECT_EQ(Bal(*venue, "USD").locked, D("11250"));
+
+        // Partial cover on BTC/USDT (0.05 BTC) spends USDT, releases its 1/3
+        // share of the USD collateral (3,750), and keeps BTC/USD as the short
+        // symbol so sells on BTC/USDT are still refused.
+        ASSERT_OK(venue->PlaceOrder(
+            ord_sym("BTC/USDT", Side::kBuy, OrderType::kMarket, "0.05")));
+        EXPECT_EQ(Bal(*venue, "BTC").total, D("-0.1"));
+        EXPECT_EQ(Bal(*venue, "USD").locked, D("7500"));
+        EXPECT_EQ(Bal(*venue, "USDT").total, D("7499.5"));
+        EXPECT_EQ(Bal(*venue, "USDT").locked, D("0"));
+        EXPECT_EQ(venue
+                      ->PlaceOrder(ord_sym("BTC/USDT", Side::kSell,
+                                           OrderType::kMarket, "0.05"))
+                      .error()
+                      .category,
+                  ErrorCategory::kRejected);
+
+        // Partial cover on same-quote symbol "BTC" (0.04 BTC) is backed by USD
+        // collateral, and a resting limit buy on BTC/USDT covers the remaining
+        // 0.06 BTC flat.
+        ASSERT_OK(venue->PlaceOrder(
+            ord_sym("BTC", Side::kBuy, OrderType::kMarket, "0.04")));
+        EXPECT_EQ(Bal(*venue, "BTC").total, D("-0.06"));
+        EXPECT_EQ(Bal(*venue, "USD").locked, D("4500"));
+
+        auto rest_cover = venue->PlaceOrder(ord_sym(
+            "BTC/USDT", Side::kBuy, OrderType::kLimit, "0.06", "49000.0"));
+        ASSERT_OK(rest_cover);
+        venue->OnQuote(q_sym("BTC/USDT", "48990.0", "49000.0"));
+        EXPECT_EQ(Bal(*venue, "BTC").total, D("0"));
+        EXPECT_EQ(Bal(*venue, "USD").locked, D("0"));
+        EXPECT_EQ(Bal(*venue, "USDT").locked, D("0"));
+
+        // Once flat, opening a short on BTC/USDT succeeds; flipping long via
+        // BTC/USD then allows selling that long balance on BTC/USDT.
+        ASSERT_OK(venue->PlaceOrder(
+            ord_sym("BTC/USDT", Side::kSell, OrderType::kMarket, "0.1")));
+        EXPECT_EQ(Bal(*venue, "BTC").total, D("-0.1"));
+        EXPECT_EQ(Bal(*venue, "USDT").locked, D("7348.5"));
+        ASSERT_OK(venue->PlaceOrder(
+            ord_sym("BTC/USD", Side::kBuy, OrderType::kMarket, "0.2")));
+        EXPECT_EQ(Bal(*venue, "BTC").total, D("0.1"));
+        EXPECT_EQ(Bal(*venue, "USDT").locked, D("0"));
+        ASSERT_OK(venue->PlaceOrder(
+            ord_sym("BTC/USDT", Side::kSell, OrderType::kMarket, "0.06")));
+        EXPECT_EQ(Bal(*venue, "BTC").total, D("0.04"));
+        EXPECT_EQ(Bal(*venue, "USDT").locked, D("0"));
+    }
+
+    // Part 2: Resting limit, resting OCO, deferred order, and plain sell-stop
+    // placed on BTC/USDT before BTC/USD goes short are cancelled at fill time
+    // with the clear reason, releasing all reserves.
+    {
+        Fixture f;
+        AllowShort(f);
+        f.data->extra_infos["BTC/USDT"] = {
+            "BTC/USDT", D("0.1"), D("0.00000001"), D("0.0001"), {}};
+        f.options.initial_balances = {
+            {"BTC", D("0.05")}, {"USD", D("10000")}, {"USDT", D("10000")}};
+        auto venue = f.Make();
+
+        std::vector<trading::ExecutionUpdate> updates;
+        auto sub = venue->StreamExecutions(
+            [&](const trading::ExecutionUpdate& u) {
+                if (u.fill || u.order) {
+                    updates.push_back(u);
+                }
+            });
+        ASSERT_OK(sub);
+
+        venue->OnQuote(q_sym("BTC/USD", "50000.0", "50010.0"));
+        venue->OnQuote(q_sym("BTC/USDT", "50000.0", "50010.0"));
+
+        // Plain sell-stop for the held 0.05 BTC on BTC/USDT, plus a resting
+        // short-sale limit and a resting short-sale OCO on BTC/USDT.
+        auto plain_stop = venue->PlaceOrder(ord_sym(
+            "BTC/USDT", Side::kSell, OrderType::kStop, "0.05", nullptr,
+            "49000.0"));
+        ASSERT_OK(plain_stop);
+        auto rest_lim = venue->PlaceOrder(ord_sym(
+            "BTC/USDT", Side::kSell, OrderType::kLimit, "0.04", "52000.0"));
+        ASSERT_OK(rest_lim);
+        types::OcoRequest oco = SellOco("0.04", "53000.0", "48500.0");
+        oco.symbol = "BTC/USDT";
+        auto rest_oco = venue->PlaceOco(oco);
+        ASSERT_OK(rest_oco);
+
+        // Deferred market sell on BTC/USDT placed before BTC/USD goes short.
+        venue->SetDeferMatching(true);
+        auto deferred_sell = venue->PlaceOrder(
+            ord_sym("BTC/USDT", Side::kSell, OrderType::kMarket, "0.04"));
+        ASSERT_OK(deferred_sell);
+        venue->SetDeferMatching(false);
+
+        // BTC/USD sells 0.10 BTC (0.05 held + 0.05 short), opening the short.
+        ASSERT_OK(venue->PlaceOrder(
+            ord_sym("BTC/USD", Side::kSell, OrderType::kMarket, "0.10")));
+        EXPECT_EQ(Bal(*venue, "BTC").total, D("-0.05"));
+        updates.clear();
+
+        // Next BTC/USDT quote at 52,000 triggers deferred_sell and rest_lim:
+        // both cancel at fill time because BTC is already short on BTC/USD.
+        venue->OnQuote(q_sym("BTC/USDT", "52000.0", "52010.0"));
+        auto def_st = venue->GetOrder(deferred_sell->order_id);
+        auto lim_st = venue->GetOrder(rest_lim->order_id);
+        ASSERT_OK(def_st);
+        ASSERT_OK(lim_st);
+        EXPECT_EQ(def_st->state, OrderState::kCancelled);
+        EXPECT_EQ(def_st->reason, "BTC is already short on BTC/USD");
+        EXPECT_EQ(lim_st->state, OrderState::kCancelled);
+        EXPECT_EQ(lim_st->reason, "BTC is already short on BTC/USD");
+
+        // Drop to 48,500 triggers plain_stop and rest_oco's stop leg: both
+        // cancel (along with rest_oco's limit partner) and unlock everything.
+        venue->OnQuote(q_sym("BTC/USDT", "48500.0", "48510.0"));
+        auto stp_st = venue->GetOrder(plain_stop->order_id);
+        auto oco_lim_st = venue->GetOrder(rest_oco->limit.order_id);
+        auto oco_stp_st = venue->GetOrder(rest_oco->stop.order_id);
+        ASSERT_OK(stp_st);
+        ASSERT_OK(oco_lim_st);
+        ASSERT_OK(oco_stp_st);
+        EXPECT_EQ(stp_st->state, OrderState::kCancelled);
+        EXPECT_EQ(stp_st->reason, "BTC is already short on BTC/USD");
+        EXPECT_EQ(oco_stp_st->state, OrderState::kCancelled);
+        EXPECT_EQ(oco_stp_st->reason, "BTC is already short on BTC/USD");
+        EXPECT_EQ(oco_lim_st->state, OrderState::kCancelled);
+
+        EXPECT_EQ(Bal(*venue, "BTC").total, D("-0.05"));
+        EXPECT_EQ(Bal(*venue, "BTC").locked, D("0"));
+        EXPECT_EQ(Bal(*venue, "USDT").locked, D("0"));
+        ASSERT_EQ(updates.size(), 5u);
+        for (const auto& u : updates) {
+            EXPECT_FALSE(u.fill.has_value());
+            ASSERT_TRUE(u.order.has_value());
+            EXPECT_EQ(u.order->state, OrderState::kCancelled);
+        }
+    }
+}
+
+TEST(PaperShort,
+     MarginCallDeliversCoverBeforeStopCancelSoStrategyDoesNotReplaceStop) {
+    Fixture f;
+    AllowShort(f);
+    f.options.short_margin = D("1.2");
+    f.options.short_maintenance_margin = D("1");
+    f.options.initial_balances = {{"USD", D("10000")}};
+    auto venue = f.Make();
+
+    // Strategy state maintained solely from execution callbacks: whenever its
+    // protective stop is cancelled while still short (`held < 0`), it
+    // immediately re-places the stop inside the callback.
+    types::Decimal held;
+    std::string stop_id;
+    int replaced_stops = 0;
+    std::vector<std::string> sequence;
+
+    auto sub = venue->StreamExecutions([&](const trading::ExecutionUpdate& u) {
+        if (u.fill) {
+            held += u.fill->side == Side::kBuy ? u.fill->quantity
+                                               : -u.fill->quantity;
+            sequence.push_back(u.order && u.order->reason == "margin call"
+                                   ? "cover_fill"
+                                   : "fill");
+            if (u.order && u.order->reason == "margin call") {
+                // Venue queries and CancelOrder inside OnFill do not deadlock,
+                // already report flat, and preserve the margin-call reason.
+                auto positions = venue->GetPositions();
+                ASSERT_OK(positions);
+                EXPECT_TRUE(positions->empty());
+                EXPECT_EQ(Bal(*venue, "BTC").total, D("0"));
+                if (!stop_id.empty()) {
+                    auto cancel_res = venue->CancelOrder(stop_id);
+                    ASSERT_OK(cancel_res);
+                    EXPECT_EQ(*cancel_res, CancelOutcome::kAlreadyClosed);
+                }
+            }
+        } else if (u.order && u.order->order_id == stop_id &&
+                   u.order->state == OrderState::kCancelled) {
+            sequence.push_back("stop_cancel");
+            EXPECT_EQ(u.order->reason, "margin call");
+            EXPECT_EQ(held, D("0"));
+            if (held.IsNegative()) {
+                ++replaced_stops;
+                auto re = venue->PlaceOrder(Order(Side::kBuy, OrderType::kStop,
+                                                  "0.1", nullptr, "62000.0"));
+                if (re) {
+                    stop_id = re->order_id;
+                }
+            } else {
+                stop_id.clear();
+            }
+        }
+    });
+    ASSERT_OK(sub);
+
+    // Short 0.1 BTC at 50,000 (collateral = 6,000 -> called above 60,000),
+    // with a protective buy-stop above at 62,000.
+    venue->OnQuote(Q("50000.0", "50000.0"));
+    ASSERT_OK(venue->PlaceOrder(Order(Side::kSell, OrderType::kMarket, "0.1")));
+    EXPECT_EQ(held, D("-0.1"));
+    auto stop = venue->PlaceOrder(
+        Order(Side::kBuy, OrderType::kStop, "0.1", nullptr, "62000.0"));
+    ASSERT_OK(stop);
+    stop_id = stop->order_id;
+    sequence.clear();
+
+    // Ask rises to 60,000.1 -> margin call covers first, then cancels stop.
+    venue->OnQuote(Q("59990.0", "60000.1"));
+    EXPECT_EQ(sequence,
+              (std::vector<std::string>{"cover_fill", "stop_cancel"}));
+    EXPECT_EQ(replaced_stops, 0);
+    EXPECT_EQ(held, D("0"));
+    EXPECT_TRUE(venue->GetOpenOrders()->empty());
+
+    // Subsequent rally past 62,000 triggers nothing; strategy stays flat.
+    venue->OnQuote(Q("62990.0", "63000.0"));
+    EXPECT_EQ(held, D("0"));
+    EXPECT_EQ(Bal(*venue, "BTC").total, D("0"));
+    EXPECT_EQ(Bal(*venue, "USD").locked, D("0"));
+    EXPECT_TRUE(venue->GetPositions()->empty());
+}
+
+TEST(PaperShort, WeekendGapChargesBorrowAtFridaysMark) {
+    Fixture f;
+    AllowShort(f);
+    f.data->info = {"BTC/USD", D("0.01"), D("1"), D("1"), {}};
+    f.data->hours = std::make_shared<types::MarketHours>(
+        std::make_shared<types::UsEquityCalendar>(), /*extended=*/false);
+    f.options.short_margin = D("1.5");
+    f.options.short_maintenance_margin = D("1");
+    // 365 bps/yr = 1 bps/day on a 365-day year.
+    f.options.short_borrow_rate = D("0.0365");
+    f.options.initial_balances = {{"USD", D("20000")}};
+
+    // Fri 2026-11-06 20:30 UTC (15:30 EST, open) -> Mon 2026-11-09 14:30 UTC
+    // (09:30 EST, open) = 66 hours = 2.75 days.
+    const auto fri_t = types::ParseIso8601("2026-11-06T20:30:00Z");
+    const auto mon_open_t = types::ParseIso8601("2026-11-09T14:30:00Z");
+    const auto tue_open_t = types::ParseIso8601("2026-11-10T14:30:00Z");
+    ASSERT_OK(fri_t);
+    ASSERT_OK(mon_open_t);
+    ASSERT_OK(tue_open_t);
+    types::Timestamp now = *fri_t;
+    auto venue = std::make_unique<trading::PaperTradingVenue>(
+        f.data, f.options, [&] { return now; });
+
+    // Short 100 units at Friday's $100.00 mark (10,000 USD notional -> 1.00
+    // USD/day at Friday's mark; total USD = 30,000, locked = 15,000).
+    venue->OnQuote(Q("100.00", "100.00"));
+    ASSERT_OK(venue->PlaceOrder(Order(Side::kSell, OrderType::kMarket, "100")));
+    EXPECT_EQ(Bal(*venue, "BTC").total, D("-100"));
+    EXPECT_EQ(Bal(*venue, "USD").total, D("30000"));
+    EXPECT_EQ(Bal(*venue, "USD").locked, D("15000"));
+
+    // Monday opens with a gap to $140.00 (still below 150.00 collateral call):
+    // the 2.75-day weekend gap is charged at Friday's $100.00 mark (2.75 USD,
+    // not 3.85 USD at Monday's $140.00 mark).
+    now = *mon_open_t;
+    venue->OnQuote(Q("140.00", "140.00"));
+    EXPECT_EQ(Bal(*venue, "USD").total, D("29997.25"));
+    EXPECT_EQ(Bal(*venue, "USD").locked, D("14997.25"));
+
+    // Monday -> Tuesday (1 day at Monday's $140.00 mark) accrues 1.40 USD more
+    // (total borrow = 4.15 USD), attributed to the covering Fill::fee.
+    now = *tue_open_t;
+    venue->OnQuote(Q("140.00", "140.00"));
+    EXPECT_EQ(Bal(*venue, "USD").total, D("29995.85"));
+    ASSERT_OK(venue->PlaceOrder(Order(Side::kBuy, OrderType::kMarket, "100")));
+    EXPECT_EQ(Bal(*venue, "BTC").total, D("0"));
+    EXPECT_EQ(Bal(*venue, "USD").locked, D("0"));
+    EXPECT_EQ(Bal(*venue, "USD").total, D("15995.85"));
+
+    auto fills = venue->GetFills(types::FromEpochSeconds(0));
+    ASSERT_OK(fills);
+    ASSERT_EQ(fills->size(), 2u);
+    EXPECT_EQ((*fills)[1].fee, D("4.15"));
 }
 
 }  // namespace

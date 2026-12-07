@@ -110,21 +110,28 @@ struct PaperOptions {
     // locked in the quote asset as collateral, short_margin times what the
     // short sold for (1.5: Reg T's 150%, the proceeds and half as much
     // again). Placing the sale reserves the part its proceeds will not cover,
-    // and at its fill the order is cancelled if that is no longer free. A buy
-    // of no more than the short not yet covered by other buys reserves
-    // nothing in the quote asset: it is paid from the collateral, released in
-    // proportion to what it covers.
+    // and at its fill the order is cancelled if that is no longer free. Only
+    // one symbol may hold a base asset short at a time: while it is short on
+    // one symbol, a sell on another symbol for that base that would open or
+    // add to the short is refused (or cancelled at fill if the other short
+    // opened while it rested); buys on either symbol are unaffected, and a buy
+    // in the short's quote asset of no more than the short not yet covered by
+    // other buys reserves nothing in the quote asset (it is paid from the
+    // collateral, released in proportion to what it covers).
     //
     // Open shorts accrue borrow interest at short_borrow_rate per 365-day year
-    // on |short_qty| * mark, deducted from the quote balance and collateral as
-    // time advances and attributed to the covering Fill::fee pro rata when
-    // covered. When an open short's buy-to-cover mark times
-    // short_maintenance_margin rises past its remaining collateral while the
-    // market is open, the venue cancels active orders on the symbol and buys
-    // to cover the short at market ("margin call"), allowing the quote balance
-    // to go negative if a gap exceeds total equity. Each short is checked
-    // against its own collateral: free cash elsewhere does not hold off the
-    // call, as it would at a broker, which counts the account's equity.
+    // on |short_qty| * mark (across a closed-market gap, at the last mark
+    // before the gap, as at a broker), deducted from the quote balance and
+    // collateral as time advances and attributed to the covering Fill::fee pro
+    // rata when covered in the short's quote asset. When an open short's
+    // buy-to-cover mark times short_maintenance_margin rises past its
+    // remaining collateral while the market is open, the venue buys to cover
+    // the short at market ("margin call") and then cancels active orders on
+    // the symbol (delivering the cover fill before the cancels), allowing the
+    // quote balance to go negative if a gap exceeds total equity. Each short
+    // is checked against its own collateral: free cash elsewhere does not hold
+    // off the call, as it would at a broker, which counts the account's
+    // equity.
     bool allow_short = false;
     types::Decimal short_margin{15, 1};
     types::Decimal short_maintenance_margin{1, 0};
