@@ -1,11 +1,24 @@
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <spawn.h>
+#include <sys/socket.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+#include <atomic>
 #include <cstdlib>
+#include <filesystem>
+#include <fstream>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <sstream>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "db_fixture.hpp"
+#include "error_lines.hpp"
 #include "kestrel/backtest/backtest.hpp"
 #include "kestrel/data/databento_client.hpp"
 #include "kestrel/data/databento_data_source.hpp"
@@ -653,6 +666,283 @@ TEST(DatabentoCsvTest, RejectsMalformedAndMultiPublisherInputs) {
                                        std::vector<Timeframe>{Timeframe::kH2}));
 }
 
+TEST(DatabentoClientTest,
+     ConflictTargetsAndPlannedSpansCoverDestinationsAndSessions) {
+    EXPECT_EQ(data::DatabentoConflictTargets(
+                  data::DatabentoSchema::kOhlcv1m,
+                  std::vector<Timeframe>{Timeframe::kM5, Timeframe::kH1}),
+              (std::vector<std::string>{"ohlcv-1m", "rollup:1m", "ohlcv-5m",
+                                        "rollup:5m", "ohlcv-1h", "rollup:1h"}));
+    EXPECT_EQ(
+        data::DatabentoConflictTargets(data::DatabentoSchema::kOhlcv1h, {}),
+        (std::vector<std::string>{"ohlcv-1h", "rollup:1h"}));
+    EXPECT_EQ(
+        data::DatabentoConflictTargets(data::DatabentoSchema::kOhlcv1d, {}),
+        (std::vector<std::string>{"ohlcv-1d", "rollup:1d"}));
+    for (const auto schema :
+         {data::DatabentoSchema::kBbo1s, data::DatabentoSchema::kBbo1m,
+          data::DatabentoSchema::kTbbo, data::DatabentoSchema::kMbp1}) {
+        EXPECT_EQ(data::DatabentoConflictTargets(schema, {}),
+                  (std::vector<std::string>{"bbo-1s", "bbo-1m", "tbbo",
+                                            "mbp-1"}));
+    }
+    EXPECT_EQ(
+        data::DatabentoConflictTargets(data::DatabentoSchema::kTrades, {}),
+        (std::vector<std::string>{"trades"}));
+
+    // 2025-02-01 is Saturday (00:00Z is Friday Jan 31 19:00 ET): RTH has no
+    // open sessions before Monday Feb 3 14:30Z, while extended hours includes
+    // the final hour [00:00Z, 01:00Z) of Friday's extended session.
+    EXPECT_TRUE(
+        data::DatabentoPlannedSpans(data::DatabentoSchema::kOhlcv1m,
+                                    T("2025-02-01"), T("2025-02-03"),
+                                    UsHours(false))
+            .empty());
+    const auto ext_weekend = data::DatabentoPlannedSpans(
+        data::DatabentoSchema::kOhlcv1m, T("2025-02-01"), T("2025-02-03"),
+        UsHours(true));
+    ASSERT_EQ(ext_weekend.size(), 1u);
+    EXPECT_EQ(ext_weekend[0].first, T("2025-02-01T00:00:00Z"));
+    EXPECT_EQ(ext_weekend[0].second, T("2025-02-01T01:00:00Z"));
+
+    // ohlcv-1h floors the 09:30 (14:30Z) open to 14:00Z; tick schemas coalesce
+    // sub-session chunks back to the session's [14:30Z, 21:00Z) span.
+    const auto h1_mon = data::DatabentoPlannedSpans(
+        data::DatabentoSchema::kOhlcv1h, T("2025-02-03"), T("2025-02-04"),
+        UsHours(false));
+    ASSERT_EQ(h1_mon.size(), 1u);
+    EXPECT_EQ(h1_mon[0].first, T("2025-02-03T14:00:00Z"));
+    EXPECT_EQ(h1_mon[0].second, T("2025-02-03T21:00:00Z"));
+
+    const auto tbbo_mon = data::DatabentoPlannedSpans(
+        data::DatabentoSchema::kTbbo, T("2025-02-03"), T("2025-02-04"),
+        UsHours(false));
+    ASSERT_EQ(tbbo_mon.size(), 1u);
+    EXPECT_EQ(tbbo_mon[0].first, T("2025-02-03T14:30:00Z"));
+    EXPECT_EQ(tbbo_mon[0].second, T("2025-02-03T21:00:00Z"));
+
+    // Mid-bar `to` timestamps clip OHLCV planned spans to complete bars only.
+    const auto h1_mid = data::DatabentoPlannedSpans(
+        data::DatabentoSchema::kOhlcv1h, T("2025-02-03"),
+        T("2025-02-03T16:30:00Z"), UsHours(false));
+    ASSERT_EQ(h1_mid.size(), 1u);
+    EXPECT_EQ(h1_mid[0].first, T("2025-02-03T14:00:00Z"));
+    EXPECT_EQ(h1_mid[0].second, T("2025-02-03T16:00:00Z"));
+
+    EXPECT_TRUE(
+        data::DatabentoPlannedSpans(data::DatabentoSchema::kOhlcv1h,
+                                    T("2025-02-03"), T("2025-02-03T14:45:00Z"),
+                                    UsHours(false))
+            .empty());
+
+    const auto m1_mid = data::DatabentoPlannedSpans(
+        data::DatabentoSchema::kOhlcv1m, T("2025-02-03T14:30:00Z"),
+        T("2025-02-03T15:00:30Z"), UsHours(false));
+    ASSERT_EQ(m1_mid.size(), 1u);
+    EXPECT_EQ(m1_mid[0].first, T("2025-02-03T14:30:00Z"));
+    EXPECT_EQ(m1_mid[0].second, T("2025-02-03T15:00:00Z"));
+}
+
+class CannedLoopbackHttp {
+   public:
+    CannedLoopbackHttp() : mListen(::socket(AF_INET, SOCK_STREAM, 0)) {
+        if (mListen < 0) {
+            return;
+        }
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        addr.sin_port = 0;
+        socklen_t len = sizeof addr;
+        if (::bind(mListen, reinterpret_cast<sockaddr*>(&addr), sizeof addr) !=
+                0 ||
+            ::listen(mListen, 8) != 0 ||
+            ::getsockname(mListen, reinterpret_cast<sockaddr*>(&addr), &len) !=
+                0) {
+            ::close(mListen);
+            mListen = -1;
+            return;
+        }
+        mPort = ntohs(addr.sin_port);
+        mThread = std::thread([this] { Loop(); });
+    }
+
+    ~CannedLoopbackHttp() {
+        mStopping.store(true);
+        if (mListen >= 0) {
+            ::shutdown(mListen, SHUT_RDWR);
+        }
+        if (mThread.joinable()) {
+            mThread.join();
+        }
+        if (mListen >= 0) {
+            ::close(mListen);
+        }
+    }
+
+    std::string BaseUrl() const {
+        return "http://127.0.0.1:" + std::to_string(mPort);
+    }
+
+    void Enqueue(std::string body, int status = 200) {
+        std::lock_guard lock(mMutex);
+        mQueue.emplace_back(status, std::move(body));
+    }
+
+    std::size_t Seen() const { return mSeen.load(); }
+    void ResetSeen() { mSeen.store(0); }
+
+   private:
+    void Loop() {
+        while (!mStopping.load()) {
+            const int fd = ::accept(mListen, nullptr, nullptr);
+            if (fd < 0) {
+                if (mStopping.load()) {
+                    return;
+                }
+                continue;
+            }
+            std::string req;
+            char buf[4096];
+            std::size_t head_end = std::string::npos;
+            while ((head_end = req.find("\r\n\r\n")) == std::string::npos) {
+                const ssize_t n = ::recv(fd, buf, sizeof buf, 0);
+                if (n <= 0) {
+                    break;
+                }
+                req.append(buf, static_cast<std::size_t>(n));
+            }
+            if (head_end != std::string::npos) {
+                std::size_t content_len = 0;
+                const std::string head = req.substr(0, head_end);
+                for (const char* hdr :
+                     {"Content-Length: ", "content-length: "}) {
+                    if (const auto at = head.find(hdr);
+                        at != std::string::npos) {
+                        content_len = std::strtoul(
+                            head.c_str() + at + 16, nullptr, 10);
+                    }
+                }
+                while (req.size() < head_end + 4 + content_len) {
+                    const ssize_t n = ::recv(fd, buf, sizeof buf, 0);
+                    if (n <= 0) {
+                        break;
+                    }
+                    req.append(buf, static_cast<std::size_t>(n));
+                }
+            }
+            ++mSeen;
+            int status = 500;
+            std::string body = "no canned response";
+            {
+                std::lock_guard lock(mMutex);
+                if (!mQueue.empty()) {
+                    status = mQueue.front().first;
+                    body = std::move(mQueue.front().second);
+                    mQueue.erase(mQueue.begin());
+                }
+            }
+            const std::string reply =
+                "HTTP/1.1 " + std::to_string(status) +
+                (status == 200 ? " OK\r\n" : " Error\r\n") +
+                "Content-Type: text/plain\r\nContent-Length: " +
+                std::to_string(body.size()) +
+                "\r\nConnection: close\r\n\r\n" + body;
+            std::size_t sent = 0;
+            while (sent < reply.size()) {
+                const ssize_t n = ::send(fd, reply.data() + sent,
+                                         reply.size() - sent, MSG_NOSIGNAL);
+                if (n <= 0) {
+                    break;
+                }
+                sent += static_cast<std::size_t>(n);
+            }
+            ::shutdown(fd, SHUT_WR);
+            ::close(fd);
+        }
+    }
+
+    int mListen = -1;
+    std::uint16_t mPort = 0;
+    std::atomic<bool> mStopping{false};
+    std::atomic<std::size_t> mSeen{0};
+    std::mutex mMutex;
+    std::vector<std::pair<int, std::string>> mQueue;
+    std::thread mThread;
+};
+
+struct CliOutcome {
+    int exit_code = -1;
+    std::string output;
+};
+
+CliOutcome RunKestrelApp(const std::filesystem::path& app,
+                         std::span<const std::string> args) {
+    int pipefd[2]{-1, -1};
+    if (::pipe(pipefd) != 0) {
+        return {-1, "pipe failed"};
+    }
+    posix_spawn_file_actions_t actions;
+    posix_spawn_file_actions_init(&actions);
+    posix_spawn_file_actions_addclose(&actions, pipefd[0]);
+    posix_spawn_file_actions_adddup2(&actions, pipefd[1], STDOUT_FILENO);
+    posix_spawn_file_actions_adddup2(&actions, pipefd[1], STDERR_FILENO);
+    posix_spawn_file_actions_addclose(&actions, pipefd[1]);
+
+    std::vector<std::string> storage;
+    storage.reserve(1 + args.size());
+    storage.push_back(app.string());
+    for (const std::string& arg : args) {
+        storage.push_back(arg);
+    }
+    std::vector<char*> argv;
+    argv.reserve(storage.size() + 1);
+    for (std::string& s : storage) {
+        argv.push_back(s.data());
+    }
+    argv.push_back(nullptr);
+
+    std::vector<std::string> env_storage;
+    for (char** e = ::environ; e && *e; ++e) {
+        const std::string_view entry(*e);
+        if (entry.starts_with("KESTREL_SECRETS_FILE=") ||
+            entry.starts_with("KESTREL_DATABASE_") ||
+            entry.starts_with("KESTREL_DATABENTO_")) {
+            continue;
+        }
+        env_storage.emplace_back(entry);
+    }
+    std::vector<char*> envp;
+    envp.reserve(env_storage.size() + 1);
+    for (std::string& s : env_storage) {
+        envp.push_back(s.data());
+    }
+    envp.push_back(nullptr);
+
+    pid_t pid = 0;
+    const int rc = ::posix_spawn(&pid, app.c_str(), &actions, nullptr,
+                                 argv.data(), envp.data());
+    posix_spawn_file_actions_destroy(&actions);
+    ::close(pipefd[1]);
+    if (rc != 0) {
+        ::close(pipefd[0]);
+        return {-1, "posix_spawn failed"};
+    }
+    std::string out;
+    char buf[4096];
+    for (;;) {
+        const ssize_t n = ::read(pipefd[0], buf, sizeof buf);
+        if (n <= 0) {
+            break;
+        }
+        out.append(buf, static_cast<std::size_t>(n));
+    }
+    ::close(pipefd[0]);
+    int status = 0;
+    (void)::waitpid(pid, &status, 0);
+    return {WIFEXITED(status) ? WEXITSTATUS(status) : -1, std::move(out)};
+}
+
 class DatabentoDbTest : public ::testing::Test {
    protected:
     void SetUp() override {
@@ -660,6 +950,7 @@ class DatabentoDbTest : public ::testing::Test {
             GTEST_SKIP() << "KESTREL_TEST_DBNAME not set";
         }
         kTestVenue = kestrel::testing::CurrentTestPrefix("databento");
+        kAltVenue = kTestVenue + "-equs";
         auto database = kestrel::testing::ConnectTestDatabase();
         ASSERT_OK(database);
         mDatabase = std::move(*database);
@@ -676,12 +967,14 @@ class DatabentoDbTest : public ::testing::Test {
         for (const char* table :
              {"bars", "quotes", "market_trades", "databento_imports"}) {
             (void)mDatabase->Query(
-                std::string("DELETE FROM ") + table + " WHERE venue = $1",
-                {kTestVenue});
+                std::string("DELETE FROM ") + table +
+                    " WHERE venue IN ($1, $2)",
+                {kTestVenue, kAltVenue});
         }
     }
 
     std::string kTestVenue;
+    std::string kAltVenue;
     std::shared_ptr<db::Database> mDatabase;
 };
 
@@ -1022,6 +1315,740 @@ TEST_F(DatabentoDbTest,
     auto result = backtest::RunBacktest(*replay, std::move(strat), bt_opts);
     ASSERT_OK(result);
     EXPECT_GT(result->bars_replayed, 0u);
+}
+
+TEST_F(DatabentoDbTest,
+       FindsCrossDatasetLedgerConflictsAcrossTargetsAndVenues) {
+    db::DatabentoImportStore ledger(mDatabase);
+    using Interval = db::DatabentoImportStore::Interval;
+
+    const std::vector<std::string> itch_targets{"ohlcv-1m", "rollup:5m",
+                                                "rollup:1h"};
+    const std::vector<Interval> mon_slice{
+        {T("2025-02-03T14:30:00Z"), T("2025-02-03T21:00:00Z")}};
+    ASSERT_OK(
+        ledger.Record(kTestVenue, "XNAS.ITCH", "SPY", itch_targets, mon_slice));
+
+    const auto m1_targets =
+        data::DatabentoConflictTargets(data::DatabentoSchema::kOhlcv1m, {});
+    // Resuming the same dataset, another venue, or another symbol is clean.
+    auto same_ds = ledger.FindDatasetConflict(kTestVenue, "XNAS.ITCH", "SPY",
+                                              m1_targets, mon_slice);
+    ASSERT_OK(same_ds);
+    EXPECT_FALSE(same_ds->has_value());
+
+    auto other_venue = ledger.FindDatasetConflict(
+        kAltVenue, "EQUS.MINI", "SPY", m1_targets, mon_slice);
+    ASSERT_OK(other_venue);
+    EXPECT_FALSE(other_venue->has_value());
+
+    auto other_sym = ledger.FindDatasetConflict(kTestVenue, "EQUS.MINI", "QQQ",
+                                                m1_targets, mon_slice);
+    ASSERT_OK(other_sym);
+    EXPECT_FALSE(other_sym->has_value());
+
+    // Half-open neighbors and disjoint spans around [14:30Z, 21:00Z) do not
+    // collide.
+    const std::vector<Interval> around{
+        {T("2025-02-03T12:00:00Z"), T("2025-02-03T14:30:00Z")},
+        {T("2025-02-03T21:00:00Z"), T("2025-02-04T01:00:00Z")}};
+    auto disjoint = ledger.FindDatasetConflict(kTestVenue, "EQUS.MINI", "SPY",
+                                               m1_targets, around);
+    ASSERT_OK(disjoint);
+    EXPECT_FALSE(disjoint->has_value());
+
+    // Unrelated destinations (`trades`, `ohlcv-1d`, quotes) do not collide
+    // with intraday bar targets.
+    for (const auto schema :
+         {data::DatabentoSchema::kOhlcv1d, data::DatabentoSchema::kBbo1s,
+          data::DatabentoSchema::kTrades}) {
+        auto ok = ledger.FindDatasetConflict(
+            kTestVenue, "EQUS.MINI", "SPY",
+            data::DatabentoConflictTargets(schema, {}), mon_slice);
+        ASSERT_OK(ok);
+        EXPECT_FALSE(ok->has_value());
+    }
+
+    // Overlapping same-target import (`ohlcv-1m`) conflicts.
+    const std::vector<Interval> overlap{
+        {T("2025-02-03T15:00:00Z"), T("2025-02-03T16:00:00Z")}};
+    auto m1_conflict = ledger.FindDatasetConflict(
+        kTestVenue, "EQUS.MINI", "SPY", m1_targets, overlap);
+    ASSERT_OK(m1_conflict);
+    ASSERT_TRUE(m1_conflict->has_value());
+    EXPECT_EQ((*m1_conflict)->dataset, "XNAS.ITCH");
+    EXPECT_EQ((*m1_conflict)->target, "ohlcv-1m");
+    EXPECT_EQ((*m1_conflict)->slice.first, T("2025-02-03T14:30:00Z"));
+    EXPECT_EQ((*m1_conflict)->slice.second, T("2025-02-03T21:00:00Z"));
+
+    // Native-vs-rollup cross-dataset conflicts: `ohlcv-5m` vs recorded
+    // `rollup:5m`, and `ohlcv-1h` vs recorded `rollup:1h`.
+    const std::vector<std::string> native_5m{"ohlcv-5m", "rollup:5m"};
+    auto m5_conflict = ledger.FindDatasetConflict(
+        kTestVenue, "EQUS.MINI", "SPY", native_5m, overlap);
+    ASSERT_OK(m5_conflict);
+    ASSERT_TRUE(m5_conflict->has_value());
+    EXPECT_EQ((*m5_conflict)->dataset, "XNAS.ITCH");
+    EXPECT_EQ((*m5_conflict)->target, "rollup:5m");
+
+    auto h1_conflict = ledger.FindDatasetConflict(
+        kTestVenue, "EQUS.MINI", "SPY",
+        data::DatabentoConflictTargets(data::DatabentoSchema::kOhlcv1h, {}),
+        overlap);
+    ASSERT_OK(h1_conflict);
+    ASSERT_TRUE(h1_conflict->has_value());
+    EXPECT_EQ((*h1_conflict)->dataset, "XNAS.ITCH");
+    EXPECT_EQ((*h1_conflict)->target, "rollup:1h");
+
+    // Quote schemas share `quotes`: `bbo-1s` conflicts with recorded `tbbo`.
+    const std::vector<std::string> tbbo_target{"tbbo"};
+    ASSERT_OK(
+        ledger.Record(kTestVenue, "XNAS.ITCH", "SPY", tbbo_target, overlap));
+    auto quote_conflict = ledger.FindDatasetConflict(
+        kTestVenue, "EQUS.MINI", "SPY",
+        data::DatabentoConflictTargets(data::DatabentoSchema::kBbo1s, {}),
+        mon_slice);
+    ASSERT_OK(quote_conflict);
+    ASSERT_TRUE(quote_conflict->has_value());
+    EXPECT_EQ((*quote_conflict)->dataset, "XNAS.ITCH");
+    EXPECT_EQ((*quote_conflict)->target, "tbbo");
+
+    // Trimming an interior `[15:00Z, 16:00Z)` window splits `XNAS.ITCH`'s
+    // Monday `[14:30Z, 21:00Z)` `ohlcv-1m` interval into `[14:30Z, 15:00Z)`
+    // and `[16:00Z, 21:00Z)`, clearing the conflict on `[15:00Z, 16:00Z)`
+    // while keeping conflicts on the untouched prefix and suffix.
+    const std::vector<Interval> fri_slice{
+        {T("2025-01-31T14:30:00Z"), T("2025-01-31T21:00:00Z")}};
+    ASSERT_OK(
+        ledger.Record(kTestVenue, "XNAS.ITCH", "SPY", m1_targets, fri_slice));
+    ASSERT_OK(ledger.TrimOtherDatasets(kTestVenue, "EQUS.MINI", "SPY",
+                                       m1_targets, overlap));
+
+    auto trimmed_mid = ledger.FindDatasetConflict(kTestVenue, "EQUS.MINI",
+                                                  "SPY", m1_targets, overlap);
+    ASSERT_OK(trimmed_mid);
+    EXPECT_FALSE(trimmed_mid->has_value());
+
+    const std::vector<Interval> left_check{
+        {T("2025-02-03T14:30:00Z"), T("2025-02-03T15:00:00Z")}};
+    const std::vector<Interval> right_check{
+        {T("2025-02-03T16:00:00Z"), T("2025-02-03T17:00:00Z")}};
+    auto left_hit = ledger.FindDatasetConflict(kTestVenue, "EQUS.MINI", "SPY",
+                                               m1_targets, left_check);
+    auto right_hit = ledger.FindDatasetConflict(kTestVenue, "EQUS.MINI", "SPY",
+                                                m1_targets, right_check);
+    ASSERT_OK(left_hit);
+    ASSERT_OK(right_hit);
+    ASSERT_TRUE(left_hit->has_value());
+    ASSERT_TRUE(right_hit->has_value());
+    EXPECT_EQ((*left_hit)->slice,
+              (Interval{T("2025-02-03T14:30:00Z"), T("2025-02-03T15:00:00Z")}));
+    EXPECT_EQ((*right_hit)->slice,
+              (Interval{T("2025-02-03T16:00:00Z"), T("2025-02-03T21:00:00Z")}));
+
+    // Trimming the full Monday session removes both halves while preserving
+    // Friday's untouched `XNAS.ITCH` interval.
+    ASSERT_OK(ledger.TrimOtherDatasets(kTestVenue, "EQUS.MINI", "SPY",
+                                       m1_targets, mon_slice));
+    auto mon_clear = ledger.FindDatasetConflict(kTestVenue, "EQUS.MINI", "SPY",
+                                                m1_targets, mon_slice);
+    ASSERT_OK(mon_clear);
+    EXPECT_FALSE(mon_clear->has_value());
+    auto fri_kept = ledger.Load(kTestVenue, "XNAS.ITCH", "SPY", "ohlcv-1m",
+                                T("2025-01-31"), T("2025-02-01"));
+    ASSERT_OK(fri_kept);
+    ASSERT_EQ(fri_kept->size(), 1u);
+    EXPECT_EQ(fri_kept->front(), fri_slice.front());
+}
+
+TEST_F(DatabentoDbTest,
+       CliHonorsConfiguredVenueAndRefusesCrossDatasetOverwrites) {
+    std::error_code ec;
+    const auto self = std::filesystem::read_symlink("/proc/self/exe", ec);
+    ASSERT_FALSE(ec);
+    const auto app = self.parent_path() / "kestrel_app";
+    if (!std::filesystem::exists(app)) {
+        GTEST_SKIP() << "kestrel_app not built alongside kestrel_tests";
+    }
+    const auto db_opts = kestrel::testing::TestConnectionOptions();
+    ASSERT_OK(db_opts);
+
+    struct TempDir {
+        std::filesystem::path path;
+        explicit TempDir(std::filesystem::path p) : path(std::move(p)) {
+            std::filesystem::remove_all(path);
+            std::filesystem::create_directories(path);
+        }
+        ~TempDir() {
+            std::error_code err;
+            std::filesystem::remove_all(path, err);
+        }
+    } dir(std::filesystem::temp_directory_path() / (kTestVenue + "-cli"));
+
+    const auto secrets_path = dir.path / "secrets.toml";
+    {
+        std::ofstream out(secrets_path);
+        out << "[databento]\napi_key = \"db-test-key\"\n";
+        if (!db_opts->password.empty()) {
+            out << "[database]\npassword = \"" << db_opts->password << "\"\n";
+        }
+    }
+    std::filesystem::permissions(secrets_path,
+                                 std::filesystem::perms::owner_read |
+                                     std::filesystem::perms::owner_write);
+
+    CannedLoopbackHttp server;
+    const auto write_cfg = [&](const std::filesystem::path& path,
+                               std::string_view dataset,
+                               std::string_view venue) {
+        std::ofstream out(path);
+        out << "[general]\n"
+            << "provider = \"databento\"\n"
+            << "mode = \"paper\"\n"
+            << "symbols = [\"SPY\"]\n\n"
+            << "[paper]\n"
+            << "initial_balances = { USD = \"10000\" }\n\n"
+            << "[databento]\n"
+            << "dataset = \"" << dataset << "\"\n"
+            << "venue = \"" << venue << "\"\n"
+            << "rest_url = \"" << server.BaseUrl() << "\"\n\n"
+            << "[strategy]\n"
+            << "symbol = \"SPY\"\n"
+            << "quantity = \"1\"\n"
+            << "timeframe = \"5m\"\n"
+            << "fast_period = 1\n"
+            << "slow_period = 2\n\n"
+            << "[database]\n"
+            << "dbname = \"" << db_opts->dbname << "\"\n";
+        if (!db_opts->host.empty()) {
+            out << "host = \"" << db_opts->host << "\"\n";
+        }
+        if (db_opts->port) {
+            out << "port = " << *db_opts->port << "\n";
+        }
+        if (!db_opts->user.empty()) {
+            out << "user = \"" << db_opts->user << "\"\n";
+        }
+    };
+
+    const auto itch_cfg = dir.path / "itch.toml";
+    const auto equs_alt_cfg = dir.path / "equs_alt.toml";
+    write_cfg(itch_cfg, "XNAS.ITCH", kTestVenue);
+    write_cfg(equs_alt_cfg, "EQUS.MINI", kAltVenue);
+
+    const auto make_1m_csv = [](types::Timestamp open, int count,
+                                std::int64_t base_px_whole) {
+        std::ostringstream csv;
+        csv << "ts_event,open,high,low,close,volume,symbol\n";
+        for (int m = 0; m < count; ++m) {
+            const auto t = open + std::chrono::minutes(m);
+            const std::int64_t px = (base_px_whole + m) * 1'000'000'000LL;
+            csv << (types::ToEpochMillis(t) * 1'000'000LL) << ',' << px << ','
+                << (px + 500'000'000LL) << ',' << px << ','
+                << (px + 250'000'000LL) << ",100,SPY\n";
+        }
+        return csv.str();
+    };
+
+    // 1. Import XNAS.ITCH on Monday 2025-02-03 under `kTestVenue` (`ohlcv-1m`
+    // + `rollup:5m`).
+    server.Enqueue("0.04");
+    server.Enqueue(make_1m_csv(T("2025-02-03T14:30:00Z"), 30, 500));
+    const std::vector<std::string> import_itch{
+        "--config", itch_cfg.string(),
+        "databento", "--schema", "ohlcv-1m",
+        "--rollup", "5m",
+        "--from", "2025-02-03",
+        "--to", "2025-02-04",
+        "--max-cost", "1.00",
+        "--store"};
+    auto r_itch = RunKestrelApp(app, import_itch);
+    ASSERT_EQ(r_itch.exit_code, 0) << r_itch.output;
+    EXPECT_EQ(server.Seen(), 2u);
+
+    // 2. Overlapping EQUS.MINI import under the same `kTestVenue` is refused
+    // with exit code 2 (both `--store` and `--dry-run`) before hitting HTTP,
+    // naming both datasets and `[databento] venue`.
+    server.ResetSeen();
+    const std::vector<std::string> conflict_store{
+        "--config", itch_cfg.string(),
+        "databento", "--schema", "ohlcv-1m",
+        "--dataset", "EQUS.MINI",
+        "--from", "2025-02-03",
+        "--to", "2025-02-04",
+        "--max-cost", "1.00",
+        "--store"};
+    auto r_conflict = RunKestrelApp(app, conflict_store);
+    EXPECT_EQ(r_conflict.exit_code, 2) << r_conflict.output;
+    EXPECT_EQ(server.Seen(), 0u);
+    EXPECT_NE(r_conflict.output.find("XNAS.ITCH"), std::string::npos)
+        << r_conflict.output;
+    EXPECT_NE(r_conflict.output.find("EQUS.MINI"), std::string::npos)
+        << r_conflict.output;
+    EXPECT_NE(r_conflict.output.find("[databento] venue"), std::string::npos)
+        << r_conflict.output;
+    EXPECT_NE(r_conflict.output.find("--force"), std::string::npos)
+        << r_conflict.output;
+
+    const std::vector<std::string> conflict_dry{
+        "--config", itch_cfg.string(),
+        "databento", "--schema", "ohlcv-1m",
+        "--dataset", "EQUS.MINI",
+        "--from", "2025-02-03",
+        "--to", "2025-02-04",
+        "--dry-run"};
+    auto r_dry = RunKestrelApp(app, conflict_dry);
+    EXPECT_EQ(r_dry.exit_code, 2) << r_dry.output;
+    EXPECT_EQ(server.Seen(), 0u);
+    EXPECT_NE(r_dry.output.find("XNAS.ITCH"), std::string::npos);
+    EXPECT_NE(r_dry.output.find("EQUS.MINI"), std::string::npos);
+
+    // 3. Resuming the same dataset (`XNAS.ITCH`) without `--force` succeeds
+    // and skips the recorded session with 0 HTTP calls.
+    auto r_resume = RunKestrelApp(app, import_itch);
+    EXPECT_EQ(r_resume.exit_code, 0) << r_resume.output;
+    EXPECT_EQ(server.Seen(), 0u);
+
+    // 4. Importing EQUS.MINI on Monday under a distinct `[databento] venue`
+    // (`kAltVenue`) succeeds, as do `--file` quote and trade imports, and
+    // `backtest` reads from `kAltVenue`.
+    server.Enqueue("0.04");
+    server.Enqueue(make_1m_csv(T("2025-02-03T14:30:00Z"), 30, 600));
+    const std::vector<std::string> import_equs_alt{
+        "--config", equs_alt_cfg.string(),
+        "databento", "--schema", "ohlcv-1m",
+        "--rollup", "5m",
+        "--from", "2025-02-03",
+        "--to", "2025-02-04",
+        "--max-cost", "1.00",
+        "--store"};
+    auto r_alt = RunKestrelApp(app, import_equs_alt);
+    ASSERT_EQ(r_alt.exit_code, 0) << r_alt.output;
+
+    const auto quotes_csv = dir.path / "quotes.csv";
+    {
+        std::ofstream(quotes_csv)
+            << "ts_recv,bid_px_00,ask_px_00,bid_sz_00,ask_sz_00,symbol\n"
+            << "2025-02-03T14:30:01.000000000Z,600.00,600.02,100,100,SPY\n";
+    }
+    const auto trades_csv = dir.path / "trades.csv";
+    {
+        std::ofstream(trades_csv)
+            << "ts_recv,ts_event,action,price,size,side,symbol\n"
+            << "2025-02-03T14:30:02.000000000Z,2025-02-03T14:30:02.000000000Z,"
+               "T,600.01,50,B,SPY\n";
+    }
+    auto r_quotes = RunKestrelApp(
+        app, std::vector<std::string>{"--config", equs_alt_cfg.string(),
+                                      "databento", "--schema", "bbo-1s",
+                                      "--file", quotes_csv.string(),
+                                      "--store"});
+    ASSERT_EQ(r_quotes.exit_code, 0) << r_quotes.output;
+    auto r_trades = RunKestrelApp(
+        app, std::vector<std::string>{"--config", equs_alt_cfg.string(),
+                                      "databento", "--schema", "trades",
+                                      "--file", trades_csv.string(),
+                                      "--store"});
+    ASSERT_EQ(r_trades.exit_code, 0) << r_trades.output;
+
+    db::BarStore bar_store(mDatabase);
+    db::QuoteStore quote_store(mDatabase);
+    db::MarketTradeStore trade_store(mDatabase);
+    db::DatabentoImportStore ledger(mDatabase);
+
+    auto itch_bars = bar_store.Load(kTestVenue, "SPY", Timeframe::kM5,
+                                    T("2025-02-03"), T("2025-02-04"));
+    auto equs_bars = bar_store.Load(kAltVenue, "SPY", Timeframe::kM5,
+                                    T("2025-02-03"), T("2025-02-04"));
+    ASSERT_OK(itch_bars);
+    ASSERT_OK(equs_bars);
+    ASSERT_EQ(itch_bars->size(), 6u);
+    ASSERT_EQ(equs_bars->size(), 6u);
+    EXPECT_EQ(itch_bars->front().open, D("500"));
+    EXPECT_EQ(equs_bars->front().open, D("600"));
+
+    auto alt_quotes =
+        quote_store.Load(kAltVenue, "SPY", T("2025-02-03"), T("2025-02-04"));
+    auto main_quotes =
+        quote_store.Load(kTestVenue, "SPY", T("2025-02-03"), T("2025-02-04"));
+    ASSERT_OK(alt_quotes);
+    ASSERT_OK(main_quotes);
+    ASSERT_EQ(alt_quotes->size(), 1u);
+    EXPECT_EQ(alt_quotes->front().venue, kAltVenue);
+    EXPECT_TRUE(main_quotes->empty());
+
+    auto alt_trades =
+        trade_store.Load(kAltVenue, "SPY", T("2025-02-03"), T("2025-02-04"));
+    ASSERT_OK(alt_trades);
+    EXPECT_EQ(alt_trades->size(), 1u);
+
+    auto alt_ledger = ledger.Load(kAltVenue, "EQUS.MINI", "SPY", "ohlcv-1m",
+                                  T("2025-02-03"), T("2025-02-04"));
+    ASSERT_OK(alt_ledger);
+    EXPECT_EQ(alt_ledger->size(), 1u);
+
+    auto r_bt = RunKestrelApp(
+        app, std::vector<std::string>{
+                 "--config", equs_alt_cfg.string(), "backtest", "ma_crossover",
+                 "--from", "2025-02-03T14:45:00Z", "--to",
+                 "2025-02-03T15:00:00Z"});
+    ASSERT_EQ(r_bt.exit_code, 0) << r_bt.output;
+    EXPECT_NE(r_bt.output.find("bars replayed: 3"), std::string::npos)
+        << r_bt.output;
+
+    // 5. Non-overlapping Tuesday 2025-02-04 import of EQUS.MINI under
+    // `kTestVenue` succeeds without `--force`.
+    server.Enqueue("0.04");
+    server.Enqueue(make_1m_csv(T("2025-02-04T14:30:00Z"), 5, 550));
+    auto r_non_overlap = RunKestrelApp(
+        app, std::vector<std::string>{
+                 "--config", itch_cfg.string(), "databento", "--schema",
+                 "ohlcv-1m", "--dataset", "EQUS.MINI", "--from", "2025-02-04",
+                 "--to", "2025-02-05", "--max-cost", "1.00", "--store"});
+    ASSERT_EQ(r_non_overlap.exit_code, 0) << r_non_overlap.output;
+
+    // 6. Overlapping Monday 2025-02-03 `--force` import of EQUS.MINI under
+    // `kTestVenue` replaces XNAS.ITCH's rows (removing minutes where EQUS.MINI
+    // has no bar!) and trims XNAS.ITCH's Monday ledger rows so subsequent
+    // non-`--force` `--dry-run`, resume, and `$0` `--rollup` runs on EQUS.MINI
+    // succeed cleanly.
+    server.ResetSeen();
+    server.Enqueue("0.04");
+    // Only 20 1m bars (14:30..14:49 = four 5m bars), omitting XNAS.ITCH's
+    // 14:50..14:59 bars!
+    server.Enqueue(make_1m_csv(T("2025-02-03T14:30:00Z"), 20, 610));
+    auto r_forced = RunKestrelApp(
+        app,
+        std::vector<std::string>{
+            "--config", itch_cfg.string(), "databento", "--schema", "ohlcv-1m",
+            "--rollup", "5m", "--dataset", "EQUS.MINI", "--from", "2025-02-03",
+            "--to", "2025-02-04", "--max-cost", "1.00", "--store", "--force"});
+    ASSERT_EQ(r_forced.exit_code, 0) << r_forced.output;
+
+    auto overwritten_1m = bar_store.Load(kTestVenue, "SPY", Timeframe::kM1,
+                                         T("2025-02-03"), T("2025-02-04"));
+    auto overwritten_5m = bar_store.Load(kTestVenue, "SPY", Timeframe::kM5,
+                                         T("2025-02-03"), T("2025-02-04"));
+    ASSERT_OK(overwritten_1m);
+    ASSERT_OK(overwritten_5m);
+    ASSERT_EQ(overwritten_1m->size(), 20u);
+    ASSERT_EQ(overwritten_5m->size(), 4u);
+    EXPECT_EQ(overwritten_5m->front().open, D("610"));
+
+    // Subsequent non-`--force` `--dry-run` and `$0` stored-1m rollup (`10m`)
+    // on EQUS.MINI succeed with 0 HTTP calls and no stale XNAS.ITCH conflict.
+    server.ResetSeen();
+    auto r_after_dry = RunKestrelApp(
+        app,
+        std::vector<std::string>{
+            "--config", itch_cfg.string(), "databento", "--schema", "ohlcv-1m",
+            "--rollup", "5m", "--dataset", "EQUS.MINI", "--from", "2025-02-03",
+            "--to", "2025-02-04", "--dry-run"});
+    ASSERT_EQ(r_after_dry.exit_code, 0) << r_after_dry.output;
+    EXPECT_EQ(server.Seen(), 0u);
+
+    auto r_free_rollup = RunKestrelApp(
+        app, std::vector<std::string>{
+                 "--config", itch_cfg.string(), "databento", "--schema",
+                 "ohlcv-1m", "--rollup", "5m,10m", "--dataset", "EQUS.MINI",
+                 "--from", "2025-02-03", "--to", "2025-02-04", "--max-cost",
+                 "1.00", "--store"});
+    ASSERT_EQ(r_free_rollup.exit_code, 0) << r_free_rollup.output;
+    EXPECT_EQ(server.Seen(), 0u);
+    auto rolled_10m = bar_store.Load(kTestVenue, "SPY", Timeframe::kM10,
+                                     T("2025-02-03"), T("2025-02-04"));
+    ASSERT_OK(rolled_10m);
+    ASSERT_EQ(rolled_10m->size(), 2u);
+    EXPECT_EQ(rolled_10m->front().open, D("610"));
+
+    // 7. Quotes and trades `--force` replacement: import XNAS.ITCH quotes &
+    // trades with two rows each, verify EQUS.MINI is refused without `--force`,
+    // then `--force` replace with a single EQUS.MINI row at a distinct
+    // timestamp and confirm XNAS.ITCH's rows are gone (not interleaved) and
+    // non-`--force` EQUS.MINI `--dry-run` succeeds.
+    server.Enqueue("0.02");
+    server.Enqueue(
+        "ts_recv,bid_px_00,ask_px_00,bid_sz_00,ask_sz_00,symbol\n"
+        "1738593001000000000,500000000000,500020000000,100,100,SPY\n"
+        "1738593301000000000,501000000000,501020000000,100,100,SPY\n");
+    ASSERT_EQ(RunKestrelApp(app, std::vector<std::string>{
+                                     "--config", itch_cfg.string(),
+                                     "databento", "--schema", "bbo-1s",
+                                     "--from", "2025-02-03", "--to",
+                                     "2025-02-04", "--max-cost", "1.00",
+                                     "--store"})
+                  .exit_code,
+              0);
+    EXPECT_EQ(RunKestrelApp(app, std::vector<std::string>{
+                                     "--config", itch_cfg.string(),
+                                     "databento", "--schema", "bbo-1s",
+                                     "--dataset", "EQUS.MINI", "--from",
+                                     "2025-02-03", "--to", "2025-02-04",
+                                     "--dry-run"})
+                  .exit_code,
+              2);
+    server.Enqueue("0.02");
+    server.Enqueue(
+        "ts_recv,bid_px_00,ask_px_00,bid_sz_00,ask_sz_00,symbol\n"
+        "1738593005000000000,610000000000,610020000000,200,200,SPY\n");
+    auto r_forced_q = RunKestrelApp(
+        app, std::vector<std::string>{
+                 "--config", itch_cfg.string(), "databento", "--schema",
+                 "bbo-1s", "--dataset", "EQUS.MINI", "--from", "2025-02-03",
+                 "--to", "2025-02-04", "--max-cost", "1.00", "--store",
+                 "--force"});
+    ASSERT_EQ(r_forced_q.exit_code, 0) << r_forced_q.output;
+    auto replaced_q =
+        quote_store.Load(kTestVenue, "SPY", T("2025-02-03"), T("2025-02-04"));
+    ASSERT_OK(replaced_q);
+    ASSERT_EQ(replaced_q->size(), 1u);
+    EXPECT_EQ(replaced_q->front().bid, D("610"));
+    server.ResetSeen();
+    EXPECT_EQ(RunKestrelApp(app, std::vector<std::string>{
+                                     "--config", itch_cfg.string(),
+                                     "databento", "--schema", "bbo-1s",
+                                     "--dataset", "EQUS.MINI", "--from",
+                                     "2025-02-03", "--to", "2025-02-04",
+                                     "--dry-run"})
+                  .exit_code,
+              0);
+    EXPECT_EQ(server.Seen(), 0u);
+
+    server.Enqueue("0.02");
+    server.Enqueue(
+        "ts_recv,ts_event,action,price,size,side,symbol\n"
+        "1738593002000000000,1738593002000000000,T,500010000000,50,B,SPY\n"
+        "1738593302000000000,1738593302000000000,T,501010000000,50,B,SPY\n");
+    ASSERT_EQ(RunKestrelApp(app, std::vector<std::string>{
+                                     "--config", itch_cfg.string(),
+                                     "databento", "--schema", "trades",
+                                     "--from", "2025-02-03T14:30:00Z", "--to",
+                                     "2025-02-03T15:30:00Z", "--max-cost",
+                                     "1.00", "--store"})
+                  .exit_code,
+              0);
+    EXPECT_EQ(RunKestrelApp(app, std::vector<std::string>{
+                                     "--config", itch_cfg.string(),
+                                     "databento", "--schema", "trades",
+                                     "--dataset", "EQUS.MINI", "--from",
+                                     "2025-02-03T14:30:00Z", "--to",
+                                     "2025-02-03T15:30:00Z", "--dry-run"})
+                  .exit_code,
+              2);
+    server.Enqueue("0.02");
+    server.Enqueue(
+        "ts_recv,ts_event,action,price,size,side,symbol\n"
+        "1738593006000000000,1738593006000000000,T,610050000000,75,A,SPY\n");
+    auto r_forced_t = RunKestrelApp(
+        app, std::vector<std::string>{
+                 "--config", itch_cfg.string(), "databento", "--schema",
+                 "trades", "--dataset", "EQUS.MINI", "--from",
+                 "2025-02-03T14:30:00Z", "--to", "2025-02-03T15:30:00Z",
+                 "--max-cost", "1.00", "--store", "--force"});
+    ASSERT_EQ(r_forced_t.exit_code, 0) << r_forced_t.output;
+    auto replaced_t =
+        trade_store.Load(kTestVenue, "SPY", T("2025-02-03"), T("2025-02-04"));
+    ASSERT_OK(replaced_t);
+    ASSERT_EQ(replaced_t->size(), 1u);
+    EXPECT_EQ(replaced_t->front().price, D("610.05"));
+    server.ResetSeen();
+    EXPECT_EQ(RunKestrelApp(app, std::vector<std::string>{
+                                     "--config", itch_cfg.string(),
+                                     "databento", "--schema", "trades",
+                                     "--dataset", "EQUS.MINI", "--from",
+                                     "2025-02-03T14:30:00Z", "--to",
+                                     "2025-02-03T15:30:00Z", "--dry-run"})
+                  .exit_code,
+              0);
+    EXPECT_EQ(server.Seen(), 0u);
+
+    // 8. Mid-bar `--force` on `ohlcv-1h`: with `14:00Z..20:00Z` stored from
+    // `XNAS.ITCH` (under `kAltVenue`, where no 09:30 `rollup:1h` exists),
+    // running `--force --to 2025-02-03T16:30:00Z` for `EQUS.MINI` replaces
+    // `14:00Z` and `15:00Z` while preserving the existing `16:00Z..20:00Z`
+    // bars (even when the server sends a forming `16:00Z` row) and keeping
+    // `XNAS.ITCH`'s `[16:00Z, 21:00Z)` ledger ownership intact.
+    const auto make_1h_csv = [](types::Timestamp open, int count,
+                                std::int64_t base_px_whole) {
+        std::ostringstream csv;
+        csv << "ts_event,open,high,low,close,volume,symbol\n";
+        for (int h = 0; h < count; ++h) {
+            const auto t = open + std::chrono::hours(h);
+            const std::int64_t px = (base_px_whole + h) * 1'000'000'000LL;
+            csv << (types::ToEpochMillis(t) * 1'000'000LL) << ',' << px << ','
+                << (px + 500'000'000LL) << ',' << px << ','
+                << (px + 250'000'000LL) << ",1000,SPY\n";
+        }
+        return csv.str();
+    };
+    server.Enqueue("0.03");
+    server.Enqueue(make_1h_csv(T("2025-02-03T14:00:00Z"), 7, 500));
+    auto r_h1_seed = RunKestrelApp(
+        app, std::vector<std::string>{
+                 "--config", equs_alt_cfg.string(), "databento", "--schema",
+                 "ohlcv-1h", "--dataset", "XNAS.ITCH", "--from", "2025-02-03",
+                 "--to", "2025-02-04", "--max-cost", "1.00", "--store"});
+    ASSERT_EQ(r_h1_seed.exit_code, 0) << r_h1_seed.output;
+
+    server.Enqueue("0.02");
+    server.Enqueue(make_1h_csv(T("2025-02-03T14:00:00Z"), 3, 700));
+    auto r_h1_mid_force = RunKestrelApp(
+        app,
+        std::vector<std::string>{
+            "--config", equs_alt_cfg.string(), "databento", "--schema",
+            "ohlcv-1h", "--dataset", "EQUS.MINI", "--from", "2025-02-03",
+            "--to", "2025-02-03T16:30:00Z", "--max-cost", "1.00", "--store",
+            "--force"});
+    ASSERT_EQ(r_h1_mid_force.exit_code, 0) << r_h1_mid_force.output;
+
+    auto h1_bars = bar_store.Load(kAltVenue, "SPY", Timeframe::kH1,
+                                  T("2025-02-03"), T("2025-02-04"));
+    ASSERT_OK(h1_bars);
+    ASSERT_EQ(h1_bars->size(), 7u);
+    EXPECT_EQ((*h1_bars)[0].open_time, T("2025-02-03T14:00:00Z"));
+    EXPECT_EQ((*h1_bars)[0].open, D("700"));
+    EXPECT_EQ((*h1_bars)[1].open_time, T("2025-02-03T15:00:00Z"));
+    EXPECT_EQ((*h1_bars)[1].open, D("701"));
+    EXPECT_EQ((*h1_bars)[2].open_time, T("2025-02-03T16:00:00Z"));
+    EXPECT_EQ((*h1_bars)[2].open, D("502"));
+    EXPECT_EQ((*h1_bars)[6].open_time, T("2025-02-03T20:00:00Z"));
+    EXPECT_EQ((*h1_bars)[6].open, D("506"));
+
+    server.ResetSeen();
+    auto r_h1_done = RunKestrelApp(
+        app, std::vector<std::string>{
+                 "--config", equs_alt_cfg.string(), "databento", "--schema",
+                 "ohlcv-1h", "--dataset", "EQUS.MINI", "--from", "2025-02-03",
+                 "--to", "2025-02-03T16:30:00Z", "--dry-run"});
+    EXPECT_EQ(r_h1_done.exit_code, 0) << r_h1_done.output;
+    EXPECT_EQ(server.Seen(), 0u);
+
+    auto r_h1_tail_conflict = RunKestrelApp(
+        app, std::vector<std::string>{
+                 "--config", equs_alt_cfg.string(), "databento", "--schema",
+                 "ohlcv-1h", "--dataset", "EQUS.MINI", "--from",
+                 "2025-02-03T16:00:00Z", "--to", "2025-02-03T21:00:00Z",
+                 "--dry-run"});
+    EXPECT_EQ(r_h1_tail_conflict.exit_code, 2) << r_h1_tail_conflict.output;
+    EXPECT_NE(r_h1_tail_conflict.output.find("XNAS.ITCH"), std::string::npos);
+}
+
+TEST_F(DatabentoDbTest,
+       TransactionRefusesMidTransactionReconnectAndAbortedCommit) {
+    const auto db_opts = kestrel::testing::TestConnectionOptions();
+    ASSERT_OK(db_opts);
+    auto raw = db::Database::Connect(*db_opts);
+    ASSERT_OK(raw);
+    std::shared_ptr<db::Database> conn(std::move(*raw));
+
+    db::BarStore tx_bars(conn);
+    db::DatabentoImportStore tx_ledger(conn);
+    db::BarStore obs_bars(mDatabase);
+    db::DatabentoImportStore obs_ledger(mDatabase);
+
+    using Interval = db::DatabentoImportStore::Interval;
+    const std::vector<Interval> slice{
+        {T("2025-02-03T14:30:00Z"), T("2025-02-03T15:00:00Z")}};
+    const std::vector<std::string> targets{"ohlcv-1m"};
+    const auto make_bar = [](const char* price) {
+        types::Bar b;
+        b.open_time = T("2025-02-03T14:30:00Z");
+        b.open = b.high = b.low = b.close = D(price);
+        b.volume = D("100");
+        return b;
+    };
+
+    ASSERT_OK(obs_bars.Save(kTestVenue, "SPY", Timeframe::kM1,
+                            std::vector<types::Bar>{make_bar("500")}));
+    ASSERT_OK(
+        obs_ledger.Record(kTestVenue, "XNAS.ITCH", "SPY", targets, slice));
+
+    // 1. Swallowed connection loss mid-transaction (as when a non-fatal helper
+    // inside `BarStore::Save` logs and ignores a dropped connection): later
+    // statements inside the transaction must NOT auto-reconnect into
+    // autocommit mode, `Commit` must fail, and both old bars and old ledger
+    // rows must remain intact.
+    {
+        kestrel::testing::ErrorLines warnings(spdlog::level::warn);
+        auto tx = conn->BeginTransaction();
+        ASSERT_OK(tx);
+        ASSERT_OK(
+            tx_ledger.ClearBars(kTestVenue, "SPY", Timeframe::kM1, slice));
+        ASSERT_OK(tx_bars.Save(kTestVenue, "SPY", Timeframe::kM1,
+                               std::vector<types::Bar>{make_bar("600")}));
+        EXPECT_FALSE(
+            conn->Query("SELECT pg_terminate_backend(pg_backend_pid())"));
+
+        auto after_drop =
+            tx_ledger.Record(kTestVenue, "EQUS.MINI", "SPY", targets, slice);
+        ASSERT_FALSE(after_drop);
+        EXPECT_EQ(after_drop.error().category, types::ErrorCategory::kNetwork);
+        EXPECT_NE(
+            after_drop.error().message.find("connection lost during a "
+                                            "transaction"),
+            std::string::npos)
+            << after_drop.error().message;
+        EXPECT_EQ(warnings.Count("connection lost, reconnecting"), 0u);
+
+        auto committed = tx->Commit();
+        ASSERT_FALSE(committed);
+        EXPECT_EQ(committed.error().category, types::ErrorCategory::kNetwork);
+    }
+
+    auto check_intact = [&] {
+        auto bars = obs_bars.Load(kTestVenue, "SPY", Timeframe::kM1,
+                                  T("2025-02-03"), T("2025-02-04"));
+        ASSERT_OK(bars);
+        ASSERT_EQ(bars->size(), 1u);
+        EXPECT_EQ(bars->front().open, D("500"));
+
+        auto itch = obs_ledger.Load(kTestVenue, "XNAS.ITCH", "SPY", "ohlcv-1m",
+                                    T("2025-02-03"), T("2025-02-04"));
+        auto equs = obs_ledger.Load(kTestVenue, "EQUS.MINI", "SPY", "ohlcv-1m",
+                                    T("2025-02-03"), T("2025-02-04"));
+        ASSERT_OK(itch);
+        ASSERT_OK(equs);
+        EXPECT_EQ(itch->size(), 1u);
+        EXPECT_TRUE(equs->empty());
+    };
+    check_intact();
+
+    // Once the failed Transaction scope has ended, the next call reconnects.
+    ASSERT_OK(conn->Query("SELECT 1"));
+
+    // 2. Direct `Commit` immediately after a swallowed disconnect (with no
+    // intervening `Query`) also fails without reconnecting.
+    {
+        auto tx = conn->BeginTransaction();
+        ASSERT_OK(tx);
+        ASSERT_OK(
+            tx_ledger.ClearBars(kTestVenue, "SPY", Timeframe::kM1, slice));
+        EXPECT_FALSE(
+            conn->Query("SELECT pg_terminate_backend(pg_backend_pid())"));
+
+        auto committed = tx->Commit();
+        ASSERT_FALSE(committed);
+        EXPECT_EQ(committed.error().category, types::ErrorCategory::kNetwork);
+    }
+    check_intact();
+    ASSERT_OK(conn->Query("SELECT 1"));
+
+    // 3. A swallowed SQL error leaves the session in `PQTRANS_INERROR`;
+    // `Commit` must fail and roll back rather than letting PostgreSQL turn
+    // `COMMIT` into a `PGRES_COMMAND_OK` `ROLLBACK`.
+    {
+        auto tx = conn->BeginTransaction();
+        ASSERT_OK(tx);
+        ASSERT_OK(
+            tx_ledger.ClearBars(kTestVenue, "SPY", Timeframe::kM1, slice));
+        EXPECT_FALSE(conn->Query("SELECT 1 / 0"));
+
+        auto committed = tx->Commit();
+        ASSERT_FALSE(committed);
+        EXPECT_EQ(committed.error().category, types::ErrorCategory::kInternal);
+    }
+    check_intact();
+    ASSERT_OK(conn->Query("SELECT 1"));
 }
 
 }  // namespace

@@ -24,6 +24,12 @@ class DatabentoImportStore {
    public:
     using Interval = std::pair<types::Timestamp, types::Timestamp>;
 
+    struct DatasetConflict {
+        std::string dataset;
+        std::string target;
+        Interval slice;
+    };
+
     explicit DatabentoImportStore(std::shared_ptr<Database> database)
         : mDatabase(std::move(database)) {}
 
@@ -35,6 +41,14 @@ class DatabentoImportStore {
                                               const std::string& target,
                                               types::Timestamp from,
                                               types::Timestamp to) const;
+
+    // First recorded slice for `(venue, symbol)` under a dataset other than
+    // `dataset` whose target is in `targets` and whose `[slice_start,
+    // slice_end)` overlaps any interval in `slices`, or nullopt without one.
+    types::Result<std::optional<DatasetConflict>> FindDatasetConflict(
+        const std::string& venue, const std::string& dataset,
+        const types::Symbol& symbol, std::span<const std::string> targets,
+        std::span<const Interval> slices) const;
 
     // The open time of the first stored bar of `(venue, symbol, timeframe)`
     // whose New York minute of the day is not `anchor_minutes` past midnight
@@ -53,6 +67,30 @@ class DatabentoImportStore {
                                const types::Symbol& symbol,
                                std::span<const std::string> targets,
                                std::span<const Interval> slices);
+
+    // Removes stored destination rows in `slices` for `(venue, symbol)` before
+    // saving a `--force` replacement slice (`ClearBars` clears `bar_flags`
+    // starting in `slices` as well as `bars`).
+    types::Result<void> ClearBars(const std::string& venue,
+                                  const types::Symbol& symbol,
+                                  types::Timeframe timeframe,
+                                  std::span<const Interval> slices);
+    types::Result<void> ClearQuotes(const std::string& venue,
+                                    const types::Symbol& symbol,
+                                    std::span<const Interval> slices);
+    types::Result<void> ClearTrades(const std::string& venue,
+                                    const types::Symbol& symbol,
+                                    std::span<const Interval> slices);
+
+    // Subtracts `slices` from every recorded `databento_imports` interval for
+    // `(venue, symbol)` under a dataset other than `dataset` whose target is in
+    // `targets` (deleting wholly covered rows and trimming/splitting partially
+    // covered ones).
+    types::Result<void> TrimOtherDatasets(const std::string& venue,
+                                          const std::string& dataset,
+                                          const types::Symbol& symbol,
+                                          std::span<const std::string> targets,
+                                          std::span<const Interval> slices);
 
    private:
     std::shared_ptr<Database> mDatabase;

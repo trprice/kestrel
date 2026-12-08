@@ -180,7 +180,8 @@ std::shared_ptr<data::DatabentoDataSource> MakeDatabentoDataSource(
     const config::DatabentoConfiguration& cfg) {
     data::DatabentoDataSource::Options options;
     options.extended_hours = cfg.ExtendedHours();
-    return std::make_shared<data::DatabentoDataSource>(options);
+    options.venue = cfg.Venue();
+    return std::make_shared<data::DatabentoDataSource>(std::move(options));
 }
 
 Result<Components> BuildDatabento(const config::DatabentoConfiguration& cfg) {

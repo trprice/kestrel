@@ -1,9 +1,9 @@
 # Databento
 
 `provider = "databento"` imports historical US equity market data from
-Databento into Kestrel's PostgreSQL / TimescaleDB tables (`venue =
-"databento"`) and replays it in `backtest` without needing Schwab credentials
-or overwriting Schwab's stored rows.
+Databento into Kestrel's PostgreSQL / TimescaleDB tables (`[databento] venue`,
+`"databento"` by default) and replays it in `backtest` without needing Schwab
+credentials or overwriting Schwab's stored rows.
 
 Source: `include/kestrel/data/databento_client.hpp`,
 `src/data/databento_client.cpp`,
@@ -19,11 +19,13 @@ Source: `include/kestrel/data/databento_client.hpp`,
   imported explicitly with `kestrel_app databento`, which runs a pre-flight
   cost check (`metadata.get_cost`) before downloading anything.
 - **Single-publisher provenance and isolated sequence numbers:** rows are
-  stored under `venue = "databento"`, keeping composite or direct-feed equity
-  datasets (`EQUS.MINI`, `XNAS.ITCH`, `XNYS.PILLAR`) separate from Schwab's
-  feed and live quote recorder. Multi-publisher bundles such as `DBEQ.BASIC`
-  (which emit separate per-exchange BBOs and bars for the same ticker) are
-  rejected by the parser.
+  stored under `[databento] venue` (default `"databento"`), keeping composite
+  or direct-feed equity datasets (`EQUS.MINI`, `XNAS.ITCH`, `XNYS.PILLAR`)
+  separate from Schwab's feed and live quote recorder — and from one another
+  when given distinct `venue` names (e.g. `venue = "databento-equs"` alongside
+  `venue = "databento"`). Multi-publisher bundles such as `DBEQ.BASIC` (which
+  emit separate per-exchange BBOs and bars for the same ticker) are rejected by
+  the parser.
 - **Shared calendar and symbol format:** `DatabentoDataSource` uses Kestrel's
   `UsEquityCalendar` (`09:30` to `16:00` New York time, `13:00` on early
   closes, and `07:00` to `20:00` when `[databento] extended_hours = true`;
@@ -80,9 +82,19 @@ Completed HTTP slices are recorded per `(venue, dataset, symbol, target)` in
 the `databento_imports` ledger table only after every row in the request has
 been saved. Thinly traded or quiet sessions are therefore not re-downloaded on
 resume, while any slice interrupted mid-save is fetched again (`--force`
-bypasses the ledger). If you manually delete rows from `bars`, `quotes`, or
-`market_trades`, delete the matching `databento_imports` rows too or re-run
-with `--force`. A `--rollup` added later, for sessions whose `ohlcv-1m` bars
+bypasses the ledger). An HTTP import (or `--dry-run` with `[database]`) that
+would overlap a slice recorded for **another dataset** under the same `venue`
+on any destination it writes (including a native OHLCV schema colliding with a
+`--rollup` of the same timeframe, or two quote schemas sharing `quotes`) is
+refused with exit code `2` before hitting Databento, naming both datasets and
+`[databento] venue`. To keep two datasets side by side in PostgreSQL (for
+example, `EQUS.MINI` beside `XNAS.ITCH`), set a distinct `[databento] venue`
+(such as `venue = "databento-equs"`) in the config used for both `databento`
+and `backtest`; pass `--force` only when intentionally replacing the earlier
+dataset's rows and ledger intervals for the fetched slices under the same
+`venue`. If you manually delete rows from
+`bars`, `quotes`, or `market_trades`, delete the matching `databento_imports`
+rows too or re-run with `--force`. A `--rollup` added later, for sessions whose `ohlcv-1m` bars
 the ledger already records, is made from the stored 1m bars, without a
 download or a cost (`--dry-run` says how many sessions would be). A rollup
 is recorded only over its whole buckets, so a bucket cut by one import's

@@ -55,6 +55,19 @@ types::Result<std::vector<types::Timeframe>> ValidateDatabentoRollups(
 std::vector<std::string> DatabentoLedgerTargets(
     DatabentoSchema schema, std::span<const types::Timeframe> rollups);
 
+// Every ledger target key whose destination rows `(schema, rollups)` would
+// write into: both `ohlcv-<tf>` and `rollup:<tf>` for each written bar
+// timeframe, all quote schemas for a quote import, or `trades`.
+std::vector<std::string> DatabentoConflictTargets(
+    DatabentoSchema schema, std::span<const types::Timeframe> rollups);
+
+// Sorted, coalesced `[start, end)` request spans `ImportDatabentoHttp` plans
+// over `[from, to)` under `hours` before consulting the ledger.
+std::vector<std::pair<types::Timestamp, types::Timestamp>>
+DatabentoPlannedSpans(DatabentoSchema schema, types::Timestamp from,
+                      types::Timestamp to,
+                      const std::shared_ptr<const types::MarketHours>& hours);
+
 // Translates a Kestrel US equity symbol ("AAPL", "BRK.B") to Databento's
 // `raw_symbol` form, refusing crypto/FX pairs ("BTC/USD").
 types::Result<std::string> ToDatabentoSymbol(std::string_view symbol);
@@ -200,6 +213,18 @@ struct DatabentoHttpOptions {
         const types::Symbol& symbol, types::Timestamp start,
         types::Timestamp end)>
         load_stored_bars;
+    // Optional wrapper around saving a downloaded HTTP batch when `force` is
+    // true: called only after `GetRangeCsv` succeeds, with the primary
+    // `[start, end)` spans to delete from the destination store, the completed
+    // primary spans to trim from other datasets' ledger rows, per-rollup
+    // whole-bucket spans, and a `write` closure that parses the CSV into
+    // `sinks` and calls `record_imported`.
+    std::function<types::Result<void>(
+        const types::Symbol& symbol, std::span<const Interval> clear_slices,
+        std::span<const Interval> trim_slices,
+        std::span<const std::vector<Interval>> rollup_slices,
+        const std::function<types::Result<void>()>& write)>
+        replace_forced_batch;
     std::function<void(const types::Symbol&, types::Timestamp, types::Timestamp,
                        const DatabentoParseStats&)>
         on_slice;

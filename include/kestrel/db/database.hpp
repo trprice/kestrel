@@ -7,6 +7,7 @@
 #include <mutex>
 #include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "kestrel/types/error.hpp"
@@ -80,12 +81,39 @@ class Database {
         const std::string& sql,
         const std::vector<std::optional<std::string>>& params = {});
 
+    class Transaction {
+       public:
+        Transaction(const Transaction&) = delete;
+        Transaction& operator=(const Transaction&) = delete;
+        Transaction(Transaction&& other) noexcept
+            : mDatabase(std::exchange(other.mDatabase, nullptr)) {}
+        Transaction& operator=(Transaction&&) = delete;
+        ~Transaction() noexcept;
+
+        // Commits the open transaction. Fails without committing when the
+        // connection was lost or the transaction was aborted or ended early.
+        types::Result<void> Commit();
+
+       private:
+        friend class Database;
+        explicit Transaction(Database* database) : mDatabase(database) {}
+        Database* mDatabase;
+    };
+
+    // Opens a `BEGIN` transaction on this connection, suppressing automatic
+    // reconnects until `Commit` returns or `Transaction` rolls back on
+    // destruction. Nested transactions and starting one during `Migrate` are
+    // refused.
+    types::Result<Transaction> BeginTransaction();
+
    private:
     friend struct MigrationRunner;
     Database(ConnectionOptions options, pg_conn* conn);
     // Reconnects a dropped connection, except while Migrate holds the
-    // migration lock.
+    // migration lock or a caller holds an open Transaction.
     types::Result<void> EnsureConnected();
+    types::Result<void> CommitTransaction();
+    void RollbackTransaction() noexcept;
     // Query without the lock or the reconnect; mMutex must be held.
     types::Result<std::vector<Row>> QueryLocked(
         const std::string& sql,
@@ -117,6 +145,8 @@ class Database {
     pg_conn* mConn;
     // Migrate holds the migration lock on mConn's session.
     bool mMigrating = false;
+    // A caller holds an open Transaction on mConn's session.
+    bool mInTransaction = false;
 };
 
 }  // namespace kestrel::db

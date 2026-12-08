@@ -113,7 +113,10 @@ Live, the runner polls Schwab for fills every 5 seconds, and only orders and
 fills on `[general] symbols` are Kestrel's: orders on other symbols are left
 alone, at startup and by the risk gate's kill switch.
 
-`[databento]` takes `dataset` (default `EQUS.MINI`), `rest_url` (default
+`[databento]` takes `dataset` (default `EQUS.MINI`), `venue` (default
+`databento`, the database `venue` key written by `databento --store` and read
+by `backtest`; set a distinct name such as `databento-equs` to keep two
+datasets side by side without overwriting), `rest_url` (default
 `https://hist.databento.com`), and `extended_hours` (default `false`, keeping
 07:00 to 20:00 New York time when `true`); see
 [venues/databento.md](venues/databento.md). `backtest` and `databento --file`

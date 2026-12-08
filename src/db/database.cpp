@@ -168,6 +168,14 @@ Result<void> Database::EnsureConnected() {
             "database: connection lost while migrating, and the migration "
             "lock with it; not reconnecting until Migrate returns"));
     }
+    if (mInTransaction) {
+        // A new session would run later statements in autocommit mode outside
+        // the rolled-back transaction.
+        return std::unexpected(ConnectionError(
+            mConn,
+            "database: connection lost during a transaction; not reconnecting "
+            "until the transaction ends"));
+    }
     spdlog::warn("database: connection lost, reconnecting");
     PQfinish(mConn);
     mConn = Open(mOptions);
@@ -189,6 +197,124 @@ Result<std::vector<Database::Row>> Database::Query(
         return std::unexpected(ok.error());
     }
     return QueryLocked(sql, params);
+}
+
+Database::Transaction::~Transaction() noexcept {
+    if (mDatabase != nullptr) {
+        mDatabase->RollbackTransaction();
+    }
+}
+
+Result<void> Database::Transaction::Commit() {
+    if (mDatabase == nullptr) {
+        return MakeError(ErrorCategory::kInternal,
+                         "database: transaction has already ended");
+    }
+    return std::exchange(mDatabase, nullptr)->CommitTransaction();
+}
+
+Result<Database::Transaction> Database::BeginTransaction() {
+    std::lock_guard lock(mMutex);
+    if (mInTransaction) {
+        return MakeError(
+            ErrorCategory::kInternal,
+            "database: a transaction is already open on this connection");
+    }
+    if (mMigrating) {
+        return MakeError(
+            ErrorCategory::kInternal,
+            "database: cannot begin a transaction while Migrate is running");
+    }
+    if (auto ok = EnsureConnected(); !ok) {
+        return std::unexpected(ok.error());
+    }
+    if (PQtransactionStatus(mConn) != PQTRANS_IDLE) {
+        return MakeError(
+            ErrorCategory::kInternal,
+            "database: connection already has an active transaction");
+    }
+    if (auto ok = ExecLocked("BEGIN"); !ok) {
+        return std::unexpected(ok.error());
+    }
+    if (PQstatus(mConn) != CONNECTION_OK ||
+        PQtransactionStatus(mConn) != PQTRANS_INTRANS) {
+        if (PQstatus(mConn) == CONNECTION_OK) {
+            if (const auto state = PQtransactionStatus(mConn);
+                state == PQTRANS_INTRANS || state == PQTRANS_INERROR) {
+                PQclear(PQexec(mConn, "ROLLBACK"));
+            }
+        }
+        return std::unexpected(
+            ConnectionError(mConn, "database begin transaction"));
+    }
+    mInTransaction = true;
+    return Transaction(this);
+}
+
+Result<void> Database::CommitTransaction() {
+    std::lock_guard lock(mMutex);
+    if (!mInTransaction) {
+        return MakeError(ErrorCategory::kInternal,
+                         "database: no transaction is open");
+    }
+    mInTransaction = false;
+    if (PQstatus(mConn) != CONNECTION_OK) {
+        return std::unexpected(ConnectionError(
+            mConn, "database: connection lost during transaction"));
+    }
+    const auto state = PQtransactionStatus(mConn);
+    if (state == PQTRANS_INERROR) {
+        PQclear(PQexec(mConn, "ROLLBACK"));
+        return MakeError(ErrorCategory::kInternal,
+                         "database: cannot commit an aborted transaction");
+    }
+    if (state != PQTRANS_INTRANS) {
+        return MakeError(ErrorCategory::kInternal,
+                         "database: transaction ended before Commit");
+    }
+    ResultPtr res(PQexec(mConn, "COMMIT"));
+    if (!res) {
+        return std::unexpected(ConnectionError(mConn, "database commit"));
+    }
+    if (PQresultStatus(res.get()) != PGRES_COMMAND_OK) {
+        auto err = StatementError(res.get(), mConn);
+        if (PQstatus(mConn) == CONNECTION_OK) {
+            if (const auto after = PQtransactionStatus(mConn);
+                after == PQTRANS_INTRANS || after == PQTRANS_INERROR) {
+                PQclear(PQexec(mConn, "ROLLBACK"));
+            }
+        }
+        return std::unexpected(std::move(err));
+    }
+    const char* tag = PQcmdStatus(res.get());
+    if (tag == nullptr || std::string_view(tag) != "COMMIT") {
+        return MakeError(
+            ErrorCategory::kInternal,
+            "database: COMMIT rolled back an aborted transaction");
+    }
+    return {};
+}
+
+void Database::RollbackTransaction() noexcept {
+    try {
+        std::lock_guard lock(mMutex);
+        mInTransaction = false;
+        if (PQstatus(mConn) != CONNECTION_OK) {
+            return;
+        }
+        if (const auto state = PQtransactionStatus(mConn);
+            state == PQTRANS_INTRANS || state == PQTRANS_INERROR) {
+            ResultPtr res(PQexec(mConn, "ROLLBACK"));
+            if (!res || PQresultStatus(res.get()) != PGRES_COMMAND_OK) {
+                const auto err =
+                    res ? StatementError(res.get(), mConn)
+                        : ConnectionError(mConn, "database rollback");
+                spdlog::debug("database: rollback failed: {}", err.ToString());
+            }
+        }
+    } catch (...) {
+        std::fputs("database: failed to roll back transaction\n", stderr);
+    }
 }
 
 Result<std::vector<Database::Row>> Database::QueryLocked(
@@ -480,6 +606,11 @@ Result<void> Database::LockMigrations() {
         return MakeError(
             ErrorCategory::kInternal,
             "database: Migrate is already running on this connection");
+    }
+    if (mInTransaction) {
+        return MakeError(
+            ErrorCategory::kInternal,
+            "database: cannot run Migrate inside an open transaction");
     }
     if (auto ok = EnsureConnected(); !ok) {
         return ok;

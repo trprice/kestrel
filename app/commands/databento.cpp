@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cctype>
 #include <chrono>
+#include <cstdio>
 #include <fstream>
 #include <iostream>
 #include <memory>
@@ -29,7 +30,49 @@ namespace {
 
 constexpr std::chrono::seconds kHttpTimeout{120};
 constexpr std::size_t kFileBufferBytes = 256 * 1024;
-constexpr const char* kVenue = "databento";
+
+std::string SqlEscape(std::string_view text) {
+    std::string out;
+    out.reserve(text.size());
+    for (const char c : text) {
+        if (c == '\'') {
+            out.push_back('\'');
+        }
+        out.push_back(c);
+    }
+    return out;
+}
+
+std::string SuggestedVenue(std::string_view dataset,
+                           std::string_view current_venue) {
+    const auto slug = [](std::string_view text) {
+        std::string out;
+        for (const unsigned char c : text) {
+            if ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')) {
+                out.push_back(static_cast<char>(c));
+            } else if (c >= 'A' && c <= 'Z') {
+                out.push_back(static_cast<char>(c - 'A' + 'a'));
+            } else if (!out.empty() && out.back() != '-') {
+                out.push_back('-');
+            }
+        }
+        while (!out.empty() && out.back() == '-') {
+            out.pop_back();
+        }
+        return out.empty() ? std::string("alt") : out;
+    };
+    const auto dot = dataset.find('.');
+    std::string candidate =
+        "databento-" +
+        slug(dot == std::string_view::npos ? dataset : dataset.substr(0, dot));
+    if (candidate == current_venue && dot != std::string_view::npos) {
+        candidate = "databento-" + slug(dataset);
+    }
+    if (candidate == current_venue) {
+        candidate += "-2";
+    }
+    return candidate;
+}
 
 std::string_view Trim(std::string_view s) {
     while (!s.empty() && std::isspace(static_cast<unsigned char>(s.front()))) {
@@ -113,16 +156,17 @@ struct Stores {
     std::unique_ptr<db::DatabentoImportStore> ledger;
 };
 
-data::DatabentoCallbacks MakeStoreSinks(const Stores& stores,
+data::DatabentoCallbacks MakeStoreSinks(const Stores& stores, std::string venue,
                                         std::size_t& total_saved,
                                         std::size_t& slice_saved) {
     data::DatabentoCallbacks cb;
-    cb.on_bars = [&](const types::Symbol& sym, types::Timeframe tf,
+    cb.on_bars = [&stores, venue, &total_saved, &slice_saved](
+                     const types::Symbol& sym, types::Timeframe tf,
                      std::span<const types::Bar> batch) -> types::Result<void> {
         if (!stores.bars) {
             return {};
         }
-        auto n = stores.bars->Save(kVenue, sym, tf, batch);
+        auto n = stores.bars->Save(venue, sym, tf, batch);
         if (!n) {
             return std::unexpected(n.error());
         }
@@ -130,8 +174,9 @@ data::DatabentoCallbacks MakeStoreSinks(const Stores& stores,
         slice_saved += *n;
         return {};
     };
-    cb.on_quotes =
-        [&](std::span<const types::Quote> batch) -> types::Result<void> {
+    cb.on_quotes = [&stores, &total_saved, &slice_saved](
+                       std::span<const types::Quote> batch)
+        -> types::Result<void> {
         if (!stores.quotes) {
             return {};
         }
@@ -143,13 +188,14 @@ data::DatabentoCallbacks MakeStoreSinks(const Stores& stores,
         slice_saved += *n;
         return {};
     };
-    cb.on_trades =
-        [&](const types::Symbol& sym,
-            std::span<const types::MarketTrade> batch) -> types::Result<void> {
+    cb.on_trades = [&stores, venue = std::move(venue), &total_saved,
+                    &slice_saved](const types::Symbol& sym,
+                                  std::span<const types::MarketTrade> batch)
+        -> types::Result<void> {
         if (!stores.trades) {
             return {};
         }
-        auto n = stores.trades->Save(kVenue, sym, batch);
+        auto n = stores.trades->Save(venue, sym, batch);
         if (!n) {
             return std::unexpected(n.error());
         }
@@ -280,7 +326,7 @@ class DatabentoCommand : public Command {
             }
             for (const auto& symbol : cfg.GetSymbols()) {
                 auto off = stores.ledger->FindOffGridBar(
-                    kVenue, symbol, grid.timeframe, grid.anchor, minutes);
+                    cfg.Venue(), symbol, grid.timeframe, grid.anchor, minutes);
                 if (!off) {
                     spdlog::error("database: {}", off.error().ToString());
                     return 1;
@@ -294,6 +340,7 @@ class DatabentoCommand : public Command {
                     grid.timeframe == types::Timeframe::kH1
                         ? "'ohlcv-1h', 'rollup:1h'"
                         : "'rollup:" + tf + "'";
+                const std::string escaped_venue = SqlEscape(cfg.Venue());
                 spdlog::error(
                     "{} {} bars are already stored on another grid (one opens "
                     "at {}). Native ohlcv-1h bars start on the hour; rollups "
@@ -305,9 +352,52 @@ class DatabentoCommand : public Command {
                     "timeframe = '{}'; DELETE FROM databento_imports WHERE "
                     "venue = '{}' AND symbol = '{}' AND target IN ({});",
                     symbol, tf, types::FormatIso8601(**off), grid.target, tf,
-                    kVenue, symbol, tf, kVenue, symbol, targets);
+                    escaped_venue, symbol, tf, escaped_venue, symbol, targets);
                 return 2;
             }
+        }
+        return 0;
+    }
+
+    // Refuses (returning 2) when the ledger records an overlapping slice for
+    // another dataset under `cfg.Venue()` on a destination this import writes,
+    // unless `--force` is set.
+    int CheckDatasetConflicts(
+        const config::DatabentoConfiguration& cfg, const std::string& dataset,
+        const std::vector<types::Timeframe>& rollups, types::Timestamp from,
+        types::Timestamp to,
+        const std::shared_ptr<const types::MarketHours>& hours,
+        const Stores& stores) const {
+        if (mOpts.force || !stores.ledger) {
+            return 0;
+        }
+        const auto targets =
+            data::DatabentoConflictTargets(mOpts.schema, rollups);
+        const auto spans =
+            data::DatabentoPlannedSpans(mOpts.schema, from, to, hours);
+        if (targets.empty() || spans.empty()) {
+            return 0;
+        }
+        for (const auto& symbol : cfg.GetSymbols()) {
+            auto conflict = stores.ledger->FindDatasetConflict(
+                cfg.Venue(), dataset, symbol, targets, spans);
+            if (!conflict) {
+                spdlog::error("database: {}", conflict.error().ToString());
+                return 1;
+            }
+            if (!*conflict) {
+                continue;
+            }
+            spdlog::error(
+                "{} under venue \"{}\" already has {} recorded for dataset {} "
+                "({} .. {}); importing dataset {} would overwrite it. Set a "
+                "distinct [databento] venue (e.g. venue = \"{}\") to keep "
+                "both datasets separate, or pass --force to overwrite",
+                symbol, cfg.Venue(), (*conflict)->target, (*conflict)->dataset,
+                types::FormatIso8601((*conflict)->slice.first),
+                types::FormatIso8601((*conflict)->slice.second), dataset,
+                SuggestedVenue(dataset, cfg.Venue()));
+            return 2;
         }
         return 0;
     }
@@ -367,7 +457,7 @@ class DatabentoCommand : public Command {
 
         data::DatabentoParseOptions parse_opts;
         parse_opts.schema = mOpts.schema;
-        parse_opts.venue = kVenue;
+        parse_opts.venue = cfg.Venue();
         parse_opts.symbols.insert(cfg.GetSymbols().begin(),
                                   cfg.GetSymbols().end());
         parse_opts.rollups = rollups;
@@ -381,7 +471,7 @@ class DatabentoCommand : public Command {
         std::istream& input = mOpts.file == "-" ? std::cin : file_in;
         auto stats = data::ParseDatabentoCsv(
             input, parse_opts,
-            MakeStoreSinks(stores, total_saved, slice_saved));
+            MakeStoreSinks(stores, cfg.Venue(), total_saved, slice_saved));
         if (!stats) {
             spdlog::error("databento: {}", stats.error().ToString());
             return 1;
@@ -440,22 +530,30 @@ class DatabentoCommand : public Command {
         }
 
         Stores stores;
+        std::shared_ptr<db::Database> db_conn;
         if (mOpts.store) {
             auto database = OpenDatabase(cfg);
             if (!database) {
                 spdlog::error("database: {}", database.error().ToString());
                 return 1;
             }
-            AttachStores(*database, stores);
+            db_conn = std::move(*database);
+            AttachStores(db_conn, stores);
         } else if (cfg.GetDatabase() && !mOpts.force) {
             if (auto database = OpenDatabase(cfg)) {
-                AttachStores(*database, stores);
+                db_conn = std::move(*database);
+                AttachStores(db_conn, stores);
             } else {
                 spdlog::warn(
                     "database unavailable ({}); estimating cost for the full "
                     "range",
                     database.error().ToString());
             }
+        }
+        if (const int code = CheckDatasetConflicts(cfg, dataset, rollups, from,
+                                                   to, hours, stores);
+            code) {
+            return code;
         }
         if (const int code = CheckBarGrids(cfg, rollups, stores); code) {
             return code;
@@ -475,7 +573,7 @@ class DatabentoCommand : public Command {
 
         data::DatabentoHttpOptions http_opts;
         http_opts.dataset = dataset;
-        http_opts.venue = kVenue;
+        http_opts.venue = cfg.Venue();
         http_opts.schema = mOpts.schema;
         http_opts.symbols = cfg.GetSymbols();
         http_opts.rollups = rollups;
@@ -486,28 +584,120 @@ class DatabentoCommand : public Command {
         http_opts.dry_run = mOpts.dry_run;
         http_opts.max_cost = mOpts.max_cost;
         http_opts.force = mOpts.force;
-        http_opts.sinks = MakeStoreSinks(stores, total_saved, slice_saved);
+        http_opts.sinks =
+            MakeStoreSinks(stores, cfg.Venue(), total_saved, slice_saved);
         if (stores.ledger) {
             http_opts.load_imported = [&](const types::Symbol& sym,
                                           const std::string& target) {
-                return stores.ledger->Load(kVenue, dataset, sym, target, from,
-                                           to);
+                return stores.ledger->Load(cfg.Venue(), dataset, sym, target,
+                                           from, to);
             };
             http_opts.record_imported =
                 [&](const types::Symbol& sym,
                     std::span<const std::string> targets,
                     std::span<const data::DatabentoHttpOptions::Interval>
                         slices) {
-                    return stores.ledger->Record(kVenue, dataset, sym, targets,
-                                                 slices);
+                    return stores.ledger->Record(cfg.Venue(), dataset, sym,
+                                                 targets, slices);
                 };
         }
         if (stores.bars && !rollups.empty()) {
             http_opts.load_stored_bars = [&](const types::Symbol& sym,
                                              types::Timestamp start,
                                              types::Timestamp end) {
-                return stores.bars->Load(kVenue, sym, types::Timeframe::kM1,
-                                         start, end);
+                return stores.bars->Load(cfg.Venue(), sym,
+                                         types::Timeframe::kM1, start, end);
+            };
+        }
+        if (mOpts.force && db_conn && stores.ledger) {
+            using Interval = data::DatabentoHttpOptions::Interval;
+            http_opts.replace_forced_batch =
+                [&](const types::Symbol& sym,
+                    std::span<const Interval> clear_slices,
+                    std::span<const Interval> trim_slices,
+                    std::span<const std::vector<Interval>> rollup_slices,
+                    const std::function<types::Result<void>()>& write)
+                -> types::Result<void> {
+                const std::size_t saved_total_before = total_saved;
+                const std::size_t saved_slice_before = slice_saved;
+                auto tx = db_conn->BeginTransaction();
+                if (!tx) {
+                    return std::unexpected(tx.error());
+                }
+                bool committed = false;
+                struct RestoreCounts {
+                    bool& committed;
+                    std::size_t& total_saved;
+                    std::size_t& slice_saved;
+                    std::size_t total_before;
+                    std::size_t slice_before;
+                    ~RestoreCounts() {
+                        if (!committed) {
+                            total_saved = total_before;
+                            slice_saved = slice_before;
+                        }
+                    }
+                } guard{committed, total_saved, slice_saved,
+                        saved_total_before, saved_slice_before};
+
+                if (const auto base_tf = data::BarTimeframeOf(mOpts.schema)) {
+                    if (auto ok = stores.ledger->ClearBars(
+                            cfg.Venue(), sym, *base_tf, clear_slices);
+                        !ok) {
+                        return ok;
+                    }
+                    for (std::size_t i = 0;
+                         i < rollups.size() && i < rollup_slices.size(); ++i) {
+                        if (auto ok = stores.ledger->ClearBars(
+                                cfg.Venue(), sym, rollups[i], rollup_slices[i]);
+                            !ok) {
+                            return ok;
+                        }
+                    }
+                } else if (data::IsQuoteSchema(mOpts.schema)) {
+                    if (auto ok = stores.ledger->ClearQuotes(cfg.Venue(), sym,
+                                                             clear_slices);
+                        !ok) {
+                        return ok;
+                    }
+                } else {
+                    if (auto ok = stores.ledger->ClearTrades(cfg.Venue(), sym,
+                                                             clear_slices);
+                        !ok) {
+                        return ok;
+                    }
+                }
+
+                if (auto ok = write(); !ok) {
+                    return ok;
+                }
+
+                const auto primary_conflicts =
+                    data::DatabentoConflictTargets(mOpts.schema, {});
+                if (auto ok = stores.ledger->TrimOtherDatasets(
+                        cfg.Venue(), dataset, sym, primary_conflicts,
+                        trim_slices);
+                    !ok) {
+                    return ok;
+                }
+                for (std::size_t i = 0;
+                     i < rollups.size() && i < rollup_slices.size(); ++i) {
+                    const std::string tf(types::ToString(rollups[i]));
+                    const std::string rollup_conflicts[] = {"ohlcv-" + tf,
+                                                            "rollup:" + tf};
+                    if (auto ok = stores.ledger->TrimOtherDatasets(
+                            cfg.Venue(), dataset, sym, rollup_conflicts,
+                            rollup_slices[i]);
+                        !ok) {
+                        return ok;
+                    }
+                }
+
+                if (auto ok = tx->Commit(); !ok) {
+                    return ok;
+                }
+                committed = true;
+                return {};
             };
         }
         http_opts.on_slice = [&](const types::Symbol& sym,
@@ -693,10 +883,12 @@ void AddDatabentoCommand(CLI::App& app, CommandSlot& slot) {
         ->check(CostValidator())
         ->type_name("USD");
     sub->add_flag("--store", args->store,
-                  "Save imported records to the [database] under venue "
-                  "\"databento\" (required for HTTP pulls unless --dry-run)");
+                  "Save imported records to the [database] under [databento] "
+                  "venue (default \"databento\"; required for HTTP pulls "
+                  "unless --dry-run)");
     sub->add_flag("--force", args->force,
-                  "HTTP: re-fetch sessions already recorded in the [database]");
+                  "HTTP: re-fetch sessions already recorded in the [database] "
+                  "or overwrite another dataset under the same venue");
     sub->callback([&slot, args] {
         CommandOptions opts;
         opts.schema = *data::ParseDatabentoSchema(args->schema);

@@ -1460,7 +1460,8 @@ Result<DatabentoConfiguration> DatabentoConfiguration::Parse(
         return std::unexpected(ok.error());
     }
     if (auto ok = ConfigParser::RejectUnknownKeys(
-            section, "databento", {"rest_url", "dataset", "extended_hours"});
+            section, "databento",
+            {"rest_url", "dataset", "venue", "extended_hours"});
         !ok) {
         return std::unexpected(ok.error());
     }
@@ -1484,6 +1485,26 @@ Result<DatabentoConfiguration> DatabentoConfiguration::Parse(
         return MakeError(ErrorCategory::kInvalidArgument,
                          "[databento] dataset must not be empty");
     }
+    auto venue =
+        ConfigParser::Str(section, "databento", "venue", "databento");
+    if (!venue) {
+        return std::unexpected(venue.error());
+    }
+    if (venue->empty() ||
+        std::ranges::any_of(*venue, [](unsigned char c) {
+            return std::isspace(c) != 0 || c < 0x20 || c == 0x7f;
+        })) {
+        return MakeError(
+            ErrorCategory::kInvalidArgument,
+            "[databento] venue must be a non-empty string without whitespace");
+    }
+    const std::string upper_venue = ConfigParser::ToUpper(*venue);
+    if (upper_venue == "KRAKEN" || upper_venue == "BINANCEUS" ||
+        upper_venue == "SCHWAB" || upper_venue == "PAPER") {
+        return MakeError(
+            ErrorCategory::kInvalidArgument,
+            "[databento] venue cannot be reserved venue \"" + *venue + "\"");
+    }
     bool extended_hours = false;
     if (const auto* node = section ? section->get("extended_hours") : nullptr) {
         if (!node->is_boolean()) {
@@ -1495,7 +1516,8 @@ Result<DatabentoConfiguration> DatabentoConfiguration::Parse(
     }
     return DatabentoConfiguration(std::move(common->settings),
                                   std::move(*rest_url), std::move(*dataset),
-                                  extended_hours, std::move(creds));
+                                  std::move(*venue), extended_hours,
+                                  std::move(creds));
 }
 
 Result<DatabentoConfiguration> DatabentoConfiguration::Load(

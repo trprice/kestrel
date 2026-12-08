@@ -558,6 +558,30 @@ std::vector<std::string> DatabentoLedgerTargets(
     return targets;
 }
 
+std::vector<std::string> DatabentoConflictTargets(
+    DatabentoSchema schema, std::span<const types::Timeframe> rollups) {
+    if (const auto base_tf = BarTimeframeOf(schema)) {
+        std::vector<std::string> targets;
+        targets.reserve(2 * (1 + rollups.size()));
+        const auto add = [&](types::Timeframe tf) {
+            const std::string name(types::ToString(tf));
+            targets.push_back("ohlcv-" + name);
+            targets.push_back("rollup:" + name);
+        };
+        add(*base_tf);
+        for (const types::Timeframe tf : rollups) {
+            if (tf != *base_tf) {
+                add(tf);
+            }
+        }
+        return targets;
+    }
+    if (IsQuoteSchema(schema)) {
+        return {"bbo-1s", "bbo-1m", "tbbo", "mbp-1"};
+    }
+    return {std::string(ToString(schema))};
+}
+
 Result<std::string> ToDatabentoSymbol(std::string_view symbol) {
     auto normalized = types::NormalizeSymbol(symbol);
     if (!normalized) {
@@ -1345,16 +1369,16 @@ struct PlannedSlice {
     auto operator<=>(const PlannedSlice&) const = default;
 };
 
-std::vector<PlannedSlice> BuildCandidateSlices(const DatabentoHttpOptions& opts,
-                                               types::Timestamp effective_to) {
+std::vector<PlannedSlice> BuildCandidateSlices(
+    DatabentoSchema schema, types::Timestamp from,
+    types::Timestamp effective_to, const types::MarketHours* hours) {
     std::vector<PlannedSlice> out;
-    const auto* hours = opts.hours.get();
-    if (opts.schema == DatabentoSchema::kOhlcv1d) {
-        for (auto day = std::chrono::floor<std::chrono::days>(opts.from);
+    if (schema == DatabentoSchema::kOhlcv1d) {
+        for (auto day = std::chrono::floor<std::chrono::days>(from);
              day < effective_to; day += std::chrono::days(1)) {
             const types::Timestamp start{day};
             const types::Timestamp day_end = start + std::chrono::days(1);
-            if (start < opts.from || day_end > effective_to) {
+            if (start < from || day_end > effective_to) {
                 continue;
             }
             if (hours && !hours->IsAlwaysOpen() &&
@@ -1366,11 +1390,11 @@ std::vector<PlannedSlice> BuildCandidateSlices(const DatabentoHttpOptions& opts,
         return out;
     }
 
-    const std::chrono::minutes slice_len = IsTickSchema(opts.schema)
-                                               ? TickSliceLength(opts.schema)
+    const std::chrono::minutes slice_len = IsTickSchema(schema)
+                                               ? TickSliceLength(schema)
                                                : std::chrono::hours(24);
     if (!hours || hours->IsAlwaysOpen()) {
-        for (auto t = opts.from; t < effective_to;) {
+        for (auto t = from; t < effective_to;) {
             const auto next = std::min(t + slice_len, effective_to);
             out.push_back(PlannedSlice{t, t, next});
             t = next;
@@ -1378,15 +1402,15 @@ std::vector<PlannedSlice> BuildCandidateSlices(const DatabentoHttpOptions& opts,
         return out;
     }
 
-    for (auto session = hours->CurrentOrNext(opts.from);
+    for (auto session = hours->CurrentOrNext(from);
          session && session->start < effective_to;
          session = hours->CurrentOrNext(session->end)) {
-        const auto s_start = std::max(session->start, opts.from);
+        const auto s_start = std::max(session->start, from);
         const auto s_end = std::min(session->end, effective_to);
         if (s_end <= s_start) {
             continue;
         }
-        if (IsTickSchema(opts.schema)) {
+        if (IsTickSchema(schema)) {
             for (auto t = s_start; t < s_end;) {
                 const auto next = std::min(t + slice_len, s_end);
                 out.push_back(PlannedSlice{t, t, next});
@@ -1394,7 +1418,7 @@ std::vector<PlannedSlice> BuildCandidateSlices(const DatabentoHttpOptions& opts,
             }
         } else {
             auto q_start = s_start;
-            if (opts.schema == DatabentoSchema::kOhlcv1h &&
+            if (schema == DatabentoSchema::kOhlcv1h &&
                 s_start == session->start) {
                 q_start = std::chrono::floor<std::chrono::hours>(s_start);
             }
@@ -1446,7 +1470,101 @@ std::optional<DatabentoHttpOptions::Interval> RollupSpan(
     return DatabentoHttpOptions::Interval{begin, finish};
 }
 
+// The part of `slice` whose primary records `ParseDatabentoCsv` keeps at
+// `effective_to` (`parse_opts.now`): full `[query_start, end)` for quotes and
+// trades, `[day, day + 1d)` for completed daily bars, and the completed UTC
+// minute/hour bar periods for `ohlcv-1m` and `ohlcv-1h`.
+std::optional<DatabentoHttpOptions::Interval> CompletedPrimarySpan(
+    DatabentoSchema schema, const PlannedSlice& slice,
+    types::Timestamp effective_to) {
+    if (schema == DatabentoSchema::kOhlcv1d) {
+        const types::Timestamp day_end =
+            slice.query_start + std::chrono::days(1);
+        if (day_end <= effective_to && day_end > slice.query_start) {
+            return DatabentoHttpOptions::Interval{slice.query_start, day_end};
+        }
+        return std::nullopt;
+    }
+    if (slice.end > effective_to || slice.end <= slice.query_start) {
+        return std::nullopt;
+    }
+    if (schema == DatabentoSchema::kOhlcv1h) {
+        const types::Timestamp begin{
+            std::chrono::ceil<std::chrono::hours>(slice.query_start)};
+        const types::Timestamp finish = std::min(
+            slice.end,
+            types::Timestamp{
+                std::chrono::floor<std::chrono::hours>(effective_to)});
+        if (finish <= begin) {
+            return std::nullopt;
+        }
+        return DatabentoHttpOptions::Interval{begin, finish};
+    }
+    if (schema == DatabentoSchema::kOhlcv1m) {
+        const types::Timestamp begin{
+            std::chrono::ceil<std::chrono::minutes>(slice.query_start)};
+        const types::Timestamp finish = std::min(
+            slice.end,
+            types::Timestamp{
+                std::chrono::floor<std::chrono::minutes>(effective_to)});
+        if (finish <= begin) {
+            return std::nullopt;
+        }
+        return DatabentoHttpOptions::Interval{begin, finish};
+    }
+    return DatabentoHttpOptions::Interval{slice.query_start, slice.end};
+}
+
+// `[start, end)` range of primary rows to clear before saving a `--force`
+// batch: for OHLCV schemas, only `open_time` values whose full bar period
+// finishes by `effective_to` (`open_time + step <= effective_to`), so a
+// trailing bar skipped by `ParseDatabentoCsv` is never deleted.
+std::optional<DatabentoHttpOptions::Interval> PrimaryClearSpan(
+    DatabentoSchema schema, const PlannedSlice& slice,
+    types::Timestamp effective_to) {
+    if (const auto base_tf = BarTimeframeOf(schema)) {
+        const auto step = types::FixedDuration(*base_tf);
+        if (!step || slice.end <= slice.query_start ||
+            effective_to < slice.query_start + *step) {
+            return std::nullopt;
+        }
+        const types::Timestamp finish = std::min(
+            slice.end, effective_to - *step + std::chrono::milliseconds(1));
+        if (finish <= slice.query_start) {
+            return std::nullopt;
+        }
+        return DatabentoHttpOptions::Interval{slice.query_start, finish};
+    }
+    if (slice.end > effective_to || slice.end <= slice.query_start) {
+        return std::nullopt;
+    }
+    return DatabentoHttpOptions::Interval{slice.query_start, slice.end};
+}
+
 }  // namespace
+
+std::vector<std::pair<types::Timestamp, types::Timestamp>>
+DatabentoPlannedSpans(DatabentoSchema schema, types::Timestamp from,
+                      types::Timestamp to,
+                      const std::shared_ptr<const types::MarketHours>& hours) {
+    std::vector<std::pair<types::Timestamp, types::Timestamp>> spans;
+    if (to <= from) {
+        return spans;
+    }
+    for (const PlannedSlice& slice :
+         BuildCandidateSlices(schema, from, to, hours.get())) {
+        const auto part = CompletedPrimarySpan(schema, slice, to);
+        if (!part) {
+            continue;
+        }
+        if (!spans.empty() && part->first <= spans.back().second) {
+            spans.back().second = std::max(spans.back().second, part->second);
+        } else {
+            spans.push_back(*part);
+        }
+    }
+    return spans;
+}
 
 Result<net::HttpResponse> DatabentoClient::GetQuery(
     std::string_view endpoint,
@@ -1647,7 +1765,8 @@ Result<DatabentoHttpResult> ImportDatabentoHttp(
     }
 
     const std::vector<PlannedSlice> candidates =
-        BuildCandidateSlices(opts, effective_to);
+        BuildCandidateSlices(opts.schema, opts.from, effective_to,
+                             opts.hours.get());
     if (candidates.empty()) {
         return result;
     }
@@ -1699,24 +1818,19 @@ Result<DatabentoHttpResult> ImportDatabentoHttp(
                                      !covered_by_target.empty();
 
         for (const PlannedSlice& slice : candidates) {
-            const Interval ledger_span{
-                slice.query_start,
-                opts.schema == DatabentoSchema::kOhlcv1d
-                    ? slice.query_start + std::chrono::days(1)
-                    : slice.end};
+            const auto ledger_span =
+                CompletedPrimarySpan(opts.schema, slice, effective_to);
             const bool stored =
-                !covered_by_target.empty() &&
-                ledger_span.second <= effective_to &&
+                !covered_by_target.empty() && ledger_span.has_value() &&
                 std::ranges::all_of(
                     covered_by_target, [&](const std::vector<Interval>& cov) {
-                        return IntervalCovers(cov, ledger_span.first,
-                                              ledger_span.second);
+                        return IntervalCovers(cov, ledger_span->first,
+                                              ledger_span->second);
                     });
             const bool from_stored =
-                !stored && can_roll_stored &&
-                ledger_span.second <= effective_to &&
-                IntervalCovers(covered_by_target.front(), ledger_span.first,
-                               ledger_span.second);
+                !stored && can_roll_stored && ledger_span.has_value() &&
+                IntervalCovers(covered_by_target.front(), ledger_span->first,
+                               ledger_span->second);
             if (stored || from_stored) {
                 if (stored) {
                     ++result.slices_skipped;
@@ -1904,10 +2018,13 @@ Result<DatabentoHttpResult> ImportDatabentoHttp(
             if (!stats) {
                 return std::unexpected(stats.error());
             }
-            const Interval span{slice.query_start, slice.end};
-            if (auto ok = record(symbol, std::span<const Interval>(&span, 1));
-                !ok) {
-                return std::unexpected(ok.error());
+            if (const auto span =
+                    CompletedPrimarySpan(opts.schema, slice, effective_to)) {
+                if (auto ok =
+                        record(symbol, std::span<const Interval>(&*span, 1));
+                    !ok) {
+                    return std::unexpected(ok.error());
+                }
             }
             DatabentoParseStats rolled = *stats;
             rolled.bars = 0;  // already stored; not imported again
@@ -1946,34 +2063,78 @@ Result<DatabentoHttpResult> ImportDatabentoHttp(
             parse_opts.to = batch.end;
             parse_opts.pretty_px = false;
 
-            std::istringstream stream(std::move(*csv));
-            auto stats = ParseDatabentoCsv(stream, parse_opts, opts.sinks);
-            if (!stats) {
-                return std::unexpected(stats.error());
+            std::vector<Interval> completed;
+            std::vector<Interval> clear_slices;
+            completed.reserve(batch.slices.size());
+            clear_slices.reserve(batch.slices.size());
+            for (const PlannedSlice& slice : batch.slices) {
+                if (const auto span = CompletedPrimarySpan(opts.schema, slice,
+                                                           effective_to)) {
+                    completed.push_back(*span);
+                }
+                if (const auto clear =
+                        PrimaryClearSpan(opts.schema, slice, effective_to)) {
+                    clear_slices.push_back(*clear);
+                }
             }
-
-            if (opts.record_imported) {
-                std::vector<Interval> completed;
-                completed.reserve(batch.slices.size());
-                for (const PlannedSlice& slice : batch.slices) {
-                    const Interval span{
-                        slice.query_start,
-                        opts.schema == DatabentoSchema::kOhlcv1d
-                            ? slice.query_start + std::chrono::days(1)
-                            : slice.end};
-                    if (span.second <= effective_to) {
-                        completed.push_back(span);
+            std::vector<std::vector<Interval>> rollup_slices(rollups->size());
+            for (std::size_t i = 0; i < rollups->size(); ++i) {
+                for (const Interval& span : completed) {
+                    if (auto part =
+                            RollupSpan(span, (*rollups)[i], opts.hours.get())) {
+                        rollup_slices[i].push_back(*part);
                     }
                 }
-                if (auto ok = record(symbol, completed); !ok) {
-                    return std::unexpected(ok.error());
-                }
             }
 
-            add_stats(*stats);
+            DatabentoParseStats batch_stats;
+            const auto write_batch = [&]() -> Result<void> {
+                std::istringstream stream(std::move(*csv));
+                auto stats = ParseDatabentoCsv(stream, parse_opts, opts.sinks);
+                if (!stats) {
+                    return std::unexpected(stats.error());
+                }
+                if (opts.record_imported && !completed.empty()) {
+                    if (auto ok = opts.record_imported(
+                            symbol,
+                            std::span<const std::string>(&targets.front(), 1),
+                            completed);
+                        !ok) {
+                        return ok;
+                    }
+                    for (std::size_t i = 0; i < rollups->size(); ++i) {
+                        if (rollup_slices[i].empty()) {
+                            continue;
+                        }
+                        if (auto ok = opts.record_imported(
+                                symbol,
+                                std::span<const std::string>(&targets[i + 1],
+                                                             1),
+                                rollup_slices[i]);
+                            !ok) {
+                            return ok;
+                        }
+                    }
+                }
+                batch_stats = *stats;
+                return {};
+            };
+
+            if (opts.force && opts.replace_forced_batch) {
+                if (auto ok = opts.replace_forced_batch(
+                        symbol, clear_slices, completed, rollup_slices,
+                        write_batch);
+                    !ok) {
+                    return std::unexpected(ok.error());
+                }
+            } else if (auto ok = write_batch(); !ok) {
+                return std::unexpected(ok.error());
+            }
+
+            add_stats(batch_stats);
 
             if (opts.on_slice) {
-                opts.on_slice(symbol, batch.clip_from, batch.end, *stats);
+                opts.on_slice(symbol, batch.clip_from, batch.end, batch_stats);
             }
         }
     }

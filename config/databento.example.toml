@@ -31,6 +31,9 @@ slippage_bps  = 5
 # Single-publisher dataset code (e.g. EQUS.MINI, XNAS.ITCH, XNYS.PILLAR).
 # Avoid multi-venue bundles such as DBEQ.BASIC, which mix per-exchange books.
 dataset        = "EQUS.MINI"
+# Database venue key for imported rows and backtests; set a distinct name (e.g.
+# "databento-equs") to keep multiple datasets side by side in PostgreSQL.
+# venue = "databento"
 # Keep bars, quotes and trades in extended hours (07:00 to 09:30 and 16:00 to
 # 20:00 New York time) as well as the regular 09:30 to 16:00 session.
 extended_hours = false

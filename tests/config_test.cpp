@@ -997,29 +997,49 @@ TEST(Config, DatabentoSettingsAndCredentials) {
     EXPECT_EQ(cfg->GetProvider(), config::Provider::kDatabento);
     EXPECT_EQ(cfg->GetSymbols(), (std::vector<types::Symbol>{"SPY", "BRK.B"}));
     EXPECT_EQ(cfg->Dataset(), "EQUS.MINI");
+    EXPECT_EQ(cfg->Venue(), "databento");
     EXPECT_EQ(cfg->RestUrl(), "https://hist.databento.com");
     EXPECT_FALSE(cfg->ExtendedHours());
     EXPECT_FALSE(cfg->Credentials().has_value());
+    auto default_ds = CreateDataSource(*cfg);
+    ASSERT_OK(default_ds);
+    EXPECT_EQ((*default_ds)->Name(), "databento");
 
     auto custom = config::DatabentoConfiguration::Parse(
         base +
-            "[databento]\ndataset='XNAS.ITCH'\nrest_url='https://example.test'"
-            "\nextended_hours=true\n",
+            "[databento]\ndataset='XNAS.ITCH'\nvenue='databento-equs'\n"
+            "rest_url='https://example.test'\nextended_hours=true\n",
         NoEnv({{"KESTREL_DATABENTO_API_KEY", "db-secret"}}));
     ASSERT_OK(custom);
     EXPECT_EQ(custom->Dataset(), "XNAS.ITCH");
+    EXPECT_EQ(custom->Venue(), "databento-equs");
     EXPECT_EQ(custom->RestUrl(), "https://example.test");
     EXPECT_TRUE(custom->ExtendedHours());
     ASSERT_TRUE(custom->Credentials().has_value());
     EXPECT_EQ(custom->Credentials()->api_key, "db-secret");
+    auto custom_ds = CreateDataSource(*custom);
+    ASSERT_OK(custom_ds);
+    EXPECT_EQ((*custom_ds)->Name(), "databento-equs");
+    auto custom_components = CreateComponents(*custom);
+    ASSERT_OK(custom_components);
+    EXPECT_EQ(custom_components->data_source->Name(), "databento-equs");
 
-    // Secrets in the main file and unknown keys are refused.
+    // Secrets in the main file, empty/whitespace venue, and unknown keys fail.
     EXPECT_FALSE(config::DatabentoConfiguration::Parse(
                      base + "[databento]\napi_key='leaked'\n", NoEnv())
                      .has_value());
     EXPECT_FALSE(config::DatabentoConfiguration::Parse(
                      base + "[databento]\ndataset=''\n", NoEnv())
                      .has_value());
+    for (const char* bad_venue :
+         {"venue=''", "venue='   '", "venue=\"\\t\"", "venue='databento equs'",
+          "venue=42", "venue='kraken'", "venue='SCHWAB'",
+          "venue='BinanceUS'", "venue='paper'"}) {
+        EXPECT_FALSE(config::DatabentoConfiguration::Parse(
+                         base + "[databento]\n" + bad_venue + "\n", NoEnv())
+                         .has_value())
+            << bad_venue;
+    }
     EXPECT_FALSE(config::DatabentoConfiguration::Parse(
                      base + "[databento]\nextended_hours='yes'\n", NoEnv())
                      .has_value());

@@ -366,6 +366,9 @@ class DatabentoConfiguration : public Configuration {
     Provider GetProvider() const override { return Provider::kDatabento; }
     const std::string& RestUrl() const { return mRestUrl; }
     const std::string& Dataset() const { return mDataset; }
+    // [databento] venue: database venue key for imported bars, quotes, trades
+    // and ledger rows, and what `backtest` reads from. Default "databento".
+    const std::string& Venue() const { return mVenue; }
     // [databento] extended_hours: keep intraday bars, quotes and trades in the
     // extended session (07:00 to 09:30 and the close to 20:00 New York time)
     // as well as the regular one. Default false.
@@ -378,16 +381,19 @@ class DatabentoConfiguration : public Configuration {
 
    private:
     DatabentoConfiguration(CommonSettings c, std::string rest_url,
-                           std::string dataset, bool extended_hours,
+                           std::string dataset, std::string venue,
+                           bool extended_hours,
                            std::optional<DatabentoCredentials> creds)
         : Configuration(std::move(c)),
           mRestUrl(std::move(rest_url)),
           mDataset(std::move(dataset)),
+          mVenue(std::move(venue)),
           mExtendedHours(extended_hours),
           mCredentials(std::move(creds)) {}
     friend class ConfigParser;
     std::string mRestUrl;
     std::string mDataset;
+    std::string mVenue;
     bool mExtendedHours = false;
     std::optional<DatabentoCredentials> mCredentials;
 };
