@@ -2,6 +2,7 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <array>
 #include <initializer_list>
 #include <limits>
@@ -1210,6 +1211,497 @@ TEST(Indicators, Macd) {
     ExpectNear(earlier->histogram, "-0.11906263");
 }
 
+types::Bar Vb(int sec, const char* high, const char* low, const char* close,
+              const char* volume) {
+    types::Bar bar = B(high, low, close);
+    bar.open_time = types::FromEpochSeconds(sec);
+    bar.volume = D(volume);
+    return bar;
+}
+
+TEST(Indicators, SessionVwap) {
+    // Typical prices 100 (vol 10), 104 (vol 30), 110 (vol 10):
+    //   volume = 50, middle = 5220 / 50 = 104.4
+    //   variance = (10 * 4.4^2 + 30 * 0.4^2 + 10 * 5.6^2) / 50 = 10.24
+    //   deviation = 3.2, width = 2 -> [98, 110.8].
+    const auto open = types::FromEpochSeconds(600);
+    const auto close_time = types::FromEpochSeconds(780);
+    const std::vector<types::Bar> session = {
+        Vb(600, "102", "98", "100", "10"),
+        Vb(660, "108", "100", "104", "30"),
+        Vb(720, "113", "107", "110", "10"),
+    };
+    const auto full = SessionVwap(session, open);
+    ASSERT_TRUE(full);
+    EXPECT_EQ(full->middle, D("104.4"));
+    EXPECT_EQ(full->deviation, D("3.2"));
+    EXPECT_EQ(full->upper, D("110.8"));
+    EXPECT_EQ(full->lower, D("98"));
+    EXPECT_EQ(full->volume, D("50"));
+
+    // First bar alone (back = 2): deviation is 0 and bands collapse to middle.
+    const auto first = SessionVwap(session, open, D("2"), 2);
+    ASSERT_TRUE(first);
+    EXPECT_EQ(first->middle, D("100"));
+    EXPECT_EQ(first->deviation, D("0"));
+    EXPECT_EQ(first->upper, D("100"));
+    EXPECT_EQ(first->lower, D("100"));
+    EXPECT_EQ(first->volume, D("10"));
+
+    // First two bars (back = 1): middle = 103, variance = 3, dev = sqrt(3).
+    const auto second = SessionVwap(session, open, D("2"), 1);
+    ASSERT_TRUE(second);
+    EXPECT_EQ(second->middle, D("103"));
+    EXPECT_EQ(second->deviation, D("1.73205081"));
+    EXPECT_EQ(second->upper, D("106.46410162"));
+    EXPECT_EQ(second->lower, D("99.53589838"));
+    EXPECT_EQ(second->volume, D("40"));
+
+    // Zero width collapses upper and lower onto middle while keeping deviation.
+    const auto zero_w = SessionVwap(session, open, D("0"));
+    ASSERT_TRUE(zero_w);
+    EXPECT_EQ(zero_w->middle, D("104.4"));
+    EXPECT_EQ(zero_w->upper, D("104.4"));
+    EXPECT_EQ(zero_w->lower, D("104.4"));
+    EXPECT_EQ(zero_w->deviation, D("3.2"));
+
+    // Multi-session reset and after-hours exclusion: bars with open_time <
+    // start or open_time >= *end (even carrying wild prices or negative
+    // volumes outside the session window) are ignored.
+    std::vector<types::Bar> multi = {
+        Vb(480, "9999", "9999", "9999", "5000"),
+        Vb(540, "5000", "5000", "5000", "-1"),
+    };
+    multi.insert(multi.end(), session.begin(), session.end());
+    multi.push_back(Vb(780, "200", "194", "197", "25"));
+    multi.push_back(Vb(840, "206", "200", "203", "75"));
+
+    const auto rth = SessionVwap(multi, open, D("2"), 0, close_time);
+    ASSERT_TRUE(rth);
+    EXPECT_EQ(rth->middle, D("104.4"));
+    EXPECT_EQ(rth->deviation, D("3.2"));
+    EXPECT_EQ(rth->upper, D("110.8"));
+    EXPECT_EQ(rth->lower, D("98"));
+    EXPECT_EQ(rth->volume, D("50"));
+
+    // Advancing `start` to the next session resets the anchor cleanly.
+    const auto next_first = SessionVwap(multi, close_time, D("2"), 1);
+    ASSERT_TRUE(next_first);
+    EXPECT_EQ(next_first->middle, D("197"));
+    EXPECT_EQ(next_first->deviation, D("0"));
+    EXPECT_EQ(next_first->volume, D("25"));
+    const auto next_both = SessionVwap(multi, close_time);
+    ASSERT_TRUE(next_both);
+    EXPECT_EQ(next_both->middle, D("201.5"));
+    EXPECT_EQ(next_both->deviation, D("2.59807621"));
+    EXPECT_EQ(next_both->volume, D("100"));
+
+    // Exact 3 * typical_price avoids per-bar / 3 rounding loss, and the offset
+    // multiplies the unrounded deviation:
+    //   1) Identical repeating-third typical prices (31/3) have deviation 0.
+    const std::vector<types::Bar> same_third = {
+        Vb(600, "11", "10", "10", "3"),
+        Vb(660, "12", "10", "9", "7"),
+    };
+    const auto flat_third = SessionVwap(same_third, open);
+    ASSERT_TRUE(flat_third);
+    EXPECT_EQ(flat_third->middle, D("10.33333333"));
+    EXPECT_EQ(flat_third->deviation, D("0"));
+    EXPECT_EQ(flat_third->upper, flat_third->middle);
+    EXPECT_EQ(flat_third->lower, flat_third->middle);
+
+    //   2) Weighted repeating thirds: (1 * 31/3 + 2 * 34/3) / 3 = 11 exactly,
+    //      deviation = sqrt(2) / 3.
+    const std::vector<types::Bar> weighted_thirds = {
+        Vb(600, "11", "10", "10", "1"),
+        Vb(660, "12", "11", "11", "2"),
+    };
+    const auto exact_mid = SessionVwap(weighted_thirds, open, D("1"));
+    ASSERT_TRUE(exact_mid);
+    EXPECT_EQ(exact_mid->middle, D("11"));
+    EXPECT_EQ(exact_mid->deviation, D("0.47140452"));
+
+    //   3) Unrounded deviation = 2/3 with width = 3 gives offset = 2, not
+    //      3 * 0.66666667 = 2.00000001.
+    const std::vector<types::Bar> exact_off_bars = {
+        Vb(600, "11", "10", "10", "1"),
+        Vb(660, "13", "11", "11", "1"),
+    };
+    const auto exact_off = SessionVwap(exact_off_bars, open, D("3"));
+    ASSERT_TRUE(exact_off);
+    EXPECT_EQ(exact_off->middle, D("11"));
+    EXPECT_EQ(exact_off->deviation, D("0.66666667"));
+    EXPECT_EQ(exact_off->upper, D("13"));
+    EXPECT_EQ(exact_off->lower, D("9"));
+
+    // Quiet zero-volume bars inside the session add 0 weight without failing,
+    // whereas an all-zero-volume session answers nullopt.
+    const std::vector<types::Bar> with_quiet = {
+        Vb(600, "5000", "5000", "5000", "0"),
+        session[0],
+        Vb(630, "1", "1", "1", "0"),
+        session[1],
+        session[2],
+        Vb(750, "9999", "9999", "9999", "0"),
+    };
+    const auto quiet_ok = SessionVwap(with_quiet, open);
+    ASSERT_TRUE(quiet_ok);
+    EXPECT_EQ(quiet_ok->middle, D("104.4"));
+    EXPECT_EQ(quiet_ok->deviation, D("3.2"));
+    EXPECT_EQ(quiet_ok->upper, D("110.8"));
+    EXPECT_EQ(quiet_ok->lower, D("98"));
+    EXPECT_EQ(quiet_ok->volume, D("50"));
+
+    const std::vector<types::Bar> all_zero = {
+        Vb(600, "100", "99", "100", "0"),
+        Vb(660, "102", "100", "101", "0"),
+    };
+    EXPECT_FALSE(SessionVwap(all_zero, open));
+
+    // Invalid inputs and empty session windows answer nullopt.
+    EXPECT_FALSE(SessionVwap({}, open));
+    EXPECT_FALSE(SessionVwap(session, open, D("2"), 3));
+    EXPECT_FALSE(SessionVwap(session, open, D("2"), 4));
+    EXPECT_FALSE(SessionVwap(session, open, D("-0.01")));
+    EXPECT_FALSE(SessionVwap(session, open, D("2"), 0, open));
+    EXPECT_FALSE(SessionVwap(session, open, D("2"), 0,
+                             types::FromEpochSeconds(599)));
+    EXPECT_FALSE(SessionVwap(session, types::FromEpochSeconds(900)));
+    EXPECT_FALSE(SessionVwap(session, types::FromEpochSeconds(500), D("2"), 0,
+                             open));
+    const std::vector<types::Bar> neg_vol = {
+        Vb(600, "102", "98", "100", "50"),
+        Vb(660, "104", "100", "102", "-0.00000001"),
+    };
+    EXPECT_FALSE(SessionVwap(neg_vol, open));
+
+    // Negative and zero-crossing prices (e.g. mirrored bars or spread series).
+    const std::vector<types::Bar> mirrored = {
+        Vb(600, "-98", "-102", "-100", "10"),
+        Vb(660, "-100", "-108", "-104", "30"),
+        Vb(720, "-107", "-113", "-110", "10"),
+    };
+    const auto neg_vwap = SessionVwap(mirrored, open);
+    ASSERT_TRUE(neg_vwap);
+    EXPECT_EQ(neg_vwap->middle, D("-104.4"));
+    EXPECT_EQ(neg_vwap->deviation, D("3.2"));
+    EXPECT_EQ(neg_vwap->upper, D("-98"));
+    EXPECT_EQ(neg_vwap->lower, D("-110.8"));
+    EXPECT_EQ(neg_vwap->volume, D("50"));
+
+    const std::vector<types::Bar> crossing = {
+        Vb(600, "-48", "-54", "-50", "5"),
+        Vb(660, "25", "19", "21", "2"),
+        Vb(720, "-8", "-14", "-10", "3"),
+    };
+    const auto cross_vwap = SessionVwap(crossing, open);
+    ASSERT_TRUE(cross_vwap);
+    EXPECT_EQ(cross_vwap->middle, D("-24.2"));
+    EXPECT_EQ(cross_vwap->deviation, D("28.73913321"));
+    EXPECT_EQ(cross_vwap->upper, D("33.27826642"));
+    EXPECT_EQ(cross_vwap->lower, D("-81.67826642"));
+    EXPECT_EQ(cross_vwap->volume, D("10"));
+
+    const std::vector<types::Bar> sub_unit_neg = {
+        Vb(600, "-0.2", "-0.8", "-0.5", "2"),
+        Vb(660, "0.8", "0.2", "0.5", "1"),
+    };
+    const auto sub_neg = SessionVwap(sub_unit_neg, open);
+    ASSERT_TRUE(sub_neg);
+    EXPECT_EQ(sub_neg->middle, D("-0.16666667"));
+    const std::vector<types::Bar> tiny_neg = {
+        Vb(600, "-0.000000001", "-0.000000001", "-0.000000001", "1"),
+    };
+    const auto zero_mid = SessionVwap(tiny_neg, open);
+    ASSERT_TRUE(zero_mid);
+    EXPECT_EQ(zero_mid->middle, D("0"));
+
+    // Exact rational reference check on the 60-bar Series().
+    std::vector<types::Bar> series = Series();
+    for (std::size_t i = 0; i < series.size(); ++i) {
+        series[i].open_time =
+            types::FromEpochSeconds(static_cast<std::int64_t>(i) * 60);
+        const auto whole = static_cast<std::int64_t>(100 + (i * 37) % 250);
+        const auto cents = static_cast<std::int64_t>((i % 4) * 25);
+        series[i].volume = types::Decimal(whole * 100 + cents, 2);
+    }
+    const auto s_all = SessionVwap(series, types::FromEpochSeconds(0));
+    ASSERT_TRUE(s_all);
+    ExpectNear(s_all->middle, "1206.04907808");
+    ExpectNear(s_all->upper, "1247.50810166");
+    ExpectNear(s_all->lower, "1164.59005450");
+    ExpectNear(s_all->deviation, "20.72951179");
+    EXPECT_EQ(s_all->volume, D("13512.5"));
+
+    const auto s_half = SessionVwap(series, types::FromEpochSeconds(1800));
+    ASSERT_TRUE(s_half);
+    ExpectNear(s_half->middle, "1205.39746046");
+    ExpectNear(s_half->upper, "1228.88784629");
+    ExpectNear(s_half->lower, "1181.90707463");
+    ExpectNear(s_half->deviation, "11.74519292");
+    EXPECT_EQ(s_half->volume, D("6906.75"));
+
+    const auto s_back =
+        SessionVwap(series, types::FromEpochSeconds(1800), D("1.5"), 5);
+    ASSERT_TRUE(s_back);
+    ExpectNear(s_back->middle, "1206.52366826");
+    ExpectNear(s_back->upper, "1224.76575695");
+    ExpectNear(s_back->lower, "1188.28157957");
+    ExpectNear(s_back->deviation, "12.16139246");
+    EXPECT_EQ(s_back->volume, D("5859.5"));
+
+    const auto s_slice =
+        SessionVwap(series, types::FromEpochSeconds(600), D("2"), 0,
+                    types::FromEpochSeconds(2400));
+    ASSERT_TRUE(s_slice);
+    ExpectNear(s_slice->middle, "1199.79055162");
+    ExpectNear(s_slice->upper, "1240.59865710");
+    ExpectNear(s_slice->lower, "1158.98244614");
+    ExpectNear(s_slice->deviation, "20.40405274");
+    EXPECT_EQ(s_slice->volume, D("6956.75"));
+}
+
+TEST(Indicators, SessionVwapPrecisionAndOverflow) {
+    const auto open = types::FromEpochSeconds(0);
+
+    // Nine-figure prices differing by 2e-8 (17 significant digits): centered
+    // two-pass variance resolves 1e-8 without catastrophic cancellation.
+    {
+        const std::vector<types::Bar> tight = {
+            Vb(0, "100000000.00000001", "100000000.00000001",
+               "100000000.00000001", "1000000"),
+            Vb(60, "100000000.00000003", "100000000.00000003",
+               "100000000.00000003", "1000000"),
+        };
+        const auto vwap = SessionVwap(tight, open);
+        ASSERT_TRUE(vwap);
+        EXPECT_EQ(vwap->middle, D("100000000.00000002"));
+        EXPECT_EQ(vwap->deviation, D("0.00000001"));
+        EXPECT_EQ(vwap->upper, D("100000000.00000004"));
+        EXPECT_EQ(vwap->lower, D("100000000"));
+        EXPECT_EQ(vwap->upper - vwap->middle, vwap->middle - vwap->lower);
+    }
+
+    // 100,000 bars combining 12-figure prices and SHIB-scale trillion volumes
+    // with fractional ticks.
+    {
+        const std::array<types::Bar, 4> cycle = {
+            Vb(0, "500000000200.25", "500000000000.25", "500000000100.25",
+               "10000000000000.25"),
+            Vb(0, "500000000500.75", "500000000100.75", "500000000300.75",
+               "30000000000000.75"),
+            Vb(0, "500000000600.25", "500000000400.25", "500000000500.25",
+               "30000000000000.75"),
+            Vb(0, "500000000900.75", "500000000500.75", "500000000700.75",
+               "10000000000000.25"),
+        };
+        std::vector<types::Bar> bars;
+        bars.reserve(100'000);
+        for (int i = 0; i < 100'000; ++i) {
+            types::Bar bar = cycle[static_cast<std::size_t>(i % 4)];
+            bar.open_time = types::FromEpochSeconds(i);
+            bars.push_back(bar);
+        }
+        const auto vwap = SessionVwap(bars, open);
+        ASSERT_TRUE(vwap);
+        EXPECT_EQ(vwap->middle, D("500000000400.5"));
+        ExpectNear(vwap->deviation, "173.20526118");
+        ExpectNear(vwap->upper, "500000000746.9105224", "0.0000001");
+        ExpectNear(vwap->lower, "500000000054.0894776", "0.0000001");
+        EXPECT_EQ(vwap->upper - vwap->middle, vwap->middle - vwap->lower);
+        EXPECT_EQ(vwap->volume, D("2000000000000050000"));
+    }
+
+    // 100,000 bars combining sub-cent 8-decimal prices and trillion volumes.
+    {
+        const std::array<types::Bar, 4> cycle = {
+            Vb(0, "0.00001250", "0.00001220", "0.00001235",
+               "12500000000000.5"),
+            Vb(0, "0.00001290", "0.00001260", "0.00001275",
+               "37500000000001.5"),
+            Vb(0, "0.00001330", "0.00001300", "0.00001315",
+               "37500000000001.5"),
+            Vb(0, "0.00001370", "0.00001340", "0.00001355",
+               "12500000000000.5"),
+        };
+        std::vector<types::Bar> bars;
+        bars.reserve(100'000);
+        for (int i = 0; i < 100'000; ++i) {
+            types::Bar bar = cycle[static_cast<std::size_t>(i % 4)];
+            bar.open_time = types::FromEpochSeconds(i);
+            bars.push_back(bar);
+        }
+        const auto vwap = SessionVwap(bars, open);
+        ASSERT_TRUE(vwap);
+        EXPECT_EQ(vwap->middle, D("0.00001295"));
+        EXPECT_EQ(vwap->deviation, D("0.00000035"));
+        EXPECT_EQ(vwap->upper, D("0.00001364"));
+        EXPECT_EQ(vwap->lower, D("0.00001226"));
+        EXPECT_EQ(vwap->upper - vwap->middle, vwap->middle - vwap->lower);
+        EXPECT_EQ(vwap->volume, D("2500000000000100000"));
+    }
+
+    // 100,000 bars at 18-decimal tiny prices (around 1.23e-8, std dev 1e-9)
+    // and trillion volumes: unrounded_deviation keeps all 18 places so a
+    // wide multiplier resolves the exact 1e-4 band offset.
+    {
+        const std::array<types::Bar, 2> cycle = {
+            Vb(0, "0.000000011345678901", "0.000000011345678901",
+               "0.000000011345678901", "10000000000001"),
+            Vb(0, "0.000000013345678901", "0.000000013345678901",
+               "0.000000013345678901", "10000000000001"),
+        };
+        std::vector<types::Bar> bars;
+        bars.reserve(100'000);
+        for (int i = 0; i < 100'000; ++i) {
+            types::Bar bar = cycle[static_cast<std::size_t>(i % 2)];
+            bar.open_time = types::FromEpochSeconds(i);
+            bars.push_back(bar);
+        }
+        const auto vwap = SessionVwap(bars, open, D("100000"));
+        ASSERT_TRUE(vwap);
+        EXPECT_EQ(vwap->middle, D("0.00000001"));
+        EXPECT_EQ(vwap->deviation, D("0"));
+        EXPECT_EQ(vwap->upper, D("0.00010001"));
+        EXPECT_EQ(vwap->lower, D("-0.00009999"));
+        EXPECT_EQ(vwap->volume, D("1000000000000100000"));
+    }
+
+    // Mixed scale-18 dust bar + 100,000 12-figure trillion-volume bars:
+    // exact stack multi-word accumulation avoids all scale-drop loss.
+    {
+        std::vector<types::Bar> bars;
+        bars.reserve(100'001);
+        bars.push_back(Vb(0, "0.000000000000000001", "0.000000000000000001",
+                          "0.000000000000000001", "0.000000000000000001"));
+        for (int i = 0; i < 100'000; ++i) {
+            const char* p = (i % 2 == 0) ? "500000000100" : "500000000700";
+            bars.push_back(Vb(i + 1, p, p, p, "10000000000001"));
+        }
+        const auto vwap = SessionVwap(bars, open);
+        ASSERT_TRUE(vwap);
+        ExpectNear(vwap->middle, "500000000400", "0.0000001");
+        ExpectNear(vwap->deviation, "300");
+        ExpectNear(vwap->upper, "500000001000", "0.0000001");
+        ExpectNear(vwap->lower, "499999999800", "0.0000001");
+        EXPECT_EQ(vwap->upper - vwap->middle, vwap->middle - vwap->lower);
+        EXPECT_EQ(vwap->volume, D("1000000000000100000"));
+    }
+
+    // Permutation invariance across extreme whale-volume + small-volume
+    // huge-price outlier + 1e-18 dust combinations: forward, reversed and
+    // rotated bar orderings produce identical exact rational bands.
+    {
+        const auto restamp = [](std::vector<types::Bar> bars) {
+            for (std::size_t i = 0; i < bars.size(); ++i) {
+                bars[i].open_time =
+                    types::FromEpochSeconds(static_cast<std::int64_t>(i));
+            }
+            return bars;
+        };
+
+        const std::vector<types::Bar> whale_outlier = restamp({
+            Vb(0, "100", "100", "100", "100000000000000"),
+            Vb(0, "101", "101", "101", "99999999999999"),
+            Vb(0, "1000000000000000000", "1000000000000000000",
+               "1000000000000000000", "0.0001"),
+            Vb(0, "0.100000000000000001", "0.100000000000000001",
+               "0.100000000000000001", "0.000000000000000001"),
+        });
+        std::vector<types::Bar> reversed = whale_outlier;
+        std::ranges::reverse(reversed);
+        reversed = restamp(std::move(reversed));
+
+        const auto fwd = SessionVwap(whale_outlier, open);
+        const auto rev = SessionVwap(reversed, open);
+        ASSERT_TRUE(fwd);
+        ASSERT_TRUE(rev);
+        EXPECT_EQ(fwd->middle, D("101"));
+        EXPECT_EQ(fwd->deviation, D("707106781.18654922"));
+        EXPECT_EQ(fwd->upper, D("1414213663.37309844"));
+        EXPECT_EQ(fwd->lower, D("-1414213461.37309844"));
+        EXPECT_EQ(fwd->volume, D("199999999999999.0001"));
+        EXPECT_EQ(rev->middle, fwd->middle);
+        EXPECT_EQ(rev->deviation, fwd->deviation);
+        EXPECT_EQ(rev->upper, fwd->upper);
+        EXPECT_EQ(rev->lower, fwd->lower);
+        EXPECT_EQ(rev->volume, fwd->volume);
+
+        std::vector<types::Bar> mixed8 = restamp({
+            Vb(0, "100.25", "99.75", "100.00", "100000000000000"),
+            Vb(0, "101.50", "100.50", "101.00", "99999999999999"),
+            Vb(0, "1000000000", "1000000000", "1000000000", "0.0001"),
+            Vb(0, "100000000000000000", "100000000000000000",
+               "100000000000000000", "0.0001"),
+            Vb(0, "0.000000012345678901", "0.000000012345678901",
+               "0.000000012345678901", "1234567.89012345"),
+            Vb(0, "65432.10", "65400.20", "65418.00", "0.00004321"),
+            Vb(0, "0.000000000000000001", "0.000000000000000001",
+               "0.000000000000000001", "0.000000000000000001"),
+            Vb(0, "140000000", "139500000", "139750000", "42.125"),
+        });
+        const auto m8_fwd = SessionVwap(mixed8, open);
+        ASSERT_TRUE(m8_fwd);
+        EXPECT_EQ(m8_fwd->middle, D("100.55002881"));
+        EXPECT_EQ(m8_fwd->deviation, D("70710677.90043367"));
+        EXPECT_EQ(m8_fwd->upper, D("141421456.35089616"));
+        EXPECT_EQ(m8_fwd->lower, D("-141421255.25083854"));
+        EXPECT_EQ(m8_fwd->volume, D("200000001234609.0154"));
+
+        std::vector<types::Bar> m8_rev = mixed8;
+        std::ranges::reverse(m8_rev);
+        m8_rev = restamp(std::move(m8_rev));
+        const auto rev8 = SessionVwap(m8_rev, open);
+        ASSERT_TRUE(rev8);
+        EXPECT_EQ(rev8->middle, m8_fwd->middle);
+        EXPECT_EQ(rev8->deviation, m8_fwd->deviation);
+        EXPECT_EQ(rev8->upper, m8_fwd->upper);
+        EXPECT_EQ(rev8->lower, m8_fwd->lower);
+        EXPECT_EQ(rev8->volume, m8_fwd->volume);
+
+        for (std::size_t shift = 1; shift < mixed8.size(); ++shift) {
+            std::vector<types::Bar> rotated = mixed8;
+            std::ranges::rotate(
+                rotated, rotated.begin() + static_cast<std::ptrdiff_t>(shift));
+            rotated = restamp(std::move(rotated));
+            const auto rot = SessionVwap(rotated, open);
+            ASSERT_TRUE(rot);
+            EXPECT_EQ(rot->middle, m8_fwd->middle);
+            EXPECT_EQ(rot->deviation, m8_fwd->deviation);
+            EXPECT_EQ(rot->upper, m8_fwd->upper);
+            EXPECT_EQ(rot->lower, m8_fwd->lower);
+            EXPECT_EQ(rot->volume, m8_fwd->volume);
+        }
+    }
+
+    // Extreme `width` where `middle +/- width * deviation` exceeds INT64_MAX
+    // answers nullopt cleanly without throwing.
+    {
+        const types::Decimal huge_width =
+            types::Decimal::FromInt(3'000'000'000'000'000'000LL);
+        const std::vector<types::Bar> pos_pair = {
+            Vb(0, "100", "100", "100", "1"),
+            Vb(60, "110", "110", "110", "1"),
+        };
+        EXPECT_FALSE(SessionVwap(pos_pair, open, huge_width));
+        const std::vector<types::Bar> neg_pair = {
+            Vb(0, "-100", "-100", "-100", "1"),
+            Vb(60, "-110", "-110", "-110", "1"),
+        };
+        EXPECT_FALSE(SessionVwap(neg_pair, open, huge_width));
+    }
+
+    // A session whose total volume exceeds INT64_MAX cannot fit in Decimal and
+    // answers nullopt cleanly rather than overflowing.
+    {
+        const std::vector<types::Bar> unrepresentable_vol = {
+            Vb(0, "10", "10", "10", "6000000000000000000"),
+            Vb(60, "12", "12", "12", "6000000000000000000"),
+        };
+        EXPECT_FALSE(SessionVwap(unrepresentable_vol, open));
+    }
+}
+
 // Bars from {high, low, close}.
 std::vector<types::Bar> Hlc(
     std::initializer_list<std::array<const char*, 3>> bars) {
@@ -1285,6 +1777,21 @@ TEST(Indicators, PriceScales) {
         ASSERT_TRUE(st);
         EXPECT_TRUE(st->bullish);
         ExpectNear(st->value, "64996.27721629");
+        auto vbars = bars;
+        for (std::size_t i = 0; i < vbars.size(); ++i) {
+            vbars[i].open_time =
+                types::FromEpochSeconds(static_cast<std::int64_t>(i) * 60);
+            const auto whole = static_cast<std::int64_t>(12 + (i * 7) % 19);
+            const auto milli = static_cast<std::int64_t>((i * 137) % 1000);
+            vbars[i].volume = types::Decimal(whole * 1000 + milli, 3);
+        }
+        const auto vwap = SessionVwap(vbars, types::FromEpochSeconds(0));
+        ASSERT_TRUE(vwap);
+        ExpectNear(vwap->middle, "64998.46561761");
+        ExpectNear(vwap->upper, "65006.37913592");
+        ExpectNear(vwap->lower, "64990.55209930");
+        ExpectNear(vwap->deviation, "3.95675915");
+        EXPECT_EQ(vwap->volume, D("847.86"));
     }
     {
         // SHIB-like, around 0.00001 with 1e-8 ticks.
@@ -1347,6 +1854,23 @@ TEST(Indicators, PriceScales) {
         ASSERT_TRUE(st);
         EXPECT_FALSE(st->bullish);
         ExpectNear(st->value, "0.00001446");
+        auto vbars = bars;
+        for (std::size_t i = 0; i < vbars.size(); ++i) {
+            vbars[i].open_time =
+                types::FromEpochSeconds(static_cast<std::int64_t>(i) * 60);
+            const auto trillions =
+                static_cast<std::int64_t>(5 + (i * 11) % 20) *
+                1'000'000'000'000LL;
+            const auto cents = static_cast<std::int64_t>((i * 73) % 100);
+            vbars[i].volume = types::Decimal(trillions * 100 + cents, 2);
+        }
+        const auto vwap = SessionVwap(vbars, types::FromEpochSeconds(0));
+        ASSERT_TRUE(vwap);
+        ExpectNear(vwap->middle, "0.00001362");
+        ExpectNear(vwap->upper, "0.00001487");
+        ExpectNear(vwap->lower, "0.00001237");
+        ExpectNear(vwap->deviation, "0.00000062");
+        EXPECT_EQ(vwap->volume, D("580000000000019.4"));
     }
     {
         // BTC/KRW-like, around 140,000,000 with 1,000 ticks: good to about
@@ -1410,6 +1934,21 @@ TEST(Indicators, PriceScales) {
         ASSERT_TRUE(st);
         EXPECT_TRUE(st->bullish);
         ExpectNear(st->value, "139430690.98656753", "0.0000001");
+        auto vbars = bars;
+        for (std::size_t i = 0; i < vbars.size(); ++i) {
+            vbars[i].open_time =
+                types::FromEpochSeconds(static_cast<std::int64_t>(i) * 60);
+            const auto whole = static_cast<std::int64_t>(1 + (i * 5) % 17);
+            const auto sats = static_cast<std::int64_t>((i * 9973) % 100000000);
+            vbars[i].volume = types::Decimal(whole * 100'000'000LL + sats, 8);
+        }
+        const auto vwap = SessionVwap(vbars, types::FromEpochSeconds(0));
+        ASSERT_TRUE(vwap);
+        ExpectNear(vwap->middle, "139960893.00647372");
+        ExpectNear(vwap->upper, "140382161.27387045");
+        ExpectNear(vwap->lower, "139539624.73907699");
+        ExpectNear(vwap->deviation, "210634.13369836");
+        EXPECT_EQ(vwap->volume, D("353.0777894"));
     }
     {
         // Twelve-figure prices with fractional ticks: midpoint and band math
@@ -1431,6 +1970,21 @@ TEST(Indicators, PriceScales) {
         EXPECT_FALSE(st->bullish);
         EXPECT_EQ(st->value, D("500000006250.5"));
         EXPECT_EQ(st->lower, D("499999996374.75"));
+        auto vbars = bars;
+        for (std::size_t i = 0; i < vbars.size(); ++i) {
+            vbars[i].open_time =
+                types::FromEpochSeconds(static_cast<std::int64_t>(i) * 60);
+            vbars[i].volume = types::Decimal::FromInt(
+                static_cast<std::int64_t>(i + 1) * 1'000'000'000'000LL);
+        }
+        const auto vwap = SessionVwap(vbars, types::FromEpochSeconds(0));
+        ASSERT_TRUE(vwap);
+        ExpectNear(vwap->middle, "500000001233.8333333", "0.0000001");
+        ExpectNear(vwap->upper, "500000003036.3007779", "0.0000001");
+        ExpectNear(vwap->lower, "499999999431.3658887", "0.0000001");
+        ExpectNear(vwap->deviation, "901.23372231");
+        EXPECT_EQ(vwap->upper - vwap->middle, vwap->middle - vwap->lower);
+        EXPECT_EQ(vwap->volume, D("10000000000000"));
     }
 }
 
@@ -1514,6 +2068,15 @@ TEST(Indicators, WindowLimits) {
     EXPECT_FALSE(Supertrend(bars, 2, D("3"), kHuge - 1));
     EXPECT_FALSE(Macd(bars, 2, 3, kHuge));
     EXPECT_FALSE(Macd(bars, 2, kHuge, 2));
+    auto timed = bars;
+    for (std::size_t i = 0; i < timed.size(); ++i) {
+        timed[i].open_time =
+            types::FromEpochSeconds(static_cast<std::int64_t>(i) * 60);
+        timed[i].volume = D("1");
+    }
+    EXPECT_TRUE(SessionVwap(timed, types::FromEpochSeconds(0), D("2"), 7));
+    EXPECT_FALSE(SessionVwap(timed, types::FromEpochSeconds(0), D("2"), 8));
+    EXPECT_FALSE(SessionVwap(timed, types::FromEpochSeconds(0), D("2"), kHuge));
 }
 
 }  // namespace

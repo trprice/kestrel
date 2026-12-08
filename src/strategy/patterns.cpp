@@ -1,8 +1,10 @@
 #include "kestrel/strategy/patterns.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
+#include <limits>
 #include <vector>
 
 namespace kestrel::strategy {
@@ -805,6 +807,214 @@ Decimal SqrtOfMean(const Decimal& sum, std::size_t count) {
     return Decimal(static_cast<std::int64_t>(root), scale);
 }
 
+constexpr std::array<u128, 39> MakePow10U() {
+    std::array<u128, 39> table{};
+    table[0] = 1;
+    for (std::size_t i = 1; i < table.size(); ++i) {
+        table[i] = table[i - 1] * 10;
+    }
+    return table;
+}
+constexpr auto kPow10U = MakePow10U();
+
+u128 AbsU128(i128 value) {
+    return value < 0 ? ~static_cast<u128>(value) + 1
+                     : static_cast<u128>(value);
+}
+
+// Rounds `num / den` (den > 0) to nearest, ties away from zero, without
+// `num + den / 2` or `2 * r` overflowing u128.
+u128 DivNearestU(u128 num, u128 den) {
+    const u128 q = num / den;
+    const u128 r = num % den;
+    return r >= den - r ? q + 1 : q;
+}
+
+u128 ScaleDownNearestU(u128 value, int drop) {
+    if (drop <= 0) {
+        return value;
+    }
+    if (drop >= static_cast<int>(kPow10U.size())) {
+        return 0;
+    }
+    return DivNearestU(value, kPow10U[static_cast<std::size_t>(drop)]);
+}
+
+i128 WidenDecimal(const Decimal& value, int scale) {
+    return static_cast<i128>(value.Mantissa()) *
+           static_cast<i128>(
+               kPow10U[static_cast<std::size_t>(scale - value.Scale())]);
+}
+
+// 3 * typical_price = high + low + close widened to `scale` (<= 18), exact
+// and at most 3 * 2^63 * 10^18 < 2.77e37 < INT128_MAX.
+i128 PriceSumAt(const types::Bar& bar, int scale) {
+    return WidenDecimal(bar.high, scale) + WidenDecimal(bar.low, scale) +
+           WidenDecimal(bar.close, scale);
+}
+
+u128 VolumeAt(const types::Bar& bar, int scale) {
+    return static_cast<u128>(bar.volume.Mantissa()) *
+           kPow10U[static_cast<std::size_t>(scale - bar.volume.Scale())];
+}
+
+// Fixed-width unsigned multi-word integer (64 * N bits, little-endian limbs)
+// on the stack for exact, bar-order-independent SessionVwap accumulation.
+template <std::size_t N>
+struct UInt {
+    std::array<std::uint64_t, N> limbs{};
+
+    bool IsZero() const {
+        return std::ranges::all_of(
+            limbs, [](std::uint64_t limb) { return limb == 0; });
+    }
+
+    bool FitsU128() const {
+        for (std::size_t i = 2; i < N; ++i) {
+            if (limbs[i] != 0) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    u128 ToU128() const {
+        return (static_cast<u128>(limbs[1]) << 64) |
+               static_cast<u128>(limbs[0]);
+    }
+
+    void AddU128(u128 add) {
+        u128 carry = add;
+        for (std::size_t i = 0; i < N && carry > 0; ++i) {
+            const u128 sum = static_cast<u128>(limbs[i]) +
+                             static_cast<std::uint64_t>(carry);
+            limbs[i] = static_cast<std::uint64_t>(sum);
+            carry = (carry >> 64) + (sum >> 64);
+        }
+    }
+
+    template <std::size_t M>
+    void Add(const UInt<M>& other) {
+        static_assert(M <= N);
+        u128 carry = 0;
+        for (std::size_t i = 0; i < N; ++i) {
+            const u128 rhs = i < M ? other.limbs[i] : 0;
+            if (rhs == 0 && carry == 0) {
+                if (i >= M) {
+                    break;
+                }
+                continue;
+            }
+            const u128 sum = static_cast<u128>(limbs[i]) + rhs + carry;
+            limbs[i] = static_cast<std::uint64_t>(sum);
+            carry = sum >> 64;
+        }
+    }
+};
+
+UInt<2> FromU128(u128 value) {
+    UInt<2> out;
+    out.limbs[0] = static_cast<std::uint64_t>(value);
+    out.limbs[1] = static_cast<std::uint64_t>(value >> 64);
+    return out;
+}
+
+template <std::size_t N>
+bool AtLeast(const UInt<N>& a, const UInt<N>& b) {
+    for (std::size_t i = N; i-- > 0;) {
+        if (a.limbs[i] != b.limbs[i]) {
+            return a.limbs[i] > b.limbs[i];
+        }
+    }
+    return true;
+}
+
+// `a - b` for `a >= b`.
+template <std::size_t N>
+UInt<N> SubUInt(const UInt<N>& a, const UInt<N>& b) {
+    UInt<N> out;
+    std::uint64_t borrow = 0;
+    for (std::size_t i = 0; i < N; ++i) {
+        const u128 sub = static_cast<u128>(b.limbs[i]) + borrow;
+        if (static_cast<u128>(a.limbs[i]) >= sub) {
+            out.limbs[i] = static_cast<std::uint64_t>(a.limbs[i] - sub);
+            borrow = 0;
+        } else {
+            out.limbs[i] = static_cast<std::uint64_t>(
+                (static_cast<u128>(1) << 64) + a.limbs[i] - sub);
+            borrow = 1;
+        }
+    }
+    return out;
+}
+
+template <std::size_t A, std::size_t B>
+UInt<A + B> MulUInt(const UInt<A>& a, const UInt<B>& b) {
+    UInt<A + B> out;
+    for (std::size_t i = 0; i < A; ++i) {
+        if (a.limbs[i] == 0) {
+            continue;
+        }
+        u128 carry = 0;
+        for (std::size_t j = 0; j < B; ++j) {
+            const u128 prod = static_cast<u128>(a.limbs[i]) * b.limbs[j] +
+                              out.limbs[i + j] + carry;
+            out.limbs[i + j] = static_cast<std::uint64_t>(prod);
+            carry = prod >> 64;
+        }
+        out.limbs[i + B] = static_cast<std::uint64_t>(carry);
+    }
+    return out;
+}
+
+template <std::size_t N>
+struct DivResult {
+    UInt<N> quot;
+    u128 rem = 0;
+};
+
+// Exact quotient and remainder of `num / den` for 0 < den < 2^127. Since
+// `rem < den < 2^127`, `(rem << 1) | bit` stays strictly under 2^128.
+template <std::size_t N>
+DivResult<N> DivRemU128(const UInt<N>& num, u128 den) {
+    DivResult<N> out;
+    for (std::size_t limb = N; limb-- > 0;) {
+        const std::uint64_t word = num.limbs[limb];
+        if (word == 0 && out.rem == 0) {
+            continue;
+        }
+        for (int bit = 63; bit >= 0; --bit) {
+            out.rem = (out.rem << 1) | ((word >> bit) & 1U);
+            if (out.rem >= den) {
+                out.rem -= den;
+                out.quot.limbs[limb] |= (std::uint64_t{1} << bit);
+            }
+        }
+    }
+    return out;
+}
+
+// Exact floor(sqrt(n)) in pure 128-bit integer arithmetic (Newton's method
+// from a power-of-two upper bound).
+u128 FloorSqrtU128(u128 n) {
+    if (n == 0) {
+        return 0;
+    }
+    int bits = 0;
+    for (u128 m = n; m > 0; m >>= 1) {
+        ++bits;
+    }
+    u128 root = static_cast<u128>(1) << ((bits + 1) / 2);
+    for (;;) {
+        const u128 next = (root + n / root) >> 1;
+        if (next >= root) {
+            break;
+        }
+        root = next;
+    }
+    return root;
+}
+
 }  // namespace
 
 std::optional<Decimal> Ema(std::span<const types::Bar> bars, std::size_t period,
@@ -1107,6 +1317,218 @@ std::optional<MacdValue> Macd(std::span<const types::Bar> bars,
     return MacdValue{.line = line_value,
                      .signal = signal_value,
                      .histogram = line_value - signal_value};
+}
+
+std::optional<VwapBands> SessionVwap(std::span<const types::Bar> bars,
+                                     types::Timestamp start,
+                                     const Decimal& width, std::size_t back,
+                                     std::optional<types::Timestamp> end) {
+    if (width.IsNegative() || !Holds(bars, 1, back) || (end && *end <= start)) {
+        return std::nullopt;
+    }
+
+    constexpr int kWork = Decimal::kMaxScale;
+    constexpr auto kMaxI64 =
+        static_cast<u128>(std::numeric_limits<std::int64_t>::max());
+    const auto window = Window(bars, back);
+
+    // Pass 1: exact total volume at scale 18 in UInt<3> (192-bit) and exact
+    // signed sum of v_i * (high_i + low_i + close_i) at scale 36 in UInt<5>
+    // (320-bit), with no intermediate / 3 rounding or downshifting heuristics.
+    UInt<3> total_v_wide;
+    UInt<5> pos_sum;
+    UInt<5> neg_sum;
+    int v_scale = 0;
+    std::size_t traded_count = 0;
+    for (const types::Bar& bar : window) {
+        if (bar.open_time < start || (end && bar.open_time >= *end)) {
+            continue;
+        }
+        if (bar.volume.IsNegative()) {
+            return std::nullopt;
+        }
+        if (bar.volume.IsZero()) {
+            continue;
+        }
+        ++traded_count;
+        v_scale = std::max(v_scale, bar.volume.Scale());
+        const u128 v = VolumeAt(bar, kWork);
+        total_v_wide.AddU128(v);
+
+        const i128 tp3 = PriceSumAt(bar, kWork);
+        if (tp3 > 0) {
+            pos_sum.Add(MulUInt(FromU128(v), FromU128(static_cast<u128>(tp3))));
+        } else if (tp3 < 0) {
+            neg_sum.Add(MulUInt(FromU128(v), FromU128(AbsU128(tp3))));
+        }
+    }
+    if (traded_count == 0 || !total_v_wide.FitsU128()) {
+        return std::nullopt;
+    }
+
+    const u128 total_v = total_v_wide.ToU128();
+    const u128 vol_at_scale =
+        total_v / kPow10U[static_cast<std::size_t>(kWork - v_scale)];
+    int vol_drop = 0;
+    while (vol_drop < v_scale &&
+           ScaleDownNearestU(vol_at_scale, vol_drop) > kMaxI64) {
+        ++vol_drop;
+    }
+    const u128 vol_mant = ScaleDownNearestU(vol_at_scale, vol_drop);
+    if (vol_mant > kMaxI64) {
+        return std::nullopt;
+    }
+    const Decimal total_volume(static_cast<std::int64_t>(vol_mant),
+                               v_scale - vol_drop);
+
+    const bool neg_mid = !AtLeast(pos_sum, neg_sum);
+    const UInt<5> abs_sum =
+        neg_mid ? SubUInt(neg_sum, pos_sum) : SubUInt(pos_sum, neg_sum);
+
+    // Unrounded middle magnitude at scale 18: floor(abs_sum / (3 * total_v)).
+    // Since total_v < (INT64_MAX + 1) * 10^18 < 2^123, 3 * total_v and
+    // 9 * total_v both fit strictly under 2^127.
+    const auto [mid18_q_wide, mid18_r] = DivRemU128(abs_sum, 3 * total_v);
+    const u128 mid18_q = mid18_q_wide.ToU128();
+    (void)mid18_r;
+
+    // Pass 2: center 3 * typical_price at mid3_18 = trunc(sum / total_v) with
+    // exact remainder r_mid, accumulate M2 = sum(v_i * (tp3_i - mid3_18)^2) in
+    // UInt<7> (448-bit), and apply the exact Steiner identity
+    // sum(v_i * (tp3_i - mu3)^2) = M2 - r_mid^2 / total_v.
+    Decimal unrounded_dev;
+    Decimal deviation;
+    if (traded_count > 1) {
+        const auto [mid3_q_wide, r_mid] = DivRemU128(abs_sum, total_v);
+        const u128 mid3_u = mid3_q_wide.ToU128();
+        const i128 mid3_18 =
+            neg_mid ? -static_cast<i128>(mid3_u) : static_cast<i128>(mid3_u);
+
+        UInt<7> m2;
+        for (const types::Bar& bar : window) {
+            if (bar.open_time < start || (end && bar.open_time >= *end) ||
+                bar.volume.IsZero()) {
+                continue;
+            }
+            const u128 v = VolumeAt(bar, kWork);
+            const u128 d = AbsU128(PriceSumAt(bar, kWork) - mid3_18);
+            if (d == 0) {
+                continue;
+            }
+            const UInt<4> d_sq = MulUInt(FromU128(d), FromU128(d));
+            m2.Add(MulUInt(FromU128(v), d_sq));
+        }
+
+        if (!m2.IsZero()) {
+            // 4 * (M2 - r_mid^2 / total_v), floored to integer n4: since
+            // round_nearest_away(sqrt(X)) == (floor(sqrt(floor(4 * X))) + 1)/2,
+            // this yields the exact rounded standard deviation at any scale.
+            UInt<7> two_m2 = m2;
+            two_m2.Add(m2);
+            UInt<7> n4 = two_m2;
+            n4.Add(two_m2);
+
+            if (r_mid > 0) {
+                const u128 two_r = 2 * r_mid;
+                const UInt<4> four_r_sq =
+                    MulUInt(FromU128(two_r), FromU128(two_r));
+                auto [corr_q, corr_r] = DivRemU128(four_r_sq, total_v);
+                if (corr_r > 0) {
+                    corr_q.AddU128(1);
+                }
+                UInt<7> corr_wide;
+                corr_wide.Add(corr_q);
+                n4 = AtLeast(n4, corr_wide) ? SubUInt(n4, corr_wide)
+                                            : UInt<7>{};
+            }
+
+            const auto [q4_at_18, var_rem] = DivRemU128(n4, 9 * total_v);
+            (void)var_rem;
+
+            if (!q4_at_18.IsZero()) {
+                constexpr u128 kTwoMaxPlus1 = 2 * kMaxI64 + 1;
+                constexpr u128 kMaxQ4 = kTwoMaxPlus1 * kTwoMaxPlus1 - 1;
+
+                const auto root_at = [&](int scale) -> std::optional<Decimal> {
+                    const int drop = 2 * (kWork - scale);
+                    const auto [q4, rem] = DivRemU128(
+                        q4_at_18, kPow10U[static_cast<std::size_t>(drop)]);
+                    (void)rem;
+                    if (!q4.FitsU128() || q4.ToU128() > kMaxQ4) {
+                        return std::nullopt;
+                    }
+                    const u128 root = (FloorSqrtU128(q4.ToU128()) + 1) >> 1;
+                    return Decimal(static_cast<std::int64_t>(root), scale);
+                };
+
+                bool fits = false;
+                for (int dev_scale = kWork; dev_scale >= 0; --dev_scale) {
+                    if (const auto candidate = root_at(dev_scale)) {
+                        unrounded_dev = *candidate;
+                        const int out_scale = std::min(kOutScale, dev_scale);
+                        deviation = dev_scale == out_scale
+                                        ? unrounded_dev
+                                        : *root_at(out_scale);
+                        fits = true;
+                        break;
+                    }
+                }
+                if (!fits) {
+                    return std::nullopt;
+                }
+            }
+        }
+    }
+
+    const u128 raw_off = static_cast<u128>(width.Mantissa()) *
+                         static_cast<u128>(unrounded_dev.Mantissa());
+    const int raw_off_scale = width.Scale() + unrounded_dev.Scale();
+
+    // Since band_scale <= 8 < 18, `10^(18 - band_scale)` is always even and
+    // `0 <= mid18_r / (3 * total_v) < 1` never crosses a half-way boundary.
+    const auto mid_at = [&](int scale) -> u128 {
+        const u128 divisor = kPow10U[static_cast<std::size_t>(kWork - scale)];
+        return mid18_q / divisor + (mid18_q % divisor >= divisor / 2 ? 1 : 0);
+    };
+
+    const auto off_at = [&](int scale) -> std::optional<u128> {
+        if (scale >= raw_off_scale) {
+            if (raw_off == 0) {
+                return 0;
+            }
+            const int up = scale - raw_off_scale;
+            if (up >= static_cast<int>(kPow10U.size())) {
+                return std::nullopt;
+            }
+            const u128 factor = kPow10U[static_cast<std::size_t>(up)];
+            if (raw_off > kMaxI64 / factor) {
+                return std::nullopt;
+            }
+            return raw_off * factor;
+        }
+        return ScaleDownNearestU(raw_off, raw_off_scale - scale);
+    };
+
+    for (int band_scale = kOutScale; band_scale >= 0; --band_scale) {
+        const u128 mid_mag = mid_at(band_scale);
+        const auto off_mag = off_at(band_scale);
+        if (!off_mag || mid_mag > kMaxI64 || *off_mag > kMaxI64 - mid_mag) {
+            continue;
+        }
+        const auto mid_mant = neg_mid && mid_mag > 0
+                                  ? -static_cast<std::int64_t>(mid_mag)
+                                  : static_cast<std::int64_t>(mid_mag);
+        const Decimal middle(mid_mant, band_scale);
+        const Decimal offset(static_cast<std::int64_t>(*off_mag), band_scale);
+        return VwapBands{
+            .middle = middle,
+            .upper = middle + offset,
+            .lower = middle - offset,
+            .deviation = deviation,
+            .volume = total_volume,
+        };
+    }
+    return std::nullopt;
 }
 
 }  // namespace kestrel::strategy

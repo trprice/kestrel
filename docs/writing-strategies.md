@@ -53,10 +53,11 @@ Every hook gets a `Context&`, valid only during that call:
 - `Bars(symbol, timeframe)`: the last closed bars, oldest first, up to
   `warmup_bars`. The span is invalidated by the next bar for that series, so
   do not keep it. `strategy/patterns.hpp` computes indicators from it (`Sma`,
-  `Ema`, `Rsi`, `Atr`, `Bollinger`, `Keltner`, `Adx`, `Supertrend`, `Macd`)
-  and finds bar patterns (narrow range, inside bar, ranges, swing points,
-  double bottoms). The smoothed indicators settle over a few times their
-  period, so ask for that many `warmup_bars`.
+  `Ema`, `Rsi`, `Atr`, `Bollinger`, `Keltner`, `Adx`, `Supertrend`, `Macd`,
+  `SessionVwap`) and finds bar patterns (narrow range, inside bar, ranges,
+  swing points, double bottoms). The smoothed indicators settle over a few
+  times their period, so ask for that many `warmup_bars` (or at least a full
+  session for `SessionVwap`).
 - `State()`: a `StateStore` (`Load`, `Save`, `Erase` of a text value by
   key) kept across restarts, when `Requirements::state` asked for one and
   the run has a database; null otherwise. The market maker keeps its halt

@@ -352,4 +352,31 @@ std::optional<MacdValue> Macd(std::span<const types::Bar> bars,
                               std::size_t fast = 12, std::size_t slow = 26,
                               std::size_t signal = 9, std::size_t back = 0);
 
+// Session volume-weighted average price and standard deviation bands: the
+// volume-weighted mean of typical price (high + low + close) / 3 over every
+// bar up to `back` bars before the newest with open_time >= `start` (the
+// session's open, e.g. 09:30 New York time) and, when `end` is set,
+// open_time < `*end` (to bound regular trading hours when after-hours bars sit
+// in the buffer). Give `warmup_bars` at least a full session (e.g. 390 bars
+// for 1m US equity regular hours, or 780 with extended hours) so the session's
+// open stays in the buffer. `deviation` is the volume-weighted population
+// standard deviation of those typical prices (0 on a single traded bar or
+// identical typical prices); `upper` and `lower` are `middle` plus and minus
+// one rounded offset, `width` times the unrounded deviation. Quiet bars inside
+// the session with zero volume contribute 0 weight without failing; nullopt
+// when `bars.size() <= back`, `width` is negative, `end && *end <= start`, no
+// bar falls in the session window, any included bar has negative volume, or
+// total session volume is zero.
+struct VwapBands {
+    types::Decimal middle;     // volume-weighted average of (H + L + C) / 3
+    types::Decimal upper;      // middle + rounded(width * unrounded_deviation)
+    types::Decimal lower;      // middle - rounded(width * unrounded_deviation)
+    types::Decimal deviation;  // volume-weighted population std dev of typical
+    types::Decimal volume;     // total volume of the session bars included
+};
+std::optional<VwapBands> SessionVwap(
+    std::span<const types::Bar> bars, types::Timestamp start,
+    const types::Decimal& width = {2, 0}, std::size_t back = 0,
+    std::optional<types::Timestamp> end = std::nullopt);
+
 }  // namespace kestrel::strategy
