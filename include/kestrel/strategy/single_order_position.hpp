@@ -25,12 +25,13 @@ namespace kestrel::strategy {
 // in the coin is off what is held, and a sell or a stop is for what is held,
 // rounded down to the lot.
 //
-// A fill of another order (a risk gate closing the position, say) still
-// changes what is held. A buy makes it long. A sell makes it flat, unless a
-// protective stop is set: then the position stays long while more than dust
-// is left, and the stop is re-sized to it. A late fill of this position's
-// own last sell also leaves it long in what is left. A fill without an order
-// id is taken as the working order's if it is on the same side.
+// A fill of another order (by hand, or a risk gate closing the position)
+// still changes what is held. A buy makes it long. A sell leaves it long
+// while more than dust remains, re-sizing any resting stop, and makes it
+// flat once too little is left to sell. While the venue is closing the
+// position (TradingVenue::ClosingPosition), Sell and SyncStop wait rather
+// than send a competing sell or stop. A fill without an order id is taken as
+// the working order's if it is on the same side.
 //
 // The protective stop. While long with a stop price set, one sell-stop
 // (OrderType::kStop) rests at the venue for what is held. It is cancelled
@@ -100,11 +101,13 @@ class SingleOrderPosition {
     void SetStop(Context& context, const types::Decimal& stop_price);
     // Brings the stop at the venue in line with the stop price and what is
     // held: places one if none rests, replaces one that no longer matches.
-    // Does nothing while an order is working or the stop is between states.
+    // Does nothing while an order is working, the stop is between states, or
+    // the venue is closing the position.
     void SyncStop(Context& context);
     // Call on every bar and session open: retries cancels that failed,
     // settles a stop whose fills have not arrived by what the venue says,
-    // and clears up after a stop placement that got no answer.
+    // clears up after a stop placement that got no answer, and puts back a
+    // stop deferred while the venue was closing the position.
     Change Tick(Context& context);
     // Call when the run stops: a buy that has filled in part counts as the
     // entry, so what it bought is saved as held.
@@ -114,12 +117,13 @@ class SingleOrderPosition {
     // took the order. Nothing is sent while Busy().
     bool Buy(Context& context);
     // Sells what is held at market, cancelling the stop first; whether the
-    // venue took the order. False while an order is working, while the stop
-    // is still being cancelled or waited on (RetrySell() then turns true, or
-    // the sell follows by itself once a closing stop has settled), and when
-    // the stop turns out to have sold everything already. Less than can be
-    // sold is dust: nothing is sent, and the position counts as flat at once
-    // (false, and Long() is false).
+    // venue took the order. False while an order is working, while the venue
+    // is closing the position, while the stop is still being cancelled or
+    // waited on (RetrySell() then turns true, or the sell follows by itself
+    // once a closing stop has settled), and when the stop turns out to have
+    // sold everything already. Less than can be sold is dust: nothing is
+    // sent, and the position counts as flat at once (false, and Long() is
+    // false).
     bool Sell(Context& context);
 
     Change OnFill(Context& context, const types::Fill& fill);
@@ -240,9 +244,8 @@ class SingleOrderPosition {
                              const types::Decimal& quantity);
     // A sell fill that is not the working order's: counts it on the stop it
     // belongs to, if any, and returns what that did to the position.
-    // `of_last_order`: it is a late fill of this position's last order.
     Change OnOtherSellFill(Context& context, const types::Fill& fill,
-                           const types::Decimal& quantity, bool of_last_order);
+                           const types::Decimal& quantity);
     // SyncStop, then `change`; or kExited, if that was kNone and the stop
     // filled inside the call and ended a position that was long before it.
     Change SyncStopThen(Context& context, Change change);
@@ -284,6 +287,9 @@ class SingleOrderPosition {
     // the venue no longer matches it or the holding and is to be replaced.
     types::Decimal mStopPrice;
     bool mStopDirty = false;
+    // A stop placement or replacement waited for the venue's own close to
+    // finish: Tick or SyncStop puts it back if the close leaves holdings.
+    bool mDeferredStop = false;
     // The last stop forgotten and how much of it was counted, for its late
     // fills and updates.
     std::string mLastStopId;

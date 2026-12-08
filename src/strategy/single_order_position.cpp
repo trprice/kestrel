@@ -129,6 +129,10 @@ bool SingleOrderPosition::Sell(Context& context) {
     if (mOrder) {
         return false;
     }
+    if (mLong && context.Venue().ClosingPosition(mSymbol)) {
+        mRetrySell = true;
+        return false;
+    }
     // The stop locks what it would sell, so it goes first: any cancel still
     // owed is tried again, a stop that may have been placed without an
     // answer is looked for, and the resting one is cancelled.
@@ -174,6 +178,10 @@ bool SingleOrderPosition::Sell(Context& context) {
         }
         mRetrySell = false;
         return !mOrder->unanswered;
+    }
+    if (mLong && context.Venue().ClosingPosition(mSymbol)) {
+        mRetrySell = true;
+        return false;
     }
     // Refused, and the stop is gone: put it back.
     if (mLong && mStopPrice.Sign() > 0) {
@@ -260,6 +268,7 @@ SingleOrderPosition::Change SingleOrderPosition::Finish(Context& context) {
     }
     if (order.side == Side::kBuy) {
         if ((order.filled.Sign() <= 0 || mHeld.Sign() <= 0) && !mLong) {
+            mEntryCost = mEntryFilled = mEntryPrice = Decimal();
             return Change::kNone;  // nothing bought
         }
         if (order.closed && order.filled.Sign() > 0 &&
@@ -268,6 +277,10 @@ SingleOrderPosition::Change SingleOrderPosition::Finish(Context& context) {
                               order.requested.ToString());
         }
         const bool entered = !std::exchange(mLong, true);
+        if (entered) {
+            mRetrySell = false;
+            mSellAfterStop = false;
+        }
         return SyncStopThen(context,
                             entered ? Change::kEntered : Change::kNone);
     }
@@ -299,7 +312,7 @@ SingleOrderPosition::Change SingleOrderPosition::Exit(Context& context) {
     RememberStop(true);
     RetryPendingCancels(context);
     mEntryCost = mEntryFilled = mEntryPrice = mStopPrice = Decimal();
-    mStopDirty = mRetrySell = mSellAfterStop = false;
+    mStopDirty = mDeferredStop = mRetrySell = mSellAfterStop = false;
     return was_long ? Change::kExited : Change::kNone;
 }
 
@@ -346,7 +359,7 @@ void SingleOrderPosition::SetStop(Context& context, const Decimal& stop_price) {
     if (rounded.Sign() <= 0) {
         // No stop wanted: cancel the one that rests.
         mStopPrice = Decimal();
-        mStopDirty = false;
+        mStopDirty = mDeferredStop = false;
         RememberStop(true);
         RetryPendingCancels(context);
         return;
@@ -370,6 +383,12 @@ void SingleOrderPosition::SyncStop(Context& context) {
     if (!mLong || mStopPrice.Sign() <= 0 || mOrder || StopBusy() ||
         !mPendingCancels.empty() || !ReconcileOpenOrders(context, false) ||
         !mLong || StopBusy()) {
+        return;
+    }
+    if (context.Venue().ClosingPosition(mSymbol)) {
+        if (!mStop || mStopDirty) {
+            mDeferredStop = true;
+        }
         return;
     }
     // A resting stop that no longer matches is cancelled first. With the
@@ -400,7 +419,7 @@ void SingleOrderPosition::SyncStop(Context& context) {
 }
 
 void SingleOrderPosition::PlaceStop(Context& context, const Decimal& quantity) {
-    mStopDirty = false;
+    mStopDirty = mDeferredStop = false;
     // Tracked before it is sent, as a market order is (see Place).
     mStop = Stop{"", quantity, {}, false, false, false, true, 0};
     types::OrderRequest request;
@@ -579,7 +598,12 @@ SingleOrderPosition::Change SingleOrderPosition::Tick(Context& context) {
         return Change::kNone;
     }
     if (!mOrder && !StopBusy() && mPendingCancels.empty()) {
-        ReconcileOpenOrders(context, false);
+        if (ReconcileOpenOrders(context, false) && mDeferredStop &&
+            !mRetrySell && mLong && mStopPrice.Sign() > 0 &&
+            context.MarketOpen() && !context.Venue().ClosingPosition(mSymbol)) {
+            mDeferredStop = false;
+            return SyncStopThen(context, Change::kNone);
+        }
     }
     return Change::kNone;
 }
@@ -707,6 +731,11 @@ bool SingleOrderPosition::Restore(Context& context, const Decimal& saved_held,
 bool SingleOrderPosition::ReconcileOpenOrders(Context& context, bool startup) {
     if (!startup && !mUnansweredStop) {
         return true;
+    }
+    if (!startup && context.Venue().ClosingPosition(mSymbol)) {
+        // Looked for again, and the stop put right, once the close is over.
+        mDeferredStop = mLong;
+        return false;
     }
     auto open = context.Venue().GetOpenOrders();
     if (!open) {
@@ -903,17 +932,20 @@ SingleOrderPosition::Change SingleOrderPosition::OnFill(
     }
     if (fill.side == Side::kBuy) {
         const bool entered = !std::exchange(mLong, true);
+        if (entered) {
+            mRetrySell = false;
+            mSellAfterStop = false;
+        }
         // More is held than the resting stop covers.
         mStopDirty = (mStop && !mStop->closing) || mStopDirty;
         return SyncStopThen(context,
                             entered ? Change::kEntered : Change::kNone);
     }
-    return OnOtherSellFill(context, fill, quantity, of_last_order);
+    return OnOtherSellFill(context, fill, quantity);
 }
 
 SingleOrderPosition::Change SingleOrderPosition::OnOtherSellFill(
-    Context& context, const types::Fill& fill, const Decimal& quantity,
-    bool of_last_order) {
+    Context& context, const types::Fill& fill, const Decimal& quantity) {
     // A sell fill delivered inside the stop's own PlaceOrder is the stop's.
     if (mStop && mStop->submitting && mStop->id.empty() &&
         !fill.order_id.empty() && !IsOtherId(fill.order_id)) {
@@ -934,6 +966,11 @@ SingleOrderPosition::Change SingleOrderPosition::OnOtherSellFill(
     }
 
     if (SellableQuantity(context, mHeld, fill.price).Sign() <= 0) {
+        // While an entry buy is still filling, keep its price paid so far for
+        // the remaining buy fills rather than wiping entry state prematurely.
+        if (!mLong && mOrder && mOrder->side == Side::kBuy) {
+            return Change::kNone;
+        }
         // Nothing left to sell: flat. A stop that is done is forgotten here
         // so that Exit does not try to cancel it.
         if (of_stop && (mStop->closing || (!mStop->qty.IsZero() &&
@@ -946,17 +983,7 @@ SingleOrderPosition::Change SingleOrderPosition::OnOtherSellFill(
         mStop->filled >= mStop->qty) {
         return SettleClosingStop(context, false);  // its last fill
     }
-    // A sell by an order that is not this position's (a risk gate closing
-    // it, say). With no stop in use it makes the position flat, as it always
-    // has for ma_crossover; what is left stays counted in mHeld. A late fill
-    // of this position's own last sell is not that: the position stays long
-    // in what is left, for the strategy to sell again.
-    const bool stop_in_use = mStopPrice.Sign() > 0 || mStop || mUnansweredStop;
-    if (mLong && !of_stop && !of_last_stop && !of_last_order && !stop_in_use) {
-        return Exit(context);
-    }
-    // Otherwise the position follows what is still held, and a resting stop
-    // is re-sized to it.
+    // Still sellable: stay long in what is left, and re-size any resting stop.
     if (mLong && !of_stop && mStop && !mStop->closing) {
         mStopDirty = true;
         return SyncStopThen(context, Change::kNone);
@@ -1113,6 +1140,8 @@ SingleOrderPosition::Change SingleOrderPosition::OnStopUpdate(
     if (mLong && !mOrder && mStopPrice.Sign() > 0) {
         if (!can_replace) {
             Log(context).Error("protective stop {} rejected", status.order_id);
+        } else if (context.Venue().ClosingPosition(mSymbol)) {
+            mDeferredStop = true;
         } else {
             Log(context).Warn("protective stop {} closed; replacing",
                               status.order_id);

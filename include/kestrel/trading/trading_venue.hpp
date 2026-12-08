@@ -215,6 +215,15 @@ class TradingVenue {
         (void)client_order_id;
         (void)oco_id;
     }
+
+    // Whether the venue (RiskGatedVenue) has an active forced close on
+    // `symbol` (max_drawdown_close or max_loss_per_position), so a strategy
+    // still holding part of the position defers its own exit or stop order
+    // while the close settles. It may ask the venue, so it is not free.
+    virtual bool ClosingPosition(const types::Symbol& symbol) const {
+        (void)symbol;
+        return false;
+    }
 };
 
 }  // namespace kestrel::trading

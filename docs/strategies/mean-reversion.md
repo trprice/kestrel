@@ -96,10 +96,17 @@ reported through `AdoptedPositions` for the risk gate, with any open stop from
 before the restart adopted if it matches or cancelled and replaced.
 
 A sale by another order (by hand, or the risk gate closing the position)
-changes what is held. With `atr_stop` set, the strategy stays in what is left
-and the stop is placed again for that size; once too little is left to sell,
-it is flat. Without a stop it counts as flat on the first such fill, as
-`ma_crossover` does.
+changes what is held. Whether or not `atr_stop` is set, the strategy stays
+long in what is left, updates its saved state, and places any resting stop
+again for that size; once too little is left to sell, it is flat and erases
+the saved state. While the risk gate is closing the position
+(`max_loss_per_position` or `max_drawdown_close`), the gate refuses competing
+reducing orders and `SingleOrderPosition` defers both its market exit and any
+replacement stop until the close ends, finishing the exit or putting the stop
+back if the close stops partway. A by-hand sale of the whole position placed
+outside Kestrel that fills in parts does not go through the gate: if an exit
+signal falls between its fills, a spot venue refuses the competing sell for
+lack of balance, while a margin account (such as Schwab) could open a short.
 
 ## How it differs from the sources
 

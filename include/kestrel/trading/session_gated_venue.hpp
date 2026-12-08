@@ -91,6 +91,9 @@ class SessionGatedVenue final : public TradingVenue {
                            const std::string& oco_id = {}) override {
         mVenue->ClaimPendingOrder(order_id, client_order_id, oco_id);
     }
+    bool ClosingPosition(const types::Symbol& symbol) const override {
+        return mVenue->ClosingPosition(symbol);
+    }
 
    private:
     // The refusal for an order on `symbol` now, if the market is closed.

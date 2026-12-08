@@ -1768,6 +1768,9 @@ struct FakeComponents {
                                const std::string& oco_id = {}) override {
             mVenue->ClaimPendingOrder(order_id, client_order_id, oco_id);
         }
+        bool ClosingPosition(const types::Symbol& symbol) const override {
+            return mVenue->ClosingPosition(symbol);
+        }
 
        private:
         std::shared_ptr<trading::TradingVenue> mVenue;

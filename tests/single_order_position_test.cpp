@@ -339,24 +339,25 @@ TEST(SingleOrderPositionTest, AnotherOrdersFillsMoveThePositionToo) {
     EXPECT_FALSE(position.Busy());
 }
 
-TEST(SingleOrderPositionTest, AnotherOrdersPartSellIsFlatAtOnceWithoutAStop) {
+TEST(SingleOrderPositionTest, AnotherOrdersPartSellStaysLongWithoutAStop) {
     FakeContext context;
     auto position = Position();
     position.Buy(context);
     position.OnFill(context, Part(Side::kBuy, "1"));
-    // A risk gate's close arrives in parts: flat on the first, with the
-    // rest still counted as held until its fills come.
+    // Another order sells part of the holding without a stop: stays long in
+    // what is left until the remainder is sold too.
     EXPECT_EQ(
-        position.OnFill(context, Part(Side::kSell, "0.4", "90", "gate-1")),
-        Change::kExited);
-    EXPECT_FALSE(position.Long());
+        position.OnFill(context, Part(Side::kSell, "0.4", "90", "manual-1")),
+        Change::kNone);
+    EXPECT_TRUE(position.Long());
     EXPECT_EQ(position.Held(), D("0.6"));
     EXPECT_EQ(
-        position.OnFill(context, Part(Side::kSell, "0.6", "90", "gate-1")),
-        Change::kNone);
+        position.OnFill(context, Part(Side::kSell, "0.6", "90", "manual-2")),
+        Change::kExited);
+    EXPECT_FALSE(position.Long());
     EXPECT_TRUE(position.Held().IsZero());
     EXPECT_FALSE(position.Busy());
-    EXPECT_EQ(context.venue.orders.size(), 1u);  // nothing sent for it
+    EXPECT_EQ(context.venue.orders.size(), 1u);
 }
 
 TEST(SingleOrderPositionTest, AnotherOrdersPartSellResizesARestingStop) {
@@ -1299,11 +1300,14 @@ TEST(SingleOrderPositionTest, AReplacedStopThatFillsAtOnceReportsTheExit) {
 
 TEST(SingleOrderPositionTest, AnExitAlreadyReportedIsNotReportedAgain) {
     FakeContext context;
+    context.symbol_info =
+        types::SymbolInfo{"BTC/USD", D("0.01"), D("0.01"), D("0.8"), {}};
     auto position = Position();
     position.Buy(context);
     position.OnFill(context, Part(Side::kBuy, "1"));
     ASSERT_TRUE(position.Sell(context));  // order-2
-    // Another order sells part while the sell is working: flat at once.
+    // Another order sells enough that what remains (0.7 < 0.8 min_order_size)
+    // is unsellable: flat at once.
     EXPECT_EQ(
         position.OnFill(context, Part(Side::kSell, "0.3", "100", "gate-1")),
         Change::kExited);
@@ -1406,6 +1410,267 @@ TEST(SingleOrderPositionTest, AnotherOrdersSellDuringTheEntryKeepsItsPrice) {
               Change::kEntered);
     EXPECT_EQ(position.Held(), D("0.8"));
     EXPECT_EQ(position.EntryPrice(), D("105"));
+
+    // Even if another order sells all 0.5 bought so far before the second part
+    // of the entry arrives, the entry's price paid so far is preserved.
+    auto full_trim = Position();
+    ASSERT_TRUE(full_trim.Buy(context));  // order-2
+    EXPECT_EQ(
+        full_trim.OnFill(context, Part(Side::kBuy, "0.5", "100", "order-2")),
+        Change::kNone);
+    EXPECT_EQ(
+        full_trim.OnFill(context, Part(Side::kSell, "0.5", "95", "manual-2")),
+        Change::kNone);
+    EXPECT_FALSE(full_trim.Long());
+    EXPECT_EQ(
+        full_trim.OnFill(context, Part(Side::kBuy, "0.5", "110", "order-2")),
+        Change::kEntered);
+    EXPECT_EQ(full_trim.Held(), D("0.5"));
+    EXPECT_EQ(full_trim.EntryPrice(), D("105"));
+
+    // If the buy instead cancels after its first part was already sold out,
+    // Finish resets entry price and stays flat.
+    auto cancelled = Position();
+    ASSERT_TRUE(cancelled.Buy(context));  // order-3
+    EXPECT_EQ(
+        cancelled.OnFill(context, Part(Side::kBuy, "0.5", "100", "order-3")),
+        Change::kNone);
+    EXPECT_EQ(
+        cancelled.OnFill(context, Part(Side::kSell, "0.5", "95", "manual-3")),
+        Change::kNone);
+    EXPECT_EQ(cancelled.OnOrderUpdate(
+                  context, Closed("order-3", OrderState::kCancelled, "0.5")),
+              Change::kNone);
+    EXPECT_FALSE(cancelled.Long());
+    EXPECT_EQ(cancelled.EntryPrice(), D("0"));
+}
+
+TEST(SingleOrderPositionTest,
+     AnUnansweredStopIsPutRightOnceTheVenuesCloseIsOver) {
+    FakeContext ctx;
+    auto pos = Position();
+    ASSERT_TRUE(pos.Buy(ctx));
+    pos.OnFill(ctx, Part(Side::kBuy, "1", "100", "order-1"));
+    ctx.venue.reject_category = types::ErrorCategory::kTimeout;
+    pos.SetStop(ctx, D("88"));  // no answer: it may or may not rest
+    ctx.venue.reject_category.reset();
+
+    // The venue closes the position, sells 0.4 of it and stops there. The
+    // unanswered stop cannot be looked for meanwhile.
+    ctx.venue.closing_symbols.insert("BTC/USD");
+    EXPECT_EQ(pos.OnFill(ctx, Part(Side::kSell, "0.4", "89", "gate-1")),
+              Change::kNone);
+    pos.SyncStop(ctx);
+    EXPECT_EQ(pos.Tick(ctx), Change::kNone);
+    const std::size_t sent = ctx.venue.orders.size();
+
+    // With the close over, the next Tick finds the stop is not at the venue
+    // and places one for the 0.6 left, without waiting for the strategy.
+    ctx.venue.closing_symbols.clear();
+    EXPECT_EQ(pos.Tick(ctx), Change::kNone);
+    EXPECT_TRUE(pos.HasStop());
+    ASSERT_EQ(ctx.venue.orders.size(), sent + 1);
+    EXPECT_EQ(ctx.venue.orders.back().type, OrderType::kStop);
+    EXPECT_EQ(ctx.venue.orders.back().quantity, D("0.6"));
+    EXPECT_EQ(ctx.venue.orders.back().stop_price, D("88"));
+}
+
+TEST(SingleOrderPositionTest,
+     DefersSellAndStopWhileVenueIsClosingPositionAndResumesIfStoppedPartway) {
+    // 1. Without a stop: multi-part gate close completes -> RetrySell clears.
+    {
+        FakeContext ctx;
+        auto pos = Position();
+        ASSERT_TRUE(pos.Buy(ctx));
+        EXPECT_EQ(pos.OnFill(ctx, Part(Side::kBuy, "1", "100", "order-1")),
+                  Change::kEntered);
+
+        ctx.venue.closing_symbols.insert("BTC/USD");
+        EXPECT_EQ(pos.OnFill(ctx, Part(Side::kSell, "0.4", "85", "gate-1")),
+                  Change::kNone);
+        EXPECT_TRUE(pos.Long());
+        EXPECT_EQ(pos.Held(), D("0.6"));
+
+        // Competing strategy exit defers without placing an order.
+        EXPECT_FALSE(pos.Sell(ctx));
+        EXPECT_TRUE(pos.RetrySell());
+        EXPECT_EQ(ctx.venue.orders.size(), 1u);
+
+        // Final gate fill exits and clears RetrySell.
+        EXPECT_EQ(pos.OnFill(ctx, Part(Side::kSell, "0.6", "85", "gate-1")),
+                  Change::kExited);
+        EXPECT_FALSE(pos.Long());
+        EXPECT_FALSE(pos.RetrySell());
+        EXPECT_EQ(ctx.venue.orders.size(), 1u);
+    }
+
+    // 2. With a resting stop: gate cancels stop and fills 0.4; neither
+    // OnOrderUpdate, OnFill, SyncStop, Tick nor Sell sends a replacement stop
+    // or market sell while ClosingPosition is true.
+    {
+        FakeContext ctx;
+        auto pos = Position();
+        ASSERT_TRUE(pos.Buy(ctx));
+        EXPECT_EQ(pos.OnFill(ctx, Part(Side::kBuy, "1", "100", "order-1")),
+                  Change::kEntered);
+        pos.SetStop(ctx, D("88"));  // order-2
+        ASSERT_EQ(ctx.venue.orders.size(), 2u);
+
+        ctx.venue.closing_symbols.insert("BTC/USD");
+        types::OrderStatus stop_cancelled;
+        stop_cancelled.order_id = "order-2";
+        stop_cancelled.symbol = "BTC/USD";
+        stop_cancelled.side = Side::kSell;
+        stop_cancelled.type = OrderType::kStop;
+        stop_cancelled.state = OrderState::kCancelled;
+        stop_cancelled.quantity = D("1");
+        EXPECT_EQ(pos.OnOrderUpdate(ctx, stop_cancelled), Change::kNone);
+        EXPECT_FALSE(pos.HasStop());
+        EXPECT_EQ(ctx.venue.orders.size(), 2u);
+
+        EXPECT_EQ(pos.OnFill(ctx, Part(Side::kSell, "0.4", "89", "gate-1")),
+                  Change::kNone);
+        pos.SyncStop(ctx);
+        EXPECT_EQ(pos.Tick(ctx), Change::kNone);
+        EXPECT_EQ(ctx.venue.orders.size(), 2u);
+
+        // Gate close ends partway (ClosingPosition becomes false) with no exit
+        // signal: the very next Tick puts the protective stop back for 0.6.
+        ctx.venue.closing_symbols.clear();
+        EXPECT_EQ(pos.Tick(ctx), Change::kNone);
+        EXPECT_TRUE(pos.HasStop());
+        ASSERT_EQ(ctx.venue.orders.size(), 3u);
+        EXPECT_EQ(ctx.venue.orders[2].type, OrderType::kStop);
+        EXPECT_EQ(ctx.venue.orders[2].quantity, D("0.6"));
+        EXPECT_EQ(ctx.venue.orders[2].stop_price, D("88"));
+
+        // Another gate close starts, cancels order-3, and an exit signal
+        // arrives before the close cancels partway: Tick does not place a stop
+        // ahead of the deferred market sell, and Sell sells the remaining 0.6.
+        ctx.venue.closing_symbols.insert("BTC/USD");
+        stop_cancelled.order_id = "order-3";
+        stop_cancelled.quantity = D("0.6");
+        EXPECT_EQ(pos.OnOrderUpdate(ctx, stop_cancelled), Change::kNone);
+        EXPECT_FALSE(pos.Sell(ctx));
+        EXPECT_TRUE(pos.RetrySell());
+        EXPECT_EQ(ctx.venue.orders.size(), 3u);
+
+        ctx.venue.closing_symbols.clear();
+        EXPECT_EQ(pos.Tick(ctx), Change::kNone);
+        EXPECT_EQ(ctx.venue.orders.size(), 3u);
+        ASSERT_TRUE(pos.Sell(ctx));
+        EXPECT_FALSE(pos.RetrySell());
+        ASSERT_EQ(ctx.venue.orders.size(), 4u);
+        EXPECT_EQ(ctx.venue.orders[3].type, OrderType::kMarket);
+        EXPECT_EQ(ctx.venue.orders[3].side, Side::kSell);
+        EXPECT_EQ(ctx.venue.orders[3].quantity, D("0.6"));
+    }
+
+    // 3. An unanswered stop does not cause Tick to cancel the gate's own active
+    // market close order while ClosingPosition is true.
+    {
+        FakeContext ctx;
+        auto pos = Position();
+        ASSERT_TRUE(pos.Buy(ctx));
+        pos.OnFill(ctx, Part(Side::kBuy, "1", "100", "order-1"));
+        ctx.venue.reject_category = types::ErrorCategory::kTimeout;
+        pos.SetStop(ctx, D("88"));
+        ctx.venue.reject_category.reset();
+
+        types::OrderStatus gate_close;
+        gate_close.order_id = "gate-close-1";
+        gate_close.symbol = "BTC/USD";
+        gate_close.side = Side::kSell;
+        gate_close.type = OrderType::kMarket;
+        gate_close.state = OrderState::kPartiallyFilled;
+        gate_close.quantity = D("1");
+        gate_close.filled_quantity = D("0.4");
+        ctx.venue.open_orders = {gate_close};
+        ctx.venue.closing_symbols.insert("BTC/USD");
+
+        EXPECT_EQ(pos.Tick(ctx), Change::kNone);
+        EXPECT_TRUE(ctx.venue.cancels.empty());
+    }
+
+    // 4. Sell() whose PlaceOrder trips a gate close inside Admit (so
+    // ClosingPosition turns true during PlaceOrder and the sell is refused)
+    // latches RetrySell and does not put a stop back ahead of the owed exit.
+    {
+        CallbackContext ctx;
+        ctx.cb_venue.cancel_result.emplace(trading::CancelOutcome::kCancelled);
+        auto pos = Position();
+        ASSERT_TRUE(pos.Buy(ctx));
+        EXPECT_EQ(pos.OnFill(ctx, Part(Side::kBuy, "1", "100", "order-1")),
+                  Change::kEntered);
+        pos.SetStop(ctx, D("88"));  // order-2
+        ASSERT_EQ(ctx.cb_venue.orders.size(), 2u);
+
+        ctx.cb_venue.on_place =
+            [&](const types::OrderRequest& req) -> std::optional<OrderAck> {
+            EXPECT_EQ(req.side, Side::kSell);
+            EXPECT_EQ(req.type, OrderType::kMarket);
+            ctx.cb_venue.closing_symbols.insert("BTC/USD");
+            ctx.cb_venue.reject_orders = true;
+            return std::nullopt;
+        };
+        EXPECT_FALSE(pos.Sell(ctx));
+        ctx.cb_venue.on_place = nullptr;
+        ctx.cb_venue.reject_orders = false;
+        EXPECT_TRUE(pos.Long());
+        EXPECT_TRUE(pos.RetrySell());
+        EXPECT_FALSE(pos.HasStop());
+        EXPECT_EQ(ctx.cb_venue.orders.size(), 2u);
+
+        // Once the gate close clears partway, Tick still keeps the stop off
+        // while RetrySell is owed, and Sell places the market exit.
+        ctx.cb_venue.closing_symbols.clear();
+        EXPECT_EQ(pos.Tick(ctx), Change::kNone);
+        EXPECT_FALSE(pos.HasStop());
+        EXPECT_EQ(ctx.cb_venue.orders.size(), 2u);
+        ASSERT_TRUE(pos.Sell(ctx));
+        EXPECT_FALSE(pos.RetrySell());
+        ASSERT_EQ(ctx.cb_venue.orders.size(), 3u);
+        EXPECT_EQ(ctx.cb_venue.orders[2].type, OrderType::kMarket);
+        EXPECT_EQ(ctx.cb_venue.orders[2].side, Side::kSell);
+    }
+
+    // 5. Deferred stop replacement waits until the market is open before
+    // clearing mDeferredStop on Tick.
+    {
+        FakeContext ctx;
+        auto pos = Position();
+        ASSERT_TRUE(pos.Buy(ctx));
+        EXPECT_EQ(pos.OnFill(ctx, Part(Side::kBuy, "1", "100", "order-1")),
+                  Change::kEntered);
+        pos.SetStop(ctx, D("88"));  // order-2
+        ASSERT_EQ(ctx.venue.orders.size(), 2u);
+
+        ctx.venue.closing_symbols.insert("BTC/USD");
+        types::OrderStatus stop_cancelled;
+        stop_cancelled.order_id = "order-2";
+        stop_cancelled.symbol = "BTC/USD";
+        stop_cancelled.side = Side::kSell;
+        stop_cancelled.type = OrderType::kStop;
+        stop_cancelled.state = OrderState::kCancelled;
+        stop_cancelled.quantity = D("1");
+        EXPECT_EQ(pos.OnOrderUpdate(ctx, stop_cancelled), Change::kNone);
+        EXPECT_FALSE(pos.HasStop());
+
+        // Gate close finishes while market is shut: Tick keeps mDeferredStop.
+        ctx.venue.closing_symbols.clear();
+        ctx.market_open = false;
+        EXPECT_EQ(pos.Tick(ctx), Change::kNone);
+        EXPECT_FALSE(pos.HasStop());
+        EXPECT_EQ(ctx.venue.orders.size(), 2u);
+
+        // Market opens: next Tick places the deferred protective stop.
+        ctx.market_open = true;
+        EXPECT_EQ(pos.Tick(ctx), Change::kNone);
+        EXPECT_TRUE(pos.HasStop());
+        ASSERT_EQ(ctx.venue.orders.size(), 3u);
+        EXPECT_EQ(ctx.venue.orders[2].type, OrderType::kStop);
+        EXPECT_EQ(ctx.venue.orders[2].stop_price, D("88"));
+    }
 }
 
 }  // namespace

@@ -27,6 +27,9 @@ std::chrono::sys_days DayOf(types::Timestamp t) {
 
 // How often one symbol may be closed.
 constexpr std::chrono::minutes kCloseInterval{1};
+// How often the venue is asked whether a close the gate placed still works,
+// on the gate's own account (at each order it checks).
+constexpr std::chrono::milliseconds kClosingCheckInterval{1000};
 // How far back a fill read reaches when no fill has come for a while: the
 // cursor follows the clock to this far behind it, allowing for a fill
 // reported late. Otherwise each read reaches back to the last fill, which on
@@ -42,7 +45,10 @@ Decimal OpenSideQuantity(const types::Symbol& symbol,
     Decimal total;
     std::map<std::string, Decimal> by_oco;
     for (const auto& order : open) {
-        if (order.symbol != symbol || order.side != side) {
+        const types::Symbol norm =
+            types::NormalizeSymbol(order.symbol).value_or(order.symbol);
+        if (norm != symbol || order.side != side ||
+            !types::IsActive(order.state)) {
             continue;
         }
         const Decimal remaining =
@@ -210,6 +216,8 @@ void RiskGatedVenue::ResetBaseline(
     mConsecutiveLosses = 0;
     mTotalRealized = Decimal();
     mPeakEquity = Decimal();
+    mClosing.clear();
+    mCloseFills.clear();
     mDrawdownNoticed = false;
     mCounting = true;
 }
@@ -264,6 +272,9 @@ types::Result<void> RiskGatedVenue::AdoptPositions(
             spdlog::warn("risk: not counting {} {} taken over at the start: "
                          "the loss count holds it short",
                          adopted.quantity.ToString(), adopted.symbol);
+        } else {
+            mClosing.erase(adopted.symbol);
+            mCloseFills.erase(adopted.symbol);
         }
     }
     return {};
@@ -483,6 +494,9 @@ types::Result<void> RiskGatedVenue::CatchUpFills(types::Timestamp now) {
         const Decimal before = mPnl.Realized(fill.symbol);
         const Decimal held = mPnl.Held(fill.symbol);
         mPnl.Apply(fill);
+        const types::Symbol fill_norm =
+            types::NormalizeSymbol(fill.symbol).value_or(fill.symbol);
+        NoteFillOfCloseLocked(fill, fill_norm);
         const Decimal gained = mPnl.Realized(fill.symbol) - before;
         mTotalRealized += gained;
         // With shorts, the fills that close a position: a sell of a long, a
@@ -575,22 +589,435 @@ bool RiskGatedVenue::IsDustLocked(
     return rules && rules->IsDust(quantity, price);
 }
 
+bool RiskGatedVenue::IsCloseableQuantityLocked(const types::Symbol& norm,
+                                               const Decimal& quantity,
+                                               bool check_dust,
+                                               types::Timestamp now) const {
+    if (quantity.Sign() <= 0) {
+        return false;
+    }
+    std::function<types::Result<types::SymbolInfo>(const types::Symbol&)> info;
+    {
+        std::lock_guard lock(mPriceMutex);
+        info = mSymbolInfo;
+    }
+    const auto price = ReferencePriceFor(norm, now);
+    std::optional<types::SymbolInfo> rules;
+    if (info) {
+        if (auto fetched = info(norm)) {
+            rules = std::move(*fetched);
+        }
+    }
+    if (check_dust && rules && rules->IsDust(quantity, price)) {
+        return false;
+    }
+    Decimal rounded = quantity;
+    if (rules && rules->lot_size.Sign() > 0) {
+        rounded =
+            rounded.RoundToIncrement(rules->lot_size, types::Rounding::kDown);
+    }
+    if (rounded.Sign() <= 0) {
+        return false;
+    }
+    if (check_dust && rules && rules->IsDust(rounded, price)) {
+        return false;
+    }
+    return true;
+}
+
+Decimal RiskGatedVenue::KnownCloseFill::Unseen() const {
+    // Order by order: one close's fills seen ahead of its status must not
+    // count against what another has filled.
+    Decimal unseen;
+    for (const auto& [id, order] : orders) {
+        (void)id;
+        unseen +=
+            std::max(Decimal(), order.filled_on_venue - order.seen_in_pnl);
+    }
+    Decimal maybe_seen;
+    for (const auto& [id, quantity] : candidates) {
+        (void)id;
+        maybe_seen += quantity;
+    }
+    return unseen + std::max(Decimal(), unanswered_filled - maybe_seen);
+}
+
+void RiskGatedVenue::StartCloseFillLocked(
+    const types::Symbol& norm, const std::string& order_id,
+    std::uint64_t placement_id, Side side,
+    const Decimal& filled_on_venue) const {
+    auto it = mCloseFills.find(norm);
+    if (it != mCloseFills.end() && it->second.side != side) {
+        mCloseFills.erase(it);  // the other way round: another position
+        it = mCloseFills.end();
+    }
+    if (it == mCloseFills.end()) {
+        it = mCloseFills.emplace(norm, KnownCloseFill{}).first;
+        it->second.side = side;
+    }
+    KnownCloseFill& known = it->second;
+    // An earlier close whose order never became known has no id to match its
+    // fills by: what it sold, as far as known, stays allowed for.
+    if (known.order_id.empty() && known.placement_id != 0) {
+        Decimal maybe_seen;
+        for (const auto& [id, quantity] : known.candidates) {
+            (void)id;
+            maybe_seen += quantity;
+        }
+        if (known.unanswered_filled > maybe_seen) {
+            known.orders["unanswered-" + std::to_string(known.placement_id)]
+                .filled_on_venue = known.unanswered_filled - maybe_seen;
+        }
+    }
+    known.candidates.clear();
+    known.unanswered_filled = Decimal();
+    known.order_id = order_id;
+    known.placement_id = placement_id;
+    if (order_id.empty()) {
+        known.unanswered_filled = filled_on_venue;
+    } else {
+        Decimal& filled = known.orders[order_id].filled_on_venue;
+        filled = std::max(filled, filled_on_venue);
+    }
+}
+
+void RiskGatedVenue::BindPendingCloseOrderLocked(const types::Symbol& norm,
+                                                 const std::string& order_id,
+                                                 Side side) const {
+    if (order_id.empty()) {
+        return;
+    }
+    auto it = mCloseFills.find(norm);
+    if (it == mCloseFills.end() || !it->second.order_id.empty() ||
+        it->second.side != side) {
+        return;
+    }
+    KnownCloseFill& known = it->second;
+    KnownCloseFill::Order& order = known.orders[order_id];
+    order.filled_on_venue =
+        std::max(order.filled_on_venue, known.unanswered_filled);
+    if (const auto seen = known.candidates.find(order_id);
+        seen != known.candidates.end()) {
+        order.seen_in_pnl += seen->second;
+    }
+    known.order_id = order_id;
+    known.unanswered_filled = Decimal();
+    known.candidates.clear();
+}
+
+void RiskGatedVenue::NoteCloseFilledLocked(
+    const types::Symbol& norm, const std::string& order_id, Side side,
+    const Decimal& filled_on_venue) const {
+    if (filled_on_venue.Sign() <= 0) {
+        return;
+    }
+    BindPendingCloseOrderLocked(norm, order_id, side);
+    auto it = mCloseFills.find(norm);
+    if (it == mCloseFills.end() || it->second.side != side) {
+        // Without an order id there is nothing to start an entry from.
+        if (!order_id.empty()) {
+            StartCloseFillLocked(norm, order_id, 0, side, filled_on_venue);
+        }
+        return;
+    }
+    KnownCloseFill& known = it->second;
+    if (order_id.empty()) {
+        if (known.order_id.empty()) {
+            known.unanswered_filled =
+                std::max(known.unanswered_filled, filled_on_venue);
+        }
+        return;
+    }
+    Decimal& filled = known.orders[order_id].filled_on_venue;
+    filled = std::max(filled, filled_on_venue);
+}
+
+void RiskGatedVenue::NoteFillOfCloseLocked(const types::Fill& fill,
+                                           const types::Symbol& norm) {
+    const auto cf = mCloseFills.find(norm);
+    if (cf == mCloseFills.end()) {
+        return;
+    }
+    KnownCloseFill& known = cf->second;
+    // An unanswered close whose placement this fill's order was claimed for:
+    // its order is known now.
+    if (known.order_id.empty() && known.placement_id != 0 &&
+        !fill.order_id.empty()) {
+        if (auto claimed = mOrders->FindClaimedByOrder(fill.order_id, norm);
+            claimed && claimed->placement_id == known.placement_id) {
+            BindPendingCloseOrderLocked(norm, fill.order_id, known.side);
+        }
+    }
+    if (fill.side == known.side && !fill.order_id.empty()) {
+        if (const auto order = known.orders.find(fill.order_id);
+            order != known.orders.end()) {
+            order->second.seen_in_pnl += fill.quantity;
+        } else if (known.order_id.empty()) {
+            known.candidates[fill.order_id] += fill.quantity;
+        }
+    }
+    DropSettledCloseFillLocked(norm);
+}
+
+void RiskGatedVenue::DropSettledCloseFillLocked(
+    const types::Symbol& norm) const {
+    const auto cf = mCloseFills.find(norm);
+    if (cf == mCloseFills.end() || mClosing.contains(norm)) {
+        return;  // a close still working may yet fill more
+    }
+    const KnownCloseFill& known = cf->second;
+    // All that the closes filled has been seen; or the fills alone show the
+    // position gone (sold by other orders, say, where a close was taken to
+    // have filled because the holding had vanished), so nothing counted as
+    // held is left for the allowance to come off. Otherwise it stays, across
+    // a position built again too: if the venue's fills never show what a
+    // close sold, it is all that keeps that from being counted as held.
+    const Decimal held = mPnl.Held(norm);
+    const bool gone =
+        known.side == Side::kSell ? held.Sign() <= 0 : held.Sign() >= 0;
+    if (known.Unseen().Sign() <= 0 || gone) {
+        mCloseFills.erase(cf);
+    }
+}
+
+Decimal RiskGatedVenue::EffectivePnlHeldLocked(
+    const types::Symbol& norm) const {
+    Decimal qty = mPnl.Held(norm);
+    if (const auto it = mCloseFills.find(norm); it != mCloseFills.end()) {
+        const Decimal unseen = it->second.Unseen();
+        if (unseen.Sign() > 0) {
+            if (it->second.side == Side::kSell && qty.Sign() > 0) {
+                qty = std::max(Decimal(), qty - unseen);
+            } else if (it->second.side == Side::kBuy && qty.Sign() < 0) {
+                qty = std::min(Decimal(), qty + unseen);
+            }
+        }
+    }
+    return qty;
+}
+
+bool RiskGatedVenue::HasCloseableVenueHoldingLocked(
+    const types::Symbol& norm, Side close_side, bool venue_reported_at_close,
+    types::Timestamp now) const {
+    auto positions = mVenue->GetPositions();
+    if (!positions) {
+        return true;  // fail safe while venue holdings cannot be read
+    }
+    std::optional<Decimal> pos_qty;
+    for (const auto& pos : *positions) {
+        const types::Symbol sym =
+            types::NormalizeSymbol(pos.symbol).value_or(pos.symbol);
+        if (sym == norm) {
+            pos_qty = pos.quantity;
+            break;
+        }
+    }
+    if (close_side == Side::kBuy) {
+        if (pos_qty && pos_qty->Sign() < 0) {
+            return IsCloseableQuantityLocked(norm, -*pos_qty, false, now);
+        }
+        if (venue_reported_at_close) {
+            return false;
+        }
+        const Decimal pnl_short = -EffectivePnlHeldLocked(norm);
+        return pnl_short.Sign() > 0 &&
+               IsCloseableQuantityLocked(norm, pnl_short, false, now);
+    }
+    if (pos_qty) {
+        return pos_qty->Sign() > 0 &&
+               IsCloseableQuantityLocked(norm, *pos_qty, true, now);
+    }
+    const auto parts = types::SplitSymbol(norm);
+    if (parts && parts->quote.has_value()) {
+        auto balances = mVenue->GetBalances();
+        if (!balances) {
+            return true;
+        }
+        for (const auto& bal : *balances) {
+            if (bal.asset == parts->base) {
+                return bal.total.Sign() > 0 &&
+                       IsCloseableQuantityLocked(norm, bal.total, true, now);
+            }
+        }
+        if (venue_reported_at_close) {
+            return false;
+        }
+    } else if (venue_reported_at_close) {
+        return false;
+    }
+    const Decimal pnl_long = EffectivePnlHeldLocked(norm);
+    return pnl_long.Sign() > 0 &&
+           IsCloseableQuantityLocked(norm, pnl_long, true, now);
+}
+
+void RiskGatedVenue::EraseClosingLocked(const types::Symbol& norm) const {
+    mClosing.erase(norm);
+    DropSettledCloseFillLocked(norm);
+}
+
+bool RiskGatedVenue::IsClosingLocked(const types::Symbol& norm,
+                                     types::Timestamp now,
+                                     ClosingLook look) const {
+    auto it = mClosing.find(norm);
+    if (it == mClosing.end()) {
+        return false;
+    }
+    // Past kCloseInterval the close is given up on, whatever the venue says,
+    // so that a strategy's exits are never held up for longer. The venue is
+    // still asked this once: nobody may have looked since the order was
+    // placed, and what it sold must not be taken for held when the symbol is
+    // closed again.
+    const bool expired = now - it->second.started_at >= kCloseInterval;
+    // Each look at the venue costs up to three calls, and every order the
+    // gate checks comes through here (a market maker's quotes, say), so for
+    // an order the venue is asked at most once per kClosingCheckInterval (or
+    // per watch_interval, if that is shorter) and the last answer, closing,
+    // stands in between. A strategy that asks acts on the answer and may not
+    // ask again before its next bar, so its question goes to the venue;
+    // except while the order's acknowledgement is that recent, which is the
+    // venue's word already (and a venue may not find an order it has only
+    // just taken). Before the symbol is closed again the venue is asked
+    // whatever the age: what the order has sold must be known.
+    const auto age = now - it->second.checked_at;
+    const bool recent =
+        age >= std::chrono::milliseconds::zero() &&
+        age < std::min(mLimits.watch_interval, kClosingCheckInterval);
+    const bool stands = look == ClosingLook::kForOrder
+                            ? recent
+                            : look == ClosingLook::kForStrategy &&
+                                  it->second.acknowledged && recent;
+    if (!expired && stands) {
+        return true;
+    }
+    it->second.acknowledged = false;
+    it->second.checked_at = now;
+    bool status_checked = false;
+    if (it->second.order_id.empty() && it->second.pending) {
+        if (it->second.pending->id != 0) {
+            const auto claimed =
+                mOrders->FindClaimedByPlacement(it->second.pending->id);
+            if (!claimed.empty() && !claimed[0].order_id.empty()) {
+                it->second.order_id = claimed[0].order_id;
+                it->second.pending.reset();
+                BindPendingCloseOrderLocked(norm, it->second.order_id,
+                                            it->second.side);
+            }
+        }
+        if (it->second.order_id.empty() && it->second.pending) {
+            auto looked = mVenue->LookupPendingPlacement(*it->second.pending);
+            if (looked && !looked->found.empty() &&
+                !looked->found[0].order_id.empty()) {
+                const auto& st = looked->found[0];
+                if (it->second.pending->id != 0) {
+                    mOrders->ClaimPending(it->second.pending->id, 0,
+                                          st.order_id, norm);
+                }
+                it->second.order_id = st.order_id;
+                it->second.pending.reset();
+                BindPendingCloseOrderLocked(norm, st.order_id, it->second.side);
+                status_checked = true;
+                if (st.state == types::OrderState::kFilled ||
+                    st.filled_quantity.Sign() > 0) {
+                    const Decimal filled =
+                        (st.state == types::OrderState::kFilled &&
+                         st.filled_quantity.IsZero())
+                            ? it->second.quantity
+                            : st.filled_quantity;
+                    NoteCloseFilledLocked(norm, st.order_id, it->second.side,
+                                          filled);
+                }
+                if (!types::IsActive(st.state)) {
+                    EraseClosingLocked(norm);
+                    return false;
+                }
+            }
+        }
+    }
+    if (!status_checked && !it->second.order_id.empty()) {
+        auto status = mVenue->GetOrder(norm, it->second.order_id);
+        if (status) {
+            if (status->state == types::OrderState::kFilled ||
+                status->filled_quantity.Sign() > 0) {
+                const Decimal filled =
+                    (status->state == types::OrderState::kFilled &&
+                     status->filled_quantity.IsZero())
+                        ? it->second.quantity
+                        : status->filled_quantity;
+                NoteCloseFilledLocked(norm, it->second.order_id,
+                                      it->second.side, filled);
+            }
+            if (!types::IsActive(status->state)) {
+                EraseClosingLocked(norm);
+                return false;
+            }
+        } else if (status.error().category == ErrorCategory::kNotFound) {
+            bool active_in_open = false;
+            if (auto open = mVenue->GetOpenOrders()) {
+                active_in_open = std::ranges::any_of(
+                    *open, [&](const types::OrderStatus& ord) {
+                        const types::Symbol ord_norm =
+                            types::NormalizeSymbol(ord.symbol)
+                                .value_or(ord.symbol);
+                        return ord.order_id == it->second.order_id &&
+                               ord_norm == norm && types::IsActive(ord.state);
+                    });
+            }
+            if (!active_in_open) {
+                if (it->second.venue_reported_holding &&
+                    !HasCloseableVenueHoldingLocked(
+                        norm, it->second.side,
+                        it->second.venue_reported_holding, now)) {
+                    NoteCloseFilledLocked(norm, it->second.order_id,
+                                          it->second.side, it->second.quantity);
+                }
+                EraseClosingLocked(norm);
+                return false;
+            }
+        }
+    }
+    if (!HasCloseableVenueHoldingLocked(
+            norm, it->second.side, it->second.venue_reported_holding, now)) {
+        if (it->second.venue_reported_holding) {
+            NoteCloseFilledLocked(norm, it->second.order_id, it->second.side,
+                                  it->second.quantity);
+        }
+        EraseClosingLocked(norm);
+        return false;
+    }
+    if (expired) {
+        EraseClosingLocked(norm);
+        return false;
+    }
+    return true;
+}
+
+bool RiskGatedVenue::ClosingPosition(const types::Symbol& symbol) const {
+    const types::Symbol norm = types::NormalizeSymbol(symbol).value_or(symbol);
+    std::lock_guard lock(mMutex);
+    return IsClosingLocked(norm, mClock(), ClosingLook::kForStrategy);
+}
+
 std::map<types::Symbol, Decimal> RiskGatedVenue::Holdings(
     const std::vector<types::Position>& positions, bool fills,
     types::Timestamp now) const {
     std::map<types::Symbol, Decimal> held;
     for (const auto& position : positions) {
-        held[position.symbol] = position.quantity;
+        const types::Symbol norm =
+            types::NormalizeSymbol(position.symbol).value_or(position.symbol);
+        held[norm] = position.quantity;
     }
     if (fills) {
         for (const auto& position : mPnl.Positions()) {
-            Decimal& h = held[position.symbol];
+            const types::Symbol norm = types::NormalizeSymbol(position.symbol)
+                                           .value_or(position.symbol);
+            const Decimal eff = EffectivePnlHeldLocked(norm);
+            Decimal& h = held[norm];
             // With shorts, the larger position either way (the venue's on a
             // tie).
             if (!mLimits.shorts) {
-                h = std::max(h, position.quantity);
-            } else if (position.quantity.Abs() > h.Abs()) {
-                h = position.quantity;
+                h = std::max(h, eff);
+            } else if (eff.Abs() > h.Abs()) {
+                h = eff;
             }
         }
     }
@@ -604,11 +1031,15 @@ std::map<types::Symbol, Decimal> RiskGatedVenue::Holdings(
 }
 
 void RiskGatedVenue::Close(const types::Symbol& symbol, const Decimal& held,
-                           const std::string& reason, types::Timestamp now) {
-    mLastClose[symbol] = now;
+                           bool venue_has_position, const std::string& reason,
+                           types::Timestamp now) {
+    const types::Symbol norm = types::NormalizeSymbol(symbol).value_or(symbol);
+    mLastClose[norm] = now;
     if (auto open = mVenue->GetOpenOrders()) {
         for (const auto& order : *open) {
-            if (order.symbol != symbol) {
+            const types::Symbol ord_norm =
+                types::NormalizeSymbol(order.symbol).value_or(order.symbol);
+            if (ord_norm != norm) {
                 continue;
             }
             if (auto cancelled = mVenue->CancelOrder(order.order_id);
@@ -624,15 +1055,17 @@ void RiskGatedVenue::Close(const types::Symbol& symbol, const Decimal& held,
             symbol, open.error().ToString());
     }
 
+    bool venue_reported = venue_has_position;
     Decimal quantity = held.Abs();
     if (held.Sign() > 0) {
         // No more than the account has: the loss count knows this run's
         // fills, not coins sold or withdrawn outside it.
-        auto parts = types::SplitSymbol(symbol);
+        auto parts = types::SplitSymbol(norm);
         auto balances = mVenue->GetBalances();
         if (parts && balances) {
             for (const auto& balance : *balances) {
                 if (balance.asset == parts->base && balance.total.Sign() > 0) {
+                    venue_reported = true;
                     quantity = std::min(quantity, balance.total);
                 }
             }
@@ -643,14 +1076,15 @@ void RiskGatedVenue::Close(const types::Symbol& symbol, const Decimal& held,
         std::lock_guard lock(mPriceMutex);
         info = mSymbolInfo;
     }
-    const auto price = ReferencePriceFor(symbol, now);
+    const auto price = ReferencePriceFor(norm, now);
     std::optional<types::SymbolInfo> rules;
     if (info) {
-        if (auto fetched = info(symbol)) {
+        if (auto fetched = info(norm)) {
             rules = std::move(*fetched);
         }
     }
     if (held.Sign() > 0 && rules && rules->IsDust(quantity, price)) {
+        mClosing.erase(norm);
         return;
     }
     if (rules && rules->lot_size.Sign() > 0) {
@@ -660,9 +1094,11 @@ void RiskGatedVenue::Close(const types::Symbol& symbol, const Decimal& held,
     }
     if (held.Sign() > 0 && rules &&
         (quantity.Sign() <= 0 || rules->IsDust(quantity, price))) {
+        mClosing.erase(norm);
         return;
     }
     if (quantity.Sign() <= 0) {
+        mClosing.erase(norm);
         spdlog::warn("risk: cannot close {} {}: less than one lot",
                      held.ToString(), symbol);
         return;
@@ -675,7 +1111,8 @@ void RiskGatedVenue::Close(const types::Symbol& symbol, const Decimal& held,
     auto placed = mVenue->PlaceOrder(close);
     if (!placed) {
         if (IsAckMismatch(placed.error())) {
-            HaltSymbolLocked(symbol, placed.error().message);
+            mClosing.erase(norm);
+            HaltSymbolLocked(norm, placed.error().message);
         } else if (placed.error().MayHaveTakenEffect()) {
             std::optional<PendingPlacement> pending =
                 mVenue->ReportsPendingPlacements()
@@ -683,8 +1120,16 @@ void RiskGatedVenue::Close(const types::Symbol& symbol, const Decimal& held,
                     : std::optional<PendingPlacement>(
                           BuildPendingPlacement(close, now));
             if (pending) {
-                mOrders->RememberPending(*pending);
+                const std::uint64_t pid = mOrders->RememberPending(*pending);
+                StartCloseFillLocked(norm, {}, pid, close.side, Decimal());
+                mClosing[norm] =
+                    ActiveClose{{},  std::move(pending), close.side, quantity,
+                                now, venue_reported};
+            } else {
+                mClosing.erase(norm);
             }
+        } else {
+            mClosing.erase(norm);
         }
         spdlog::error("risk: could not close {} {} ({}): {}",
                       quantity.ToString(), symbol, reason,
@@ -692,6 +1137,7 @@ void RiskGatedVenue::Close(const types::Symbol& symbol, const Decimal& held,
         return;
     }
     if (auto bad = CheckAcknowledgement(*placed)) {
+        mClosing.erase(norm);
         spdlog::error("risk: {} close acknowledgement mismatch on {}: {}",
                       mVenue->Name(), symbol, *bad);
         if (!placed->order_id.empty() && types::IsActive(placed->state)) {
@@ -701,10 +1147,26 @@ void RiskGatedVenue::Close(const types::Symbol& symbol, const Decimal& held,
                              placed->order_id, cancelled.error().ToString());
             }
         }
-        HaltSymbolLocked(symbol, *bad);
+        HaltSymbolLocked(norm, *bad);
         return;
     }
-    mOrders->RememberOrder(placed->order_id, symbol);
+    mOrders->RememberOrder(placed->order_id, norm);
+    if (types::IsActive(placed->state)) {
+        StartCloseFillLocked(norm, placed->order_id, 0, close.side, Decimal());
+        // The acknowledgement is the venue's latest word on the order.
+        mClosing[norm] = ActiveClose{
+            placed->order_id, std::nullopt, close.side, quantity, now,
+            venue_reported,   now,          true};
+    } else {
+        mClosing.erase(norm);
+        if (placed->state == types::OrderState::kFilled) {
+            StartCloseFillLocked(norm, placed->order_id, 0, close.side,
+                                 quantity);
+        } else {
+            // It sold nothing; an earlier close's unseen fills still count.
+            DropSettledCloseFillLocked(norm);
+        }
+    }
     CloseOrderCallback on_close;
     {
         std::lock_guard lock(mPriceMutex);
@@ -852,6 +1314,24 @@ std::optional<std::string> RiskGatedVenue::TakePendingClose(
 void RiskGatedVenue::CloseHeld(
     const std::map<types::Symbol, std::string>& closing,
     const std::optional<std::string>& everything, types::Timestamp now) {
+    // An earlier close still listed as working is looked at first, so that
+    // what it has sold is not closed a second time.
+    std::vector<types::Symbol> earlier;
+    for (const auto& [symbol, close] : mClosing) {
+        (void)close;
+        if (everything || closing.contains(symbol)) {
+            earlier.push_back(symbol);
+        }
+    }
+    // One the venue shows still working is left to finish: it is selling
+    // the whole holding already, and the symbol is looked at again within a
+    // minute while the limit stands.
+    std::set<types::Symbol> working;
+    for (const types::Symbol& symbol : earlier) {
+        if (IsClosingLocked(symbol, now, ClosingLook::kBeforeClosing)) {
+            working.insert(symbol);
+        }
+    }
     // What to close is what is held, as the gate counts it: the venue's
     // position too, if it reports more.
     auto positions = mVenue->GetPositions();
@@ -859,17 +1339,30 @@ void RiskGatedVenue::CloseHeld(
         spdlog::warn("risk: could not read positions; closing what filled: {}",
                      positions.error().ToString());
     }
+    std::set<types::Symbol> in_positions;
+    if (positions) {
+        for (const auto& pos : *positions) {
+            if (pos.quantity.Sign() != 0) {
+                in_positions.insert(
+                    types::NormalizeSymbol(pos.symbol).value_or(pos.symbol));
+            }
+        }
+    }
     const auto held = Holdings(
         positions ? *positions : std::vector<types::Position>{}, true, now);
     for (const auto& [symbol, quantity] : held) {
         if (!mLimits.shorts && quantity.Sign() < 0) {
             continue;
         }
+        if (working.contains(symbol)) {
+            continue;
+        }
+        const bool has_pos = in_positions.contains(symbol);
         if (everything) {
-            Close(symbol, quantity, *everything, now);
+            Close(symbol, quantity, has_pos, *everything, now);
         } else if (const auto why = closing.find(symbol);
                    why != closing.end()) {
-            Close(symbol, quantity, why->second, now);
+            Close(symbol, quantity, has_pos, why->second, now);
         }
     }
 }
@@ -1334,6 +1827,14 @@ types::Result<void> RiskGatedVenue::Admit(const types::OrderRequest& request,
                           watched.error().ToString());
         }
         caught_up = watched.has_value();
+    }
+    if (IsClosingLocked(request.symbol, now)) {
+        const auto& active = mClosing.at(request.symbol);
+        if (request.side == active.side) {
+            return Reject("position in " + request.symbol +
+                          " is already being closed");
+        }
+        blocked = "position in " + request.symbol + " is already being closed";
     }
     const auto held_entry_it = mHeldEntries.find(request.symbol);
     const bool entry_held =

@@ -37,6 +37,10 @@ void MaCrossover::OnBar(Context& context, const types::Symbol& symbol,
         timeframe != mParams.timeframe) {
         return;
     }
+    if (mPosition.Long() && mPosition.RetrySell()) {
+        mPosition.Sell(context);
+        return;
+    }
     const auto bars = context.Bars(symbol, timeframe);
     const auto average = [&](std::size_t period) {
         return mParams.average == MaCrossoverParams::Average::kEma
@@ -55,6 +59,12 @@ void MaCrossover::OnBar(Context& context, const types::Symbol& symbol,
             mPosition.Buy(context);
         }
     } else if (*fast < *slow) {
+        mPosition.Sell(context);
+    }
+}
+
+void MaCrossover::OnSessionOpen(Context& context) {
+    if (!mPosition.Busy() && mPosition.Long() && mPosition.RetrySell()) {
         mPosition.Sell(context);
     }
 }

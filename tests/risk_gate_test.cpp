@@ -5,6 +5,7 @@
 #include <mutex>
 
 #include "error_lines.hpp"
+#include "kestrel/strategy/single_order_position.hpp"
 #include "kestrel/trading/session_gated_venue.hpp"
 #include "strategy_fakes.hpp"
 #include "test_helpers.hpp"
@@ -2053,6 +2054,843 @@ TEST_F(RiskGateTest, EntryHoldDoesNotTreatDustAsAReduciblePosition) {
     ExpectRejected(Market(Side::kSell, "0.00005"));
     venue->positions = {HoldingOf("1", "90000")};
     ASSERT_OK(gate->PlaceOrder(Market(Side::kSell, "1")));
+}
+
+TEST_F(RiskGateTest,
+       ActiveGateCloseRefusesCompetingExitsStopsOcosAndShortCovers) {
+    // 1. A definitively refused Close() does NOT set ClosingPosition.
+    {
+        limits = RiskLimits{};
+        limits.max_loss_per_position = D("30");
+        venue = std::make_shared<RecordingVenue>();
+        venue->positions = {HoldingOf("1", "100")};
+        venue->reject_orders = true;
+        Build();
+        ASSERT_OK(gate->ResetDailyBaseline());
+        gate->NoteReferencePrice(kSymbol, D("65"));
+        EXPECT_EQ(venue->attempts, 1);
+        EXPECT_FALSE(gate->ClosingPosition(kSymbol));
+
+        venue->reject_orders = false;
+        ASSERT_OK(gate->PlaceOrder(Market(Side::kSell, "1")));
+    }
+
+    // 2. Active long close (both max_loss_per_position and max_drawdown_close,
+    // even with shorts = true) sets ClosingPosition (forwarded through
+    // SessionGatedVenue) and refuses market sells, limit sells, kStop sells,
+    // and sell OCOs with "already being closed".
+    for (const bool drawdown : {false, true}) {
+        limits = RiskLimits{};
+        limits.shorts = true;
+        if (drawdown) {
+            limits.max_drawdown_close = D("30");
+        } else {
+            limits.max_loss_per_position = D("30");
+        }
+        venue = std::make_shared<RecordingVenue>();
+        venue->oco = true;
+        venue->positions = {HoldingOf("1", "100")};
+        auto shared_gate = std::make_shared<RiskGatedVenue>(
+            venue, limits, [this] { return now; });
+        trading::SessionGatedVenue session_gate(
+            shared_gate, types::MarketHours::AlwaysOpen(),
+            [this] { return now; });
+
+        ASSERT_OK(shared_gate->ResetDailyBaseline());
+        shared_gate->NoteReferencePrice(kSymbol, D("65"));
+        ASSERT_EQ(venue->orders.size(), 1u);
+
+        types::OrderStatus active_close =
+            OpenOrder("order-1", kSymbol, Side::kSell, "1");
+        active_close.type = OrderType::kMarket;
+        active_close.state = types::OrderState::kPartiallyFilled;
+        active_close.filled_quantity = D("0.4");
+        venue->order_states["order-1"] = active_close;
+        venue->open_orders = {active_close};
+        venue->positions = {HoldingOf("0.6", "100")};
+
+        EXPECT_TRUE(shared_gate->ClosingPosition(kSymbol));
+        EXPECT_TRUE(shared_gate->ClosingPosition("btc/usd"));
+        EXPECT_TRUE(session_gate.ClosingPosition(kSymbol));
+        EXPECT_FALSE(shared_gate->ClosingPosition("ETH/USD"));
+
+        OrderRequest stop_sell = Market(Side::kSell, "0.6");
+        stop_sell.type = OrderType::kStop;
+        stop_sell.stop_price = D("60");
+
+        for (const auto& req : {Market(Side::kSell, "0.6"),
+                                Limit(Side::kSell, "0.6", "70"), stop_sell}) {
+            auto r = session_gate.PlaceOrder(req);
+            ASSERT_FALSE(r);
+            EXPECT_EQ(r.error().category, ErrorCategory::kRejected);
+            EXPECT_NE(r.error().message.find("already being closed"),
+                      std::string::npos)
+                << r.error().message;
+        }
+
+        types::OcoRequest oco;
+        oco.symbol = kSymbol;
+        oco.side = Side::kSell;
+        oco.quantity = D("0.6");
+        oco.limit_price = D("75");
+        oco.stop_price = D("60");
+        auto oco_res = session_gate.PlaceOco(oco);
+        ASSERT_FALSE(oco_res);
+        EXPECT_EQ(oco_res.error().category, ErrorCategory::kRejected);
+        EXPECT_NE(oco_res.error().message.find("already being closed"),
+                  std::string::npos)
+            << oco_res.error().message;
+        EXPECT_EQ(venue->orders.size(), 1u);
+    }
+
+    // 3. Active short close (shorts = true, max_loss_per_position) refuses
+    // competing short-covering buys, buy stops, and buy OCOs.
+    {
+        limits = RiskLimits{};
+        limits.shorts = true;
+        limits.max_loss_per_position = D("30");
+        venue = std::make_shared<RecordingVenue>();
+        venue->oco = true;
+        venue->positions = {HoldingOf("-1", "100")};
+        Build();
+        ASSERT_OK(gate->ResetDailyBaseline());
+        gate->NoteReferencePrice(kSymbol, D("135"));
+        ASSERT_EQ(venue->orders.size(), 1u);
+        EXPECT_EQ(venue->orders[0].side, Side::kBuy);
+
+        types::OrderStatus active_cover =
+            OpenOrder("order-1", kSymbol, Side::kBuy, "1");
+        active_cover.type = OrderType::kMarket;
+        active_cover.state = types::OrderState::kPartiallyFilled;
+        active_cover.filled_quantity = D("0.4");
+        venue->order_states["order-1"] = active_cover;
+        venue->open_orders = {active_cover};
+        venue->positions = {HoldingOf("-0.6", "100")};
+
+        EXPECT_TRUE(gate->ClosingPosition(kSymbol));
+
+        OrderRequest buy_stop = Market(Side::kBuy, "0.6");
+        buy_stop.type = OrderType::kStop;
+        buy_stop.stop_price = D("140");
+        for (const auto& req : {Market(Side::kBuy, "0.6"), buy_stop,
+                                Market(Side::kSell, "0.2")}) {
+            auto r = gate->PlaceOrder(req);
+            ASSERT_FALSE(r);
+            EXPECT_EQ(r.error().category, ErrorCategory::kRejected);
+        }
+        EXPECT_EQ(venue->orders.size(), 1u);
+    }
+}
+
+TEST_F(RiskGateTest,
+       GateCloseStateSelfClearsOnOrderFinishEmptyHoldingsAndOneMinuteTimeout) {
+    // 1. Order finishes cancelled partway: ClosingPosition clears and strategy
+    // can protect or exit the remaining 0.6 (but cannot over-sell 0.7 short!).
+    {
+        limits = RiskLimits{};
+        limits.shorts = true;
+        limits.max_loss_per_position = D("30");
+        venue = std::make_shared<RecordingVenue>();
+        venue->positions = {HoldingOf("1", "100")};
+        Build();
+        ASSERT_OK(gate->ResetDailyBaseline());
+        gate->NoteReferencePrice(kSymbol, D("65"));
+        ASSERT_EQ(venue->orders.size(), 1u);
+
+        types::OrderStatus active =
+            OpenOrder("order-1", kSymbol, Side::kSell, "1");
+        active.type = OrderType::kMarket;
+        active.state = types::OrderState::kPartiallyFilled;
+        active.filled_quantity = D("0.4");
+        venue->order_states["order-1"] = active;
+        venue->positions = {HoldingOf("0.6", "100")};
+        EXPECT_TRUE(gate->ClosingPosition(kSymbol));
+
+        // Close order transitions to kCancelled after filling 0.4.
+        active.state = types::OrderState::kCancelled;
+        venue->order_states["order-1"] = active;
+        now += std::chrono::seconds(1);  // past the closing check interval
+        EXPECT_FALSE(gate->ClosingPosition(kSymbol));
+
+        // Over-selling 0.7 is still rejected even before GetFills catches up!
+        ExpectRejected(Market(Side::kSell, "0.7"));
+        ASSERT_OK(gate->PlaceOrder(Market(Side::kSell, "0.6")));
+    }
+
+    // 2. Synchronous kFilled close order with delayed GetFills delivery:
+    // ClosingPosition is false, yet Admit still blocks over-selling into short.
+    {
+        limits = RiskLimits{};
+        limits.shorts = true;
+        limits.max_loss_per_position = D("30");
+        venue = std::make_shared<RecordingVenue>();
+        venue->ack_state = types::OrderState::kFilled;
+        venue->positions = {HoldingOf("1", "100")};
+        Build();
+        ASSERT_OK(gate->ResetDailyBaseline());
+        gate->NoteReferencePrice(kSymbol, D("65"));
+        ASSERT_EQ(venue->orders.size(), 1u);
+        venue->positions.clear();  // venue is flat; fills have not arrived yet!
+
+        EXPECT_FALSE(gate->ClosingPosition(kSymbol));
+        ExpectRejected(Market(Side::kSell, "0.6"));
+    }
+
+    // 3. Nothing sellable left on the venue (flat or dust) clears closing state
+    // even if GetOrder still reports active.
+    {
+        limits = RiskLimits{};
+        limits.max_loss_per_position = D("30");
+        venue = std::make_shared<RecordingVenue>();
+        venue->balances = {BalanceOf("BTC", "1")};
+        Build();
+        types::SymbolInfo info;
+        info.symbol = kSymbol;
+        info.lot_size = D("0.01");
+        info.min_order_size = D("0.01");
+        gate->SetSymbolInfo([info](const types::Symbol&) {
+            return types::Result<types::SymbolInfo>(info);
+        });
+        gate->ResetDailyBaseline({HoldingOf("1", "100")}, now);
+        gate->NoteReferencePrice(kSymbol, D("65"));
+        ASSERT_EQ(venue->orders.size(), 1u);
+
+        types::OrderStatus active =
+            OpenOrder("order-1", kSymbol, Side::kSell, "1");
+        active.state = types::OrderState::kPartiallyFilled;
+        active.filled_quantity = D("0.996");
+        venue->order_states["order-1"] = active;
+        // Only 0.004 (< 0.01 lot) dust remains on the venue:
+        venue->balances = {BalanceOf("BTC", "0.004")};
+        now += std::chrono::seconds(1);  // past the closing check interval
+        EXPECT_FALSE(gate->ClosingPosition(kSymbol));
+    }
+
+    // 4. Stuck active close order self-clears after 1 minute (kCloseInterval)
+    // so exits never wedge permanently.
+    {
+        limits = RiskLimits{};
+        limits.max_loss_per_position = D("30");
+        venue = std::make_shared<RecordingVenue>();
+        venue->positions = {HoldingOf("1", "100")};
+        Build();
+        ASSERT_OK(gate->ResetDailyBaseline());
+        gate->NoteReferencePrice(kSymbol, D("65"));
+        ASSERT_EQ(venue->orders.size(), 1u);
+
+        types::OrderStatus stuck =
+            OpenOrder("order-1", kSymbol, Side::kSell, "1");
+        stuck.type = OrderType::kMarket;
+        stuck.state = types::OrderState::kNew;
+        venue->order_states["order-1"] = stuck;
+
+        now += std::chrono::seconds(59);
+        EXPECT_TRUE(gate->ClosingPosition(kSymbol));
+        ExpectRejected(Market(Side::kSell, "1"));
+
+        now += std::chrono::seconds(1);  // 60s == kCloseInterval
+        EXPECT_FALSE(gate->ClosingPosition(kSymbol));
+        // Price recovered so Watch does not re-close; strategy exit succeeds!
+        gate->NoteReferencePrice(kSymbol, D("95"));
+        ASSERT_OK(gate->PlaceOrder(Market(Side::kSell, "1")));
+    }
+}
+
+TEST_F(RiskGateTest,
+       ShutMarketPositionLossPauseKeepsClosingPositionFalseAndAllowsExit) {
+    limits.max_loss_per_position = D("30");
+    venue->positions = {HoldingOf("1", "100")};
+    now = kPreMarket;
+    BuildWithHours();
+    ASSERT_OK(gate->ResetDailyBaseline());
+
+    gate->NoteReferencePrice(kSymbol, D("70"));  // -30 while market is shut
+    EXPECT_TRUE(venue->orders.empty());
+    EXPECT_FALSE(gate->ClosingPosition(kSymbol));
+
+    // Market opens at a recovered price: still not closing, and normal strategy
+    // exit passes even though new entries remain paused for the day.
+    now = kOpen;
+    gate->NoteReferencePrice(kSymbol, D("95"));
+    EXPECT_FALSE(gate->ClosingPosition(kSymbol));
+    ExpectRejected(Market(Side::kBuy, "1"));
+    ASSERT_OK(gate->PlaceOrder(Market(Side::kSell, "1")));
+    ASSERT_EQ(venue->orders.size(), 1u);
+    EXPECT_EQ(venue->orders[0].side, Side::kSell);
+}
+
+TEST_F(RiskGateTest,
+       UnansweredPartialCloseAndOppositeFillDoNotDoubleSubtractFills) {
+    // 1a. Unanswered Close() (MayHaveTakenEffect) on a spot venue (!positions,
+    // !HasSharedAccountFills) partially fills 0.4 and cancels before
+    // ClosingPosition() is queried: Admit's CatchUpFills applies 0.4 before
+    // IsClosingLocked claims close-1 via LookupPendingPlacement, without
+    // double-subtracting 0.4 or making a redundant GetOrder call.
+    {
+        limits = RiskLimits{};
+        limits.max_loss_per_position = D("30");
+        venue = std::make_shared<RecordingVenue>();
+        venue->balances = {BalanceOf("BTC", "1")};
+        Build();
+        gate->ResetDailyBaseline({HoldingOf("1", "100")}, now);
+
+        venue->reject_category = ErrorCategory::kTimeout;
+        gate->NoteReferencePrice(kSymbol, D("65"));
+        venue->reject_category.reset();
+        EXPECT_TRUE(venue->orders.empty());
+
+        types::Fill close_part = FillOf("f-close-1", Side::kSell, "0.4", "65",
+                                        now + std::chrono::seconds(1));
+        close_part.order_id = "close-1";
+        venue->fills = {close_part};
+        venue->balances = {BalanceOf("BTC", "0.6")};
+
+        types::OrderStatus st = OpenOrder("close-1", kSymbol, Side::kSell, "1");
+        st.type = OrderType::kMarket;
+        st.state = types::OrderState::kCancelled;
+        st.filled_quantity = D("0.4");
+        st.created_time = now;
+        venue->order_states["close-1"] = st;
+        venue->get_order_calls = 0;
+
+        now += std::chrono::seconds(2);
+        ASSERT_OK(gate->PlaceOrder(Market(Side::kSell, "0.6")));
+        EXPECT_EQ(venue->get_order_calls, 0);
+        ASSERT_EQ(venue->orders.size(), 1u);
+        EXPECT_EQ(venue->orders[0].quantity, D("0.6"));
+    }
+
+    // 1b. LookupPendingPlacement resolving an active close order does not
+    // redundantly invoke GetOrder in the same ClosingPosition check.
+    {
+        limits = RiskLimits{};
+        limits.max_loss_per_position = D("30");
+        venue = std::make_shared<RecordingVenue>();
+        venue->balances = {BalanceOf("BTC", "1")};
+        Build();
+        gate->ResetDailyBaseline({HoldingOf("1", "100")}, now);
+
+        venue->reject_category = ErrorCategory::kTimeout;
+        gate->NoteReferencePrice(kSymbol, D("65"));
+        venue->reject_category.reset();
+
+        types::OrderStatus st =
+            OpenOrder("close-active", kSymbol, Side::kSell, "1");
+        st.type = OrderType::kMarket;
+        st.state = types::OrderState::kPartiallyFilled;
+        st.filled_quantity = D("0.4");
+        st.created_time = now;
+        venue->order_states["close-active"] = st;
+        venue->balances = {BalanceOf("BTC", "0.6")};
+        venue->get_order_calls = 0;
+
+        EXPECT_TRUE(gate->ClosingPosition(kSymbol));
+        EXPECT_EQ(venue->get_order_calls, 0);
+    }
+
+    // 2. An opposite-side fill arriving in CatchUpFills while a gate close is
+    // still active preserves seen_in_pnl so a later partial cancel does not
+    // double-subtract the close's already-counted fills.
+    {
+        limits = RiskLimits{};
+        limits.max_loss_per_position = D("30");
+        venue = std::make_shared<RecordingVenue>();
+        venue->balances = {BalanceOf("BTC", "1")};
+        Build();
+        gate->ResetDailyBaseline({HoldingOf("1", "100")}, now);
+        gate->NoteReferencePrice(kSymbol, D("100"));
+        ASSERT_OK(gate->PlaceOrder(Market(Side::kBuy, "0.1")));  // order-1
+
+        now += std::chrono::seconds(1);
+        gate->NoteReferencePrice(kSymbol, D("65"));  // order-2 gate close
+        ASSERT_EQ(venue->orders.size(), 2u);
+
+        types::OrderStatus active =
+            OpenOrder("order-2", kSymbol, Side::kSell, "1");
+        active.type = OrderType::kMarket;
+        active.state = types::OrderState::kPartiallyFilled;
+        active.filled_quantity = D("0.4");
+        venue->order_states["order-2"] = active;
+
+        types::Fill f_sell = FillOf("f-sell", Side::kSell, "0.4", "65", now);
+        f_sell.order_id = "order-2";
+        types::Fill f_buy = FillOf("f-buy", Side::kBuy, "0.1", "65",
+                                   now + std::chrono::seconds(1));
+        f_buy.order_id = "order-1";
+        venue->fills = {f_sell, f_buy};
+        venue->balances = {BalanceOf("BTC", "0.7")};
+
+        // CatchUpFills sees both f_sell and opposite-side f_buy while order-2
+        // is still active.
+        now += std::chrono::seconds(2);
+        gate->NoteReferencePrice(kSymbol, D("65"));
+        EXPECT_TRUE(gate->ClosingPosition(kSymbol));
+
+        // order-2 now cancels partway; all 0.7 remaining can exit.
+        active.state = types::OrderState::kCancelled;
+        venue->order_states["order-2"] = active;
+        now += std::chrono::seconds(1);  // past the closing check interval
+        EXPECT_FALSE(gate->ClosingPosition(kSymbol));
+        ExpectRejected(Market(Side::kSell, "0.8"));
+        ASSERT_OK(gate->PlaceOrder(Market(Side::kSell, "0.7")));
+    }
+}
+
+TEST_F(RiskGateTest,
+       FlatVenuePositionClearsCloseAndStillBlocksLaggingShortSell) {
+    // 1. Venue position is already flat (0) while GetOrder lags at
+    // kPartiallyFilled (0.4) and GetFills has not delivered the fills yet:
+    // ClosingPosition clears, and Admit still refuses a competing sell on
+    // shorts = true instead of opening an unintended short.
+    {
+        limits = RiskLimits{};
+        limits.shorts = true;
+        limits.max_loss_per_position = D("30");
+        venue = std::make_shared<RecordingVenue>();
+        venue->positions = {HoldingOf("1", "100")};
+        Build();
+        ASSERT_OK(gate->ResetDailyBaseline());
+        gate->NoteReferencePrice(kSymbol, D("65"));
+        ASSERT_EQ(venue->orders.size(), 1u);
+
+        types::OrderStatus lagging =
+            OpenOrder("order-1", kSymbol, Side::kSell, "1");
+        lagging.type = OrderType::kMarket;
+        lagging.state = types::OrderState::kPartiallyFilled;
+        lagging.filled_quantity = D("0.4");
+        venue->order_states["order-1"] = lagging;
+        venue->positions.clear();  // venue is already flat!
+
+        now += std::chrono::seconds(1);  // past the closing check interval
+        EXPECT_FALSE(gate->ClosingPosition(kSymbol));
+        ExpectRejected(Market(Side::kSell, "0.6"));
+    }
+
+    // 2. Venue position is flat (0), GetOrder returns kNotFound, open_orders is
+    // empty, and GetFills still lags: ClosingPosition clears and Admit refuses
+    // a competing sell on shorts = true.
+    {
+        limits = RiskLimits{};
+        limits.shorts = true;
+        limits.max_loss_per_position = D("30");
+        venue = std::make_shared<RecordingVenue>();
+        venue->positions = {HoldingOf("1", "100")};
+        Build();
+        ASSERT_OK(gate->ResetDailyBaseline());
+        gate->NoteReferencePrice(kSymbol, D("65"));
+        ASSERT_EQ(venue->orders.size(), 1u);
+
+        venue->positions.clear();
+        venue->order_states.clear();
+        venue->open_orders.clear();
+
+        now += std::chrono::seconds(1);  // past the closing check interval
+        EXPECT_FALSE(gate->ClosingPosition(kSymbol));
+        ExpectRejected(Market(Side::kSell, "1"));
+    }
+}
+
+// A long of 1 from 100 on a venue that shorts, and a price of 65: past
+// max_loss_per_position of 30, so the gate's close (order-1) is working.
+class RiskGateCloseTest : public RiskGateTest {
+   protected:
+    void SetUp() override {
+        limits = RiskLimits{};
+        limits.shorts = true;
+        limits.max_loss_per_position = D("30");
+        venue = std::make_shared<RecordingVenue>();
+        venue->positions = {HoldingOf("1", "100")};
+        Build();
+        ASSERT_OK(gate->ResetDailyBaseline());
+        gate->NoteReferencePrice(kSymbol, D("65"));
+        ASSERT_EQ(venue->orders.size(), 1u);
+        SetClose("order-1", "1", types::OrderState::kNew, "0");
+    }
+    // What the venue says of a close order.
+    void SetClose(const char* id, const char* quantity, types::OrderState state,
+                  const char* filled) {
+        types::OrderStatus status =
+            OpenOrder(id, kSymbol, Side::kSell, quantity);
+        status.type = OrderType::kMarket;
+        status.state = state;
+        status.filled_quantity = D(filled);
+        venue->order_states[id] = status;
+    }
+    types::Fill CloseFill(const char* fill_id, const char* order_id,
+                          const char* quantity) {
+        types::Fill fill = FillOf(fill_id, Side::kSell, quantity, "65", now);
+        fill.order_id = order_id;
+        return fill;
+    }
+};
+
+TEST_F(RiskGateCloseTest, AtEachOrderTheVenueIsAskedAtMostOnceASecond) {
+    // The acknowledgement was the venue's word a moment ago: for the rest of
+    // that second nothing asks it again.
+    const int asked = venue->get_order_calls;
+    now += std::chrono::milliseconds(999);
+    for (int i = 0; i < 20; ++i) {
+        ExpectRejected(Market(Side::kSell, "1"));
+        EXPECT_TRUE(gate->ClosingPosition(kSymbol));
+    }
+    EXPECT_EQ(venue->get_order_calls, asked);
+
+    // After it, however many orders are refused, it is asked once a second.
+    now += std::chrono::milliseconds(1);
+    for (int i = 0; i < 20; ++i) {
+        ExpectRejected(Market(Side::kSell, "1"));
+    }
+    EXPECT_EQ(venue->get_order_calls, asked + 1);
+
+    // So an order can be refused for up to a second after the close ended.
+    SetClose("order-1", "1", types::OrderState::kCancelled, "0");
+    now += std::chrono::milliseconds(999);
+    ExpectRejected(Market(Side::kSell, "1"));
+    EXPECT_EQ(venue->get_order_calls, asked + 1);
+    now += std::chrono::milliseconds(1);
+    ASSERT_OK(gate->PlaceOrder(Market(Side::kSell, "1")));
+}
+
+TEST_F(RiskGateCloseTest, AStrategysQuestionGoesToTheVenue) {
+    now += std::chrono::seconds(1);
+    ExpectRejected(Market(Side::kSell, "1"));  // asked just now, for an order
+    const int asked = venue->get_order_calls;
+
+    // The close is cancelled a moment later. A strategy acts on the answer
+    // and may not ask again before its next bar, so it is not given the
+    // answer of a moment ago.
+    SetClose("order-1", "1", types::OrderState::kCancelled, "0");
+    now += std::chrono::milliseconds(100);
+    EXPECT_FALSE(gate->ClosingPosition(kSymbol));
+    EXPECT_EQ(venue->get_order_calls, asked + 1);
+    ASSERT_OK(gate->PlaceOrder(Market(Side::kSell, "1")));
+}
+
+TEST_F(RiskGateCloseTest, ACloseThatFilledUnnoticedIsNotSentAgain) {
+    // It fills and the venue is flat, but the venue's fills are late and
+    // nothing asks about it. A minute on, the loss still stands by the fills
+    // the gate has seen.
+    SetClose("order-1", "1", types::OrderState::kFilled, "1");
+    venue->positions.clear();
+    now += std::chrono::seconds(61);
+    gate->NoteReferencePrice(kSymbol, D("65"));
+
+    // What was sold is not sold again, by the gate or by a strategy.
+    EXPECT_EQ(venue->orders.size(), 1u);
+    ExpectRejected(Market(Side::kSell, "1"));
+
+    // The fills arrive: still nothing to sell.
+    venue->fills = {CloseFill("f-1", "order-1", "1")};
+    now += std::chrono::seconds(61);
+    gate->NoteReferencePrice(kSymbol, D("65"));
+    EXPECT_EQ(venue->orders.size(), 1u);
+    ExpectRejected(Market(Side::kSell, "0.1"));
+}
+
+TEST_F(RiskGateTest, AnUnansweredCloseIsLookedForBeforeClosingAgain) {
+    limits = RiskLimits{};
+    limits.shorts = true;
+    limits.max_loss_per_position = D("30");
+    venue = std::make_shared<RecordingVenue>();
+    venue->positions = {HoldingOf("1", "100")};
+    Build();
+    ASSERT_OK(gate->ResetDailyBaseline());
+    venue->reject_category = ErrorCategory::kTimeout;
+    gate->NoteReferencePrice(kSymbol, D("65"));
+    venue->reject_category.reset();
+    ASSERT_TRUE(venue->orders.empty());
+
+    // The close got no answer, but was placed: it sold 0.4 and was cancelled.
+    // The venue's fills are late and nothing asks about the close for a
+    // minute.
+    types::OrderStatus placed = OpenOrder("close-1", kSymbol, Side::kSell, "1");
+    placed.type = OrderType::kMarket;
+    placed.state = types::OrderState::kCancelled;
+    placed.filled_quantity = D("0.4");
+    placed.created_time = now;
+    venue->order_states["close-1"] = placed;
+    venue->positions = {HoldingOf("0.6", "100")};
+    now += std::chrono::seconds(61);
+    gate->NoteReferencePrice(kSymbol, D("60"));
+
+    // The order is looked for before the symbol is closed again, so the
+    // second close is for the 0.6 left and not the whole 1.
+    ASSERT_EQ(venue->orders.size(), 1u);
+    EXPECT_EQ(venue->orders[0].side, Side::kSell);
+    EXPECT_EQ(venue->orders[0].quantity, D("0.6"));
+}
+
+TEST_F(RiskGateCloseTest, ASecondCloseStillAllowsForTheFirstOnesUnseenFills) {
+    // The first close sells 0.4 and is cancelled; its fills are late. A
+    // minute on the gate closes again: the 0.6 left, not the whole 1.
+    SetClose("order-1", "1", types::OrderState::kCancelled, "0.4");
+    venue->positions = {HoldingOf("0.6", "100")};
+    now += std::chrono::seconds(61);
+    gate->NoteReferencePrice(kSymbol, D("60"));
+    ASSERT_EQ(venue->orders.size(), 2u);
+    EXPECT_EQ(venue->orders[1].side, Side::kSell);
+    EXPECT_EQ(venue->orders[1].quantity, D("0.6"));
+
+    // That fills too, with neither order's fills in yet: nothing is held, so
+    // no sell reduces a position (the 0.4 of the first close is still
+    // allowed for, beside the second's 0.6).
+    SetClose("order-2", "0.6", types::OrderState::kFilled, "0.6");
+    venue->positions.clear();
+    now += std::chrono::seconds(2);
+    EXPECT_FALSE(gate->ClosingPosition(kSymbol));
+    ExpectRejected(Market(Side::kSell, "0.4"));
+    ExpectRejected(Market(Side::kSell, "0.1"));
+
+    // The first close's fills arrive, then the second's: flat throughout.
+    venue->fills = {CloseFill("f-1", "order-1", "0.4")};
+    now += std::chrono::seconds(2);
+    gate->NoteReferencePrice(kSymbol, D("60"));
+    ExpectRejected(Market(Side::kSell, "0.1"));
+    venue->fills.push_back(CloseFill("f-2", "order-2", "0.6"));
+    now += std::chrono::seconds(2);
+    gate->NoteReferencePrice(kSymbol, D("60"));
+    ExpectRejected(Market(Side::kSell, "0.1"));
+    EXPECT_EQ(venue->orders.size(), 2u);
+}
+
+TEST_F(RiskGateTest, AShorterWatchIntervalAsksAboutACloseThatOften) {
+    limits = RiskLimits{};
+    limits.shorts = true;
+    limits.max_loss_per_position = D("30");
+    limits.watch_interval = std::chrono::milliseconds::zero();
+    venue = std::make_shared<RecordingVenue>();
+    venue->positions = {HoldingOf("1", "100")};
+    Build();
+    ASSERT_OK(gate->ResetDailyBaseline());
+    gate->NoteReferencePrice(kSymbol, D("65"));
+    ASSERT_EQ(venue->orders.size(), 1u);
+    types::OrderStatus working =
+        OpenOrder("order-1", kSymbol, Side::kSell, "1");
+    working.type = OrderType::kMarket;
+    venue->order_states["order-1"] = working;
+    EXPECT_TRUE(gate->ClosingPosition(kSymbol));
+
+    // Backtests and tests watch at every price: a close that ended is seen
+    // at once.
+    working.state = types::OrderState::kCancelled;
+    venue->order_states["order-1"] = working;
+    EXPECT_FALSE(gate->ClosingPosition(kSymbol));
+}
+
+TEST_F(RiskGateCloseTest, OneClosesFillsAreNotTakenForAnothers) {
+    // The first close sells 0.4 and is cancelled, its fills late; the second
+    // is for the 0.6 left.
+    SetClose("order-1", "1", types::OrderState::kCancelled, "0.4");
+    venue->positions = {HoldingOf("0.6", "100")};
+    now += std::chrono::seconds(61);
+    gate->NoteReferencePrice(kSymbol, D("60"));
+    ASSERT_EQ(venue->orders.size(), 2u);
+    ASSERT_EQ(venue->orders[1].quantity, D("0.6"));
+
+    // The second sells 0.4. Its fill reaches the loss count, the first
+    // one's still has not, and a minute on its status cannot be read. The
+    // 0.4 seen is the second close's, so the first's 0.4 is still allowed
+    // for: 0.2 is held, and that is what is closed.
+    venue->positions = {HoldingOf("0.2", "100")};
+    venue->fills = {CloseFill("f-2", "order-2", "0.4")};
+    venue->per_order_errors["order-2"] = ErrorCategory::kNetwork;
+    now += std::chrono::seconds(61);
+    gate->NoteReferencePrice(kSymbol, D("40"));
+    ASSERT_EQ(venue->orders.size(), 3u);
+    EXPECT_EQ(venue->orders[2].side, Side::kSell);
+    EXPECT_EQ(venue->orders[2].quantity, D("0.2"));
+}
+
+TEST_F(RiskGateCloseTest, AnUnansweredClosesCandidatesAreNotTakenForAnothers) {
+    // As above, but the second close's placement gets no answer, so its
+    // order is not known: the 0.4 sold by an order the gate cannot name may
+    // be its own, and is not the first close's.
+    SetClose("order-1", "1", types::OrderState::kCancelled, "0.4");
+    venue->positions = {HoldingOf("0.6", "100")};
+    now += std::chrono::seconds(61);
+    venue->reject_category = ErrorCategory::kTimeout;
+    gate->NoteReferencePrice(kSymbol, D("60"));
+    venue->reject_category.reset();
+    ASSERT_EQ(venue->orders.size(), 1u);
+
+    venue->positions = {HoldingOf("0.2", "100")};
+    venue->fills = {CloseFill("f-9", "order-9", "0.4")};
+    now += std::chrono::seconds(61);
+    gate->NoteReferencePrice(kSymbol, D("40"));
+    ASSERT_EQ(venue->orders.size(), 2u);
+    EXPECT_EQ(venue->orders[1].side, Side::kSell);
+    EXPECT_EQ(venue->orders[1].quantity, D("0.2"));
+}
+
+TEST_F(RiskGateCloseTest, APositionBuiltAgainKeepsWhatTheFillsNeverShowed) {
+    // The close filled, by its status; the venue's fills never show it, so
+    // the loss count goes on holding the 1 that was sold.
+    SetClose("order-1", "1", types::OrderState::kFilled, "1");
+    venue->positions.clear();
+    now += std::chrono::seconds(2);
+    EXPECT_FALSE(gate->ClosingPosition(kSymbol));
+
+    // The next day 1 is bought again. One is held, not the two the fills
+    // alone would show: at the next loss that one is closed, and no more.
+    now += std::chrono::hours(24);
+    gate->NoteReferencePrice(kSymbol, D("100"));
+    ASSERT_OK(gate->PlaceOrder(Market(Side::kBuy, "1")));
+    types::Fill bought = FillOf("f-buy", Side::kBuy, "1", "100", now);
+    bought.order_id = "order-2";
+    venue->fills = {bought};
+    venue->positions = {HoldingOf("1", "100")};
+    now += std::chrono::seconds(2);
+    gate->NoteReferencePrice(kSymbol, D("80"));
+    ASSERT_EQ(venue->orders.size(), 3u);
+    EXPECT_EQ(venue->orders[2].side, Side::kSell);
+    EXPECT_EQ(venue->orders[2].quantity, D("1"));
+}
+
+TEST_F(RiskGateTest, ACloseTakenAsFilledIsForgottenOnceTheFillsShowItGone) {
+    // A spot venue (no positions, a balance). The close is working when the
+    // strategy's own stop sells the coin: the holding is gone, so the close
+    // is taken to have filled, though it sold nothing.
+    limits = RiskLimits{};
+    limits.max_loss_per_position = D("30");
+    venue = std::make_shared<RecordingVenue>();
+    venue->balances = {BalanceOf("BTC", "1")};
+    Build();
+    gate->ResetDailyBaseline({HoldingOf("1", "100")}, now);
+    gate->NoteReferencePrice(kSymbol, D("65"));
+    ASSERT_EQ(venue->orders.size(), 1u);
+    types::OrderStatus working =
+        OpenOrder("order-1", kSymbol, Side::kSell, "1");
+    working.type = OrderType::kMarket;
+    venue->order_states["order-1"] = working;
+    types::Fill stopped = FillOf("f-stop", Side::kSell, "1", "65", now);
+    stopped.order_id = "stop-1";
+    venue->fills = {stopped};
+    venue->balances = {BalanceOf("BTC", "0")};
+    now += std::chrono::seconds(2);
+    EXPECT_FALSE(gate->ClosingPosition(kSymbol));
+    // The stop's fill reaches the loss count: nothing is held by the fills
+    // either, and the close is behind it.
+    gate->NoteReferencePrice(kSymbol, D("65"));
+
+    // The next day 1 is bought again, and it is counted: at the next loss
+    // it is closed. (Still allowing for the close's 1, nothing would be.)
+    now += std::chrono::hours(24);
+    gate->NoteReferencePrice(kSymbol, D("100"));
+    ASSERT_OK(gate->PlaceOrder(Market(Side::kBuy, "1")));
+    types::Fill bought = FillOf("f-buy", Side::kBuy, "1", "100", now);
+    bought.order_id = "order-2";
+    venue->fills = {bought};
+    venue->balances = {BalanceOf("BTC", "1")};
+    now += std::chrono::seconds(2);
+    gate->NoteReferencePrice(kSymbol, D("65"));
+    ASSERT_EQ(venue->orders.size(), 3u);
+    EXPECT_EQ(venue->orders[2].side, Side::kSell);
+    EXPECT_EQ(venue->orders[2].quantity, D("1"));
+}
+
+// A long of 2 from 100 on a venue that shorts. At 84 the loss of 32 is past
+// max_loss_per_position of 30, so the gate's close (order-1) is working; at
+// 74 the fall of 52 is past max_drawdown_close of 50 as well.
+class RiskGateTwoLimitsTest : public RiskGateTest {
+   protected:
+    void SetUp() override {
+        limits = RiskLimits{};
+        limits.shorts = true;
+        limits.max_loss_per_position = D("30");
+        limits.max_drawdown_close = D("50");
+        venue = std::make_shared<RecordingVenue>();
+        venue->positions = {HoldingOf("2", "100")};
+        Build();
+        ASSERT_OK(gate->ResetDailyBaseline());
+        gate->NoteReferencePrice(kSymbol, D("84"));
+        ASSERT_EQ(venue->orders.size(), 1u);
+        ASSERT_EQ(venue->orders[0].quantity, D("2"));
+    }
+    void SetFirstClose(types::OrderState state, const char* filled) {
+        types::OrderStatus status =
+            OpenOrder("order-1", kSymbol, Side::kSell, "2");
+        status.type = OrderType::kMarket;
+        status.state = state;
+        status.filled_quantity = D(filled);
+        venue->order_states["order-1"] = status;
+    }
+    // Half a second after the first close, the price that breaches the
+    // drawdown limit, measured as an order is checked.
+    void BreachTheDrawdownLimit() {
+        now += std::chrono::milliseconds(500);
+        gate->NoteReferencePrice(kSymbol, D("74"));
+        // Refused, the gate being halted by then; the gate's own close may
+        // have gone to the venue meanwhile.
+        ASSERT_FALSE(gate->PlaceOrder(Market(Side::kBuy, "1")));
+        ASSERT_TRUE(gate->IsHalted());
+        ASSERT_EQ(venue->cancel_all_calls, 1);
+    }
+};
+
+TEST_F(RiskGateTwoLimitsTest, ASecondLimitClosesWhatTheFirstCloseLeft) {
+    // The first close sold 0.8 before the drawdown limit's CancelAll ended
+    // it. Its status is asked, however fresh its acknowledgement: the second
+    // close is for the 1.2 left.
+    SetFirstClose(types::OrderState::kCancelled, "0.8");
+    venue->positions = {HoldingOf("1.2", "100")};
+    BreachTheDrawdownLimit();
+    ASSERT_EQ(venue->orders.size(), 2u);
+    EXPECT_EQ(venue->orders[1].side, Side::kSell);
+    EXPECT_EQ(venue->orders[1].quantity, D("1.2"));
+}
+
+TEST_F(RiskGateTwoLimitsTest, ACloseStillWorkingIsNotSentASecondTime) {
+    // The CancelAll did not end the first close: it is still selling the
+    // whole holding, so no second order is sent beside it.
+    SetFirstClose(types::OrderState::kPartiallyFilled, "0.8");
+    venue->positions = {HoldingOf("1.2", "100")};
+    BreachTheDrawdownLimit();
+    EXPECT_EQ(venue->orders.size(), 1u);
+    EXPECT_TRUE(gate->ClosingPosition(kSymbol));
+
+    // A minute on, with the fall standing, what is left is closed.
+    SetFirstClose(types::OrderState::kCancelled, "0.8");
+    now += std::chrono::seconds(61);
+    gate->NoteReferencePrice(kSymbol, D("74"));
+    ASSERT_EQ(venue->orders.size(), 2u);
+    EXPECT_EQ(venue->orders[1].quantity, D("1.2"));
+}
+
+TEST_F(RiskGateTest, AnUnansweredCloseIsLookedForWhenAStrategyAsks) {
+    // The loss is measured as an order is checked (the watch is not due),
+    // the gate's close gets no answer, and the order is refused: all at one
+    // instant.
+    limits = RiskLimits{};
+    limits.shorts = true;
+    limits.max_loss_per_position = D("30");
+    limits.watch_interval = std::chrono::minutes(5);
+    venue = std::make_shared<RecordingVenue>();
+    venue->positions = {HoldingOf("1", "100")};
+    Build();
+    ASSERT_OK(gate->ResetDailyBaseline());
+    gate->NoteReferencePrice(kSymbol, D("100"));
+    now += std::chrono::seconds(10);
+    gate->NoteReferencePrice(kSymbol, D("65"));
+    venue->reject_category = ErrorCategory::kTimeout;
+    auto refused = gate->PlaceOrder(Market(Side::kSell, "1"));
+    venue->reject_category.reset();
+    ASSERT_FALSE(refused);
+    ASSERT_TRUE(venue->orders.empty());
+
+    // It was placed, sold 0.4 and was cancelled. There was no
+    // acknowledgement to stand on, so a strategy asking a moment later has
+    // the order looked for.
+    types::OrderStatus placed = OpenOrder("close-1", kSymbol, Side::kSell, "1");
+    placed.type = OrderType::kMarket;
+    placed.state = types::OrderState::kCancelled;
+    placed.filled_quantity = D("0.4");
+    placed.created_time = now;
+    venue->order_states["close-1"] = placed;
+    venue->positions = {HoldingOf("0.6", "100")};
+    now += std::chrono::milliseconds(100);
+    EXPECT_FALSE(gate->ClosingPosition(kSymbol));
+    ExpectRejected(Market(Side::kSell, "0.7"));
+    ASSERT_OK(gate->PlaceOrder(Market(Side::kSell, "0.6")));
 }
 
 }  // namespace

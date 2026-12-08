@@ -34,6 +34,7 @@ class MaCrossover : public Strategy {
     Requirements Needs() const override;
     void OnBar(Context& context, const types::Symbol& symbol,
                types::Timeframe timeframe, const types::Bar& bar) override;
+    void OnSessionOpen(Context& context) override;
     void OnFill(Context& context, const types::Fill& fill) override;
     void OnOrderUpdate(Context& context,
                        const types::OrderStatus& status) override;

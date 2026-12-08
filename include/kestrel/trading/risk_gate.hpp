@@ -149,13 +149,23 @@ struct RiskLimits {
 // themselves, with market orders the gate places on the venue directly (not
 // checked, not counted towards the order limits), rounded down to the lot
 // size when SetSymbolInfo gives it one. The strategy sees their fills like
-// any other, and an order of its own the gate cancelled as closed. A symbol
-// is closed at most once a minute, so a close the venue refuses is tried
-// again then. Nothing is closed while the market is closed (MarketHours):
-// outside the regular session, even when the strategy trades the extended
-// hours, as a live market order waits for the regular session anyway (Schwab
-// queues it; the paper venue would fill it, so there the gate does the
-// waiting).
+// any other, and an order of its own the gate cancelled as closed. While a
+// gate-placed close order is active on a symbol, competing orders that would
+// reduce that position (market, limit, stop and OCO orders alike) are refused
+// and ClosingPosition(symbol) reports true so strategies can defer their own
+// exits and stops; the state clears by itself once the close order finishes,
+// nothing closeable remains on the venue, or the one-minute close interval
+// passes (on its own account the gate asks the venue at most once a second, so
+// an order can be refused that long after the close has ended; a strategy's
+// ClosingPosition is put to the venue). A by-hand sale of the whole position
+// placed outside Kestrel and filled in parts does not go through the gate: on
+// spot a competing strategy sell is refused for lack of balance, while on a
+// margin account (such as Schwab) it could open a short. A symbol is closed
+// at most once a minute, so a close the venue refuses is tried again then.
+// Nothing is closed while the market is closed (MarketHours): outside the
+// regular session, even when the strategy trades the extended hours, as a
+// live market order waits for the regular session anyway (Schwab queues it;
+// the paper venue would fill it, so there the gate does the waiting).
 // max_drawdown_close still halts and calls CancelAll at once, and its close
 // is sent when the market opens, whatever the price then. max_loss_per_position
 // still pauses the symbol at once, but cancels and closes only if the loss
@@ -367,6 +377,10 @@ class RiskGatedVenue : public TradingVenue {
                            const std::string& oco_id = {}) override {
         mVenue->ClaimPendingOrder(order_id, client_order_id, oco_id);
     }
+    // Takes the order lock and may ask the venue about the close (its order,
+    // then positions and balances): for a strategy's hooks, never for a
+    // callback the gate itself makes.
+    bool ClosingPosition(const types::Symbol& symbol) const override;
     types::Result<std::vector<types::Position>> GetPositions() override {
         return mVenue->GetPositions();
     }
@@ -437,7 +451,57 @@ class RiskGatedVenue : public TradingVenue {
                    types::Timestamp now);
     // Cancels `symbol`'s open orders and closes `held` of it at market.
     void Close(const types::Symbol& symbol, const types::Decimal& held,
-               const std::string& reason, types::Timestamp now);
+               bool venue_has_position, const std::string& reason,
+               types::Timestamp now);
+    // Who asks whether a close is still working, which decides how old an
+    // answer may be.
+    enum class ClosingLook {
+        // The gate, checking an order: the venue is asked at most once a
+        // second (once per watch_interval, if that is shorter), and the
+        // answer is "closing" in between.
+        kForOrder,
+        // A strategy: the venue is asked, unless the close order was
+        // acknowledged within that time and nothing has been asked since.
+        kForStrategy,
+        // The gate, about to close the symbol again: the venue is asked.
+        kBeforeClosing,
+    };
+    // Whether a gate-placed close order on normalized `norm` is still active
+    // on the venue, still has closeable holdings left, and is within the
+    // one-minute close window; clears stale close entries when false (the
+    // venue is asked once more as the window ends, for what the order
+    // filled). Asking the venue means the order, then positions and balances.
+    bool IsClosingLocked(const types::Symbol& norm, types::Timestamp now,
+                         ClosingLook look = ClosingLook::kForOrder) const;
+    void EraseClosingLocked(const types::Symbol& norm) const;
+    bool HasCloseableVenueHoldingLocked(const types::Symbol& norm,
+                                        types::Side close_side,
+                                        bool venue_reported_at_close,
+                                        types::Timestamp now) const;
+    bool IsCloseableQuantityLocked(const types::Symbol& norm,
+                                   const types::Decimal& quantity,
+                                   bool check_dust, types::Timestamp now) const;
+    // The close order's status shows `filled_on_venue` filled.
+    void NoteCloseFilledLocked(const types::Symbol& norm,
+                               const std::string& order_id, types::Side side,
+                               const types::Decimal& filled_on_venue) const;
+    // Starts counting a new close order's fills, beside those of earlier
+    // closes on the symbol that the loss count has still not seen.
+    void StartCloseFillLocked(const types::Symbol& norm,
+                              const std::string& order_id,
+                              std::uint64_t placement_id, types::Side side,
+                              const types::Decimal& filled_on_venue) const;
+    // A fill the loss count has just taken: counts it as seen if it is a
+    // close order's.
+    void NoteFillOfCloseLocked(const types::Fill& fill,
+                               const types::Symbol& norm);
+    // Forgets the symbol's close fills once no close is working and either
+    // all of them have been seen or the fills alone show the position gone.
+    void DropSettledCloseFillLocked(const types::Symbol& norm) const;
+    void BindPendingCloseOrderLocked(const types::Symbol& norm,
+                                     const std::string& order_id,
+                                     types::Side side) const;
+    types::Decimal EffectivePnlHeldLocked(const types::Symbol& norm) const;
     // What is held of each symbol: the venue's position, or what the loss
     // count has seen fill if that is more (with shorts, the larger either
     // way), leaving out positive holdings that are dust. `fills` says whether
@@ -529,6 +593,57 @@ class RiskGatedVenue : public TradingVenue {
     // Why max_drawdown_close closes everything, while that waits for the
     // market to open.
     std::optional<std::string> mPendingDrawdownClose;
+    // The close order the gate has working on a symbol (normalized).
+    struct ActiveClose {
+        std::string order_id;
+        std::optional<PendingPlacement> pending;
+        types::Side side = types::Side::kSell;
+        types::Decimal quantity;
+        types::Timestamp started_at{};
+        bool venue_reported_holding = false;
+        // When the venue was last asked about the order and the holding.
+        types::Timestamp checked_at{};
+        // Nothing has been asked since the order's acknowledgement, which
+        // was at checked_at.
+        bool acknowledged = false;
+    };
+    // What the gate's close orders on a symbol have filled at the venue, by
+    // each order's status, against how much of that the loss count has seen
+    // in the venue's fills, which can lag. The difference is sold already,
+    // though mPnl still counts it as held. An entry stays until no close is
+    // working and either those fills have all been seen or the fills alone
+    // show the position gone, or until the count starts afresh. It does not
+    // expire, and a position built again does not clear it: if the venue's
+    // fills never show what a close sold, it is all that keeps that from
+    // being closed, or sold by the strategy, a second time. A close's fills
+    // are matched by its order id, so a venue that reported them under
+    // another id would leave the entry standing once the position was built
+    // again, and that position under-counted where the venue reports no
+    // positions; none of the venues here does that.
+    struct KnownCloseFill {
+        struct Order {
+            types::Decimal filled_on_venue;  // by the order's status
+            types::Decimal seen_in_pnl;      // of its fills, taken by mPnl
+        };
+        types::Side side = types::Side::kSell;
+        // Each close order on the symbol, by its id. They are counted apart:
+        // one order's fills seen ahead of its status must not be taken for
+        // another's.
+        std::map<std::string, Order> orders;
+        // The newest close order; empty while its placement is unanswered
+        // (`placement_id` then names it).
+        std::string order_id;
+        std::uint64_t placement_id = 0;
+        // While the newest close is unanswered: what it is taken to have
+        // filled, and the fills on its side by orders not known as closes,
+        // any of which may be its own.
+        types::Decimal unanswered_filled;
+        std::map<std::string, types::Decimal> candidates;
+        // Filled at the venue and not yet seen by the loss count.
+        types::Decimal Unseen() const;
+    };
+    mutable std::map<types::Symbol, ActiveClose> mClosing;
+    mutable std::map<types::Symbol, KnownCloseFill> mCloseFills;
     std::set<std::string> mUnpricedAssets;  // warned about once
 };
 

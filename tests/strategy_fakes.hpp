@@ -6,6 +6,7 @@
 #include <map>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <string>
 #include <utility>
 #include <vector>
@@ -183,6 +184,12 @@ class RecordingVenue : public trading::TradingVenue {
             std::make_unique<PushSubscription>(*this));
     }
     bool HasSharedAccountFills() const override { return shared_account_fills; }
+    bool ClosingPosition(const types::Symbol& symbol) const override {
+        const types::Symbol norm =
+            types::NormalizeSymbol(symbol).value_or(symbol);
+        return closing_position || closing_symbols.contains(symbol) ||
+               closing_symbols.contains(norm);
+    }
     std::string ClientOrderIdPrefix() const override {
         return client_id_prefix;
     }
@@ -241,6 +248,8 @@ class RecordingVenue : public trading::TradingVenue {
     bool pushes_live_on_subscribe = true;
     bool pushes_live_false_on_stop = false;
     bool shared_account_fills = false;
+    bool closing_position = false;
+    std::set<types::Symbol> closing_symbols;
     std::string client_id_prefix;
     std::optional<types::Error> place_error;
     std::optional<types::OrderAcknowledgement> ack_override;

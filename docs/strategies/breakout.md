@@ -164,6 +164,15 @@ needs `confirm = "closes"` or `entry = "throwback"`.
   what is held and what remains on the exit.
 - When the stop or the exit sells out the position, the other is cancelled.
 
+**A risk gate's close.** While the risk gate is closing the position
+(`max_loss_per_position` or `max_drawdown_close`), it cancels the stop and
+refuses any other order that would close the position, so that two orders
+cannot sell it twice. The strategy asks first (`ClosingPosition`): it places
+no stop and sends no exit of its own until the gate's order is done, and holds
+the exit that fell due meanwhile. If the gate's order ends with part of the
+position still held, the next bar puts the stop back for what is left, or
+sends that exit.
+
 **Dust.** A positive long holding below the symbol's `lot_size`,
 `min_order_size`, or `min_notional` at the current price cannot be sold on its
 own (`SymbolInfo::IsDust`). `breakout` ignores starting dust on the account

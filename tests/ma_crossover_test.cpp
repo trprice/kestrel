@@ -1,8 +1,11 @@
 #include "kestrel/strategy/ma_crossover.hpp"
 
+#include <chrono>
+#include <memory>
 #include <utility>
 #include <vector>
 
+#include "kestrel/trading/risk_gate.hpp"
 #include "strategy_fakes.hpp"
 #include "test_helpers.hpp"
 
@@ -511,6 +514,212 @@ TEST(MaCrossoverTest, ARandomEntryUnderTheSlowAverageLeavesOnTheNextBarUnder) {
     Feed(strategy, context, "8");  // fast 8.5 under slow 9: sells
     ASSERT_EQ(context.venue.orders.size(), 2u);
     EXPECT_EQ(context.venue.orders[1].side, Side::kSell);
+}
+
+TEST(MaCrossoverTest,
+     PartialExternalSellStaysLongAndDefersCompetingExitDuringGateClose) {
+    // 1. Manual partial trim stays long (no second buy on bullish bars) and
+    // exits only the remaining 0.3 on a bearish cross.
+    {
+        MaCrossover strategy(Params());
+        FakeContext context;
+        for (const char* close : {"10", "10", "10", "20"}) {
+            Feed(strategy, context, close);
+        }
+        ASSERT_EQ(context.venue.orders.size(), 1u);
+        types::Fill buy = FillOf(Side::kBuy);
+        buy.order_id = "order-1";
+        buy.quantity = D("0.5");
+        strategy.OnFill(context, buy);
+
+        types::Fill trim = FillOf(Side::kSell);
+        trim.order_id = "manual-1";
+        trim.quantity = D("0.2");
+        strategy.OnFill(context, trim);
+        EXPECT_EQ(strategy.HeldPositions()->at("BTC/USD"), D("0.3"));
+
+        // Still long with fast > slow: does not buy a second 0.5 on top of 0.3.
+        Feed(strategy, context, "25");
+        EXPECT_EQ(context.venue.orders.size(), 1u);
+
+        // Cross below sells the remaining 0.3.
+        Feed(strategy, context, "5");
+        ASSERT_EQ(context.venue.orders.size(), 2u);
+        EXPECT_EQ(context.venue.orders[1].side, Side::kSell);
+        EXPECT_EQ(context.venue.orders[1].quantity, D("0.3"));
+    }
+
+    // 2. Risk-gate close in parts: bearish bar between fills sends no competing
+    // sell; if the gate close cancels partway, RetrySell finishes even after
+    // fast crosses back above slow (or on OnSessionOpen).
+    {
+        MaCrossover strategy(Params());
+        FakeContext context;
+        for (const char* close : {"10", "10", "10", "20"}) {
+            Feed(strategy, context, close);
+        }
+        types::Fill buy = FillOf(Side::kBuy);
+        buy.order_id = "order-1";
+        buy.quantity = D("0.5");
+        strategy.OnFill(context, buy);
+
+        context.venue.closing_symbols.insert("BTC/USD");
+        types::Fill gate_part = FillOf(Side::kSell);
+        gate_part.order_id = "gate-1";
+        gate_part.quantity = D("0.2");
+        strategy.OnFill(context, gate_part);
+
+        Feed(strategy, context, "20");
+        Feed(strategy, context, "5");  // fast 12.5 < slow 15 while closing
+        EXPECT_EQ(context.venue.orders.size(), 1u);
+
+        // Gate close cancels partway; fast crosses back above slow on bar 40,
+        // yet deferred RetrySell still finishes selling the remaining 0.3.
+        context.venue.closing_symbols.clear();
+        Feed(strategy, context, "40");
+        ASSERT_EQ(context.venue.orders.size(), 2u);
+        EXPECT_EQ(context.venue.orders[1].side, Side::kSell);
+        EXPECT_EQ(context.venue.orders[1].quantity, D("0.3"));
+
+        types::Fill rest = FillOf(Side::kSell);
+        rest.order_id = "order-2";
+        rest.quantity = D("0.3");
+        strategy.OnFill(context, rest);
+        EXPECT_EQ(strategy.HeldPositions()->at("BTC/USD"), D("0"));
+    }
+
+    // 3. Full gate close in two fills clears RetrySell, and OnSessionOpen
+    // finishes a deferred sell if a gate close stops partway before the open.
+    {
+        MaCrossover strategy(Params());
+        FakeContext context;
+        for (const char* close : {"10", "10", "10", "20"}) {
+            Feed(strategy, context, close);
+        }
+        types::Fill buy = FillOf(Side::kBuy);
+        buy.order_id = "order-1";
+        buy.quantity = D("0.5");
+        strategy.OnFill(context, buy);
+
+        context.venue.closing_symbols.insert("BTC/USD");
+        types::Fill gate1 = FillOf(Side::kSell);
+        gate1.order_id = "gate-1";
+        gate1.quantity = D("0.2");
+        strategy.OnFill(context, gate1);
+        Feed(strategy, context, "20");
+        Feed(strategy, context, "5");  // fast 12.5 < slow 15 -> RetrySell
+        EXPECT_EQ(context.venue.orders.size(), 1u);
+
+        types::Fill gate2 = gate1;
+        gate2.quantity = D("0.3");
+        strategy.OnFill(context, gate2);
+        context.venue.closing_symbols.clear();
+        strategy.OnSessionOpen(context);
+        EXPECT_EQ(context.venue.orders.size(), 1u);
+    }
+
+    // 4. Sell() that triggers RiskGatedVenue::Close() inside Admit() latches
+    // RetrySell and still exits what remains if the close cancels partway after
+    // fast crosses back above slow.
+    {
+        class ActiveRecordingVenue : public RecordingVenue {
+           public:
+            types::Result<types::OrderAcknowledgement> PlaceOrder(
+                const types::OrderRequest& request) override {
+                auto ack = RecordingVenue::PlaceOrder(request);
+                if (ack && types::IsActive(ack->state)) {
+                    types::OrderStatus st;
+                    st.order_id = ack->order_id;
+                    st.symbol = request.symbol;
+                    st.side = request.side;
+                    st.type = request.type;
+                    st.quantity = request.quantity;
+                    st.state = ack->state;
+                    order_states[ack->order_id] = st;
+                }
+                return ack;
+            }
+        };
+
+        auto inner = std::make_shared<ActiveRecordingVenue>();
+        trading::RiskLimits limits;
+        limits.max_loss_per_position = D("10");
+        limits.watch_interval = std::chrono::minutes(5);
+        types::Timestamp now = types::FromEpochSeconds(86400LL * 10);
+        trading::RiskGatedVenue gate(inner, limits, [&] { return now; });
+
+        class GateContext : public FakeContext {
+           public:
+            GateContext(trading::TradingVenue& v, types::Timestamp& t)
+                : gated(v), clock(t) {}
+            types::Timestamp Now() const override { return clock; }
+            trading::TradingVenue& Venue() override { return gated; }
+            trading::TradingVenue& gated;
+            types::Timestamp& clock;
+        } ctx(gate, now);
+
+        MaCrossover strategy(Params());
+        gate.NoteReferencePrice("BTC/USD", D("100"));
+        for (const char* close : {"10", "10", "10", "20"}) {
+            Feed(strategy, ctx, close);
+        }
+        ASSERT_EQ(inner->orders.size(), 1u);
+
+        types::Fill buy = FillOf(Side::kBuy);
+        buy.fill_id = "f-buy";
+        buy.order_id = "order-1";
+        buy.quantity = D("0.5");
+        buy.price = D("100");
+        buy.fee_asset = "USD";
+        buy.time = now;
+        inner->fills.push_back(buy);
+        inner->order_states["order-1"].state = types::OrderState::kFilled;
+        inner->positions = {
+            types::Position{"BTC/USD", D("0.5"), D("100"), D("0")}};
+        strategy.OnFill(ctx, buy);
+        Feed(strategy, ctx, "20");
+
+        // Price drops within watch_interval so NoteReferencePrice skips Watch;
+        // OnBar's Sell() enters Admit -> Watch -> Close(), which starts order-2
+        // and refuses MaCrossover's competing sell.
+        now += std::chrono::seconds(1);
+        gate.NoteReferencePrice("BTC/USD", D("5"));
+        EXPECT_FALSE(gate.ClosingPosition("BTC/USD"));
+        Feed(strategy, ctx, "5");  // fast 12.5 < slow 15
+        ASSERT_EQ(inner->orders.size(), 2u);
+        EXPECT_EQ(inner->orders[1].side, Side::kSell);
+        EXPECT_EQ(inner->orders[1].quantity, D("0.5"));
+
+        // Gate close order-2 fills 0.2 and cancels partway.
+        types::Fill part = FillOf(Side::kSell);
+        part.fill_id = "f-gate-1";
+        part.order_id = "order-2";
+        part.quantity = D("0.2");
+        part.price = D("5");
+        part.fee_asset = "USD";
+        part.time = now;
+        inner->fills.push_back(part);
+        inner->positions[0].quantity = D("0.3");
+        types::OrderStatus cancelled;
+        cancelled.order_id = "order-2";
+        cancelled.symbol = "BTC/USD";
+        cancelled.side = Side::kSell;
+        cancelled.type = types::OrderType::kMarket;
+        cancelled.state = types::OrderState::kCancelled;
+        cancelled.quantity = D("0.5");
+        cancelled.filled_quantity = D("0.2");
+        inner->order_states["order-2"] = cancelled;
+        strategy.OnFill(ctx, part);
+
+        // Price and fast MA jump back above slow, yet latched RetrySell still
+        // exits the remaining 0.3 once the cancelled gate close clears.
+        now += std::chrono::seconds(1);
+        gate.NoteReferencePrice("BTC/USD", D("95"));
+        Feed(strategy, ctx, "95");
+        ASSERT_EQ(inner->orders.size(), 3u);
+        EXPECT_EQ(inner->orders[2].side, Side::kSell);
+        EXPECT_EQ(inner->orders[2].quantity, D("0.3"));
+    }
 }
 
 }  // namespace

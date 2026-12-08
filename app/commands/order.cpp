@@ -82,6 +82,9 @@ class TestEndpointVenue final : public trading::TradingVenue {
     bool OwnsClientOrderId(std::string_view client_order_id) const override {
         return mVenue->OwnsClientOrderId(client_order_id);
     }
+    bool ClosingPosition(const types::Symbol& symbol) const override {
+        return mVenue->ClosingPosition(symbol);
+    }
 
    private:
     std::shared_ptr<trading::TradingVenue> mVenue;

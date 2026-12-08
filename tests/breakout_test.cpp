@@ -9,7 +9,12 @@
 
 #include "kestrel/backtest/backtest.hpp"
 #include "kestrel/backtest/replay_data_source.hpp"
+#include "kestrel/strategy/runner.hpp"
+#include "kestrel/trading/risk_gate.hpp"
 #include "kestrel/trading/session_gated_venue.hpp"
+#include "kestrel/types/market_hours.hpp"
+#include "error_lines.hpp"
+#include "gate_close_fakes.hpp"
 #include "strategy_fakes.hpp"
 #include "test_helpers.hpp"
 
@@ -1097,6 +1102,82 @@ TEST(Breakout, PlacesTheStopAgainWhenTheUnansweredOneIsNotOpen) {
     Feed(strategy, context, kQuietBar);  // GetOpenOrders: nothing
     ASSERT_EQ(context.venue.orders.size(), 2u);
     EXPECT_EQ(context.venue.orders[1].type, types::OrderType::kStop);
+}
+
+TEST(Breakout, AnUnansweredStopIsNotLookedForWhileTheRiskGateCloses) {
+    Breakout strategy(Params());
+    FakeContext context;
+    LongWithAnUnansweredStop(strategy, context);
+    // The risk gate is closing the position: its market sell is among the
+    // open orders, and is not the stop that got no answer.
+    context.venue.closing_position = true;
+    context.venue.open_orders = {
+        OpenOrder("gate-1", Side::kSell, types::OrderType::kMarket, "1")};
+    Feed(strategy, context, kQuietBar);
+    EXPECT_TRUE(context.venue.cancels.empty());
+    EXPECT_TRUE(context.tracked_orders.empty());
+    EXPECT_EQ(context.venue.orders.size(), 1u);
+
+    // Its close sells 0.4 and ends. The next bar finds no stop at the venue
+    // and places one for the 0.6 left.
+    strategy.OnFill(context, FillOf("gate-1", Side::kSell, "0.4", "12"));
+    context.venue.closing_position = false;
+    context.venue.open_orders.clear();
+    Feed(strategy, context, kQuietBar);
+    EXPECT_TRUE(context.venue.cancels.empty());
+    ASSERT_EQ(context.venue.orders.size(), 2u);
+    EXPECT_EQ(context.venue.orders[1].type, types::OrderType::kStop);
+    EXPECT_EQ(context.venue.orders[1].quantity, D("0.6"));
+}
+
+// A venue behind a risk gate that begins closing the position as it checks
+// a market sell, and refuses it for that.
+class ClosesAtTheSell : public kestrel::testing::RecordingVenue {
+   public:
+    types::Result<types::OrderAcknowledgement> PlaceOrder(
+        const types::OrderRequest& request) override {
+        if (trip && request.type == types::OrderType::kMarket) {
+            trip = false;
+            closing_position = true;
+            return types::MakeError(types::ErrorCategory::kRejected,
+                                    "risk: position is already being closed");
+        }
+        return RecordingVenue::PlaceOrder(request);
+    }
+    bool trip = false;
+};
+
+class GatedContext : public FakeContext {
+   public:
+    trading::TradingVenue& Venue() override { return gated; }
+    ClosesAtTheSell gated;
+};
+
+TEST(Breakout, AnExitRefusedAsTheRiskGateBeginsClosingIsStillOwed) {
+    Breakout strategy(Params());
+    GatedContext context;
+    context.gated.cancel_result.emplace(trading::CancelOutcome::kCancelled);
+    Feed(strategy, context);  // the entry: order-1
+    strategy.OnFill(context, FillOf("order-1", Side::kBuy, "1", "13.01"));
+    ASSERT_EQ(context.gated.orders.size(), 2u);  // and its stop: order-2
+
+    // A close past the target (15.01): the exit's order is what makes the
+    // gate measure its loss limit, close the position and refuse the exit.
+    context.gated.trip = true;
+    Feed(strategy, context, {"13", "15.5", "13", "15.2"});
+    EXPECT_EQ(context.gated.orders.size(), 2u);
+    EXPECT_TRUE(context.gated.closing_position);
+
+    // The gate's close sells 0.4 and ends. The next bar closes under the
+    // target, so nothing says to sell but the exit that was refused: the
+    // 0.6 left is sold, not given a stop and kept.
+    strategy.OnFill(context, FillOf("gate-1", Side::kSell, "0.4", "15"));
+    context.gated.closing_position = false;
+    Feed(strategy, context, {"15", "15", "14", "14.5"});
+    ASSERT_EQ(context.gated.orders.size(), 3u);
+    EXPECT_EQ(context.gated.orders[2].type, types::OrderType::kMarket);
+    EXPECT_EQ(context.gated.orders[2].side, Side::kSell);
+    EXPECT_EQ(context.gated.orders[2].quantity, D("0.6"));
 }
 
 // Long 1 at 13.01 with resting_target, its pair placed without an answer
@@ -5158,5 +5239,288 @@ TEST(Breakout, PostEntryAndPostExitDustAreTreatedAsFlatWithoutAStop) {
         EXPECT_TRUE(errors.empty());
     }
 }
+
+namespace {
+
+// A risk gate closing a breakout's position in two parts, through the whole
+// Runner stack on a venue that shorts (so a competing sell would open one).
+// The gate cancels the protective stop and refuses a replacement and a market
+// exit while its close works; the breakout must end where the venue does.
+class BreakoutGateClose : public ::testing::Test {
+   protected:
+    static constexpr std::chrono::minutes kStep{1};
+
+    // Long 10 SPY from 13.01 with the stop resting at 10.98 (ord-2), then,
+    // ten seconds into the second bar after the entry, a quote at 11.5: a
+    // loss of 15.1 against max_loss_per_position of 15, so the gate has
+    // cancelled the stop and its close (ord-3) rests unfilled.
+    void SetUp() override {
+        auto hours = std::make_shared<const types::MarketHours>(
+            std::make_shared<types::UsEquityCalendar>(), false);
+        data = std::make_shared<kestrel::testing::GateCloseDataSource>(hours);
+        // Ranges of 4, 3, 5 and 4; the first bar fed (range 2) is then an
+        // NR4 with its high at 13 and its low at 11.
+        now = *types::ParseIso8601("2026-01-07T14:30:00Z");
+        for (const auto& [high, low] :
+             std::vector<std::pair<const char*, const char*>>{
+                 {"14", "10"}, {"13", "10"}, {"15", "10"}, {"14", "10"}}) {
+            types::Bar bar;
+            bar.open_time = now;
+            bar.open = bar.close = D("12");
+            bar.high = D(high);
+            bar.low = D(low);
+            bar.volume = D("10");
+            data->history.push_back(bar);
+            now += kStep;
+        }
+        venue = std::make_shared<kestrel::testing::StagedMarginVenue>();
+        venue->clock = [this] { return now; };
+
+        BreakoutParams params;
+        params.symbol = "SPY";
+        params.quantity = D("10");
+        params.timeframe = Timeframe::kM1;
+        params.target_multiple = D("0");
+        params.max_hold_bars = max_hold_bars;
+
+        trading::RiskLimits risk;
+        risk.shorts = true;
+        risk.watch_interval = std::chrono::milliseconds::zero();
+        risk.max_loss_per_position = D("15");
+
+        RunnerOptions options;
+        options.risk = risk;
+        options.trade_log = std::make_shared<kestrel::testing::FakeTradeLog>();
+        options.fill_poll_interval = std::chrono::milliseconds::zero();
+        options.holdings_check_interval = std::chrono::milliseconds::zero();
+
+        auto breakout = std::make_unique<Breakout>(params);
+        strategy = breakout.get();
+        runner = std::make_unique<Runner>(data, venue, std::move(breakout),
+                                          options, [this] { return now; });
+        ASSERT_OK(runner->Begin());
+
+        now += kStep;
+        Quote("12");
+        Bar("12", "13", "11", "12");
+        ASSERT_EQ(venue->orders.size(), 1u);
+        ASSERT_EQ(venue->orders[0].side, Side::kBuy);
+        ASSERT_EQ(venue->orders[0].stop_price, D("13.01"));
+
+        now += std::chrono::seconds(10);
+        venue->FillPart("ord-1", D("10"), D("13.01"));
+        runner->Drain();
+        ASSERT_EQ(venue->orders.size(), 2u);
+        ASSERT_EQ(venue->orders[1].side, Side::kSell);
+        ASSERT_EQ(venue->orders[1].stop_price, D("10.98"));
+
+        // A quiet bar, so that the next one counts as a bar held.
+        now += std::chrono::seconds(50);
+        Quote("13");
+        Bar("13", "13.1", "12.9", "13");
+        ASSERT_EQ(venue->orders.size(), 2u);
+
+        venue->stage_market_sells = true;
+        now += std::chrono::seconds(10);
+        Quote("11.5");
+        ASSERT_EQ(venue->orders.size(), 3u);
+        ASSERT_EQ(venue->orders[2].type, types::OrderType::kMarket);
+        ASSERT_EQ(venue->orders[2].side, Side::kSell);
+        ASSERT_EQ(venue->orders[2].quantity, D("10"));
+        ASSERT_TRUE(runner->RiskGate()->ClosingPosition("SPY"));
+        ASSERT_TRUE(RestingSells().size() == 1 &&
+                    RestingSells()[0].order_id == "ord-3");
+    }
+    void TearDown() override { runner->End(); }
+
+    void Quote(const char* price) {
+        types::Quote quote;
+        quote.symbol = "SPY";
+        quote.venue = "gate-feed";
+        quote.received_time = now;
+        quote.bid = quote.ask = quote.last = D(price);
+        data->quote_cb(quote);
+        runner->Drain();
+    }
+    // A bar closing now.
+    void Bar(const char* open, const char* high, const char* low,
+             const char* close) {
+        types::Bar bar;
+        bar.open_time = now - kStep;
+        bar.open = D(open);
+        bar.high = D(high);
+        bar.low = D(low);
+        bar.close = D(close);
+        bar.volume = D("10");
+        data->bar_cb("SPY", Timeframe::kM1, bar);
+        runner->Drain();
+    }
+    types::Decimal StrategyHolds() const {
+        return strategy->HeldPositions()->at("SPY");
+    }
+    // The venue's resting sell orders: what could still sell the position.
+    std::vector<types::OrderStatus> RestingSells() const {
+        std::vector<types::OrderStatus> out;
+        for (const auto& order : venue->open_orders) {
+            if (order.side == Side::kSell && types::IsActive(order.state)) {
+                out.push_back(order);
+            }
+        }
+        return out;
+    }
+
+    std::size_t max_hold_bars = 0;  // set before SetUp
+    kestrel::testing::ErrorLines errors;
+    types::Timestamp now;
+    std::shared_ptr<kestrel::testing::GateCloseDataSource> data;
+    std::shared_ptr<kestrel::testing::StagedMarginVenue> venue;
+    std::unique_ptr<Runner> runner;
+    const Breakout* strategy = nullptr;
+};
+
+TEST_F(BreakoutGateClose, NothingCompetesWithACloseFillingInParts) {
+    // The first part fills, then a bar closes above the stop's level with the
+    // close still working: neither a new stop nor a market exit reaches the
+    // venue.
+    now += std::chrono::seconds(5);
+    venue->FillPart("ord-3", D("4"), D("11.5"));
+    runner->Drain();
+    EXPECT_EQ(venue->orders.size(), 3u);
+
+    now += std::chrono::seconds(45);
+    Bar("11.5", "11.7", "11.4", "11.6");
+    EXPECT_EQ(venue->orders.size(), 3u);
+    EXPECT_EQ(venue->HeldQuantity("SPY"), D("6"));
+    EXPECT_EQ(StrategyHolds(), D("6"));
+    EXPECT_TRUE(runner->RiskGate()->ClosingPosition("SPY"));
+    // It asked first: the gate refused nothing, and nothing was an error.
+    EXPECT_EQ(errors.Count(""), 0u);
+
+    // The rest fills: flat at the venue and in the strategy, nothing resting.
+    now += std::chrono::seconds(1);
+    venue->FillPart("ord-3", D("6"), D("11.5"));
+    runner->Drain();
+    EXPECT_EQ(venue->HeldQuantity("SPY"), D("0"));
+    EXPECT_EQ(StrategyHolds(), D("0"));
+    EXPECT_TRUE(RestingSells().empty());
+    EXPECT_FALSE(runner->RiskGate()->ClosingPosition("SPY"));
+
+    // And it stays so: the later bars sell nothing more.
+    for (int i = 0; i < 3; ++i) {
+        now += kStep;
+        Bar("11.6", "13.6", "9.6", "11.6");
+    }
+    EXPECT_EQ(venue->HeldQuantity("SPY"), D("0"));
+    EXPECT_TRUE(RestingSells().empty());
+    for (std::size_t i = 3; i < venue->orders.size(); ++i) {
+        EXPECT_NE(venue->orders[i].side, Side::kSell) << "order " << i + 1;
+    }
+}
+
+TEST_F(BreakoutGateClose, AClosesCancelledPartwayLeavesTheRestProtectedOrSold) {
+    // The close sells 4 and is then cancelled with 6 left. The breakout must
+    // not leave the 6 unprotected, nor sell more than the 6.
+    now += std::chrono::seconds(5);
+    venue->FillPart("ord-3", D("4"), D("11.5"));
+    runner->Drain();
+    now += std::chrono::seconds(5);
+    venue->stage_market_sells = false;
+    venue->fill_price = D("11.6");
+    ASSERT_OK(venue->CancelOrder("ord-3"));
+    runner->Drain();
+    EXPECT_FALSE(runner->RiskGate()->ClosingPosition("SPY"));
+
+    // The next bar puts the stop back, for the 6 and at the same level.
+    now += std::chrono::seconds(40);
+    Quote("11.6");
+    Bar("11.6", "11.7", "11.5", "11.6");
+    EXPECT_EQ(venue->HeldQuantity("SPY"), D("6"));
+    EXPECT_EQ(StrategyHolds(), D("6"));
+    ASSERT_EQ(RestingSells().size(), 1u);
+    EXPECT_EQ(RestingSells()[0].type, types::OrderType::kStop);
+    EXPECT_EQ(RestingSells()[0].quantity, D("6"));
+    EXPECT_EQ(RestingSells()[0].stop_price, D("10.98"));
+    EXPECT_EQ(errors.Count(""), 0u);
+
+    // And it rests alone on the bars after.
+    for (int i = 0; i < 2; ++i) {
+        now += kStep;
+        Quote("11.6");
+        Bar("11.6", "11.7", "11.5", "11.6");
+    }
+    EXPECT_EQ(venue->HeldQuantity("SPY"), D("6"));
+    EXPECT_EQ(RestingSells().size(), 1u);
+}
+
+// The same, with an exit of the breakout's own falling due while the close
+// works (max_hold_bars = 1: the first bar after the entry).
+class BreakoutGateCloseWithAnExitDue : public BreakoutGateClose {
+   protected:
+    BreakoutGateCloseWithAnExitDue() { max_hold_bars = 1; }
+};
+
+TEST_F(BreakoutGateCloseWithAnExitDue, TheExitWaitsForTheCloseAndIsNotNeeded) {
+    now += std::chrono::seconds(5);
+    venue->FillPart("ord-3", D("4"), D("11.5"));
+    runner->Drain();
+
+    // Held long enough, with the close's order still working: no market
+    // sell of its own beside it.
+    now += std::chrono::seconds(45);
+    Bar("11.5", "11.7", "11.4", "11.6");
+    EXPECT_EQ(venue->orders.size(), 3u);
+    EXPECT_EQ(venue->HeldQuantity("SPY"), D("6"));
+    EXPECT_EQ(errors.Count(""), 0u);
+
+    now += std::chrono::seconds(1);
+    venue->FillPart("ord-3", D("6"), D("11.5"));
+    runner->Drain();
+    EXPECT_EQ(venue->HeldQuantity("SPY"), D("0"));
+    EXPECT_EQ(StrategyHolds(), D("0"));
+
+    // The exit that waited has nothing left to sell.
+    for (int i = 0; i < 2; ++i) {
+        now += kStep;
+        Bar("11.6", "13.6", "9.6", "11.6");
+    }
+    EXPECT_EQ(venue->HeldQuantity("SPY"), D("0"));
+    for (std::size_t i = 3; i < venue->orders.size(); ++i) {
+        EXPECT_NE(venue->orders[i].side, Side::kSell) << "order " << i + 1;
+    }
+}
+
+TEST_F(BreakoutGateCloseWithAnExitDue, TheExitSellsWhatACancelledCloseLeft) {
+    now += std::chrono::seconds(5);
+    venue->FillPart("ord-3", D("4"), D("11.5"));
+    runner->Drain();
+    kestrel::testing::ErrorLines warnings(spdlog::level::warn);
+    now += std::chrono::seconds(45);
+    Bar("11.5", "11.7", "11.4", "11.6");
+    ASSERT_EQ(venue->orders.size(), 3u);
+    EXPECT_EQ(warnings.Count("exit (held long enough) deferred: the risk "
+                             "gate is closing the position"),
+              1u);
+
+    // The close is cancelled with 6 left: the exit that waited sells them on
+    // the next bar, and no more.
+    now += std::chrono::seconds(5);
+    venue->stage_market_sells = false;
+    venue->fill_price = D("11.6");
+    ASSERT_OK(venue->CancelOrder("ord-3"));
+    runner->Drain();
+    now += std::chrono::seconds(55);
+    Quote("11.6");
+    Bar("11.6", "11.7", "11.5", "11.6");
+    ASSERT_EQ(venue->orders.size(), 4u);
+    EXPECT_EQ(venue->orders[3].type, types::OrderType::kMarket);
+    EXPECT_EQ(venue->orders[3].side, Side::kSell);
+    EXPECT_EQ(venue->orders[3].quantity, D("6"));
+    EXPECT_EQ(venue->HeldQuantity("SPY"), D("0"));
+    EXPECT_EQ(StrategyHolds(), D("0"));
+    EXPECT_TRUE(RestingSells().empty());
+    EXPECT_EQ(errors.Count(""), 0u);
+}
+
+}  // namespace
 
 }  // namespace kestrel::strategy

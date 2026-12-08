@@ -115,9 +115,11 @@ the fills (an order filled in parts is one entry or exit), takes a fee in the
 coin off what is held and sells in whole lots. Pass it every `OnFill` and
 `OnOrderUpdate`; it reports when the position was entered or exited. It can
 also keep an optional resting sell-stop (`SetStop`, `SyncStop`, `Tick`),
-cancelling it before a market exit, and reconcile a saved position and open
-stop across a restart (`Restore`). Smaller helpers (`Submit`, `RoundDownToLot`,
-`ReceivedOnBuy`, `ClosedUnfilled`) are in
+cancelling it before a market exit, reconcile a saved position and open stop
+across a restart (`Restore`), stay long in what remains after a partial sale
+by another order, and defer exits and replacement stops while
+`Venue().ClosingPosition(symbol)` reports an active risk-gate close. Smaller
+helpers (`Submit`, `RoundDownToLot`, `ReceivedOnBuy`, `ClosedUnfilled`) are in
 `include/kestrel/strategy/orders.hpp`.
 
 ## 3. Rules to follow
@@ -168,8 +170,10 @@ stop across a restart (`Restore`). Smaller helpers (`Submit`, `RoundDownToLot`,
   order that breaks a limit comes back as an error. After a loss, drawdown or
   order-count limit trips, only orders that reduce a position are allowed.
   Only `max_drawdown_close` and `max_loss_per_position` close a position for
-  you (see [configuration.md](configuration.md)); otherwise do that in the
-  strategy, as `MarketMaker`'s protection rules do.
+  you (see [configuration.md](configuration.md)), refusing competing reducing
+  orders on that symbol while the close order is working
+  (`ClosingPosition(symbol)`); otherwise do that in the strategy, as
+  `MarketMaker`'s protection rules do.
 
 ## 4. Register it
 

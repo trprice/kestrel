@@ -870,6 +870,12 @@ Breakout::ReconcileOutcome Breakout::ReconcileUnansweredClosers(
     if (mUnansweredCloser == UnansweredCloser::kNone && !mUnansweredExit) {
         return ReconcileOutcome::kClear;
     }
+    if (context.Venue().ClosingPosition(mParams.symbol)) {
+        // The risk gate's own close is among the open orders, and would be
+        // taken for the unanswered one and adopted or cancelled: the open
+        // orders are looked at once its close is over.
+        return ReconcileOutcome::kDeferred;
+    }
     auto open = context.Venue().GetOpenOrders();
     if (!open) {
         // Never fall back to placing blindly: on a margin or paper-short venue
@@ -1138,6 +1144,16 @@ Breakout::StopPlacement Breakout::PlaceStop(Context& context,
             mHeld.ToString());
         return StopPlacement::kDeferred;
     }
+    if (context.Venue().ClosingPosition(mParams.symbol)) {
+        // The risk gate is closing the position and refuses a stop beside its
+        // own order: the stop goes back on the next bar, if the close leaves
+        // anything held.
+        Log(context).Warn(
+            "the risk gate is closing the position: {} held without a "
+            "protective stop until its order is done",
+            mHeld.ToString());
+        return StopPlacement::kDeferred;
+    }
     mStopMoved = false;  // placed at mLevels->stop, or retried next bar
     const Decimal quantity = ClosingQuantity(context);
     // With an exit due or the target partly hit, the stop rests alone: a
@@ -1346,6 +1362,18 @@ void Breakout::Exit(Context& context, const char* why) {
         }
         return;
     }
+    if (context.Venue().ClosingPosition(mParams.symbol)) {
+        // The risk gate is closing the position and refuses another order
+        // that would: this exit goes on the next bar, if the close leaves
+        // anything held.
+        if (mState == State::kLong) {
+            mExitDue = why;
+            Log(context).Warn(
+                "exit ({}) deferred: the risk gate is closing the position",
+                why);
+        }
+        return;
+    }
     if (!mStopId.empty()) {
         const auto cancelled = context.Venue().CancelOrder(mStopId);
         if (cancelled && *cancelled == trading::CancelOutcome::kAlreadyFilled) {
@@ -1473,8 +1501,11 @@ void Breakout::Exit(Context& context, const char* why) {
             PlaceStop(context, true);
             return;
         }
+        // Also owed if the risk gate began closing the position as it
+        // checked this order, and refused it for that: its close may not
+        // sell everything.
         if (ack.error().category == types::ErrorCategory::kRateLimit ||
-            mFlattenTrade) {
+            mFlattenTrade || context.Venue().ClosingPosition(mParams.symbol)) {
             mExitDue = why;
         }
     } else {

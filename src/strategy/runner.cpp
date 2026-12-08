@@ -255,6 +255,9 @@ class TimedVenue final : public trading::TradingVenue {
                            const std::string& oco_id = {}) override {
         mVenue->ClaimPendingOrder(order_id, client_order_id, oco_id);
     }
+    bool ClosingPosition(const types::Symbol& symbol) const override {
+        return mVenue->ClosingPosition(symbol);
+    }
 
    private:
     static constexpr auto kMaxAckSkewLatency = std::chrono::seconds(2);
@@ -889,6 +892,9 @@ class OrderTracker : public trading::TradingVenue {
                            const std::string& client_order_id = {},
                            const std::string& oco_id = {}) override {
         mVenue->ClaimPendingOrder(order_id, client_order_id, oco_id);
+    }
+    bool ClosingPosition(const types::Symbol& symbol) const override {
+        return mVenue->ClosingPosition(symbol);
     }
 
     static std::string NormSymbol(std::string_view symbol) {
