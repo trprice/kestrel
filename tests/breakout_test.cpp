@@ -4,11 +4,14 @@
 
 #include <algorithm>
 #include <array>
+#include <filesystem>
 #include <memory>
 #include <vector>
 
 #include "kestrel/backtest/backtest.hpp"
 #include "kestrel/backtest/replay_data_source.hpp"
+#include "kestrel/config/configuration.hpp"
+#include "kestrel/factory.hpp"
 #include "kestrel/strategy/runner.hpp"
 #include "kestrel/trading/risk_gate.hpp"
 #include "kestrel/trading/session_gated_venue.hpp"
@@ -2926,6 +2929,204 @@ TEST(Breakout, AnAtrStopAsksForSixPeriodsOfWarmup) {
     EXPECT_EQ(Breakout(params).Needs().warmup_bars, 85u);  // 6 * 14 + 1
 }
 
+TEST(Breakout, TrailAtrAsksForSixPeriodsOfWarmup) {
+    auto params = Params();
+    params.trail_bars = 22;
+    EXPECT_EQ(Breakout(params).Needs().warmup_bars, 22u);
+    params.trail_atr = D("3");
+    EXPECT_EQ(Breakout(params).Needs().warmup_bars, 85u);  // 6 * 14 + 1
+    params.atr_bars = 3;
+    EXPECT_EQ(Breakout(params).Needs().warmup_bars, 22u);  // max(22, 19)
+}
+
+TEST(Breakout,
+     ChandelierTrailRaisesFromHighestCloseAndNeverLowersOrCrossesClose) {
+    // FakeContext hours 0..4 have 2-bar ATR = 3; NR4 arms at 13.01 with
+    // setup-low initial stop 10.98 (atr_stop = 0).
+    auto params = NoTarget();
+    params.atr_bars = 2;
+    params.trail_bars = 4;
+    params.trail_atr = D("1.5");
+    Breakout strategy(params);
+    FakeContext context;
+    context.venue.cancel_result = trading::CancelOutcome::kCancelled;
+    Feed(strategy, context);  // order-1: buy-stop 13.01
+    strategy.OnFill(context, FillOf("order-1", Side::kBuy, "1", "13.01"));
+    ASSERT_EQ(context.venue.orders.size(), 2u);
+    EXPECT_EQ(context.venue.orders[1].stop_price, D("10.98"));
+
+    // Hour 5: TR = 3.1, ATR = 3.05, highest close = 15.0; 15.0 - 1.5 * 3.05 =
+    // 10.425 -> 10.42 <= 10.98, so the initial stop stays.
+    Feed(strategy, context, {"12.8", "15.1", "12.8", "15.0"});
+    EXPECT_EQ(context.venue.orders.size(), 2u);
+
+    // Hour 6: TR = 2.1, ATR = 2.575, highest close = 16.5; 16.5 - 1.5 * 2.575
+    // = 12.6375 -> rounded down to 12.63 (not 12.64, and without
+    // stop_buffer_bps).
+    Feed(strategy, context, {"15.0", "16.7", "14.6", "16.5"});
+    EXPECT_EQ(context.venue.cancels, std::vector<std::string>{"order-2"});
+    ASSERT_EQ(context.venue.orders.size(), 3u);
+    EXPECT_EQ(context.venue.orders[2].side, Side::kSell);
+    EXPECT_EQ(context.venue.orders[2].type, types::OrderType::kStop);
+    EXPECT_EQ(context.venue.orders[2].stop_price, D("12.63"));
+
+    // Hour 7: pullback to 14.0 with wide range (TR = 4.0, ATR = 3.2875 ->
+    // candidate 11.56): never lowers the resting stop.
+    Feed(strategy, context, {"16.4", "17.0", "13.0", "14.0"});
+    EXPECT_EQ(context.venue.orders.size(), 3u);
+
+    // Hour 8: closes at 13.35 while 16.5 is still in the 4-bar window (TR =
+    // 0.9, ATR = 2.09375 -> candidate 16.5 - 3.140625 = 13.359375 -> 13.35 ==
+    // bar.close): never places a sell-stop at or above bar.close.
+    Feed(strategy, context, {"13.35", "13.35", "13.1", "13.35"});
+    EXPECT_EQ(context.venue.orders.size(), 3u);
+
+    // Hour 9: closes lower at 13.2 with narrow range (hours 6..9 still hold
+    // 16.5; TR = 0.25, ATR = 1.171875 -> candidate 14.74 > 13.2): still >=
+    // bar.close, so still held at 12.63.
+    Feed(strategy, context, {"13.3", "13.35", "13.1", "13.2"});
+    EXPECT_EQ(context.venue.orders.size(), 3u);
+
+    // Hour 10: closes at 16.0 (hours 7..10 highest close = 16.0; TR = 2.8, ATR
+    // = 1.9859375 -> 16.0 - 2.97890625 = 13.02109375 -> 13.02 < 16.0): raised
+    // from 12.63 to 13.02.
+    Feed(strategy, context, {"13.5", "16.0", "13.5", "16.0"});
+    ASSERT_EQ(context.venue.orders.size(), 4u);
+    EXPECT_EQ(context.venue.orders[3].stop_price, D("13.02"));
+}
+
+TEST(Breakout, ChandelierTrailInteractsWithBreakevenAndRestingTarget) {
+    // UpThenBack: in at 13.01 (stop 10.98, risk 2.03); hour 5 ATR = 2.5,
+    // hour 6 closes at 15.1 with ATR = 2.25.
+    // 1. Chandelier alone (trail_atr = 1.2 -> 15.1 - 2.7 = 12.4) sells at
+    // 12.4 in hour 7.
+    auto trail = NoTarget();
+    trail.atr_bars = 2;
+    trail.trail_bars = 2;
+    trail.trail_atr = D("1.2");
+    const auto trail_trades = Backtest(UpThenBack(), trail);
+    ASSERT_EQ(trail_trades.size(), 2u);
+    EXPECT_EQ(trail_trades[1].price, D("12.4"));
+
+    // 2. With breakeven_r = 1 (13.01 > 12.4), breakeven wins.
+    auto even_wins = trail;
+    even_wins.breakeven_r = D("1");
+    const auto even_trades = Backtest(UpThenBack(), even_wins);
+    ASSERT_EQ(even_trades.size(), 2u);
+    EXPECT_EQ(even_trades[1].price, D("13.01"));
+
+    // 3. With tighter trail_atr = 0.8 (15.1 - 1.8 = 13.3 > 13.01), chandelier
+    // beats breakeven.
+    auto trail_wins = even_wins;
+    trail_wins.trail_atr = D("0.8");
+    const auto tighter_trades = Backtest(UpThenBack(), trail_wins);
+    ASSERT_EQ(tighter_trades.size(), 2u);
+    EXPECT_EQ(tighter_trades[1].price, D("13.3"));
+
+    // 4. A pre-entry spike still inside trail_bars that puts the chandelier
+    // candidate >= bar.close must not suppress a valid breakeven raise.
+    auto pre_spike = NoTarget();
+    pre_spike.atr_bars = 2;
+    pre_spike.trail_bars = 6;
+    pre_spike.trail_atr = D("0.5");
+    pre_spike.breakeven_r = D("1");
+    FakeContext spike_ctx;
+    spike_ctx.bars.clear();
+    spike_ctx.Add({"30", "31", "26", "30"});  // pre-entry high close of 30
+    spike_ctx.Add({"12", "15", "10", "12"});
+    spike_ctx.Add({"12", "16", "10", "12"});
+    spike_ctx.Add({"12", "15", "10", "12"});
+    spike_ctx.Add({"12", "13", "11", "12"});  // NR4
+    spike_ctx.venue.cancel_result = trading::CancelOutcome::kCancelled;
+    Breakout spike_strategy(pre_spike);
+    Feed(spike_strategy, spike_ctx);
+    spike_strategy.OnFill(spike_ctx,
+                          FillOf("order-1", Side::kBuy, "1", "13.01"));
+    ASSERT_EQ(spike_ctx.venue.orders.size(), 2u);
+    // Close 15.1 triggers breakeven (13.01 < 15.1), while 6-bar highest close
+    // is 30 so chandelier candidate (> 25) exceeds bar.close: stop still
+    // moves to 13.01.
+    Feed(spike_strategy, spike_ctx, {"13.5", "15.5", "13.5", "15.1"});
+    ASSERT_EQ(spike_ctx.venue.orders.size(), 3u);
+    EXPECT_EQ(spike_ctx.venue.orders[2].stop_price, D("13.01"));
+
+    // 5. With resting_target = true, raising the chandelier stop cancels the
+    // old OCO pair and places a new OCO pair at the same target and new stop.
+    auto oco_params = Params();
+    oco_params.target_multiple = D("3");  // target: 13.01 + 6 = 19.01
+    oco_params.resting_target = true;
+    oco_params.atr_bars = 2;
+    oco_params.trail_bars = 4;
+    oco_params.trail_atr = D("1.5");
+    Breakout oco_strategy(oco_params);
+    FakeContext oco_ctx;
+    oco_ctx.venue.oco = true;
+    oco_ctx.venue.cancel_result = trading::CancelOutcome::kCancelled;
+    Feed(oco_strategy, oco_ctx);  // order-1
+    oco_strategy.OnFill(oco_ctx, FillOf("order-1", Side::kBuy, "1", "13.01"));
+    ASSERT_EQ(oco_ctx.venue.orders.size(), 3u);  // order-2 limit, order-3 stop
+    EXPECT_EQ(oco_ctx.venue.orders[1].limit_price, D("19.01"));
+    EXPECT_EQ(oco_ctx.venue.orders[2].stop_price, D("10.98"));
+
+    Feed(oco_strategy, oco_ctx, {"12.8", "15.1", "12.8", "15.0"});
+    EXPECT_EQ(oco_ctx.venue.orders.size(), 3u);
+    Feed(oco_strategy, oco_ctx, {"15.0", "16.7", "14.6", "16.5"});
+    EXPECT_EQ(oco_ctx.venue.cancels, std::vector<std::string>{"order-3"});
+    ASSERT_EQ(oco_ctx.venue.orders.size(), 5u);
+    EXPECT_EQ(oco_ctx.venue.orders[3].type, types::OrderType::kLimit);
+    EXPECT_EQ(oco_ctx.venue.orders[3].limit_price, D("19.01"));
+    EXPECT_EQ(oco_ctx.venue.orders[4].type, types::OrderType::kStop);
+    EXPECT_EQ(oco_ctx.venue.orders[4].stop_price, D("12.63"));
+}
+
+TEST(Breakout, ChandelierTrailSkipsNonPositiveStopLevels) {
+    // 1. Wide trail_atr on a normal trade (15.0 - 6 * 3.05 < 0) leaves the
+    // existing positive stop untouched.
+    auto wide = NoTarget();
+    wide.atr_bars = 2;
+    wide.trail_bars = 3;
+    wide.trail_atr = D("6");
+    Breakout strategy(wide);
+    FakeContext context;
+    context.venue.cancel_result = trading::CancelOutcome::kCancelled;
+    Feed(strategy, context);
+    strategy.OnFill(context, FillOf("order-1", Side::kBuy, "1", "13.01"));
+    Feed(strategy, context, {"12.8", "15.1", "12.8", "15.0"});
+    ASSERT_EQ(context.venue.orders.size(), 2u);
+    EXPECT_EQ(context.venue.orders[1].stop_price, D("10.98"));
+
+    // 2. Even when mLevels->stop starts negative (stop_buffer_bps > 10000), a
+    // negative, zero, or sub-tick raw chandelier level (rounding down to 0) is
+    // skipped rather than placing a <= 0 stop on the venue.
+    auto neg_base = NoTarget();
+    neg_base.stop_buffer_bps = D("11000");  // initial stop: -1.10
+    neg_base.atr_bars = 2;
+    neg_base.trail_bars = 2;
+    neg_base.trail_atr = D("5");
+    Breakout guarded(neg_base);
+    FakeContext guard_ctx;
+    guard_ctx.venue.cancel_result = trading::CancelOutcome::kCancelled;
+    Feed(guarded, guard_ctx);
+    guarded.OnFill(guard_ctx, FillOf("order-1", Side::kBuy, "1", "13.01"));
+    ASSERT_EQ(guard_ctx.venue.orders.size(), 2u);
+    EXPECT_EQ(guard_ctx.venue.orders[1].stop_price, D("-1.10"));
+
+    // TR = 3.0 -> ATR = 3.0; close 14.5 -> raw = -0.50 (> -1.10, skipped).
+    Feed(guarded, guard_ctx, {"12.0", "15.0", "12.0", "14.5"});
+    EXPECT_EQ(guard_ctx.venue.orders.size(), 2u);
+
+    // TR = 3.0 -> ATR = 3.0; close 15.004 -> raw = 0.004, rounds down to 0.00
+    // (> -1.10, still skipped!).
+    Feed(guarded, guard_ctx, {"14.5", "16.0", "13.0", "15.004"});
+    EXPECT_EQ(guard_ctx.venue.orders.size(), 2u);
+
+    // TR = 3.0 -> ATR = 3.0; close 15.02 -> raw = 0.02, rounds to 0.02 (> 0:
+    // now placed!).
+    Feed(guarded, guard_ctx, {"15.0", "16.5", "13.5", "15.02"});
+    ASSERT_EQ(guard_ctx.venue.orders.size(), 3u);
+    EXPECT_EQ(guard_ctx.venue.orders[2].stop_price, D("0.02"));
+}
+
 // Hourly bars with volume: {open, high, low, close, volume}.
 std::shared_ptr<ReplayDataSource> VolumeBars(
     const std::vector<std::array<const char*, 5>>& bars) {
@@ -3374,6 +3575,16 @@ TEST(Breakout, RefusesBadParameters) {
     bad.breakeven_r = D("-1");
     EXPECT_THROW(Breakout{bad}, std::invalid_argument);
     bad = Params();
+    bad.trail_atr = D("-0.5");
+    EXPECT_THROW(Breakout{bad}, std::invalid_argument);
+    bad.trail_bars = 22;
+    EXPECT_THROW(Breakout{bad}, std::invalid_argument);
+    bad = Params();
+    bad.trail_atr = D("3");  // requires trail_bars > 0
+    EXPECT_THROW(Breakout{bad}, std::invalid_argument);
+    bad.trail_bars = 22;
+    EXPECT_NO_THROW(Breakout{bad});
+    bad = Params();
     bad.risk_fraction = D("-0.01");
     EXPECT_THROW(Breakout{bad}, std::invalid_argument);
     bad.risk_fraction = D("0.11");  // above 0.1
@@ -3492,6 +3703,122 @@ TEST(BreakoutShort, ARestingTargetBuysWhereThePriceReachesIt) {
     EXPECT_EQ(trades[1].price, D("9.99"));
 }
 
+TEST(BreakoutShort, ChandelierTrailLowersBuyStopFromLowestClose) {
+    // Mirror of the long chandelier series about 25: hours 0..4 have 2-bar ATR
+    // = 3, NR4 high 14 and low 12 -> short entry sell-stop at 11.99, initial
+    // buy-stop at 14.02.
+    auto params = ShortParams();
+    params.target_multiple = D("0");
+    params.atr_bars = 2;
+    params.trail_bars = 4;
+    params.trail_atr = D("1.5");
+    Breakout strategy(params);
+    FakeContext context;
+    context.bars.clear();
+    for (const auto& b :
+         std::vector<std::array<const char*, 4>>{{"13", "15", "11", "13"},
+                                                 {"13", "15", "12", "13"},
+                                                 {"13", "15", "10", "13"},
+                                                 {"13", "15", "11", "13"},
+                                                 {"13", "14", "12", "13"}}) {
+        context.Add(b);
+    }
+    context.venue.cancel_result = trading::CancelOutcome::kCancelled;
+    Feed(strategy, context);  // order-1: sell-stop 11.99
+    strategy.OnFill(context, FillOf("order-1", Side::kSell, "1", "11.99"));
+    ASSERT_EQ(context.venue.orders.size(), 2u);
+    EXPECT_EQ(context.venue.orders[1].side, Side::kBuy);
+    EXPECT_EQ(context.venue.orders[1].stop_price, D("14.02"));
+
+    // Hour 5: TR = 3.1, ATR = 3.05, lowest close = 10.0; 10.0 + 4.575 = 14.575
+    // -> 14.58 >= 14.02, so the stop is not raised.
+    Feed(strategy, context, {"12.2", "12.2", "9.9", "10.0"});
+    EXPECT_EQ(context.venue.orders.size(), 2u);
+
+    // Hour 6: TR = 2.1, ATR = 2.575, lowest close = 8.5; 8.5 + 3.8625 =
+    // 12.3625 -> rounded UP to 12.37 (strictly above close 8.5).
+    Feed(strategy, context, {"10.0", "10.4", "8.3", "8.5"});
+    EXPECT_EQ(context.venue.cancels, std::vector<std::string>{"order-2"});
+    ASSERT_EQ(context.venue.orders.size(), 3u);
+    EXPECT_EQ(context.venue.orders[2].side, Side::kBuy);
+    EXPECT_EQ(context.venue.orders[2].type, types::OrderType::kStop);
+    EXPECT_EQ(context.venue.orders[2].stop_price, D("12.37"));
+
+    // Hour 7: bounce to 11.0 with wide range (TR = 4.0, ATR = 3.2875 ->
+    // candidate 13.44 > 12.37): never raises the buy-stop.
+    Feed(strategy, context, {"8.6", "12.0", "8.0", "11.0"});
+    EXPECT_EQ(context.venue.orders.size(), 3u);
+
+    // Hour 8: closes at 11.65 (TR = 0.9, ATR = 2.09375 -> candidate 8.5 +
+    // 3.140625 = 11.640625 -> 11.65 == bar.close): never lowers a buy-stop to
+    // at or below bar.close.
+    Feed(strategy, context, {"11.65", "11.9", "11.65", "11.65"});
+    EXPECT_EQ(context.venue.orders.size(), 3u);
+
+    // Hour 9: bounces higher to 11.8 on narrow range (candidate 10.26 < 11.8):
+    // still <= bar.close, so still held at 12.37.
+    Feed(strategy, context, {"11.7", "11.9", "11.65", "11.8"});
+    EXPECT_EQ(context.venue.orders.size(), 3u);
+
+    // End-to-end backtest: short enters at 11.99, lowers stop to 12.37 on
+    // hour 6, and covers at 12.37 when hour 7 rallies through it.
+    AllowShort shorts;
+    const auto trades =
+        Backtest(MirroredNr4Then({{"12.8", "15.1", "12.8", "15.0"},
+                                  {"15.0", "16.7", "14.6", "16.5"},
+                                  {"16.0", "16.5", "12.0", "12.5"}}),
+                 params);
+    ASSERT_EQ(trades.size(), 2u);
+    EXPECT_EQ(trades[0].side, Side::kSell);
+    EXPECT_EQ(trades[0].price, D("11.99"));
+    EXPECT_EQ(trades[1].side, Side::kBuy);
+    EXPECT_EQ(trades[1].price, D("12.37"));
+}
+
+TEST(Breakout, FactoryParsesAndValidatesTrailAtr) {
+    config::LoadOptions opts;
+    opts.getenv = [](const std::string&) -> std::optional<std::string> {
+        return std::nullopt;
+    };
+    opts.base_dir =
+        std::filesystem::temp_directory_path() / "kestrel-no-such-dir";
+    const auto make = [&](const std::string& extra) {
+        const std::string toml =
+            "[general]\n"
+            "provider = 'kraken'\n"
+            "mode = 'paper'\n"
+            "symbols = ['BTC/USD']\n"
+            "[strategy]\n"
+            "symbol = 'BTC/USD'\n"
+            "quantity = 1\n" +
+            extra;
+        auto cfg = config::KrakenConfiguration::Parse(toml, opts);
+        EXPECT_TRUE(cfg.has_value());
+        return CreateStrategy("breakout", *cfg);
+    };
+
+    auto chandelier = make("trail_bars = 22\ntrail_atr = 3\n");
+    ASSERT_OK(chandelier);
+    EXPECT_EQ((*chandelier)->Needs().warmup_bars, 85u);  // 6 * 14 + 1
+
+    auto custom_atr = make("trail_bars = 22\ntrail_atr = 2.5\natr_bars = 10\n");
+    ASSERT_OK(custom_atr);
+    EXPECT_EQ((*custom_atr)->Needs().warmup_bars, 61u);  // 6 * 10 + 1
+
+    auto longer_trail = make("trail_bars = 40\ntrail_atr = 3\natr_bars = 5\n");
+    ASSERT_OK(longer_trail);
+    EXPECT_EQ((*longer_trail)->Needs().warmup_bars, 40u);  // max(40, 31)
+
+    auto zero_atr = make("trail_bars = 0\ntrail_atr = 0\n");
+    ASSERT_OK(zero_atr);
+    EXPECT_EQ((*zero_atr)->Needs().warmup_bars, 4u);
+
+    EXPECT_FALSE(make("trail_atr = 3\n").has_value());
+    EXPECT_FALSE(make("trail_bars = 0\ntrail_atr = 3\n").has_value());
+    EXPECT_FALSE(make("trail_bars = 22\ntrail_atr = -1\n").has_value());
+    EXPECT_FALSE(make("trail_bars = 22\ntrail_atr = 'bad'\n").has_value());
+}
+
 TEST(BreakoutShort, AFailedLongReversesOnceIntoAShort) {
     AllowShort shorts;
     auto params = Params();
@@ -3575,6 +3902,44 @@ TEST(BreakoutShort, ATargetOrARaisedStopDoesNotReverse) {
                                  params);
     ASSERT_EQ(raised.size(), 2u);
     EXPECT_EQ(raised[1].price, D("13.01"));
+}
+
+TEST(BreakoutShort,
+     AChandelierTrailedStopDoesNotReverseButAnUnmovedStopStillDoes) {
+    AllowShort shorts;
+    auto params = NoTarget();
+    params.reverse = true;
+    params.atr_bars = 2;
+    params.trail_bars = 2;
+    params.trail_atr = D("1.2");
+
+    // 1. UpThenBack raises the stop from 10.98 to 12.4 on hour 6: hour 7's
+    // drop hits 12.4 and exits flat without reversing into a short.
+    const auto trailed = Backtest(UpThenBack(), params);
+    ASSERT_EQ(trailed.size(), 2u);
+    EXPECT_EQ(trailed[0].side, Side::kBuy);
+    EXPECT_EQ(trailed[0].price, D("13.01"));
+    EXPECT_EQ(trailed[1].side, Side::kSell);
+    EXPECT_EQ(trailed[1].price, D("12.4"));
+
+    // 2. When hour 5's chandelier candidate (10.8) has not raised the initial
+    // stop (10.98), hour 6 hitting 10.98 still reverses into a short, and the
+    // reversed short then trails its own chandelier buy-stop down to 11.38 on
+    // hour 7 (TR = 4.4, ATR = 3.65, 7 + 1.2 * 3.65 = 11.38 < 13.02).
+    const auto reversed = Backtest(Nr4Then({{"12.5", "14", "12.4", "13.8"},
+                                            {"13", "13.2", "10.5", "11"},
+                                            {"11", "11.2", "6.8", "7.0"},
+                                            {"7.5", "12.0", "7.5", "11.5"}}),
+                                   params, 9);
+    ASSERT_EQ(reversed.size(), 4u);
+    EXPECT_EQ(reversed[0].side, Side::kBuy);
+    EXPECT_EQ(reversed[0].price, D("13.01"));
+    EXPECT_EQ(reversed[1].side, Side::kSell);
+    EXPECT_EQ(reversed[1].price, D("10.98"));
+    EXPECT_EQ(reversed[2].side, Side::kSell);
+    EXPECT_EQ(reversed[2].price, D("10.98"));
+    EXPECT_EQ(reversed[3].side, Side::kBuy);
+    EXPECT_EQ(reversed[3].price, D("11.38"));
 }
 
 TEST(BreakoutShort, AFairValueGapShortsTheBounceAndReversesAnInversionGap) {

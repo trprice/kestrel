@@ -71,6 +71,8 @@ struct BreakoutParams {
     std::size_t volume_bars = 20;
     types::Decimal breakeven_r;  // zero: off
     std::size_t trail_bars = 0;  // zero: off
+    // Zero: lowest low of trail_bars; > 0: highest close less trail_atr ATRs.
+    types::Decimal trail_atr;
     // Zero: every entry buys `quantity`. Else at most this much to lose
     // between the entry and the stop, so `quantity` is a cap.
     types::Decimal risk_per_trade;
@@ -230,8 +232,8 @@ class Breakout : public Strategy {
     // bars without its fill, goes by StillHeld (sold: flat; held: exit again;
     // unknown: wait on).
     void AwaitUnansweredExitFill(Context& context);
-    // Long, on a close that is no exit: raises mLevels->stop as breakeven_r
-    // and trail_bars say, and marks the stop to be moved.
+    // Long, on a close that is no exit: raises mLevels->stop as breakeven_r,
+    // trail_bars and trail_atr say, and marks the stop to be moved.
     void RaiseStop(Context& context, const types::Bar& bar);
     // Moves the resting stop to mLevels->stop (cancel, then place).
     void MoveStop(Context& context);

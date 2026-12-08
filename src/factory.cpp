@@ -696,6 +696,7 @@ Result<StrategyPtr> BuildBreakout(ParamReader& p) {
     Take(p.Number("breakeven_r", params.breakeven_r), params.breakeven_r,
          error);
     Take(p.Whole("trail_bars", params.trail_bars), params.trail_bars, error);
+    Take(p.Number("trail_atr", params.trail_atr), params.trail_atr, error);
     Take(p.Number("risk_per_trade", params.risk_per_trade),
          params.risk_per_trade, error);
     Take(p.Number("risk_fraction", params.risk_fraction), params.risk_fraction,

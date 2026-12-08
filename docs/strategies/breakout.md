@@ -122,13 +122,17 @@ order on the symbol is cancelled while the market is open before placing again
 and tried again on the next bar.
 
 **Moving the stop.** With `breakeven_r` or `trail_bars`, a close that is not
-an exit can raise the stop. The resting stop is cancelled and placed again at
-the new level. A raised stop is never lowered, and never placed at or above
-the close. While the market is closed (daily bars, or a bar that closes the
-session) the new stop is placed at the next open. If the venue refuses it
-there (an open that gapped below it), the position is sold at market, as it
-is when a stop to be placed again has been closed through; an unanswered or
-rate-limited placement waits for the next bar instead.
+an exit can raise the stop. `trail_bars` trails the lowest low of the last
+`trail_bars` bars less `stop_buffer_bps`, or, with `trail_atr`, the highest
+close of those bars less `trail_atr` `atr_bars`-bar ATRs (Chuck LeBeau's
+Chandelier Exit, whose usual settings are `trail_bars = 22` and
+`trail_atr = 3`). The resting stop is cancelled and placed again at the new
+level. A raised stop is never lowered, and never placed at or above the close.
+While the market is closed (daily bars, or a bar that closes the session) the
+new stop is placed at the next open. If the venue refuses it there (an open
+that gapped below it), the position is sold at market, as it is when a stop to
+be placed again has been closed through; an unanswered or rate-limited
+placement waits for the next bar instead.
 
 **Volume.** With `volume_ratio`, the first close above the trigger (of
 `confirm_closes`, or the throwback's) must come on a bar that traded at least
@@ -346,7 +350,9 @@ In the `[strategy]` table (see [configuration.md](../configuration.md#strategy))
 | `volume_ratio`, `volume_bars` | volume confirmation (defaults 0: off, and 20); see [Volume](#how-a-trade-goes) |
 | `breakeven_r` | once a bar closes this many times the trade's risk (the entry less the first stop) above the entry, the stop is raised to the entry (rounded down to the tick), so the trade loses little more than fees, unless the price gaps through it (default 0: off). With the default `target_multiple` of 1 the target usually comes first when the stop is under the full pattern, as the risk is about the setup's height; when the stop is tighter (under a handle, the newest swing low or a fair value gap), the risk is smaller than the height and `breakeven_r = 1` can be reached before the target |
 | `trail_bars` | on each close, raise the stop to the lowest low of the last `trail_bars` bars less `stop_buffer_bps` (default 0: off) |
+| `trail_atr` | with `trail_bars`, trail from the highest close of the last `trail_bars` bars less `trail_atr` `atr_bars`-bar average true ranges instead of the lowest low less `stop_buffer_bps` (Chuck LeBeau's Chandelier Exit, whose usual settings are `trail_bars = 22` and `trail_atr = 3`; default 0: off). Asks for `6 · atr_bars + 1` of warmup, and skips a level at or below zero |
 
 `stop_buffer_bps`, `confirm_percent`, `target_multiple`, `volume_ratio`,
-`breakeven_r`, `atr_stop`, `risk_per_trade`, `risk_fraction`, `allocation` and
-`min_gap_bps` cannot be negative, and the bar counts must be positive.
+`breakeven_r`, `atr_stop`, `trail_atr`, `risk_per_trade`, `risk_fraction`,
+`allocation` and `min_gap_bps` cannot be negative, `trail_atr` requires
+`trail_bars`, and the bar counts must be positive.

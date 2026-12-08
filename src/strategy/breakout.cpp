@@ -84,13 +84,17 @@ Breakout::Breakout(BreakoutParams params)
         mParams.confirm_percent.IsNegative() ||
         mParams.target_multiple.IsNegative() ||
         mParams.volume_ratio.IsNegative() || mParams.breakeven_r.IsNegative() ||
-        mParams.atr_stop.IsNegative() || mParams.risk_per_trade.IsNegative() ||
+        mParams.atr_stop.IsNegative() || mParams.trail_atr.IsNegative() ||
+        mParams.risk_per_trade.IsNegative() ||
         mParams.risk_fraction.IsNegative() || mParams.allocation.IsNegative() ||
         mParams.min_gap_bps.IsNegative()) {
         throw std::invalid_argument(
             "stop_buffer_bps, confirm_percent, target_multiple, volume_ratio, "
-            "breakeven_r, atr_stop, risk_per_trade, risk_fraction, allocation "
-            "and min_gap_bps cannot be negative");
+            "breakeven_r, atr_stop, trail_atr, risk_per_trade, risk_fraction, "
+            "allocation and min_gap_bps cannot be negative");
+    }
+    if (mParams.trail_atr.Sign() > 0 && mParams.trail_bars == 0) {
+        throw std::invalid_argument("trail_atr requires trail_bars");
     }
     if (mParams.risk_per_trade.Sign() > 0 && mParams.risk_fraction.Sign() > 0) {
         throw std::invalid_argument(
@@ -146,14 +150,15 @@ Requirements Breakout::Needs() const {
     } else if (mParams.setup == BreakoutParams::Setup::kFairValueGap) {
         setup_bars = 3;
     }
+    const bool uses_atr =
+        mParams.atr_stop.Sign() > 0 || mParams.trail_atr.Sign() > 0;
     needs.warmup_bars =
         std::max({setup_bars, mParams.trend_sma, mParams.trail_bars,
                   mParams.volume_ratio.Sign() > 0 ? mParams.volume_bars + 1
                                                   : std::size_t{0},
                   // Atr is smoothed over the whole window; Wilder's alpha of
                   // 1/n leaves the seed under 1% after six periods.
-                  mParams.atr_stop.Sign() > 0 ? 6 * mParams.atr_bars + 1
-                                              : std::size_t{0}});
+                  uses_atr ? 6 * mParams.atr_bars + 1 : std::size_t{0}});
     return needs;
 }
 
@@ -1303,7 +1308,30 @@ void Breakout::RaiseStop(Context& context, const types::Bar& bar) {
         }
     }
     if (mParams.trail_bars > 0) {
-        if (const auto range = RangeOf(Bars(context), mParams.trail_bars)) {
+        const auto bars = Bars(context);
+        if (mParams.trail_atr.Sign() > 0) {
+            const auto atr = bars.size() >= mParams.trail_bars
+                                 ? Atr(bars, mParams.atr_bars)
+                                 : std::nullopt;
+            if (atr && atr->Sign() > 0) {
+                const auto window = bars.last(mParams.trail_bars);
+                Decimal highest_close = window.front().close;
+                for (const types::Bar& b : window) {
+                    highest_close = std::max(highest_close, b.close);
+                }
+                // Chandelier Exit: highest close less trail_atr ATRs (short:
+                // negated lowest close less trail_atr ATRs, so kDown rounds
+                // the venue's buy-stop up).
+                const Decimal raw = highest_close - mParams.trail_atr * *atr;
+                const Decimal trail =
+                    raw.RoundToIncrement(tick, Rounding::kDown);
+                if (Mirror(trail).Sign() > 0 && trail > level &&
+                    trail < bar.close) {
+                    level = trail;
+                    why = "trailing";
+                }
+            }
+        } else if (const auto range = RangeOf(bars, mParams.trail_bars)) {
             const Decimal& low = range->low;
             const Decimal buffer = types::FromBps(mParams.stop_buffer_bps);
             const Decimal trail = (low - low.Abs() * buffer)
