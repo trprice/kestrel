@@ -29,6 +29,7 @@
 #include "kestrel/strategy/market_maker.hpp"
 #include "kestrel/strategy/mean_reversion.hpp"
 #include "kestrel/strategy/momentum_rotation.hpp"
+#include "kestrel/strategy/squeeze_breakout.hpp"
 #include "kestrel/strategy/trend_ensemble.hpp"
 #include "kestrel/trading/binanceus_trading_venue.hpp"
 #include "kestrel/trading/kraken_trading_venue.hpp"
@@ -817,6 +818,43 @@ Result<StrategyPtr> BuildMeanReversion(ParamReader& p) {
     }
 }
 
+Result<StrategyPtr> BuildSqueezeBreakout(ParamReader& p) {
+    strategy::SqueezeBreakoutParams params;
+    std::optional<types::Error> error;
+    Take(p.Symbol(), params.symbol, error);
+    Take(p.Quantity("quantity"), params.quantity, error);
+    Take(p.Timeframe("timeframe", params.timeframe), params.timeframe, error);
+    Take(p.Count("bb_period", params.bb_period), params.bb_period, error);
+    Take(p.Number("bb_width", params.bb_width), params.bb_width, error);
+    Take(p.Count("kc_ema_period", params.kc_ema_period), params.kc_ema_period,
+         error);
+    Take(p.Count("kc_atr_period", params.kc_atr_period), params.kc_atr_period,
+         error);
+    Take(p.Number("kc_multiplier", params.kc_multiplier), params.kc_multiplier,
+         error);
+    Take(p.Count("squeeze_bars", params.squeeze_bars), params.squeeze_bars,
+         error);
+    Take(p.Whole("trend_sma", params.trend_sma), params.trend_sma, error);
+    Take(p.Number("atr_stop", params.atr_stop), params.atr_stop, error);
+    Take(p.Whole("max_hold_bars", params.max_hold_bars), params.max_hold_bars,
+         error);
+    Take(p.Flag("flatten_at_close", params.flatten_at_close),
+         params.flatten_at_close, error);
+    if (error) {
+        return std::unexpected(*error);
+    }
+    if (auto ok = p.Finish(); !ok) {
+        return std::unexpected(ok.error());
+    }
+    try {
+        return StrategyPtr(
+            std::make_unique<strategy::SqueezeBreakout>(std::move(params)));
+    } catch (const std::invalid_argument& e) {
+        return MakeError(ErrorCategory::kInvalidArgument,
+                         std::string("[strategy] ") + e.what());
+    }
+}
+
 struct StrategyEntry {
     const char* name;
     Result<StrategyPtr> (*build)(ParamReader&);
@@ -829,6 +867,7 @@ constexpr StrategyEntry kStrategies[] = {
     {"momentum_rotation", BuildMomentumRotation},
     {"trend_ensemble", BuildTrendEnsemble},
     {"mean_reversion", BuildMeanReversion},
+    {"squeeze_breakout", BuildSqueezeBreakout},
 };
 
 // Why `run` may not trade live with `cfg`, or nothing if it may. Schwab's

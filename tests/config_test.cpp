@@ -1414,6 +1414,45 @@ TEST(Factory, CreateStrategyBuildsMeanReversionFromParameters) {
     EXPECT_FALSE(make("unknown_key=1\n").has_value());
 }
 
+TEST(Factory, CreateStrategyBuildsSqueezeBreakoutFromParameters) {
+    const auto names = StrategyNames();
+    EXPECT_NE(std::find(names.begin(), names.end(), "squeeze_breakout"),
+              names.end());
+
+    const std::string base = "[strategy]\nsymbol='BTC/USD'\nquantity='0.1'\n";
+    auto make = [&](const std::string& extra) {
+        auto cfg = config::BinanceUSConfiguration::Parse(
+            WithTables(base + extra), NoEnv());
+        EXPECT_TRUE(cfg.has_value());
+        return CreateStrategy("squeeze_breakout", *cfg);
+    };
+    auto plain = make("");
+    ASSERT_OK(plain);
+    EXPECT_EQ((*plain)->Name(), "squeeze_breakout");
+    EXPECT_FALSE((*plain)->Needs().state);
+    EXPECT_FALSE((*plain)->MayAdopt());
+    EXPECT_EQ((*plain)->Needs().warmup_bars, 127u);  // (6 * 20 + 1) + 6
+
+    auto custom = make(
+        "timeframe='15m'\nbb_period=10\nbb_width=2.5\nkc_ema_period=30\n"
+        "kc_atr_period=10\nkc_multiplier=1.25\nsqueeze_bars=4\ntrend_sma=200\n"
+        "atr_stop=2.0\nmax_hold_bars=12\nflatten_at_close=true\n");
+    ASSERT_OK(custom);
+    EXPECT_EQ((*custom)->Needs().warmup_bars, 200u);
+    EXPECT_EQ((*custom)->Needs().bar_timeframes,
+              std::vector<types::Timeframe>{types::Timeframe::kM15});
+
+    EXPECT_FALSE(make("bb_period=1\n").has_value());
+    EXPECT_FALSE(make("bb_width=0\n").has_value());
+    EXPECT_FALSE(make("kc_ema_period=0\n").has_value());
+    EXPECT_FALSE(make("kc_atr_period=0\n").has_value());
+    EXPECT_FALSE(make("kc_multiplier=0\n").has_value());
+    EXPECT_FALSE(make("squeeze_bars=0\n").has_value());
+    EXPECT_FALSE(make("trend_sma=1\n").has_value());
+    EXPECT_FALSE(make("atr_stop=-1\n").has_value());
+    EXPECT_FALSE(make("unknown_key=1\n").has_value());
+}
+
 TEST(Factory, MarketMakerProtectionRulesAreOptIn) {
     const std::string base =
         "[strategy]\nsymbol='BTC/USD'\nquantity='0.05'\n"

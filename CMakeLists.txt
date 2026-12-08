@@ -121,6 +121,7 @@ add_library(kestrel
   src/strategy/mean_reversion.cpp
   src/strategy/momentum_rotation.cpp
   src/strategy/spot_book.cpp
+  src/strategy/squeeze_breakout.cpp
   src/strategy/trend_ensemble.cpp
   src/strategy/orders.cpp
   src/strategy/single_order_position.cpp
@@ -323,6 +324,7 @@ if(KESTREL_BUILD_TESTS)
     tests/sweep_test.cpp
     tests/ma_crossover_test.cpp
     tests/mean_reversion_test.cpp
+    tests/squeeze_breakout_test.cpp
     tests/migrate_test.cpp
     tests/momentum_rotation_test.cpp
     tests/trend_ensemble_test.cpp

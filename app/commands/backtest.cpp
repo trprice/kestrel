@@ -110,8 +110,8 @@ class BacktestCommand : public Command {
         }
         if (mRandomRuns > 0 && !(*strategy)->SetEntryOverride(&counter)) {
             spdlog::error(
-                "--random-entries: {} has no random-entry mode (ma_crossover "
-                "and mean_reversion have one)",
+                "--random-entries: {} has no random-entry mode (ma_crossover, "
+                "mean_reversion and squeeze_breakout have one)",
                 (*strategy)->Name());
             return 2;
         }
@@ -620,7 +620,7 @@ void AddBacktestCommand(CLI::App& app, CommandSlot& slot) {
                            "entering at random, at its own rate of entries "
                            "per bar it could enter on, with its own filters "
                            "and exits, and rank the real run among them; "
-                           "ma_crossover and mean_reversion")
+                           "ma_crossover, mean_reversion and squeeze_breakout")
                        ->check(CLI::Range(std::size_t{1}, std::size_t{100000}))
                        ->type_name("N");
     sub->add_option("--seed", args->seed,

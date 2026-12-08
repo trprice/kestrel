@@ -225,6 +225,7 @@ Each strategy's document lists its parameters:
 | `momentum_rotation` | [strategies/momentum-rotation.md](strategies/momentum-rotation.md#parameters) |
 | `trend_ensemble` | [strategies/trend-ensemble.md](strategies/trend-ensemble.md#parameters) |
 | `mean_reversion` | [strategies/mean-reversion.md](strategies/mean-reversion.md#parameters) |
+| `squeeze_breakout` | [strategies/squeeze-breakout.md](strategies/squeeze-breakout.md#parameters) |
 | `ma_crossover` | [strategies/ma-crossover.md](strategies/ma-crossover.md#parameters) |
 
 ## `[recording]`

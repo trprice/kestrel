@@ -18,4 +18,5 @@ the source, and then how Kestrel's version differs from it.
 | `momentum_rotation` | [momentum-rotation.md](momentum-rotation.md) | holds the strongest few of a universe of symbols by recent return, rebalanced on a schedule |
 | `trend_ensemble` | [trend-ensemble.md](trend-ensemble.md) | holds each coin of a universe in proportion to how many of its Donchian trend models are long, sized to a target volatility |
 | `mean_reversion` | [mean-reversion.md](mean-reversion.md) | buys an oversold RSI (optionally under the lower Bollinger band, above a trend average) and sells on the rebound, a stop or a time limit |
+| `squeeze_breakout` | [squeeze-breakout.md](squeeze-breakout.md) | buys an upside Bollinger breakout as the bands widen out of a Keltner-channel volatility squeeze, and sells at the midline, a stop or a time limit |
 | `ma_crossover` | [ma-crossover.md](ma-crossover.md) | a moving-average crossover; a worked example of the strategy interface |

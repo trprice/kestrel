@@ -240,7 +240,11 @@ refresh token had expired or been refused); there is no need to restart them.
     could enter (flat, nothing working, its filters passing), and its own
     exits, stop and sizing stay. `mean_reversion`'s filters are
     `trend_sma` and, with `atr_stop`, an ATR giving a stop above zero; the
-    RSI and Bollinger conditions are the signal replaced. `ma_crossover` has
+    RSI and Bollinger conditions are the signal replaced.
+    `squeeze_breakout`'s filters are `trend_sma`, not being in the closing
+    window with `flatten_at_close`, and, with `atr_stop`, a Keltner ATR giving
+    a stop above zero; the prior-squeeze and widening upper-band breakout
+    conditions are the signal replaced. `ma_crossover` has
     no filter: every flat bar with both averages known. A random entry made
     without a cross up leaves on any bar with the fast average under the
     slow one, not only on the cross down: it can start under, where a cross
@@ -687,7 +691,8 @@ account already holds differently, by design:
   the wallet is reconciled against an empty history, so every coin starts at
   the startup market price.
 
-Strategies that track only their own orders (`ma_crossover`, `breakout`)
+Strategies that track only their own orders (`ma_crossover`, `breakout`,
+`squeeze_breakout`)
 ignore pre-existing coins unless the strategy adopts them (`adopt_holdings`,
 `market_maker`): use an empty account or sub-account unless the strategy is
 meant to hold them.
