@@ -1466,6 +1466,266 @@ the share of days held times BTC's, with t from a 20-day block bootstrap:
 - Scripts and logs are in the session scratchpad (`bt/`), not kept.
 
 
+### Session VWAP: trend, noise area and band reversion (planned and run Dec 8 2026)
+
+`SessionVwap` ([#41](https://github.com/trprice/kestrel/issues/41)) is in,
+and with the Databento import there are now eight years of 1-minute bars
+for SPY, QQQ and IWM. Three intraday rules that use the session VWAP are
+screened here in a script over the stored bars before any of them is built
+as a strategy. All of it is written down before the first run, and no
+setting changes after the results are seen.
+
+**Data.** Venue `databento` (XNAS.ITCH: Nasdaq's own trades, not the
+consolidated tape), 1-minute bars, regular hours only, May 1 2018 –
+Oct 30 2026: 2,138 sessions each for SPY, QQQ and IWM, half days included.
+The 5-minute bars are the stored rollups. **H1** is May 2018 – Dec 2022
+and **H2** is Jan 2023 – Oct 2026. Nothing is held overnight, so dividends
+do not enter the strategies; holding the ETF is from these same bars and
+so leaves dividends out (about 1.3% a year on SPY, 0.6% on QQQ).
+
+**VWAP** is as `SessionVwap` has it: the running sum of typical price
+((high + low + close) / 3) times volume over the running volume from
+09:30, and its deviation the volume-weighted standard deviation of the
+typical prices about it.
+
+**Fills and costs.** A signal is read at a bar's close and filled at the
+next bar's open. The end-of-day exit fills at the session's last close.
+Each side then pays **1 bps**, which decides the verdict: half the recorded
+mid-day spread is 0.2–0.4 bps on these three
+([Stock spreads at the open](#stock-spreads-at-the-open)), and the rest is
+for slippage. Results at 0, 0.5 and 2 bps are shown beside it, with the
+cost a side at which the rule breaks even, and for the VWAP trend also the
+paper's own fill (at the signal bar's close, no cost).
+
+**Measures.** Each rule is run with all of the account in each position,
+unlevered. Its daily return is the day's trades compounded. Reported for
+each symbol and period: the average daily return in bps with its t, the
+return a year and Sharpe ratio (252 days), the worst fall, trades a day,
+the average trade before costs, and the share of the session held. Beside
+it: holding the ETF from each open to its close, and holding it
+throughout. A long-only run is also set against **exposure-matched
+holding**: each day's open-to-close return times the share of that session
+the run was long, with t on the daily differences.
+
+**Passing.** Net of 1 bps a side, the average daily return is above zero
+with t ≥ 2 over the whole period and above zero in both H1 and H2, on the
+symbol of the rule's paper and on at least one of the other two (for the
+band reversion, which has no paper, on at least two of the three). A
+long-only run must also be ahead of its exposure-matched holding.
+A rule that passes only before costs fails.
+
+**1. VWAP trend** ([#65](https://github.com/trprice/kestrel/issues/65);
+Zarattini and Aziz 2023, SSRN 4631351; the paper's symbol is QQQ). On
+1-minute bars, from the first bar's close: long while the close is above
+VWAP, short while it is below, unchanged when equal; flat at the close.
+
+| Run | |
+|---|---|
+| LS | long and short, as published |
+| LO | long above VWAP, flat below |
+| LS-M, LO-M | the same with no position from 12:00 to 15:00 ET (the paper's midday-off variant) |
+
+**2. Noise area** (Zarattini, Aziz and Barbon 2024, SSRN 4824172; the
+paper's symbol is SPY). For each minute of the day, σ is the average over
+the 14 sessions before of |that minute's close / the day's open − 1|. The
+upper bound is max(open, yesterday's close) × (1 + σ) and the lower is
+min(open, yesterday's close) × (1 − σ). At 10:00 and each half hour to
+15:30, on the close of the minute ending then: when flat, go long above the
+upper bound and short below the lower; a long is closed when the price is
+below max(upper bound, VWAP), a short when above min(lower bound, VWAP);
+flat at the close. Runs **LS** and **LO**. The paper sizes to 2% daily
+volatility with up to 4 times leverage; here it is unlevered, so its
+Sharpe ratio compares and its return does not. The first 14 sessions make
+no trades.
+
+**3. Band reversion** ([#37](https://github.com/trprice/kestrel/issues/37);
+no paper, so the rule is fixed here). On 5-minute bars, VWAP and bands at
+2 deviations from those bars. From 10:00 to 15:30 ET, while flat, a close
+below the lower band buys at the next open. The position is sold at the
+next open after a close at or above VWAP, at a stop 2 × ATR(14, on the
+5-minute bars, Wilder's) under the entry (filled at the stop, or at the
+bar's open when that is lower), or at the session's close. The short side
+mirrors it.
+
+| Run | |
+|---|---|
+| LO, LS | no filter |
+| LO-A, LS-A | entries only while ADX(14) on the 5-minute bars is under 25 |
+
+Its trades are also reported one by one: the average net return a trade
+and its t.
+
+**Not tested, and why.**
+- **Opening range with a VWAP filter.** A close above the opening range's
+  high is nearly always above VWAP already, so the filter may never bind.
+  Counted first, on 5-minute bars with the first 15 and 30 minutes as the
+  range: the share of each day's first close above the range's high that
+  is at or under VWAP. Under 5%, there is nothing to test.
+- **VWAP anchored to an event.** The anchor (which swing, which breakout)
+  is a free choice and the published use is discretionary; there is no
+  stated rule to test. It waits for one.
+
+**Results (Dec 8 2026).** One run of the script, with nothing changed
+after. Average daily returns are in bps with t in brackets. Holding over
+the same sessions: QQQ +18.6% a year (Sharpe 0.83, worst fall −35.6%),
+SPY +13.1% (0.75, −34.2%), IWM +7.3% (0.41, −42.3%); from each open to its
+close, +3.43 bps a day on QQQ (t = 1.36), +2.22 on SPY (1.16) and −1.56 on
+IWM (−0.61).
+
+**One measure was wrong as written.** Exposure-matched holding used each
+day's own share of the session held. A rule that is long while the price
+is above VWAP or above the noise area is long more of an up day, so that
+share already knows the day's direction, and the measure charged every
+long-only run 10–50 bps a day it could not have earned. Below, the long
+share is the period's average instead (so QQQ's 14.6% of +3.43 bps). This
+was changed after seeing the result. No verdict turns on it.
+
+**1. VWAP trend: fails on all three.** The signal is real before costs
+and the paper's QQQ result reproduces, but the average trade is under
+1 bps, so any cost ends it.
+
+| Long and short | Trades a day | Average trade, before costs | Breaks even at | No cost: all | H1 | H2 | 1 bps a side: all | A year |
+|---|---|---|---|---|---|---|---|---|
+| QQQ | 15.6 | +0.65 bps | 0.33 bps a side | +10.12 (4.43) | +14.72 (4.52) | +4.47 (1.42) | −20.94 (−8.11) | −42.1% |
+| SPY | 17.4 | +0.25 | 0.12 | +4.25 (2.43) | +6.88 (2.72) | +1.03 (0.44) | −30.40 (−14.93) | −54.1% |
+| IWM | 16.5 | +0.20 | 0.10 | +3.28 (1.32) | +6.44 (1.84) | −0.58 (−0.17) | −29.50 (−10.60) | −53.5% |
+
+- **The paper's result is there.** With its own fill (the signal bar's
+  close, no cost), QQQ made +41.5% a year in H1 at a Sharpe ratio of 2.05
+  with a worst fall of −8.0%. The paper has 43%, 2.1 and −9.4% for Jan
+  2018 – Sep 2023. Filling at the next open instead barely moves it
+  (+42.6%, 2.09).
+- **It has faded since.** In H2 the same no-cost run made +9.4% a year
+  (Sharpe 0.66) on QQQ, +1.6% on SPY and −5.1% on IWM. Most of H2 is after
+  the paper's sample.
+- **Costs decide it.** 17% of trades win. At 0.5 bps a side QQQ already
+  loses 5.43 bps a day (t = −2.23). Half the recorded mid-day spread on
+  QQQ is about 0.3 bps, which is the whole edge.
+- **Long only** halves the trades and changes nothing: QQQ +6.46 bps a
+  day before costs (t = 3.92), against 1.92 for its 56% share of holding
+  from open to close, and −9.20 at 1 bps; SPY −14.42 and IWM −15.89.
+- **Midday off** made less before costs on QQQ and SPY (+8.51 and +3.05
+  bps a day against +10.12 and +4.25) and still loses 15.76 to 24.02 at
+  1 bps.
+
+**2. Noise area: fails as written; QQQ alone passes.** On SPY, the
+paper's symbol, it is positive but not significant after costs and flat
+in H2. It loses on IWM. On QQQ it passes every condition on its own.
+
+| 1 bps a side | Trades a day | Average trade, before costs | Breaks even at | All | H1 | H2 | A year | Sharpe | Worst fall |
+|---|---|---|---|---|---|---|---|---|---|
+| QQQ, long and short | 0.82 | +6.25 bps | 3.13 bps a side | +3.48 (2.83) | +3.42 (1.90) | +3.55 (2.20) | +8.7% | 0.97 | −10.6% |
+| QQQ, long only | 0.43 | +7.00 | 3.50 | +2.15 (2.60) | +1.91 (1.70) | +2.43 (2.00) | +5.4% | 0.89 | −5.3% |
+| SPY, long and short | 0.84 | +3.18 | 1.59 | +0.99 (1.06) | +1.95 (1.36) | −0.18 (−0.16) | +2.3% | 0.36 | −14.9% |
+| SPY, long only | 0.44 | +3.49 | 1.75 | +0.66 (1.15) | +1.19 (1.41) | +0.01 (0.01) | +1.6% | 0.39 | −7.8% |
+| IWM, long and short | 0.93 | −1.93 | none | −3.64 (−2.94) | −3.58 (−1.95) | −3.71 (−2.31) | −9.1% | −1.01 | −61.3% |
+| IWM, long only | 0.45 | −2.26 | none | −1.92 (−2.31) | −1.80 (−1.52) | −2.08 (−1.81) | −4.9% | −0.79 | −37.9% |
+
+- **Before costs** SPY made +2.67 bps a day (t = 2.87, Sharpe 0.99; 1.16
+  in H1 and 0.73 in H2) against the paper's Sharpe of 1.33 over
+  2007–2024, and QQQ +5.12 (t = 4.17, Sharpe 1.43).
+- **QQQ, long and short, by year** at 1 bps: 2018 (from May) +19.3%,
+  2019 −0.9%, 2020 +4.4%, 2021 +5.1%, 2022 +12.8%, 2023 +15.5%, 2024
+  +8.0%, 2025 +6.4%, 2026 (to October) +4.7%. Eight of nine up. Its daily
+  returns do not move with holding QQQ (correlation 0.01). Longs and
+  shorts both earn: 921 longs at +7.00 bps and 834 shorts at +5.42 before
+  costs.
+- **QQQ long only** is ahead of its 14.6% share of holding from open to
+  close by 1.64 bps a day (t = 2.16); SPY by 0.34 (0.64); IWM is behind
+  by 1.71 (−2.12).
+- **Why this is not a pass.** QQQ is the best of three symbols on a rule
+  whose paper was written on SPY, and the test asked for the paper's
+  symbol and one more. The same rule losing on IWM at t = −2.9 says the
+  edge, if it is one, belongs to an index and not to the rule. It trades
+  under once a day and breaks even at 3 bps a side, so unlike the VWAP
+  trend it could be traded; what it lacks is a second market.
+
+**3. Band reversion: fails on all three.** There is nothing before
+costs.
+
+| 1 bps a side | Trades a day | Average trade, before costs | No cost: all | 1 bps: all |
+|---|---|---|---|---|
+| QQQ, long only | 1.12 | −0.29 bps | −0.33 (−0.32) | −2.57 (−2.41) |
+| QQQ, long and short | 2.22 | −0.11 | −0.23 (−0.16) | −4.66 (−3.17) |
+| QQQ, long only, ADX under 25 | 0.49 | −0.71 | −0.34 (−0.50) | −1.32 (−1.88) |
+| SPY, long only | 1.24 | −0.15 | −0.19 (−0.25) | −2.68 (−3.34) |
+| SPY, long and short | 2.40 | −0.26 | −0.64 (−0.58) | −5.44 (−4.90) |
+| SPY, long only, ADX under 25 | 0.56 | −0.75 | −0.42 (−0.83) | −1.53 (−3.01) |
+| IWM, long only | 1.11 | +0.02 | 0.00 (0.00) | −2.22 (−2.04) |
+| IWM, long and short | 2.10 | +0.18 | +0.35 (0.24) | −3.84 (−2.59) |
+| IWM, long only, ADX under 25 | 0.49 | −2.77 | −1.36 (−1.86) | −2.34 (−3.18) |
+
+Half the trades win, on every symbol and run. The ADX filter makes the
+average trade worse on all three (the long-and-short runs with it lose
+2.97 to 4.15 bps a day at 1 bps). A close 2 deviations from VWAP is as
+likely to keep going as to come back, which agrees with the trend rule
+earning a little before costs.
+
+**Opening range with a VWAP filter: nothing to test.** Not one first
+close above the opening range was at or under VWAP: 0 of 1,540 (15-minute
+range) and 0 of 1,423 (30-minute) on QQQ, 0 of 1,627 and 1,523 on SPY, 0
+of 1,417 and 1,289 on IWM. The filter never binds.
+
+**Verdict.** None of the three is to be built. #65's question is
+answered: the published VWAP trend is a result of charging no spread.
+#37 has no edge to build on. The noise area on QQQ is the one result
+worth a second test, on symbols it has not seen, written down first.
+
+### Noise area on symbols it has not seen (planned Dec 8 2026)
+
+The noise area rule failed [its first test](#session-vwap-trend-noise-area-and-band-reversion-planned-and-run-dec-8-2026)
+as written but passed on QQQ alone, the best of three symbols. This test
+asks whether that was chance. The rule is run unchanged on five symbols
+whose bars have not been imported, let alone looked at. All of it is
+written down before the import.
+
+**Symbols.** Chosen for what they are, before any price is seen:
+- **DIA**, **XLK** and **SMH**: US stock funds. XLK and SMH hold much of
+  what QQQ holds, so a pass on those two alone is QQQ's result again.
+- **GLD** and **TLT**: gold and long Treasury bonds, the markets least
+  like QQQ that trade as heavily. A rule about how a day's move carries
+  on should not need the day to be a stock index's.
+
+**Data.** As before: venue `databento` (XNAS.ITCH), 1-minute bars, regular
+hours, May 1 2018 – Oct 30 2026, H1 to Dec 2022 and H2 from Jan 2023.
+Nasdaq's own trades are thinner on these than on SPY, so minutes with no
+bar are expected. A half-hour check whose minute has no bar is skipped,
+and σ averages those of the 14 sessions before that have the minute. The
+share of each symbol's minutes that have a bar is reported.
+
+**Splits.** The bars are unadjusted. On a day whose open is more than 20%
+from the close before, that close is taken to be the day's open, in the
+bounds and in the holding series. Such days are listed.
+
+**The rule, fills, costs and measures** are those of the first test's
+part 2, with nothing changed: σ from 14 sessions, checks each half hour
+from 10:00 to 15:30 ET, the stop at the bound or VWAP, flat at the close,
+fills at the next bar's open, 1 bps a side deciding and 0, 0.5 and 2 bps
+beside it, long and short (**LS**) and long only (**LO**). The spreads
+of DIA and SMH have not been recorded here, so the 2 bps column matters
+more for those two. A long-only run is set against the period's average
+long share of holding from open to close, the measure as corrected in
+the first test. The script is the first test's with the symbol list and
+the split rule added; it must give QQQ, SPY and IWM their earlier
+numbers.
+
+**The pool** is a fifth of the account in each symbol's LS run: each
+day's average of the five net returns.
+
+**Passing.** A symbol passes as before: net of 1 bps a side, its average
+daily return is above zero with t ≥ 2 over the whole period and above
+zero in both H1 and H2. The rule passes this test if **at least three of
+the five symbols pass** on the LS run **and the pool passes** the same
+conditions. Three of five cannot be met by XLK and SMH alone.
+
+**Reported beside it:** each symbol's run by year; the correlation of
+each run's daily returns with QQQ's run; the pool without XLK and SMH;
+and the LO runs.
+
+**What follows.** If it passes, the rule is built as a strategy and
+paper-traded on the symbols that passed. If it fails, QQQ's result is
+put down to one index over one period and nothing is built.
+
 ## Summary
 
 | Strategy | Market | Verdict |
@@ -1496,6 +1756,9 @@ the share of days held times BTC's, with t from a 20-day block bootstrap:
 | 10-day breakout on high volume (`volume_ratio = 1.5`, pre-registered) | 7 Binance.US pairs 2022–2026; Kraken A8 2015–2017 and 11 pairs 2018–2021 | Fails: ahead of the close entry and the stop entry on Binance.US (+1.37% a trade over drift against +0.58% for the stop entry, mostly ZEC and XRP), behind both on Kraken (A8 +1.08% against +2.32%, B +0.04% against +0.68%). The trades it skips do as well as those it takes (pooled t = 0.85) |
 | `breakout` chandelier stop (`trail_bars = 22`, `trail_atr = 3`, pre-registered) | Kraken BTC/USD 2016–2026, A8, 11 pairs 2018–2021; 7 Binance.US pairs 2022–2026 | Fails: behind the 20/10 Turtle's 10-day-low trail on every data set (BTC: +0.39% a trade over drift against +4.21%; Sharpe 0.72 against 1.26; worst fall −69.5% against −56.6%). On Kraken's bars it is the tighter stop: more trades, held for fewer bars |
 | `squeeze_breakout`, the defaults (pre-registered) | The same crypto data sets, daily; stocks still to run | Not passed on crypto: 125 trades, +5.19% a trade over drift, t = 1.44; beats its random entries (2.00 standard errors over 12 pairs). On BTC it is sixth of nine strategies, and under holding on Sharpe (0.95 against 1.07) |
+| VWAP trend (Zarattini and Aziz), long above the session VWAP and short below (pre-registered) | SPY, QQQ and IWM, 1m, May 2018 – Oct 2026 | Fails: the paper's QQQ result reproduces with no costs (+41.5% a year, Sharpe 2.05, to 2022; +9.4% since), but the average trade is +0.65 bps, so it loses 42% a year at 1 bps a side. Long only and midday off no better |
+| Noise area (Zarattini, Aziz and Barbon), half-hourly breaks of the day's usual range with a VWAP stop (pre-registered) | The same | Fails as written: on SPY +0.99 bps a day at 1 bps a side (t = 1.06) and flat since 2023; loses on IWM. QQQ alone passes (+3.48 bps a day, t = 2.83, Sharpe 0.97, both halves up, under one trade a day); to retest on other symbols |
+| Session VWAP band reversion, 2 deviations on 5m bars (pre-registered) | The same | Fails: nothing before costs on any of the three (average trade −0.29 to +0.18 bps, half won); the ADX filter makes it worse |
 
 ## Market maker (ZEC/USDT)
 
