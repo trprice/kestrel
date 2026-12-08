@@ -1302,6 +1302,170 @@ over the pairs:
   stays. Scripts and logs are in the session scratchpad (`volbo/`), not
   kept.
 
+### The chandelier stop and the squeeze breakout (planned and run Dec 8 2026)
+
+Two things built this week have not been run on any data: `breakout`'s
+chandelier trailing stop (`trail_atr`,
+[#40](https://github.com/trprice/kestrel/issues/40)) and the
+`squeeze_breakout` strategy
+([#33](https://github.com/trprice/kestrel/issues/33)). Both tests are
+written down here before any run of either, and no setting changes after the
+results are seen. One run was made first to see the output's layout: the
+20/10 Turtle below on BTC/USD, whose result was known already.
+
+**Data, periods and costs.** No new data; bars come from the database
+(`--bars-from-database`).
+- **K**, Kraken, BTC/USD daily, Jan 1 2016 – Sep 30 2026: the series of the
+  [Turtle breakout screen](#turtle-breakout-screen).
+- **A8**, **B** and **D** as in [The 10-day breakout on high
+  volume](#the-10-day-breakout-on-high-volume-planned-and-run-dec-6-2026):
+  Kraken's eight pairs over 2015–2017 and eleven over 2018–2021, on daily
+  bars at 10 bps a side (5 fee, 5 slippage); Binance.US's seven pairs,
+  Jan 1 2022 – Nov 1 2026, filled on 1-hour bars at 2 bps and 5 bps. K is
+  at Kraken's 10 bps.
+- **E**, Schwab's daily bars for every stock and ETF stored, Jan 1 2016 –
+  Nov 1 2026 (later listings from their first bar), at 5 bps of slippage
+  and no commission; **E1** is the trades entered in 2016–2020 and **E2**
+  those entered in 2021–2026.
+
+**Measures.** As on Dec 6: each trade's return is from its fills, net of
+fees; its drift is the pair's average daily close-to-close return over the
+period times the days held; results are pooled over the pairs of a period,
+and trades held across a gap of more than 7 days or filled on a bar
+`bar_flags` marks bad are left out and listed. On K, each run is also
+turned into a daily series, all of the account in each trade: its return a
+year, Sharpe ratio (daily returns, 365 days), worst fall, the share of days
+held, and its average daily return over that share of BTC's ("over
+exposure-matched holding", with t on the daily differences).
+
+**The chandelier stop.** Two runs of `breakout`, alike but for the trail:
+
+| Run | Settings |
+|---|---|
+| T, the 20/10 Turtle as screened | `setup = "range"`, `range_bars = 20`, `atr_stop = 2`, `atr_bars = 20`, `trail_bars = 10`, `target_multiple = 0` |
+| X, the chandelier | T with `trail_bars = 22`, `trail_atr = 3` |
+
+*Check first:* T on K should give the earlier 79 trades. *Pass:* `trail_atr`
+gets a paper run beside run 61 only if both hold:
+1. X's average trade over drift is at least T's on K, and pooled on each of
+   A8, B and D.
+2. On K, X's worst fall is no deeper than T's and its return over
+   exposure-matched holding is at least T's.
+
+**The squeeze breakout.** `squeeze_breakout` on daily bars:
+
+| Run | Settings |
+|---|---|
+| Q, the defaults | `bb_period = 20`, `bb_width = 2`, `kc_ema_period = 20`, `kc_atr_period = 20`, `kc_multiplier = 1.5`, `squeeze_bars = 6`; sold at a close at or under the middle band; no stop, no time limit |
+| Q200, reported beside it | Q with `trend_sma = 200` |
+
+Q is also run with `--random-entries 1000 --seed 1` on each pair, which
+ranks the real run's return among 1,000 runs entering at random at its own
+rate, with its own exit. *Pass:* the strategy gets saved state and a paper
+run only if all of these hold for Q:
+1. Its average trade over drift is positive in each of A8, B, D, E1 and E2.
+   A data set with fewer than 100 trades is not judged, and with fewer than
+   100 trades in all the strategy is untested, not failed.
+2. Pooled over all of them, t ≥ 2.
+3. Over the pairs with at least 5 trades, the average share of its random
+   runs that the real run beats is above a half by 1.645 standard errors
+   (the share is uniform between 0 and 1 if the entry adds nothing, so the
+   standard error is √(1 / 12n) for n pairs).
+
+**Found while running.**
+- The first runs bought one unit of every pair, which is under Kraken's
+  and Binance.US's minimum order for XRP, XLM and ADA, so those pairs'
+  orders were refused and they made no trades. Every run was made again
+  with each pair's quantity a power of ten worth 1,000 or more at its
+  median close; no order was refused then. The figures below are the
+  reruns'. BTC's own runs did not change.
+- T on K gave the earlier 79 trades.
+- LTC's 16-day trade of Mar 2015 is left out of A8 under the gap rule, in T
+  and X alike.
+- E could not be run: Schwab's bars are read through the Schwab provider,
+  whose refresh token expired on Dec 5. The squeeze breakout's stock runs
+  wait for a re-authorization.
+
+**Results, the chandelier stop (run Dec 8 2026). Fails.** X is behind T on
+every data set. Each cell gives the trades and the average a trade over
+drift (t), pooled over the pairs:
+
+| Run | K | A8 | B | D |
+|---|---|---|---|---|
+| T | 79, +4.21% (1.83) | 87, +35.97% (2.28) | 321, +3.72% (1.87) | 184, +5.39% (1.21) |
+| X | 89, +0.39% (0.23) | 115, +9.24% (2.08) | 324, +1.77% (1.25) | 174, +0.42% (0.20) |
+
+- **1 fails:** X makes less over drift than T on K and on each of A8, B
+  and D.
+- **2 fails:** on K, X's worst fall is −69.5% against T's −56.6%, and it
+  makes +0.06 bps a day over exposure-matched holding (t = 0.02) against
+  T's +6.43 (t = 2.26).
+- On Kraken's bars the chandelier is the tighter stop, not the looser one:
+  X makes more trades and holds them for fewer bars (89 of 18.6 bars
+  against 79 of 20.8 on K; 115 of 15.2 against 87 of 23.1 on A8). On D it
+  holds longer (18.7 bars against 16.0) and does worse there too.
+- `trail_atr` stays off, and gets no paper run.
+
+**Results, the squeeze breakout (run Dec 8 2026). Not passed on crypto;
+the stock runs are still to do.**
+
+| Run | K | A8 | B | D | A8, B and D pooled |
+|---|---|---|---|---|---|
+| Q | 13, +10.93% (1.60) | 27, +3.27% (0.44) | 67, +7.74% (1.37) | 31, +1.34% (0.29) | 125, +5.19% (1.44) |
+| Q200 | 9, +12.10% (1.28) | 20, +6.76% (0.70) | 34, +11.24% (1.14) | 16, +4.11% (0.49) | 70, +8.33% (1.44) |
+
+- **Few trades, as feared:** 125 over 26 pair-periods, about one a pair
+  every 9 months, since the release and the close above the upper band
+  must fall on the same bar. No one crypto data set reaches the 100 trades
+  that criterion 1 asks for, so none is judged alone; each is positive
+  over drift.
+- **2 fails so far:** pooled over A8, B and D, t = 1.44.
+- **3 holds on crypto:** over the 12 pairs with at least 5 trades, the
+  real run beat 66.7% of its random runs on average, 2.00 standard errors
+  above a half. The spread is wide: EOS, ETC, BTC and XMR in B beat 96% or
+  more of theirs, and REP, DASH and ZEC in B under 15%.
+- **The trades it takes are large and mostly lose:** 38% won, with an
+  average of +10.4% a trade, so a few long runs carry it.
+- Q200 is reported only: fewer trades, the same t.
+- No saved state and no paper run until the stock runs are in and the
+  test is judged whole.
+
+**Where they rank on BTC.** Every single-symbol strategy here, on K (Kraken
+BTC/USD daily, Jan 2016 – Sep 2026, 10 bps a side), each as a daily series
+with all of the account in each trade (`trend_ensemble` sizes itself to a
+25% volatility target, so its account is used as it is). Sharpe ratios take
+cash as earning nothing. "Over holding" is the average daily return less
+the share of days held times BTC's, with t from a 20-day block bootstrap:
+
+| Strategy | Trades | A year | Sharpe | Worst fall | Days held | Over holding, bps a day (t) |
+|---|---|---|---|---|---|---|
+| `trend_ensemble`, the defaults | | +23.0% | 1.42 | −18.6% | 20% | +2.12 (2.04) |
+| 20/10 Turtle (T; paper run 61) | 79 | +56.1% | 1.26 | −56.6% | 42% | +6.43 (2.22) |
+| 55/20 Turtle | 42 | +52.9% | 1.22 | −49.1% | 36% | +7.08 (2.37) |
+| `ma_crossover`, 10 and 30 days | 76 | +53.3% | 1.14 | −63.9% | 56% | +3.85 (1.36) |
+| **Holding BTC** | | +63.2% | 1.07 | −83.6% | 100% | |
+| 10-day breakout, sold after a day | 374 | +29.7% | 1.04 | −33.1% | 19% | +4.57 (2.22) |
+| **`squeeze_breakout`** (Q) | 13 | +15.8% | 0.95 | −24.1% | 8% | +2.93 (1.70) |
+| `squeeze_breakout`, `trend_sma = 200` | 9 | +11.1% | 0.79 | −22.2% | 5% | +2.15 (1.37) |
+| **Turtle with the chandelier stop** (X) | 89 | +24.1% | 0.72 | −69.5% | 42% | +0.06 (0.02) |
+| Connors RSI(2), 200-day filter | 97 | +8.8% | 0.46 | −33.4% | 9% | +1.48 (0.96) |
+
+- **Nothing beats holding BTC on return:** +63% a year over these years.
+  Four strategies beat it on Sharpe, by sitting out most of the 84% fall.
+- **The squeeze breakout is sixth of the nine strategies**, and below
+  holding on Sharpe. It is in the market 8% of the days and its 13 trades
+  are too few to say more.
+- **The chandelier stop is eighth of the nine**, and takes the 20/10
+  Turtle from second to eighth: it gives back all of the Turtle's edge
+  over holding.
+- `momentum_rotation` and the multi-coin `trend_ensemble` hold several
+  coins and have no single-coin run to set beside these; their own results
+  are in the table below. This is one coin over one period, already seen
+  by the Turtles and `trend_ensemble`, so it ranks the strategies and
+  proves none of them.
+- Scripts and logs are in the session scratchpad (`bt/`), not kept.
+
+
 ## Summary
 
 | Strategy | Market | Verdict |
@@ -1330,6 +1494,8 @@ over the pairs:
 | Daily stock setups against holding | 35 stocks, daily, 2016–2026 | None beats holding the same stock over the same bars with confidence: most of each trade is drift. Closest: Connors RSI(2) with the 200-day filter, +0.14% a trade over drift (t = 1.9); its entry beats random entries in an uptrend with the same exit (95th percentile +0.05%), but not in either half once they keep its same-day clusters |
 | Turtle breakout (20/10 and 55/20, 2 ATR stop) | 10 macro ETFs + BTC (2016–2026), and 11 USDT pairs (2022–2026) | No timing edge on ETFs (+1.90 to −1.91 bps/day against exposure-matched holding, \|t\| < 2); the published 5-asset result comes from up to 5.8× CFD leverage and BTC. Likely edge on BTC (t = 2.33, `breakout` PF 4.32). On 11 coins at the same ~7.8% volatility, Turtle led `trend_ensemble` in the holdout but not significantly (p ≥ 0.085), and `trend_ensemble` with `lookbacks = [20, 55]` covers it |
 | 10-day breakout on high volume (`volume_ratio = 1.5`, pre-registered) | 7 Binance.US pairs 2022–2026; Kraken A8 2015–2017 and 11 pairs 2018–2021 | Fails: ahead of the close entry and the stop entry on Binance.US (+1.37% a trade over drift against +0.58% for the stop entry, mostly ZEC and XRP), behind both on Kraken (A8 +1.08% against +2.32%, B +0.04% against +0.68%). The trades it skips do as well as those it takes (pooled t = 0.85) |
+| `breakout` chandelier stop (`trail_bars = 22`, `trail_atr = 3`, pre-registered) | Kraken BTC/USD 2016–2026, A8, 11 pairs 2018–2021; 7 Binance.US pairs 2022–2026 | Fails: behind the 20/10 Turtle's 10-day-low trail on every data set (BTC: +0.39% a trade over drift against +4.21%; Sharpe 0.72 against 1.26; worst fall −69.5% against −56.6%). On Kraken's bars it is the tighter stop: more trades, held for fewer bars |
+| `squeeze_breakout`, the defaults (pre-registered) | The same crypto data sets, daily; stocks still to run | Not passed on crypto: 125 trades, +5.19% a trade over drift, t = 1.44; beats its random entries (2.00 standard errors over 12 pairs). On BTC it is sixth of nine strategies, and under holding on Sharpe (0.95 against 1.07) |
 
 ## Market maker (ZEC/USDT)
 
