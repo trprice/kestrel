@@ -90,7 +90,7 @@ Sections in priority order: safety first, then what is in use.
 - [#10](https://github.com/trprice/kestrel/issues/10) `RateLimiter::Penalize` with a hold, to honour `Retry-After`
 - [#71](https://github.com/trprice/kestrel/issues/71) Binance.US: check a pushed-execution stream reconnect on a real account
 - [#72](https://github.com/trprice/kestrel/issues/72) Binance.US: check a key without the user-data stream permission is refused cleanly
-- [#74](https://github.com/trprice/kestrel/issues/74) Databento: a venue setting, so two datasets' imports do not overwrite each other
+- [#74](https://github.com/trprice/kestrel/issues/74) Databento: re-import SPY, QQQ and IWM under a venue per dataset (the `[databento] venue` setting is in)
 
 ### Operations
 - [#11](https://github.com/trprice/kestrel/issues/11) A live Schwab run and the quote recorder cannot stream at once
@@ -113,15 +113,12 @@ Sections in priority order: safety first, then what is in use.
 
 ### Strategies
 - [#32](https://github.com/trprice/kestrel/issues/32) Agent access: decide what it should look like
-- [#33](https://github.com/trprice/kestrel/issues/33) Volatility squeeze breakout strategy
 - [#34](https://github.com/trprice/kestrel/issues/34) Pairs trading strategy
 - [#35](https://github.com/trprice/kestrel/issues/35) `momentum_rotation` ranked and sized by volatility (`Atr` / close)
 - [#36](https://github.com/trprice/kestrel/issues/36) Grid trading and dollar-cost averaging
-- [#37](https://github.com/trprice/kestrel/issues/37) Session VWAP reversion (needs `SessionVwap`)
+- [#37](https://github.com/trprice/kestrel/issues/37) Session VWAP reversion (`SessionVwap` is in)
 - [#39](https://github.com/trprice/kestrel/issues/39) Volatility-targeted position sizing helpers
-- [#40](https://github.com/trprice/kestrel/issues/40) `breakout`: a chandelier trailing stop (`trail_atr`)
-- [#41](https://github.com/trprice/kestrel/issues/41) Indicators: `SessionVwap` (`Keltner`, `Adx` and `Supertrend` are done)
-- [#75](https://github.com/trprice/kestrel/issues/75) `SingleOrderPosition`: another order's part sell makes a position without a stop flat at once
+- [#40](https://github.com/trprice/kestrel/issues/40) `breakout`: test the chandelier trailing stop (`trail_atr`, built) on BTC daily against the trailing 10-day low
 
 #### Market maker
 Every item here is done (Nov 2026; see Done). The Nov 2026 replays found
@@ -187,6 +184,20 @@ the header of the code concerned.
   (`ValidateForRun`); a driver that builds its own `Runner` is not checked.
 - Daily loss and drawdown are summed across symbols, so they must share a
   quote asset.
+- While the gate's own close works on a symbol (`max_loss_per_position`,
+  `max_drawdown_close`; a minute at most), orders that would reduce the
+  position are refused and entries blocked. A strategy can ask
+  (`TradingVenue::ClosingPosition`), as `SingleOrderPosition` and `breakout`
+  do, and hold its exits and stops back; one that does not has them refused.
+  At each order the venue is asked about the close at most once a second, so
+  an order can be refused that long after the close has ended.
+- What a close's order shows filled is counted as sold until the venue's
+  fills show it, so a second close or a strategy's sell cannot sell it twice
+  while the fills lag. If the venue cannot say what an earlier close filled
+  and still shows a holding, the symbol is closed again on what was last
+  known. A sale by hand of the whole position that fills in parts does not
+  go through the gate: on a margin account a strategy's exit between its
+  fills could open a short.
 - `max_drawdown`, `max_drawdown_close` and `max_loss_per_position` are
   measured at each order and at each reference price, at most once a second
   (every 10 s live: `kLiveRiskWatchInterval`, as each measurement reads the
@@ -590,6 +601,13 @@ the header of the code concerned.
 - A latency rollup window (`venue_latency` or `order_latency`) that fails to
   write is dropped, not retried.
 - `PaperTradingVenue` has no leverage (its shorts lock quote-asset collateral).
+- Databento imports are stored under `[databento] venue`. Two datasets under
+  one venue would overwrite each other's bars: an HTTP import that would is
+  refused unless `--force`, which clears the slices first; `--file` imports
+  are not checked. The SPY, QQQ and IWM 1-minute bars stored so far hold
+  `XNAS.ITCH` volume to Jan 2025 and `EQUS.MINI` volume from Feb 2025, until
+  they are imported again
+  ([#74](https://github.com/trprice/kestrel/issues/74)).
 - `run` refuses live mode on Schwab unless `live_trading = true` is set in
   `[schwab]`, and on Kraken if `live_trading = false` is set in `[kraken]`
   (`ValidateForRun` / `NoLiveVenue` in `factory.cpp`).
@@ -681,6 +699,19 @@ the header of the code concerned.
 - [x] Run recording: fills and P&L snapshots in the database (`[recording]`)
 
 ### Strategy system and risk gate
+- [x] `SingleOrderPosition` stays long in what is left when another order
+      sells part of the position, with a stop or without. The risk gate
+      refuses orders beside its own close and tells strategies through
+      `TradingVenue::ClosingPosition`; `SingleOrderPosition` and `breakout`
+      hold their exits and stops back until it is over. The gate allows for
+      what each close order filled until the venue's fills show it
+      ([#75](https://github.com/trprice/kestrel/issues/75)).
+- [x] `squeeze_breakout`: buys a close above the upper Bollinger band as
+      the bands widen out of the Keltner channel after `squeeze_bars`
+      squeezed bars, and sells at the midline, a resting `atr_stop`,
+      `max_hold_bars` or the session's close; on `SingleOrderPosition`,
+      with `backtest --random-entries`. No saved state yet: a restart starts
+      flat ([#33](https://github.com/trprice/kestrel/issues/33)).
 - [x] `mean_reversion` keeps its position, entry price and ATR, stop level
       and bars held across a restart (`Context::State()`), taking the
       lesser of what was saved and what the venue holds, and with
@@ -942,6 +973,11 @@ the header of the code concerned.
       strategies) to every runner, recorder and strategy log line
 
 ### Venues
+- [x] `[databento] venue`: the venue Databento imports are stored under; an
+      import over another dataset's slices under the same venue is refused
+      unless `--force`, which replaces them in one transaction
+      (`Database::BeginTransaction`). The re-import of the mixed bars is
+      open ([#74](https://github.com/trprice/kestrel/issues/74)).
 - [x] Order-side latency (`trading::OrderLatencyStats`, migration 15
       `order_latency`, `TradeLog::WriteOrderLatency`, `RunRecorder`, `Runner`):
       records live `order_ack`, `cancel_ack`, `fill_visibility` (`GetFills`)
@@ -1034,6 +1070,10 @@ the header of the code concerned.
       regular-session filter uses the calendar (early closes, holidays).
 
 ### Breakout strategy
+- [x] `breakout`: `trail_atr`, a chandelier trailing stop from the highest
+      close of the last `trail_bars` bars less `trail_atr` ATRs; its test on
+      BTC daily is open
+      ([#40](https://github.com/trprice/kestrel/issues/40)).
 - [x] `breakout`: fills and order updates delivered inside `Exit`'s
       `PlaceOrder` call are counted
       ([#69](https://github.com/trprice/kestrel/issues/69)); a holding
@@ -1215,9 +1255,12 @@ the header of the code concerned.
       `TrueRange`, `Bollinger` (population deviation) and `Macd`, in
       `Decimal`, each checked against an exact rational computation.
 - [x] Indicators in `patterns.hpp`: `Keltner`, `Adx` and `Supertrend`, in
-      `Decimal`, each checked against exact rational values (part of
-      [#41](https://github.com/trprice/kestrel/issues/41); `SessionVwap`
-      is left).
+      `Decimal`, each checked against exact rational values
+      ([#41](https://github.com/trprice/kestrel/issues/41)).
+- [x] `SessionVwap` in `patterns.hpp`: the session's volume-weighted
+      average of typical price with its deviation bands, over the bars from
+      a session's start, in exact integer arithmetic
+      ([#41](https://github.com/trprice/kestrel/issues/41)).
 - [x] Strategies on the indicators: `ma_crossover` takes `average =
       "ema"`, and `breakout` an ATR stop (`atr_stop`, `atr_bars`); its
       trailing stop's low comes from `RangeOf`. With the options off,
