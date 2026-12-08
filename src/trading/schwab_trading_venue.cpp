@@ -1381,6 +1381,9 @@ bool HasStatus(const json& order, std::string_view id,
 
 struct ParsedActivityData {
     std::string order_id;
+    // Where order_id was found: "SchwabOrderID" (in any of its spellings),
+    // or the fallback it took.
+    std::string_view id_field;
     std::optional<types::Timestamp> event_time;
 };
 
@@ -1561,6 +1564,21 @@ std::string FindXmlNumericTag(std::string_view xml, std::string_view tag) {
     return {};
 }
 
+// An ACCT_ACTIVITY message type as it is logged: Schwab sends it, so it is
+// cut to 48 characters and anything but letters, digits, '_', '-' and '.'
+// becomes '?' (no line breaks or control characters reach the log).
+std::string LoggableMessageType(std::string_view type) {
+    constexpr std::size_t kMaxLength = 48;
+    std::string out(type.substr(0, kMaxLength));
+    for (char& c : out) {
+        const auto u = static_cast<unsigned char>(c);
+        if (!std::isalnum(u) && c != '_' && c != '-' && c != '.') {
+            c = '?';
+        }
+    }
+    return out;
+}
+
 // Extracts SchwabOrderID (and any event timestamp) from ACCT_ACTIVITY field 3
 // (nested protobuf-JSON string, or XML fallback from the older Streamer spec).
 ParsedActivityData ExtractActivityMessage(std::string_view raw) {
@@ -1577,10 +1595,15 @@ ParsedActivityData ExtractActivityMessage(std::string_view raw) {
     if (!parsed.is_discarded() && (parsed.is_object() || parsed.is_array())) {
         out.order_id = FindJsonNumericId(
             parsed, {"SchwabOrderID", "schwabOrderId", "schwabOrderID"});
-        if (out.order_id.empty()) {
+        if (!out.order_id.empty()) {
+            out.id_field = "SchwabOrderID";
+        } else {
             out.order_id = FindJsonNumericId(
                 parsed,
                 {"orderId", "OrderId", "OrderID", "OrderKey", "orderKey"});
+            if (!out.order_id.empty()) {
+                out.id_field = "a fallback JSON field";
+            }
         }
         out.event_time = FindJsonTimestamp(parsed);
         return out;
@@ -1590,6 +1613,9 @@ ParsedActivityData ExtractActivityMessage(std::string_view raw) {
              {"SchwabOrderID", "OrderKey", "OrderID", "OrderId", "orderId"}) {
             out.order_id = FindXmlNumericTag(s, tag);
             if (!out.order_id.empty()) {
+                out.id_field = tag == "SchwabOrderID"
+                                   ? std::string_view("SchwabOrderID in XML")
+                                   : std::string_view("a fallback XML tag");
                 break;
             }
         }
@@ -3565,6 +3591,32 @@ SchwabTradingVenue::StreamExecutions(ExecutionCallback callback) {
             if (!extracted.order_id.empty()) {
                 const std::string oco_id = OcoIdFor(extracted.order_id);
                 target_id = oco_id.empty() ? extracted.order_id : oco_id;
+            }
+            // One line per pushed message, so a live run shows whether
+            // Schwab's real payload gave up its order id (without it the
+            // worker asks for a catch-up by poll, which looks the same
+            // otherwise). The payload itself is not logged: it names the
+            // account. Until the account is resolved, another account's
+            // message is not told apart here and is logged too; the worker
+            // drops it.
+            const std::string message_type =
+                LoggableMessageType(activity.message_type);
+            if (extracted.order_id.empty()) {
+                spdlog::info(
+                    "schwab stream executions: ACCT_ACTIVITY '{}': no order "
+                    "id found",
+                    message_type);
+            } else if (target_id != extracted.order_id) {
+                spdlog::info(
+                    "schwab stream executions: ACCT_ACTIVITY '{}': order {} "
+                    "(from {}), a leg of OCO {}",
+                    message_type, extracted.order_id, extracted.id_field,
+                    target_id);
+            } else {
+                spdlog::info(
+                    "schwab stream executions: ACCT_ACTIVITY '{}': order {} "
+                    "(from {})",
+                    message_type, extracted.order_id, extracted.id_field);
             }
             const auto elapsed = ActivityElapsed(
                 extracted.event_time ? extracted.event_time

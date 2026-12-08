@@ -436,7 +436,14 @@ and unsubscribes when the last execution listener stops.
   `OrderFill`, sibling cancels) on a worker thread inside the subscription so
   HTTP `GET`s never hold up live quote or bar frames, reconciles via one
   `GET /accounts/{hash}/orders/{id}`, and emits new fills and order transitions
-  (delivering filled OCO legs before sibling cancels).
+  (delivering filled OCO legs before sibling cancels). Each activity logs
+  one info line with its message type (cut to 48 characters, other than
+  letters, digits, `_`, `-` and `.` shown as `?`), the order ID taken from it
+  and where the ID was found (`SchwabOrderID` in any of its three spellings,
+  or a fallback JSON field or XML tag), plus the OCO for a known leg; or that
+  no order ID was found, which leads to a catch-up by poll. The payload is
+  not logged. Until the account number is resolved, another account's
+  activity is logged too, though it is dropped afterwards.
 - **Liveness, catch-up and unsupported gateways**: `StreamExecutions` emits
   `ExecutionUpdate{.live = true}` on every `ACCT_ACTIVITY` `SUBS` /
   `SUBSCRIBED` confirmation (including the first connection, so `Runner`

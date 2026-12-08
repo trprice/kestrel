@@ -3560,6 +3560,7 @@ TEST_F(SchwabTradingVenueTest,
 TEST_F(SchwabTradingVenueTest,
        StreamExecutionsHandlesLifecycleCoalescingXmlAccountFilterAndParity) {
     testing::ErrorLines errors;
+    testing::ErrorLines info(spdlog::level::info);
     testing::Notices notices;
     auto wire = std::make_shared<StreamerWire>();
     net::LatencyStats latency;
@@ -3813,8 +3814,8 @@ TEST_F(SchwabTradingVenueTest,
               {"2", "OrderFill"},
               {"3", R"({"SchwabOrderID":"1001"})"}},
              {{"1", "12345678"},
-              {"2", "OrderFill"},
-              {"3", R"({"SchwabOrderID":"1003"})"}},
+              {"2", "Order\nFill"},
+              {"3", R"({"Order":{"orderId":1003}})"}},
              {{"1", "12345678"},
               {"2", "UROUT"},
               {"3", R"({"SchwabOrderID":"1002"})"}}}));
@@ -3854,6 +3855,33 @@ TEST_F(SchwabTradingVenueTest,
         EXPECT_EQ(errors.Count("skipping impossible fill"), 1u);
         EXPECT_EQ(notices.Count("skipping impossible fill"), 1u);
 
+        // Each pushed message for this account says, at info, which order
+        // it named and where the id was found; the other account's does not.
+        EXPECT_EQ(info.Count("ACCT_ACTIVITY 'OrderAccepted': order 1001 "
+                             "(from SchwabOrderID)"),
+                  1u);
+        EXPECT_EQ(info.Count("ACCT_ACTIVITY 'OrderPartialFill': order 1001 "
+                             "(from SchwabOrderID)"),
+                  1u);
+        EXPECT_EQ(info.Count("ACCT_ACTIVITY 'OrderFill': order 1001 "
+                             "(from a fallback XML tag)"),
+                  1u);
+        EXPECT_EQ(info.Count("ACCT_ACTIVITY 'OrderFill': order 1001 "
+                             "(from SchwabOrderID in XML)"),
+                  1u);
+        EXPECT_EQ(info.Count("ACCT_ACTIVITY 'OrderFill': order 1001 "
+                             "(from SchwabOrderID)"),
+                  2u);
+        // 1003's id is under a generic key, and its message type has a
+        // line break, which is logged as '?'.
+        EXPECT_EQ(info.Count("ACCT_ACTIVITY 'Order?Fill': order 1003 "
+                             "(from a fallback JSON field)"),
+                  1u);
+        EXPECT_EQ(info.Count("ACCT_ACTIVITY 'UROUT': order 1002 "
+                             "(from SchwabOrderID)"),
+                  1u);
+        EXPECT_EQ(info.Count("ACCT_ACTIVITY '"), 8u);
+
         // Update 5: UROUT on 1002 -> kCancelled (1001 duplicate & 1003 AAPL
         // suppressed!).
         EXPECT_FALSE(updates[5].fill.has_value());
@@ -3877,6 +3905,7 @@ TEST_F(SchwabTradingVenueTest,
 
 TEST_F(SchwabTradingVenueTest,
        StreamExecutionsReconcilesOcoParentPreservingOcoIdAndSiblingCancel) {
+    testing::ErrorLines info(spdlog::level::info);
     auto wire = std::make_shared<StreamerWire>();
 
     const std::string oco_working = R"({
@@ -4062,6 +4091,13 @@ TEST_F(SchwabTradingVenueTest,
     EXPECT_EQ(updates[0].live, true);
     EXPECT_EQ(child_gets.load(), 0);
     EXPECT_EQ(parent_gets.load(), 2);
+    // A leg's message names the leg and the OCO that is read for it.
+    EXPECT_EQ(info.Count("ACCT_ACTIVITY 'OrderFill': order 5002 (from "
+                         "SchwabOrderID), a leg of OCO 5000"),
+              1u);
+    EXPECT_EQ(info.Count("ACCT_ACTIVITY 'UROUT': order 5001 (from "
+                         "SchwabOrderID), a leg of OCO 5000"),
+              1u);
 
     // Update 1: filled stop leg 5002 + canonical fill_id, with oco_id 5000.
     ASSERT_TRUE(updates[1].fill.has_value());
@@ -4105,6 +4141,7 @@ TEST_F(
     ASSERT_OK(auth->Load());
 
     testing::ErrorLines errors;
+    testing::ErrorLines info(spdlog::level::info);
     auto wire = std::make_shared<StreamerWire>();
 
     const std::string burst_order_filled = R"({
@@ -4290,6 +4327,12 @@ TEST_F(
         ASSERT_TRUE(execs.WaitFor(5));
         EXPECT_TRUE(execs.Snapshot()[4].catch_up);
         EXPECT_FALSE(execs.Snapshot()[4].live.has_value());
+        // A message with no usable id says so at info: section 3's id of 0
+        // and this unparseable one. Neither payload is logged.
+        EXPECT_EQ(info.Count("ACCT_ACTIVITY 'UROUT': no order id found"), 1u);
+        EXPECT_EQ(info.Count("ACCT_ACTIVITY 'OrderFill': no order id found"),
+                  1u);
+        EXPECT_EQ(info.Count("not-json-at-all"), 0u);
 
         for (int i = 0; i < 4; ++i) {
             wire->Activity(json::array(
