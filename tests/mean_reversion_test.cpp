@@ -1,11 +1,19 @@
 #include "kestrel/strategy/mean_reversion.hpp"
 
+#include <cstdint>
 #include <filesystem>
+#include <map>
+#include <memory>
 #include <string>
+#include <vector>
 
+#include "kestrel/backtest/backtest.hpp"
+#include "kestrel/backtest/replay_data_source.hpp"
 #include "kestrel/config/configuration.hpp"
 #include "kestrel/factory.hpp"
 #include "kestrel/strategy/patterns.hpp"
+#include "kestrel/strategy/state_store.hpp"
+#include "kestrel/trading/paper_trading_venue.hpp"
 #include "strategy_fakes.hpp"
 #include "test_helpers.hpp"
 
@@ -16,11 +24,56 @@ using kestrel::testing::D;
 using kestrel::testing::RecordingVenue;
 using strategy::MeanReversion;
 using strategy::MeanReversionParams;
+using types::OrderState;
+using types::OrderType;
 using types::Side;
 using types::Timeframe;
 
+class MemoryStateStore : public strategy::StateStore {
+   public:
+    types::Result<std::optional<std::string>> Load(
+        const std::string& key) override {
+        if (fail_load) {
+            return types::MakeError(types::ErrorCategory::kNetwork, "down");
+        }
+        const auto it = entries.find(key);
+        return it == entries.end() ? std::optional<std::string>{}
+                                   : std::optional<std::string>{it->second};
+    }
+
+    types::Result<void> Save(const std::string& key,
+                             const std::string& value) override {
+        if (fail_save) {
+            return types::MakeError(types::ErrorCategory::kNetwork, "down");
+        }
+        entries[key] = value;
+        ++saves;
+        return {};
+    }
+
+    types::Result<void> Erase(const std::string& key) override {
+        if (fail_erase) {
+            return types::MakeError(types::ErrorCategory::kNetwork, "down");
+        }
+        entries.erase(key);
+        ++erases;
+        return {};
+    }
+
+    bool fail_load = false;
+    bool fail_save = false;
+    bool fail_erase = false;
+    int saves = 0;
+    int erases = 0;
+    std::map<std::string, std::string> entries;
+};
+
 class FakeContext : public strategy::Context {
    public:
+    FakeContext() {
+        venue.cancel_result.emplace(trading::CancelOutcome::kCancelled);
+    }
+
     types::Timestamp Now() const override { return types::FromEpochSeconds(0); }
     trading::TradingVenue& Venue() override { return venue; }
     types::Result<types::SymbolInfo> SymbolInfo(const types::Symbol&) override {
@@ -34,11 +87,16 @@ class FakeContext : public strategy::Context {
         return bars;
     }
     bool MarketOpen() const override { return market_open; }
+    strategy::StateStore* State() override { return state; }
+    void TrackOrder(const types::OrderStatus& order) override {
+        tracked_orders.push_back(order);
+    }
 
     const types::Bar& Add(const char* close, const char* high = nullptr,
                           const char* low = nullptr) {
         types::Bar bar;
-        bar.open_time = types::FromEpochSeconds(3600 * bars.size());
+        bar.open_time = types::FromEpochSeconds(
+            3600 * static_cast<std::int64_t>(bars.size()));
         bar.open = bar.close = D(close);
         bar.high = high ? D(high) : bar.close;
         bar.low = low ? D(low) : bar.close;
@@ -50,6 +108,8 @@ class FakeContext : public strategy::Context {
     std::vector<types::Bar> bars;
     std::optional<types::SymbolInfo> symbol_info;
     bool market_open = true;
+    strategy::StateStore* state = nullptr;
+    std::vector<types::OrderStatus> tracked_orders;
 };
 
 MeanReversionParams Params() {
@@ -197,6 +257,8 @@ TEST(MeanReversionTest, ComputesWarmupBarsFromEnabledIndicators) {
     EXPECT_EQ(plain.Needs().symbols, std::vector<types::Symbol>{"BTC/USD"});
     EXPECT_EQ(plain.Needs().bar_timeframes,
               std::vector<Timeframe>{Timeframe::kH1});
+    EXPECT_TRUE(plain.Needs().state);
+    EXPECT_TRUE(plain.MayAdopt());
     EXPECT_EQ(plain.Needs().warmup_bars, 13u);  // 6 * 2 + 1
 
     auto trend = Params();
@@ -314,18 +376,30 @@ TEST(MeanReversionTest, AtrStopExitsWhenCloseBreaksStopLevel) {
     context.Add("92", "94", "90");  // ATR(2) = 6, entry at 92 -> stop at 80
     strategy.OnBar(context, "BTC/USD", Timeframe::kH1, context.bars.back());
     ASSERT_EQ(context.venue.orders.size(), 1u);
+    EXPECT_EQ(context.venue.orders[0].type, OrderType::kMarket);
+
+    // Entry fill places resting sell-stop at 80.
     strategy.OnFill(context, FillOf(Side::kBuy, "92"));
+    ASSERT_EQ(context.venue.orders.size(), 2u);
+    EXPECT_EQ(context.venue.orders[1].type, OrderType::kStop);
+    EXPECT_EQ(context.venue.orders[1].side, Side::kSell);
+    EXPECT_EQ(context.venue.orders[1].stop_price, D("80"));
 
-    // Drops to 86 (above stop 80): holds.
-    context.Add("86", "88", "85");
-    strategy.OnBar(context, "BTC/USD", Timeframe::kH1, context.bars.back());
-    EXPECT_EQ(context.venue.orders.size(), 1u);
+    // If the resting stop is rejected and price closes <= 80, falls back to a
+    // market sell so the position is not left unprotected.
+    types::OrderStatus rejected;
+    rejected.order_id = "order-2";
+    rejected.symbol = "BTC/USD";
+    rejected.side = Side::kSell;
+    rejected.type = OrderType::kStop;
+    rejected.state = OrderState::kRejected;
+    strategy.OnOrderUpdate(context, rejected);
 
-    // Drops to 79 (<= stop 80): exits even though RSI is still oversold.
     context.Add("79", "81", "78");
     strategy.OnBar(context, "BTC/USD", Timeframe::kH1, context.bars.back());
-    ASSERT_EQ(context.venue.orders.size(), 2u);
-    EXPECT_EQ(context.venue.orders[1].side, Side::kSell);
+    ASSERT_EQ(context.venue.orders.size(), 3u);
+    EXPECT_EQ(context.venue.orders[2].type, OrderType::kMarket);
+    EXPECT_EQ(context.venue.orders[2].side, Side::kSell);
 }
 
 TEST(MeanReversionTest, MaxHoldBarsAndFlattenAtCloseExitPosition) {
@@ -446,16 +520,15 @@ TEST(MeanReversionTest, TheStopIsSetFromTheAveragePricePaid) {
     part.order_id = "order-1";
     part.quantity = D("0.25");
     strategy.OnFill(context, part);
+    EXPECT_EQ(context.venue.orders.size(), 1u);  // still filling order-1
     part.price = D("94");
-    strategy.OnFill(context, part);  // average 92: stop at 86
+    strategy.OnFill(context, part);  // average 92: resting stop placed at 86
 
-    context.Add("86.5", "88", "86");
-    strategy.OnBar(context, "BTC/USD", Timeframe::kH1, context.bars.back());
-    EXPECT_EQ(context.venue.orders.size(), 1u);
-    context.Add("86", "87", "85");
-    strategy.OnBar(context, "BTC/USD", Timeframe::kH1, context.bars.back());
     ASSERT_EQ(context.venue.orders.size(), 2u);
+    EXPECT_EQ(context.venue.orders[1].type, OrderType::kStop);
     EXPECT_EQ(context.venue.orders[1].side, Side::kSell);
+    EXPECT_EQ(context.venue.orders[1].quantity, D("0.5"));
+    EXPECT_EQ(context.venue.orders[1].stop_price, D("86"));
 }
 
 TEST(MeanReversionTest, NoEntryWhenTheStopWouldBeAtOrUnderZero) {
@@ -733,6 +806,453 @@ TEST(MeanReversionTest, CreateStrategyWithOverboughtOffHoldsUntilExitSma) {
     EXPECT_GE(rally_ctx.bars.back().close, *sma50);
     ASSERT_EQ(rally_ctx.venue.orders.size(), 2u);
     EXPECT_EQ(rally_ctx.venue.orders[1].side, Side::kSell);
+}
+
+TEST(MeanReversionTest,
+     RestingStopTriggersIntraBarInBacktestWhenCloseRecovers) {
+    auto data = std::make_shared<backtest::ReplayDataSource>();
+    data->SetSymbolInfo({"BTC/USD", D("0.01"), D("0.01"), D("0.01"), {}});
+
+    std::vector<types::Bar> bars;
+    bars.reserve(19);
+    const auto make_bar = [](std::int64_t h, const char* o, const char* hi,
+                             const char* lo, const char* c) {
+        types::Bar b;
+        b.open_time = types::FromEpochSeconds(h * 3600);
+        b.open = D(o);
+        b.high = D(hi);
+        b.low = D(lo);
+        b.close = D(c);
+        b.volume = D("10");
+        return b;
+    };
+    for (int h = 0; h < 14; ++h) {
+        bars.push_back(make_bar(h, "108", "114", "108", "108"));
+    }
+    bars.push_back(make_bar(14, "108", "108", "102", "104"));
+    bars.push_back(make_bar(15, "104", "104", "98", "100"));  // signal, ATR=6
+    bars.push_back(make_bar(16, "100", "101", "92", "98"));   // buys @ 100
+    bars.push_back(make_bar(17, "98", "99", "84", "99"));     // hits stop @ 88
+    bars.push_back(make_bar(18, "99", "100", "97", "99"));
+    data->AddBars("BTC/USD", Timeframe::kH1, bars);
+
+    auto p = Params();
+    p.quantity = D("1");
+    p.atr_stop = D("2");
+    p.atr_bars = 2;
+
+    backtest::BacktestOptions opts;
+    opts.start = types::FromEpochSeconds(std::int64_t{15} * 3600);
+    opts.end = types::FromEpochSeconds(std::int64_t{20} * 3600);
+    opts.paper.initial_balances = {{"USD", D("10000")}};
+    opts.paper.maker_fee_rate = D("0");
+    opts.paper.taker_fee_rate = D("0");
+    opts.paper.slippage = D("0");
+    opts.paper.allow_short = false;
+
+    auto res =
+        backtest::RunBacktest(data, std::make_unique<MeanReversion>(p), opts);
+    ASSERT_OK(res);
+    ASSERT_EQ(res->fills.size(), 2u);
+    EXPECT_EQ(res->fills[0].side, Side::kBuy);
+    EXPECT_EQ(res->fills[0].price, D("100"));
+    EXPECT_EQ(res->fills[1].side, Side::kSell);
+    EXPECT_EQ(res->fills[1].price, D("88"));
+}
+
+TEST(MeanReversionTest,
+     PersistsPositionAcrossRestartAdoptsOrReplacesStopAndFailsClosedOnErrors) {
+    MemoryStateStore store;
+    auto p = Params();
+    p.quantity = D("1");
+    p.atr_stop = D("2");
+    p.atr_bars = 2;
+    p.max_hold_bars = 2;
+
+    // Run #1: enter 1 BTC @ 100 (stop @ 88) and hold 1 bar.
+    {
+        MeanReversion s1(p);
+        FakeContext ctx1;
+        ctx1.state = &store;
+        s1.OnStart(ctx1);
+        ctx1.Add("108", "114", "108");
+        s1.OnBar(ctx1, "BTC/USD", Timeframe::kH1, ctx1.bars.back());
+        ctx1.Add("104", "108", "102");
+        s1.OnBar(ctx1, "BTC/USD", Timeframe::kH1, ctx1.bars.back());
+        ctx1.Add("100", "104", "98");
+        s1.OnBar(ctx1, "BTC/USD", Timeframe::kH1, ctx1.bars.back());
+        types::Fill buy = FillOf(Side::kBuy, "100");
+        buy.order_id = "order-1";
+        buy.quantity = D("1");
+        s1.OnFill(ctx1, buy);
+        ctx1.Add("99", "101", "97");  // bars_held = 1
+        s1.OnBar(ctx1, "BTC/USD", Timeframe::kH1, ctx1.bars.back());
+    }
+    ASSERT_TRUE(store.entries.contains("mean_reversion/BTC/USD"));
+
+    // Transient StateStore::Load or GetBalances failure fails closed without
+    // placing duplicate buys or erasing StateStore.
+    {
+        store.fail_load = true;
+        MeanReversion bad_load(p);
+        FakeContext ctx;
+        ctx.state = &store;
+        bad_load.OnStart(ctx);
+        ctx.Add("108", "114", "108");
+        bad_load.OnBar(ctx, "BTC/USD", Timeframe::kH1, ctx.bars.back());
+        ctx.Add("104", "108", "102");
+        bad_load.OnBar(ctx, "BTC/USD", Timeframe::kH1, ctx.bars.back());
+        ctx.Add("100", "104", "98");
+        bad_load.OnBar(ctx, "BTC/USD", Timeframe::kH1, ctx.bars.back());
+        EXPECT_TRUE(ctx.venue.orders.empty());
+        store.fail_load = false;
+
+        MeanReversion bad_bal(p);
+        FakeContext bctx;
+        bctx.state = &store;
+        bctx.venue.fail_balances = true;
+        bad_bal.OnStart(bctx);
+        bctx.Add("108", "114", "108");
+        bad_bal.OnBar(bctx, "BTC/USD", Timeframe::kH1, bctx.bars.back());
+        bctx.Add("104", "108", "102");
+        bad_bal.OnBar(bctx, "BTC/USD", Timeframe::kH1, bctx.bars.back());
+        bctx.Add("100", "104", "98");
+        bad_bal.OnBar(bctx, "BTC/USD", Timeframe::kH1, bctx.bars.back());
+        EXPECT_TRUE(bctx.venue.orders.empty());
+        EXPECT_TRUE(store.entries.contains("mean_reversion/BTC/USD"));
+    }
+
+    // Run #2: wallet holds 5 BTC (4 pre-existing + 1 strategy) and a matching
+    // open kStop -> clamps AdoptedPositions to 1 BTC, adopts stop, exits on
+    // bar 2 (max_hold_bars = 2), and erases StateStore.
+    {
+        MeanReversion s2(p);
+        FakeContext ctx2;
+        ctx2.state = &store;
+        ctx2.venue.balances = {types::Balance{"BTC", D("5"), D("5"), D("0")}};
+        types::OrderStatus open_stop;
+        open_stop.order_id = "prior-stop";
+        open_stop.symbol = "BTC/USD";
+        open_stop.side = Side::kSell;
+        open_stop.type = OrderType::kStop;
+        open_stop.state = OrderState::kNew;
+        open_stop.quantity = D("1");
+        open_stop.stop_price = D("88");
+        ctx2.venue.open_orders = {open_stop};
+
+        s2.OnStart(ctx2);
+        EXPECT_EQ(s2.HeldPositions()->at("BTC/USD"), D("1"));
+        EXPECT_EQ(s2.AdoptedPositions().at("BTC/USD"), D("1"));
+        EXPECT_EQ(ctx2.tracked_orders.size(), 1u);
+        EXPECT_TRUE(ctx2.venue.orders.empty());
+
+        ctx2.Add("98", "100", "96");  // bars_held = 2 -> cancels stop & sells 1
+        s2.OnBar(ctx2, "BTC/USD", Timeframe::kH1, ctx2.bars.back());
+        EXPECT_EQ(ctx2.venue.cancels, std::vector<std::string>{"prior-stop"});
+        ASSERT_EQ(ctx2.venue.orders.size(), 1u);
+        EXPECT_EQ(ctx2.venue.orders[0].type, OrderType::kMarket);
+        EXPECT_EQ(ctx2.venue.orders[0].quantity, D("1"));
+
+        types::Fill sell = FillOf(Side::kSell, "98");
+        sell.order_id = "order-1";
+        sell.quantity = D("1");
+        s2.OnFill(ctx2, sell);
+        EXPECT_FALSE(store.entries.contains("mean_reversion/BTC/USD"));
+    }
+
+    // Corrupt JSON fails closed.
+    store.entries["mean_reversion/BTC/USD"] = "{\"held\":\"-1\"}";
+    MeanReversion corrupt(p);
+    FakeContext cctx;
+    cctx.state = &store;
+    corrupt.OnStart(cctx);
+    cctx.Add("108", "114", "108");
+    corrupt.OnBar(cctx, "BTC/USD", Timeframe::kH1, cctx.bars.back());
+    cctx.Add("104", "108", "102");
+    corrupt.OnBar(cctx, "BTC/USD", Timeframe::kH1, cctx.bars.back());
+    cctx.Add("100", "104", "98");
+    corrupt.OnBar(cctx, "BTC/USD", Timeframe::kH1, cctx.bars.back());
+    EXPECT_TRUE(cctx.venue.orders.empty());
+}
+
+TEST(MeanReversionTest,
+     PreMarketRestartAndOnStopPartialBuyManageRestingStopAndState) {
+    MemoryStateStore store;
+    auto p = Params();
+    p.quantity = D("1");
+    p.atr_stop = D("2");
+    p.atr_bars = 2;
+    p.flatten_at_close = true;
+
+    // 1. Partial buy at OnStop finishes entry, saves state, and places kStop.
+    {
+        MeanReversion s1(p);
+        FakeContext ctx1;
+        ctx1.state = &store;
+        s1.OnStart(ctx1);
+        ctx1.Add("108", "114", "108");
+        s1.OnBar(ctx1, "BTC/USD", Timeframe::kH1, ctx1.bars.back());
+        ctx1.Add("104", "108", "102");
+        s1.OnBar(ctx1, "BTC/USD", Timeframe::kH1, ctx1.bars.back());
+        ctx1.Add("100", "104", "98");
+        s1.OnBar(ctx1, "BTC/USD", Timeframe::kH1, ctx1.bars.back());
+        s1.OnSessionClosing(ctx1, types::FromEpochSeconds(36000));
+
+        types::Fill half_buy = FillOf(Side::kBuy, "100");
+        half_buy.order_id = "order-1";
+        half_buy.quantity = D("0.4");
+        s1.OnFill(ctx1, half_buy);
+        s1.OnStop(ctx1);
+        ASSERT_EQ(ctx1.venue.orders.size(), 2u);
+        EXPECT_EQ(ctx1.venue.orders[1].type, OrderType::kStop);
+        EXPECT_EQ(ctx1.venue.orders[1].quantity, D("0.4"));
+        EXPECT_TRUE(store.entries.contains("mean_reversion/BTC/USD"));
+    }
+
+    // 2. Pre-market restart defers kStop until OnSessionOpen, then
+    // OnSessionClosing cancels kStop before flattening at market.
+    {
+        MeanReversion s2(p);
+        FakeContext ctx2;
+        ctx2.state = &store;
+        ctx2.market_open = false;
+        ctx2.venue.balances = {
+            types::Balance{"BTC", D("0.4"), D("0.4"), D("0")}};
+        s2.OnStart(ctx2);
+        EXPECT_EQ(s2.HeldPositions()->at("BTC/USD"), D("0.4"));
+        EXPECT_TRUE(ctx2.venue.orders.empty());
+
+        ctx2.market_open = true;
+        s2.OnSessionOpen(ctx2);
+        ASSERT_EQ(ctx2.venue.orders.size(), 1u);
+        EXPECT_EQ(ctx2.venue.orders[0].type, OrderType::kStop);
+        EXPECT_EQ(ctx2.venue.orders[0].quantity, D("0.4"));
+
+        s2.OnSessionClosing(ctx2, types::FromEpochSeconds(36000));
+        EXPECT_EQ(ctx2.venue.cancels, std::vector<std::string>{"order-1"});
+        ASSERT_EQ(ctx2.venue.orders.size(), 2u);
+        EXPECT_EQ(ctx2.venue.orders[1].type, OrderType::kMarket);
+        EXPECT_EQ(ctx2.venue.orders[1].side, Side::kSell);
+        EXPECT_EQ(ctx2.venue.orders[1].quantity, D("0.4"));
+    }
+}
+
+TEST(MeanReversionTest,
+     DoesNotPlaceStopDuringWorkingMarketOrderAndSizesToRemainder) {
+    auto p = Params();
+    p.quantity = D("1");
+    p.atr_stop = D("2");
+    p.atr_bars = 2;
+
+    MeanReversion s(p);
+    FakeContext ctx;
+    s.OnStart(ctx);
+    ctx.Add("108", "114", "108");
+    s.OnBar(ctx, "BTC/USD", Timeframe::kH1, ctx.bars.back());
+    ctx.Add("104", "108", "102");
+    s.OnBar(ctx, "BTC/USD", Timeframe::kH1, ctx.bars.back());
+    ctx.Add("100", "104", "98");
+    s.OnBar(ctx, "BTC/USD", Timeframe::kH1, ctx.bars.back());
+    types::Fill buy = FillOf(Side::kBuy, "100");
+    buy.order_id = "order-1";
+    buy.quantity = D("1");
+    s.OnFill(ctx, buy);
+    ASSERT_EQ(ctx.venue.orders.size(), 2u);
+
+    ctx.Add("114", "115", "99");  // overbought -> cancels order-2, sells 1 BTC
+    s.OnBar(ctx, "BTC/USD", Timeframe::kH1, ctx.bars.back());
+    ASSERT_EQ(ctx.venue.orders.size(), 3u);
+    EXPECT_EQ(ctx.venue.orders[2].type, OrderType::kMarket);
+
+    types::Fill ext_buy = FillOf(Side::kBuy, "100");
+    ext_buy.order_id = "manual-buy";
+    ext_buy.quantity = D("0.4");
+    s.OnFill(ctx, ext_buy);
+    EXPECT_EQ(ctx.venue.orders.size(), 3u);
+
+    types::OrderStatus late_cancel;
+    late_cancel.order_id = "order-2";
+    late_cancel.symbol = "BTC/USD";
+    late_cancel.side = Side::kSell;
+    late_cancel.type = OrderType::kStop;
+    late_cancel.state = OrderState::kCancelled;
+    late_cancel.quantity = D("1");
+    late_cancel.filled_quantity = D("0.1");
+    ctx.venue.order_states["order-2"] = late_cancel;
+    s.OnOrderUpdate(ctx, late_cancel);
+    for (int i = 0; i < 3; ++i) {
+        ctx.Add("115", "116", "114");
+        s.OnBar(ctx, "BTC/USD", Timeframe::kH1, ctx.bars.back());
+    }
+    EXPECT_EQ(ctx.venue.orders.size(), 3u);
+
+    types::Fill mkt_sell = FillOf(Side::kSell, "114");
+    mkt_sell.order_id = "order-3";
+    mkt_sell.quantity = D("1");
+    s.OnFill(ctx, mkt_sell);
+    EXPECT_EQ(s.HeldPositions()->at("BTC/USD"), D("0.3"));
+    ASSERT_EQ(ctx.venue.orders.size(), 4u);
+    EXPECT_EQ(ctx.venue.orders[3].type, OrderType::kStop);
+    EXPECT_EQ(ctx.venue.orders[3].quantity, D("0.3"));
+}
+
+using OrderAck = types::OrderAcknowledgement;
+
+class SyncCallbackVenue : public RecordingVenue {
+   public:
+    std::function<std::optional<OrderAck>(const types::OrderRequest&)> on_place;
+
+    types::Result<OrderAck> PlaceOrder(
+        const types::OrderRequest& req) override {
+        if (on_place) {
+            orders.push_back(req);
+            if (auto ack = on_place(req)) return *ack;
+            orders.pop_back();
+        }
+        return RecordingVenue::PlaceOrder(req);
+    }
+};
+
+class SyncCallbackContext : public FakeContext {
+   public:
+    SyncCallbackContext() {
+        cb_venue.cancel_result.emplace(trading::CancelOutcome::kCancelled);
+    }
+    SyncCallbackVenue cb_venue;
+    trading::TradingVenue& Venue() override { return cb_venue; }
+};
+
+TEST(MeanReversionTest,
+     SynchronousPartialBuyRefusalAndSellApplyOnceAndSessionOpenReconcilesStop) {
+    MemoryStateStore store;
+    auto p = Params();
+    p.quantity = D("1");
+    p.atr_stop = D("2");
+    p.atr_bars = 2;
+
+    MeanReversion s(p);
+    SyncCallbackContext ctx;
+    ctx.state = &store;
+    s.OnStart(ctx);
+
+    ctx.Add("108", "114", "108");
+    s.OnBar(ctx, "BTC/USD", Timeframe::kH1, ctx.bars.back());
+    ctx.Add("104", "108", "102");
+    s.OnBar(ctx, "BTC/USD", Timeframe::kH1, ctx.bars.back());
+
+    // 1. Synchronous partial buy fill (0.4 @ 95) + ClosedUnfilled ack enters
+    // once: persists StateStore, updates stop to 95 - 2*6 = 83, places kStop.
+    ctx.cb_venue.on_place =
+        [&](const types::OrderRequest& req) -> std::optional<OrderAck> {
+        if (req.side != Side::kBuy || req.type != OrderType::kMarket)
+            return std::nullopt;
+        types::Fill part = FillOf(Side::kBuy, "95");
+        part.order_id = "buy-1";
+        part.quantity = D("0.4");
+        s.OnFill(ctx, part);
+        return OrderAck{"buy-1", req.client_order_id, OrderState::kCancelled,
+                        types::FromEpochSeconds(0)};
+    };
+    ctx.Add("100", "104", "98");
+    s.OnBar(ctx, "BTC/USD", Timeframe::kH1, ctx.bars.back());
+    ctx.cb_venue.on_place = nullptr;
+
+    EXPECT_EQ(s.HeldPositions()->at("BTC/USD"), D("0.4"));
+    EXPECT_EQ(store.saves, 1);
+    ASSERT_TRUE(store.entries.contains("mean_reversion/BTC/USD"));
+    ASSERT_EQ(ctx.cb_venue.orders.size(), 2u);
+    EXPECT_EQ(ctx.cb_venue.orders[1].type, OrderType::kStop);
+    EXPECT_EQ(ctx.cb_venue.orders[1].quantity, D("0.4"));
+    EXPECT_EQ(ctx.cb_venue.orders[1].stop_price, D("83"));
+
+    // 2. Synchronous full sell fill inside PlaceOrder(kSell) erases StateStore
+    // once (no duplicate Apply(kExited)).
+    store.erases = 0;
+    ctx.cb_venue.on_place =
+        [&](const types::OrderRequest& req) -> std::optional<OrderAck> {
+        if (req.side != Side::kSell || req.type != OrderType::kMarket)
+            return std::nullopt;
+        types::Fill sell = FillOf(Side::kSell, "115");
+        sell.order_id = "sell-1";
+        sell.quantity = D("0.4");
+        s.OnFill(ctx, sell);
+        return OrderAck{"sell-1", req.client_order_id, OrderState::kFilled,
+                        types::FromEpochSeconds(0)};
+    };
+    ctx.Add("115", "116", "100");
+    s.OnBar(ctx, "BTC/USD", Timeframe::kH1, ctx.bars.back());
+    ctx.cb_venue.on_place = nullptr;
+
+    EXPECT_EQ(s.HeldPositions()->at("BTC/USD"), D("0"));
+    EXPECT_FALSE(store.entries.contains("mean_reversion/BTC/USD"));
+    EXPECT_EQ(store.erases, 1);
+
+    // 3. Unanswered stop followed by manual exit is reconciled and cancelled
+    // by OnSessionOpen even before the next bar arrives.
+    ctx.market_open = false;
+    ctx.Add("105", "107", "103");
+    s.OnBar(ctx, "BTC/USD", Timeframe::kH1, ctx.bars.back());
+    ctx.Add("95", "97", "93");  // oversold while closed -> mDueSide = kBuy
+    s.OnBar(ctx, "BTC/USD", Timeframe::kH1, ctx.bars.back());
+
+    ctx.cb_venue.reject_category = types::ErrorCategory::kNetwork;
+    types::Fill manual_buy = FillOf(Side::kBuy, "95");
+    manual_buy.order_id = "ext-buy";
+    manual_buy.quantity = D("1");
+    ctx.market_open = true;
+    s.OnFill(ctx, manual_buy);  // SyncStop gets kNetwork -> mUnansweredStop
+    ctx.cb_venue.reject_category.reset();
+
+    types::Fill manual_sell = FillOf(Side::kSell, "95");
+    manual_sell.order_id = "ext-sell";
+    manual_sell.quantity = D("1");
+    s.OnFill(ctx, manual_sell);  // exits to flat while mUnansweredStop is set
+    EXPECT_TRUE(s.BusyWithOrders());
+
+    types::OrderStatus orphan;
+    orphan.order_id = "orphan-stop";
+    orphan.symbol = "BTC/USD";
+    orphan.side = Side::kSell;
+    orphan.type = OrderType::kStop;
+    orphan.state = OrderState::kNew;
+    orphan.quantity = D("1");
+    orphan.stop_price = D("80");
+    ctx.cb_venue.open_orders = {orphan};
+
+    ctx.market_open = true;
+    s.OnSessionOpen(ctx);
+    EXPECT_FALSE(s.BusyWithOrders());
+    EXPECT_EQ(ctx.cb_venue.cancels.back(), "orphan-stop");
+}
+
+TEST(MeanReversionTest, AnotherOrdersPartSellWithoutAStopIsFlatAndErasesState) {
+    MemoryStateStore store;
+    MeanReversion strategy(Params());  // no atr_stop
+    FakeContext context;
+    context.state = &store;
+    strategy.OnStart(context);
+    Feed(strategy, context, "100");
+    Feed(strategy, context, "95");
+    Feed(strategy, context, "90");
+    ASSERT_EQ(context.venue.orders.size(), 1u);
+    strategy.OnFill(context, FillOf(Side::kBuy, "90"));
+    ASSERT_EQ(store.entries.size(), 1u);
+
+    // The risk gate closes it in parts: flat on the first, the saved state
+    // goes, and what the gate has still to sell is not sold a second time.
+    types::Fill gate = FillOf(Side::kSell, "88");
+    gate.order_id = "gate-1";
+    gate.quantity = D("0.2");
+    strategy.OnFill(context, gate);
+    EXPECT_TRUE(store.entries.empty());
+    EXPECT_FALSE(strategy.BusyWithOrders());
+    Feed(strategy, context, "100");  // overbought: nothing to sell
+    EXPECT_EQ(context.venue.orders.size(), 1u);
+
+    gate.quantity = D("0.3");
+    strategy.OnFill(context, gate);
+    EXPECT_TRUE(store.entries.empty());
+    EXPECT_TRUE(strategy.HeldPositions()->at("BTC/USD").IsZero());
 }
 
 }  // namespace

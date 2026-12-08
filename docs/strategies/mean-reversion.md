@@ -52,34 +52,54 @@ at or below `oversold` and, if they are set:
 - the close is at or below the lower Bollinger band (`bollinger_period`);
 - the close is above the `trend_sma` average.
 
-While long, it sells everything at market at the first of:
+While long, with `atr_stop` set, a sell-stop order (`OrderType::kStop`) rests
+at the venue `atr_stop` ATRs under the average price paid (using the ATR of
+the bar that signalled the entry, rounded down to the tick and sized to the
+held position rounded down to the lot after any base-asset fee), so a fall
+inside a bar triggers at the venue without waiting for the bar to close. It
+otherwise sells everything at market at the first of:
 - the RSI at or above `overbought` (unless turned off with 0 or 100);
 - the close at or above the `exit_sma` average;
-- the close at or below the stop, `atr_stop` ATRs under the average price
-  paid (the ATR of the bar that signalled the entry);
 - `max_hold_bars` bars held;
-- the session closing, with `flatten_at_close`.
+- the session closing, with `flatten_at_close`;
+- the close at or below the stop, if no stop order could rest at the venue
+  (for instance after a rejected placement when the price has gapped through
+  the stop).
 
-The stop is checked at each bar's close: no stop order rests at the venue,
-so a fall inside a bar is not caught until it closes, and the sell is at the
-next price, which can be well under the stop. `flatten_at_close` does nothing
-on a crypto venue, which has no session close.
+Before any market exit, the resting stop is cancelled first so the shares or
+coins it locks are free to sell (if the stop already filled, no second sell is
+sent; if it partly filled, only the remainder is sold; if the cancel fails, it
+is retried on the next bar). A failed stop placement is retried on the next
+bar while the price stays above the stop. `flatten_at_close` does nothing on a
+crypto venue, which has no session close.
 
 With the RSI exit off (`overbought = 0` or `100`) another exit must be set,
 but only `max_hold_bars` is sure to end every trade: `exit_sma` sells only
 once the close recovers to its average, an `atr_stop` only a loser, and
 `flatten_at_close`, on a crypto venue, nothing.
 
-On a market that closes, an order due while it is closed is sent at the next
-open. An entry goes only if the signal still stands on the last bar before
-the open; an exit always goes.
+On a market that closes, an order due while it is closed (including a
+protective stop after a pre-market restart) is sent at the next open. An entry
+goes only if the signal still stands on the last bar before the open; an exit
+or protective stop always goes.
 
-Its orders go through `SingleOrderPosition` (see
-[writing-strategies.md](../writing-strategies.md)): one order at a time, the
-position counted from the fills, an order filled in parts waited on until
-its last part, a buy's fee in the coin off what is held, and the sell rounded
-down to the lot. The position is not kept across a restart: a run started
-while holding begins flat, and does not sell what it holds.
+Its orders, startup restoration and protective stop go through
+`SingleOrderPosition` (see [writing-strategies.md](../writing-strategies.md)):
+one market order at a time, the position counted from the fills, an order
+filled in parts waited on until its last part, a buy's fee in the coin off
+what is held, and a sell or stop rounded down to the lot. In a `run` with a
+`[database]` (`Context::State`), the held position, average entry price, entry
+ATR, stop level and `bars_held` count are kept across restarts and reconciled
+against the venue's holdings (clamped if less remains, starting flat if sold
+while offline, and leaving pre-existing coins beyond the saved position alone),
+reported through `AdoptedPositions` for the risk gate, with any open stop from
+before the restart adopted if it matches or cancelled and replaced.
+
+A sale by another order (by hand, or the risk gate closing the position)
+changes what is held. With `atr_stop` set, the strategy stays in what is left
+and the stop is placed again for that size; once too little is left to sell,
+it is flat. Without a stop it counts as flat on the first such fill, as
+`ma_crossover` does.
 
 ## How it differs from the sources
 
@@ -89,10 +109,10 @@ while holding begins flat, and does not sell what it holds.
 | What the RSI means | Wilder: 70 and 30 as warnings, with failure swings and divergences | the level alone trades; no failure swings or divergences |
 | Entry timing | Connors buys just before the close, on that day's signal | the signal is the bar's close and the order goes after it, at the next price: on daily stock bars the next open, so the overnight gap is the strategy's, not the source's |
 | Entry level | under 10, better under 5 | at or under `oversold`; the example uses 10 |
-| Exits | Connors: the 5-day average only, no stop | the same with `overbought = 0` and `exit_sma = 5`; Kestrel also has the RSI exit at `overbought` (on by default at 70) and optional `atr_stop` (checked at closes), `max_hold_bars` and `flatten_at_close` |
+| Exits | Connors: the 5-day average only, no stop | the same with `overbought = 0` and `exit_sma = 5`; Kestrel also has the RSI exit at `overbought` (on by default at 70) and optional `atr_stop` (a resting stop order), `max_hold_bars` and `flatten_at_close` |
 | Shorts | Connors shorts the mirror image below the 200-day average | long only |
 | Size | not set by the sources | a fixed `quantity` a trade |
-| Restarts | not covered by the sources | a run started while holding begins flat |
+| Restarts | not covered by the sources | kept across restarts through `[database]`, adopting or replacing an open stop |
 
 Kestrel's backtests found Connors's RSI(2) profitable on SPY and QQQ,
 though, in the market 11–16% of days, it made far less than holding them

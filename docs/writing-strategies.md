@@ -113,8 +113,11 @@ market orders, can leave the order handling to `SingleOrderPosition`
 `mean_reversion` do. It sends one order at a time, counts the position from
 the fills (an order filled in parts is one entry or exit), takes a fee in the
 coin off what is held and sells in whole lots. Pass it every `OnFill` and
-`OnOrderUpdate`; it reports when the position was entered or exited. Smaller
-helpers (`Submit`, `RoundDownToLot`, `ReceivedOnBuy`, `ClosedUnfilled`) are in
+`OnOrderUpdate`; it reports when the position was entered or exited. It can
+also keep an optional resting sell-stop (`SetStop`, `SyncStop`, `Tick`),
+cancelling it before a market exit, and reconcile a saved position and open
+stop across a restart (`Restore`). Smaller helpers (`Submit`, `RoundDownToLot`,
+`ReceivedOnBuy`, `ClosedUnfilled`) are in
 `include/kestrel/strategy/orders.hpp`.
 
 ## 3. Rules to follow
