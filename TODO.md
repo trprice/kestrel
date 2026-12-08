@@ -72,8 +72,11 @@ WebSocket.
       live_trading` on (Dec 2 2026, [#57](https://github.com/trprice/kestrel/issues/57)).
 - [x] Confirm `CancelOrder` with `GetOrder` when Kraken replies `pending: true`
       (Dec 3 2026, [#4](https://github.com/trprice/kestrel/issues/4)).
-- [#5](https://github.com/trprice/kestrel/issues/5) Kraken: the unknown-outcome lookup reads one page of `ClosedOrders`
-- [#6](https://github.com/trprice/kestrel/issues/6) Kraken: batch cancels in `CancelAll` via `CancelOrderBatch`
+- [x] The unknown-outcome lookup pages `ClosedOrders` (up to 20 pages), and
+      `CancelAll` cancels through `CancelOrderBatch`, 50 orders a call,
+      falling back to one `CancelOrder` each on a batch error (Dec 7 2026,
+      [#5](https://github.com/trprice/kestrel/issues/5),
+      [#6](https://github.com/trprice/kestrel/issues/6)).
 
 ## Projects
 
@@ -85,25 +88,28 @@ Sections in priority order: safety first, then what is in use.
 ### Venues
 - [#9](https://github.com/trprice/kestrel/issues/9) A stop-limit order type, if a venue needs one
 - [#10](https://github.com/trprice/kestrel/issues/10) `RateLimiter::Penalize` with a hold, to honour `Retry-After`
+- [#71](https://github.com/trprice/kestrel/issues/71) Binance.US: check a pushed-execution stream reconnect on a real account
+- [#72](https://github.com/trprice/kestrel/issues/72) Binance.US: check a key without the user-data stream permission is refused cleanly
+- [#74](https://github.com/trprice/kestrel/issues/74) Databento: a venue setting, so two datasets' imports do not overwrite each other
 
 ### Operations
 - [#11](https://github.com/trprice/kestrel/issues/11) A live Schwab run and the quote recorder cannot stream at once
 - [#12](https://github.com/trprice/kestrel/issues/12) Record crypto quotes continuously under systemd
 - [#13](https://github.com/trprice/kestrel/issues/13) Quote retention by venue
-- [#16](https://github.com/trprice/kestrel/issues/16) Roll out migration 14 on `cpp-dev` and backfill older orders
 - [#17](https://github.com/trprice/kestrel/issues/17) Persist orders' final state and strategy decisions
 - [#19](https://github.com/trprice/kestrel/issues/19) Run several strategies in one process, sharing data subscriptions
-- [#20](https://github.com/trprice/kestrel/issues/20) Quote `seq` is numbered per process, so two recorders interleave
 - [#21](https://github.com/trprice/kestrel/issues/21) GitHub release workflow
 - [#22](https://github.com/trprice/kestrel/issues/22) Run-environment `Dockerfile`
+- [#63](https://github.com/trprice/kestrel/issues/63) Clock skew: check the venue's server time at startup (Binance.US, Kraken)
+- [#64](https://github.com/trprice/kestrel/issues/64) Runner: quote subscription for the clock-skew check in runs that need no quotes
 
 ### Backtesting and research
 - [#23](https://github.com/trprice/kestrel/issues/23) Review the paper runs once each has a few weeks of trades
-- [#25](https://github.com/trprice/kestrel/issues/25) Bad prints: finish the `bar_flags` rollout and check bars at import
 - [#26](https://github.com/trprice/kestrel/issues/26) Check the backtest against more live runs
 - [#28](https://github.com/trprice/kestrel/issues/28) Random-entry modes for `breakout`, `trend_ensemble` and `momentum_rotation` (`backtest --random-entries` covers `ma_crossover` and `mean_reversion`)
 - [#29](https://github.com/trprice/kestrel/issues/29) A pair scanner
 - [#30](https://github.com/trprice/kestrel/issues/30) Benchmark comparison against buy-and-hold
+- [#65](https://github.com/trprice/kestrel/issues/65) Screen the VWAP trend-trading day strategy (Zarattini and Aziz 2023) on QQQ
 
 ### Strategies
 - [#32](https://github.com/trprice/kestrel/issues/32) Agent access: decide what it should look like
@@ -112,13 +118,10 @@ Sections in priority order: safety first, then what is in use.
 - [#35](https://github.com/trprice/kestrel/issues/35) `momentum_rotation` ranked and sized by volatility (`Atr` / close)
 - [#36](https://github.com/trprice/kestrel/issues/36) Grid trading and dollar-cost averaging
 - [#37](https://github.com/trprice/kestrel/issues/37) Session VWAP reversion (needs `SessionVwap`)
-- [#38](https://github.com/trprice/kestrel/issues/38) `mean_reversion`: keep the position across a restart, resting stop
 - [#39](https://github.com/trprice/kestrel/issues/39) Volatility-targeted position sizing helpers
 - [#40](https://github.com/trprice/kestrel/issues/40) `breakout`: a chandelier trailing stop (`trail_atr`)
-- [#41](https://github.com/trprice/kestrel/issues/41) Indicators: `Keltner`, `Adx`, `Supertrend`, `SessionVwap`
-- [#42](https://github.com/trprice/kestrel/issues/42) `ma_crossover` trades only on the bar of a cross
-- [#48](https://github.com/trprice/kestrel/issues/48) `market_maker`: a lost exit and a lost quote fill can double-count
-- [#49](https://github.com/trprice/kestrel/issues/49) `market_maker`: `ReconcileUnconfirmed` checks one fill per quote
+- [#41](https://github.com/trprice/kestrel/issues/41) Indicators: `SessionVwap` (`Keltner`, `Adx` and `Supertrend` are done)
+- [#75](https://github.com/trprice/kestrel/issues/75) `SingleOrderPosition`: another order's part sell makes a position without a stop flat at once
 
 #### Market maker
 Every item here is done (Nov 2026; see Done). The Nov 2026 replays found
@@ -292,6 +295,9 @@ the header of the code concerned.
   results flatter anything above retail size. Limit fills can be capped at
   the touch (`cap_limit_fills_at_quote_size`); market fills should have the
   same option.
+- With `allow_short`, a base asset can be short on one symbol at a time: a
+  sell on a second symbol that would open or add to the short is refused,
+  or cancelled at its fill if the other short opened while it rested.
 
 ### Market maker (`strategy/market_maker.hpp`)
 - Protection rules (stop loss, loss and drawdown caps, spike stand-down,
@@ -413,8 +419,9 @@ the header of the code concerned.
   of which has arrived is dropped. After about 11 minutes, past the
   runner's `kSeenFillHorizon`, the missing part is booked at the order's
   average price (else its own), without a fee, and a copy arriving later
-  (within 20 minutes) is skipped. One order is checked per quote, so a slow
-  venue holds up quoting for one call at a time. A venue that cannot answer
+  (within 20 minutes) is skipped. Up to four due orders are checked per
+  quote (`kMaxReconcilePerQuote`), each at most once a minute, so a slow
+  venue can hold a quote up for several calls. A venue that cannot answer
   `GetOrder` books nothing (logged once), and the side keeps the room held.
   Only the market maker does this; the cleaner fix may still be in the
   runner (report the fills it drops).
@@ -674,6 +681,25 @@ the header of the code concerned.
 - [x] Run recording: fills and P&L snapshots in the database (`[recording]`)
 
 ### Strategy system and risk gate
+- [x] `mean_reversion` keeps its position, entry price and ATR, stop level
+      and bars held across a restart (`Context::State()`), taking the
+      lesser of what was saved and what the venue holds, and with
+      `atr_stop` rests a sell-stop order at the venue in place of the check
+      at each close. The stop handling and the restoration are in
+      `SingleOrderPosition` (`SetStop`, `SyncStop`, `Tick`, `Restore`);
+      `ma_crossover` uses neither
+      ([#38](https://github.com/trprice/kestrel/issues/38)).
+- [x] `ma_crossover` trades on the averages' state, not only on the bar of
+      a cross: it buys when flat with the fast average above the slow and
+      sells when long with it below, so a start inside a trend enters on
+      the first full window and a refused order is retried
+      ([#42](https://github.com/trprice/kestrel/issues/42)).
+- [x] `market_maker`: up to four due unconfirmed orders are checked per
+      quote (`kMaxReconcilePerQuote`), and a lost exit is settled against
+      the balance across the exit and its side's unconfirmed quote fills,
+      which are marked booked so a copy arriving later is skipped
+      ([#49](https://github.com/trprice/kestrel/issues/49),
+      [#48](https://github.com/trprice/kestrel/issues/48)).
 - [x] The risk gate counts what the strategy adopts at its start
       (`Strategy::AdoptedPositions`, `RiskGatedVenue::AdoptPositions`) at its
       cost from `account_fills`, or the startup price with a warning
@@ -1008,6 +1034,13 @@ the header of the code concerned.
       regular-session filter uses the calendar (early closes, holidays).
 
 ### Breakout strategy
+- [x] `breakout`: fills and order updates delivered inside `Exit`'s
+      `PlaceOrder` call are counted
+      ([#69](https://github.com/trprice/kestrel/issues/69)); a holding
+      too small to sell (`SymbolInfo::CheckDust`: lot size, minimum order
+      size, minimum notional) counts as flat in `breakout`, the risk gate
+      and the runner's unprotected-holding warning
+      ([#73](https://github.com/trprice/kestrel/issues/73)).
 - [x] `breakout`: sell close-bar due exits at `OnSessionOpen` and flatten
       in-flight entries and unfilled exits under `flatten_at_close`
       ([#43](https://github.com/trprice/kestrel/issues/43),
@@ -1181,6 +1214,10 @@ the header of the code concerned.
 - [x] Indicators in `patterns.hpp`: `Ema`, `Rsi` and `Atr` (Wilder's),
       `TrueRange`, `Bollinger` (population deviation) and `Macd`, in
       `Decimal`, each checked against an exact rational computation.
+- [x] Indicators in `patterns.hpp`: `Keltner`, `Adx` and `Supertrend`, in
+      `Decimal`, each checked against exact rational values (part of
+      [#41](https://github.com/trprice/kestrel/issues/41); `SessionVwap`
+      is left).
 - [x] Strategies on the indicators: `ma_crossover` takes `average =
       "ema"`, and `breakout` an ATR stop (`atr_stop`, `atr_bars`); its
       trailing stop's low comes from `RangeOf`. With the options off,
@@ -1284,6 +1321,13 @@ the header of the code concerned.
       fill model
 
 ### Operations
+- [x] Quote `seq` numbered at each flush under one advisory lock
+      (`QuoteStore::Append`), continuing from the highest stored value, so
+      two recorders of one symbol no longer interleave
+      ([#20](https://github.com/trprice/kestrel/issues/20)).
+- [x] Migrations 14 and 15 applied on `cpp-dev` and the older orders
+      backfilled with `account --backfill-orders` (Dec 5 2026,
+      [#16](https://github.com/trprice/kestrel/issues/16)).
 - [x] `kestrel_app report [--post]`: a daily P&L report of the recorded runs
       (going, ended in the day, stale), posted to `[alerts]
       report_webhook_url` in parts that fit Discord's limit
@@ -1341,6 +1385,13 @@ the header of the code concerned.
 - [x] Paper shorting borrow fees (`short_borrow_bps`) and margin calls
       (`short_maintenance_margin`) in `PaperTradingVenue`
       ([#55](https://github.com/trprice/kestrel/issues/55)).
+- [x] Paper shorts: a sell that would short a base asset already short on
+      another symbol is refused
+      ([#67](https://github.com/trprice/kestrel/issues/67)), a margin
+      call's cover fill is delivered before its cancels
+      ([#66](https://github.com/trprice/kestrel/issues/66)), and borrow
+      across a closed-market gap accrues at the last mark before it
+      ([#68](https://github.com/trprice/kestrel/issues/68)).
 - [x] `SchwabDailyBarsTest` runs on a stepped clock (`daily_bar_park`) instead
       of real time ([#61](https://github.com/trprice/kestrel/issues/61)).
 - [x] Third-asset fees (e.g. BNB) valued at market price in `PnlTracker`,
