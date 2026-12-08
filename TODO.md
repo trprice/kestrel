@@ -118,7 +118,7 @@ Sections in priority order: safety first, then what is in use.
 - [#36](https://github.com/trprice/kestrel/issues/36) Grid trading and dollar-cost averaging
 - [#37](https://github.com/trprice/kestrel/issues/37) Session VWAP reversion (`SessionVwap` is in)
 - [#39](https://github.com/trprice/kestrel/issues/39) Volatility-targeted position sizing helpers
-- [#40](https://github.com/trprice/kestrel/issues/40) `breakout`: test the chandelier trailing stop (`trail_atr`, built) on BTC daily against the trailing 10-day low
+- [#40](https://github.com/trprice/kestrel/issues/40) `breakout`: the chandelier trailing stop (`trail_atr`) failed its test against the trailing 10-day low (Dec 8 2026) and stays off; to close
 
 #### Market maker
 Every item here is done (Nov 2026; see Done). The Nov 2026 replays found
@@ -128,6 +128,7 @@ four recorded days. Check a change's markouts, not only "vs hold".
 ### Engineering
 From the Nov 2026 project review:
 - [#50](https://github.com/trprice/kestrel/issues/50) Stream callbacks that cannot throw
+- [#76](https://github.com/trprice/kestrel/issues/76) `backtest` crashes with "Decimal overflow" on a starting balance of 10^11 or more
 
 Other engineering:
 - [#52](https://github.com/trprice/kestrel/issues/52) Exercise the cpr FetchContent fallback
@@ -711,7 +712,9 @@ the header of the code concerned.
       squeezed bars, and sells at the midline, a resting `atr_stop`,
       `max_hold_bars` or the session's close; on `SingleOrderPosition`,
       with `backtest --random-entries`. No saved state yet: a restart starts
-      flat ([#33](https://github.com/trprice/kestrel/issues/33)).
+      flat. Not passed on crypto (docs/strategy-tests.md, Dec 8 2026); its
+      stock runs wait for a Schwab re-authorization
+      ([#33](https://github.com/trprice/kestrel/issues/33)).
 - [x] `mean_reversion` keeps its position, entry price and ATR, stop level
       and bars held across a restart (`Context::State()`), taking the
       lesser of what was saved and what the venue holds, and with
@@ -1071,8 +1074,8 @@ the header of the code concerned.
 
 ### Breakout strategy
 - [x] `breakout`: `trail_atr`, a chandelier trailing stop from the highest
-      close of the last `trail_bars` bars less `trail_atr` ATRs; its test on
-      BTC daily is open
+      close of the last `trail_bars` bars less `trail_atr` ATRs. It failed
+      its test (docs/strategy-tests.md, Dec 8 2026), so it is off by default
       ([#40](https://github.com/trprice/kestrel/issues/40)).
 - [x] `breakout`: fills and order updates delivered inside `Exit`'s
       `PlaceOrder` call are counted
