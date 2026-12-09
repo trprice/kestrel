@@ -1382,9 +1382,9 @@ run only if all of these hold for Q:
 - T on K gave the earlier 79 trades.
 - LTC's 16-day trade of Mar 2015 is left out of A8 under the gap rule, in T
   and X alike.
-- E could not be run: Schwab's bars are read through the Schwab provider,
-  whose refresh token expired on Dec 5. The squeeze breakout's stock runs
-  wait for a re-authorization.
+- E could not be run on Dec 8: Schwab's bars are read through the Schwab
+  provider, whose refresh token expired on Dec 5. The squeeze breakout's
+  stock runs were made on Dec 9, once it was authorized again (below).
 
 **Results, the chandelier stop (run Dec 8 2026). Fails.** X is behind T on
 every data set. Each cell gives the trades and the average a trade over
@@ -1429,6 +1429,37 @@ the stock runs are still to do.**
 - Q200 is reported only: fewer trades, the same t.
 - No saved state and no paper run until the stock runs are in and the
   test is judged whole.
+
+**Results, the squeeze breakout on stocks (run Dec 9 2026). Fails, and
+the test is judged whole.** E is the 43 stocks and ETFs with Schwab daily
+bars stored, Jan 1 2016 – Nov 1 2026, filled at the next open with 5 bps of
+slippage and no commission. Each cell is the trades and the average a
+trade over drift (t):
+
+| Run | E1 (entered 2016–2020) | E2 (2021–2026) | E | ETFs | Stocks |
+|---|---|---|---|---|---|
+| Q | 94, −0.50% (−1.15) | 85, −0.51% (−0.28) | 179, −0.50% (−0.57) | 61, −1.39% (−2.41) | 118, −0.04% (−0.03) |
+| Q200 | 74, −0.58% (−1.15) | 66, +0.89% (0.41) | 140, +0.11% (0.11) | 48, −1.12% (−3.84) | 92, +0.76% (0.47) |
+
+- **1 is not judged:** E1 and E2 each have under 100 trades. Both are
+  below drift.
+- **2 fails:** pooled over A8, B, D and E, 304 trades make +1.84% a trade
+  over drift, t = 1.17. The crypto trades were not kept, so they enter
+  through their count, average and t above.
+- **3 fails:** the 15 stocks and ETFs with at least 5 trades beat 45.8% of
+  their random runs on average, 0.56 standard errors under a half. With
+  the 12 crypto pairs, 27 make 55.1%, 0.92 standard errors above a half,
+  short of the 1.645 needed.
+- **A few trades carry it:** without its 5 best (INTC Apr 2026 +112% over
+  drift, COIN Nov 2023 +72%, AMD Oct 2021 +25%, NVDA Jun 2020 +16%, PLTR
+  Feb 2024 +14%), Q makes −1.89% a trade over drift (t = −4.64). 36% of
+  trades won, and 10 of the 41 symbols that traded were above drift.
+- Each symbol bought a power of ten worth 1,000 or more at its median
+  close, from an account large enough that no order was refused. No trade
+  crossed a gap of more than 7 days or filled on a flagged bar. A trade
+  holds for 15 bars on average, so drift is worth about +1% a trade.
+- **Verdict:** `squeeze_breakout` at its defaults gets no saved state and
+  no paper run, and is not re-tuned on these years.
 
 **Where they rank on BTC.** Every single-symbol strategy here, on K (Kraken
 BTC/USD daily, Jan 2016 – Sep 2026, 10 bps a side), each as a daily series
@@ -1755,7 +1786,7 @@ put down to one index over one period and nothing is built.
 | Turtle breakout (20/10 and 55/20, 2 ATR stop) | 10 macro ETFs + BTC (2016–2026), and 11 USDT pairs (2022–2026) | No timing edge on ETFs (+1.90 to −1.91 bps/day against exposure-matched holding, \|t\| < 2); the published 5-asset result comes from up to 5.8× CFD leverage and BTC. Likely edge on BTC (t = 2.33, `breakout` PF 4.32). On 11 coins at the same ~7.8% volatility, Turtle led `trend_ensemble` in the holdout but not significantly (p ≥ 0.085), and `trend_ensemble` with `lookbacks = [20, 55]` covers it |
 | 10-day breakout on high volume (`volume_ratio = 1.5`, pre-registered) | 7 Binance.US pairs 2022–2026; Kraken A8 2015–2017 and 11 pairs 2018–2021 | Fails: ahead of the close entry and the stop entry on Binance.US (+1.37% a trade over drift against +0.58% for the stop entry, mostly ZEC and XRP), behind both on Kraken (A8 +1.08% against +2.32%, B +0.04% against +0.68%). The trades it skips do as well as those it takes (pooled t = 0.85) |
 | `breakout` chandelier stop (`trail_bars = 22`, `trail_atr = 3`, pre-registered) | Kraken BTC/USD 2016–2026, A8, 11 pairs 2018–2021; 7 Binance.US pairs 2022–2026 | Fails: behind the 20/10 Turtle's 10-day-low trail on every data set (BTC: +0.39% a trade over drift against +4.21%; Sharpe 0.72 against 1.26; worst fall −69.5% against −56.6%). On Kraken's bars it is the tighter stop: more trades, held for fewer bars |
-| `squeeze_breakout`, the defaults (pre-registered) | The same crypto data sets, daily; stocks still to run | Not passed on crypto: 125 trades, +5.19% a trade over drift, t = 1.44; beats its random entries (2.00 standard errors over 12 pairs). On BTC it is sixth of nine strategies, and under holding on Sharpe (0.95 against 1.07) |
+| `squeeze_breakout`, the defaults (pre-registered) | The same crypto data sets, and 43 stocks and ETFs, daily | Fails: +5.19% a trade over drift on crypto (125 trades, t = 1.44) but −0.50% on stocks (179, t = −0.57); pooled t = 1.17. Beats its random entries on crypto (2.00 standard errors over 12 pairs), not on stocks (45.8% over 15). Without its 5 best stock trades, −1.89% a trade |
 | VWAP trend (Zarattini and Aziz), long above the session VWAP and short below (pre-registered) | SPY, QQQ and IWM, 1m, May 2018 – Oct 2026 | Fails: the paper's QQQ result reproduces with no costs (+41.5% a year, Sharpe 2.05, to 2022; +9.4% since), but the average trade is +0.65 bps, so it loses 42% a year at 1 bps a side. Long only and midday off no better |
 | Noise area (Zarattini, Aziz and Barbon), half-hourly breaks of the day's usual range with a VWAP stop (pre-registered) | The same | Fails as written: on SPY +0.99 bps a day at 1 bps a side (t = 1.06) and flat since 2023; loses on IWM. QQQ alone passes (+3.48 bps a day, t = 2.83, Sharpe 0.97, both halves up, under one trade a day); to retest on other symbols |
 | Session VWAP band reversion, 2 deviations on 5m bars (pre-registered) | The same | Fails: nothing before costs on any of the three (average trade −0.29 to +0.18 bps, half won); the ADX filter makes it worse |
