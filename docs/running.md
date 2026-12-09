@@ -328,9 +328,9 @@ refresh token had expired or been refused); there is no need to restart them.
   at the current price) are ignored by the gate's adopted/starting holdings and
   position-closing checks.
   Without `[risk]` it warns and trades unchecked in paper mode. Live mode is
-  refused without `[risk]`, on Schwab unless `[schwab] live_trading = true` is
-  set, and on Kraken if `[kraken] live_trading = false` is set; Binance.US and
-  Kraken run live by default.
+  refused without `[risk]`, and on Schwab or Kraken if `live_trading = false`
+  is set in `[schwab]` or `[kraken]`; Binance.US, Kraken and Schwab run live
+  by default.
   Read [One trader per account](#one-trader-per-account) before a live run.
 - **`run` cancels every open order first.** Before the strategy starts,
   `run` cancels every order open on the `[general] symbols`, whoever placed

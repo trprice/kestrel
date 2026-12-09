@@ -103,10 +103,8 @@ happens: 0, the default, stops the streams for good (the other one is presumed
 to be wanted), and their subscriptions go quiet; more than 0 waits that long
 and reconnects, which in turn disconnects the other one.
 
-Live trading on Schwab is off until `[schwab] live_trading = true` (default
-`false`): the venue has placed market orders and run live for 15 minutes on
-a cash account, but resting orders, OCO and margin accounts have not been
-checked live. With more than one account on the login, `[schwab]
+Live trading on Schwab is on by default; `[schwab] live_trading = false`
+makes `run` refuse live mode on Schwab. With more than one account on the login, `[schwab]
 account_number` (a string, the number or its hashValue) picks the one to
 trade; otherwise it is the first.
 Live, the runner polls Schwab for fills every 5 seconds, and only orders and

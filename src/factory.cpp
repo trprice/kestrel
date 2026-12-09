@@ -873,9 +873,8 @@ constexpr StrategyEntry kStrategies[] = {
 };
 
 // Why `run` may not trade live with `cfg`, or nothing if it may. Schwab's
-// venue stays off until `[schwab] live_trading = true`, until it has been
-// checked in full on a real account; Kraken's is on by default and can be
-// turned off with `[kraken] live_trading = false`.
+// and Kraken's venues are on by default and can be turned off with
+// `live_trading = false` in `[schwab]` or `[kraken]`.
 std::optional<std::string> NoLiveVenue(const config::Configuration& cfg) {
     switch (cfg.GetProvider()) {
         case config::Provider::kBinanceUS:
@@ -886,9 +885,8 @@ std::optional<std::string> NoLiveVenue(const config::Configuration& cfg) {
                 schwab && schwab->LiveTrading()) {
                 return std::nullopt;
             }
-            return "live trading on schwab is off until the venue has been "
-                   "checked on a real account; set [schwab] live_trading = "
-                   "true to turn it on";
+            return "live trading on schwab is disabled ([schwab] "
+                   "live_trading = false)";
         case config::Provider::kKraken:
             if (const auto* kraken =
                     dynamic_cast<const config::KrakenConfiguration*>(&cfg);

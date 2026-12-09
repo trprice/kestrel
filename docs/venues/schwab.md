@@ -5,12 +5,13 @@ the same on every provider (the data source and trading venue interfaces,
 paper and live, the layers in front of a venue, how fills are polled) is in
 [README.md](README.md); this document covers what is particular to Schwab.
 
-**Status (Nov 2026).** Market data works, and strategies run on Schwab in
-paper mode. The trading venue (`SchwabTradingVenue`) has traded on a real
-account (Nov 13 2026: previewOrder, market orders bought and sold, and a
-short live run), but `run` will not trade live until `[schwab]
-live_trading = true`, while resting orders, OCO and margin accounts are
-checked (see [#2](https://github.com/trprice/kestrel/issues/2)). Setting up is in
+**Status (Dec 2026).** Market data works, and strategies run on Schwab in
+paper mode and live. The trading venue (`SchwabTradingVenue`) has been
+checked on a real account (Nov 13 to Dec 9 2026: previewOrder, market and
+resting orders, OCO legs, pushed executions, and cash and margin accounts'
+balances; see [#2](https://github.com/trprice/kestrel/issues/2)), and `run`
+trades live on Schwab by default; `[schwab] live_trading = false` turns it
+off. Setting up is in
 [running.md](../running.md#authorizing-schwab) and
 [configuration.md](../configuration.md#provider-tables), with a commented
 example in `config/schwab.example.toml`.
@@ -495,11 +496,9 @@ token, and STOP_STREAMING (code 30).
 
 ## Known limitations
 
-- **Live trading is off by default** until the rest of the venue has been
-  checked on a real account: placing and cancelling a resting order, an
-  OCO's legs cancelling each other, an ETF bought, and the balance fields of
-  a margin account. Market orders, `activityId` on fills, previewOrder and a
-  cash account's balances have been checked.
+- **A margin loan has not been seen live**: margin accounts have been checked
+  only with cash and no buying power (Dec 9 2026), so a negative
+  `marginBalance` is handled from the documents.
 - **Regular session only** for live orders, even with `extended_hours`.
 - **No fees on fills**: Schwab's executions give no fee (the SEC and FINRA TAF
   fees on sales) or liquidity, so recorded P&L leaves those fees out.

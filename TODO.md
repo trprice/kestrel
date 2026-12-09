@@ -1,10 +1,10 @@
 # Kestrel TODO
 
 The strategy, risk and backtest code runs on Binance.US and Kraken, in paper
-mode and live, and on Schwab in paper mode. Schwab's trading venue traded on a
-real account on Nov 13 2026 (see Done), and `run` trades live on Schwab only
-with `live_trading = true` in `[schwab]` (see In progress; `NoLiveVenue` in
-`factory.cpp`; `[kraken] live_trading = false` also turns live Kraken off).
+mode and live, and on Schwab in paper mode and live. Schwab's trading venue was checked on a
+real account from Nov 13 to Dec 9 2026 (see Done), and `live_trading = false`
+in `[schwab]` or `[kraken]` turns that venue's live `run` off (`NoLiveVenue`
+in `factory.cpp`).
 
 Open work is tracked as [GitHub issues](https://github.com/trprice/kestrel/issues)
 (converted from this file on Dec 2 2026); each item below links to its issue,
@@ -21,8 +21,8 @@ were done, and on Dec 2 once pushed executions on Binance.US, Schwab and Kraken
 were done (see Done). Each step's details are in its issues, labelled
 `priority: N`; the live checks are under In progress.
 
-1. The Schwab real-account checks, then `live_trading` on by default
-   (In progress; [#2]), when live trading there is planned.
+1. Done (Dec 9 2026; [#2]): the Schwab real-account checks, and `[schwab]
+   live_trading` on by default.
 2. Quote retention by venue (Operations; [#13]).
 3. Continuous crypto recording (Operations; [#12]), once retention is in.
 4. Research: backtest-against-live checks, the pair scanner (Backtesting and
@@ -46,7 +46,6 @@ and what the live API showed beyond Schwab's documents, is in
 
 #### Next steps
 - [#1](https://github.com/trprice/kestrel/issues/1) Schwab: note the error bodies for a revoked token and `STOP_STREAMING`
-- [#2](https://github.com/trprice/kestrel/issues/2) Schwab: finish the real-account checks, then default `live_trading` on
 
 ### Kraken trading venue
 
@@ -609,9 +608,9 @@ the header of the code concerned.
   `XNAS.ITCH` volume to Jan 2025 and `EQUS.MINI` volume from Feb 2025, until
   they are imported again
   ([#74](https://github.com/trprice/kestrel/issues/74)).
-- `run` refuses live mode on Schwab unless `live_trading = true` is set in
-  `[schwab]`, and on Kraken if `live_trading = false` is set in `[kraken]`
-  (`ValidateForRun` / `NoLiveVenue` in `factory.cpp`).
+- `run` refuses live mode on Schwab or Kraken if `live_trading = false` is
+  set in `[schwab]` or `[kraken]` (`ValidateForRun` / `NoLiveVenue` in
+  `factory.cpp`).
 - Stream liveness: every WebSocket pings every 20 s, and IXWebSocket closes
   and reconnects one whose pong has not come back by the next ping; Kraken's
   quote, bar and executions streams and Schwab's streamer also reconnect after
@@ -1048,7 +1047,7 @@ the header of the code concerned.
       symbols' orders and fills count, so `CancelAll` leaves the rest of the
       account alone. Order fetches start at the oldest order working at the
       last one, not 180 days back each poll. `[schwab] account_number` picks
-      the account; `[schwab] live_trading` (default off) lets `run` trade.
+      the account; `[schwab] live_trading` (default on since Dec 9 2026, [#2](https://github.com/trprice/kestrel/issues/2)) lets `run` trade.
 - [x] Schwab trading venue checked live (Nov 13 2026, a cash account):
       `order --test` (previewOrder) accepted limit, stop and ETF orders and
       returned Schwab's reason for one larger than the cash; 1 F bought and
@@ -1058,6 +1057,14 @@ the header of the code concerned.
       `ma_crossover` run placed 3 orders with no errors, at about 13
       requests a minute and a median 372 ms per `/orders` poll. The account
       hash stayed out of the logs.
+- [x] The rest of the Schwab real-account checks, then `[schwab]
+      live_trading` on by default (Nov 30 to Dec 9 2026,
+      [#2](https://github.com/trprice/kestrel/issues/2)): resting limit and
+      stop orders, symbol-scoped `cancel --all`, an ETF at market, OCO legs
+      (placed, cancelled together, one filling and Schwab cancelling the
+      other, left open on stop), `ACCT_ACTIVITY` pushed executions with
+      `SchwabOrderID` read from each message, and a margin account's balances
+      (cash read as available, not buying power).
 
 ### Market hours
 - [x] `DataSource::Hours()`: always open for crypto; for Schwab, the US

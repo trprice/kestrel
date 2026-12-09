@@ -1386,23 +1386,23 @@ Result<SchwabConfiguration> SchwabConfiguration::Parse(std::string_view text,
     if (token_file.is_relative()) {
         token_file = options.base_dir / token_file;
     }
-    const auto flag = [&](const char* key) -> Result<bool> {
+    const auto flag = [&](const char* key, bool fallback) -> Result<bool> {
         const auto* node = section ? section->get(key) : nullptr;
         if (!node) {
-            return false;
+            return fallback;
         }
         if (!node->is_boolean()) {
             return MakeError(
                 ErrorCategory::kInvalidArgument,
                 std::string("[schwab] ") + key + " must be true or false");
         }
-        return node->value_or(false);
+        return node->value_or(fallback);
     };
-    auto extended_hours = flag("extended_hours");
+    auto extended_hours = flag("extended_hours", false);
     if (!extended_hours) {
         return std::unexpected(extended_hours.error());
     }
-    auto live_trading = flag("live_trading");
+    auto live_trading = flag("live_trading", true);
     if (!live_trading) {
         return std::unexpected(live_trading.error());
     }

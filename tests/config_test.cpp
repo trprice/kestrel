@@ -979,11 +979,11 @@ TEST(Config, SchwabSettings) {
                      base + "[schwab]\naccount_number=12345678\n", NoEnv())
                      .has_value());
 
-    EXPECT_FALSE(cfg->LiveTrading());
-    auto live = config::SchwabConfiguration::Parse(
-        base + "[schwab]\nlive_trading=true\n", NoEnv());
-    ASSERT_OK(live);
-    EXPECT_TRUE(live->LiveTrading());
+    EXPECT_TRUE(cfg->LiveTrading());
+    auto off = config::SchwabConfiguration::Parse(
+        base + "[schwab]\nlive_trading=false\n", NoEnv());
+    ASSERT_OK(off);
+    EXPECT_FALSE(off->LiveTrading());
     EXPECT_FALSE(config::SchwabConfiguration::Parse(
                      base + "[schwab]\nlive_trading='yes'\n", NoEnv())
                      .has_value());
@@ -2438,22 +2438,24 @@ TEST(Factory, ValidateForRunRefusesUnsafeLiveModes) {
     ASSERT_OK(live);
     EXPECT_TRUE(ValidateForRun(*live, live->GetRiskLimits()).has_value());
 
-    // Schwab's venue is off until [schwab] live_trading turns it on.
+    // Schwab's venue is on by default; [schwab] live_trading = false turns it
+    // off.
     const std::string schwab_base =
         "[general]\nprovider='schwab'\nmode='live'\nsymbols=['SPY']\n"
         "[risk]\nmax_open_orders=1\n";
-    auto schwab_off = config::SchwabConfiguration::Parse(schwab_base, NoEnv());
+    auto schwab_default =
+        config::SchwabConfiguration::Parse(schwab_base, NoEnv());
+    ASSERT_OK(schwab_default);
+    EXPECT_TRUE(ValidateForRun(*schwab_default, schwab_default->GetRiskLimits())
+                    .has_value());
+    auto schwab_off = config::SchwabConfiguration::Parse(
+        schwab_base + "[schwab]\nlive_trading=false\n", NoEnv());
     ASSERT_OK(schwab_off);
     auto schwab_refused =
         ValidateForRun(*schwab_off, schwab_off->GetRiskLimits());
     ASSERT_FALSE(schwab_refused);
     EXPECT_NE(schwab_refused.error().message.find("live_trading"),
               std::string::npos);
-    auto schwab_on = config::SchwabConfiguration::Parse(
-        schwab_base + "[schwab]\nlive_trading=true\n", NoEnv());
-    ASSERT_OK(schwab_on);
-    EXPECT_TRUE(
-        ValidateForRun(*schwab_on, schwab_on->GetRiskLimits()).has_value());
 
     // Kraken's venue is on by default; [kraken] live_trading = false turns it
     // off.
