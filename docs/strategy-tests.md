@@ -1702,7 +1702,7 @@ answered: the published VWAP trend is a result of charging no spread.
 #37 has no edge to build on. The noise area on QQQ is the one result
 worth a second test, on symbols it has not seen, written down first.
 
-### Noise area on symbols it has not seen (planned Dec 8 2026)
+### Noise area on symbols it has not seen (planned Dec 8 2026, run Dec 9)
 
 The noise area rule failed [its first test](#session-vwap-trend-noise-area-and-band-reversion-planned-and-run-dec-8-2026)
 as written but passed on QQQ alone, the best of three symbols. This test
@@ -1757,6 +1757,71 @@ and the LO runs.
 paper-traded on the symbols that passed. If it fails, QQQ's result is
 put down to one index over one period and nothing is built.
 
+**Results (run Dec 9 2026). Fails: one symbol of five passes, and the
+pool does not.** Average daily returns in bps, with t in brackets, net of
+1 bps a side:
+
+| Long and short | Trades a day | Average trade, before costs | Breaks even at | All | H1 | H2 | A year | Sharpe | Worst fall | Correlation with QQQ's run |
+|---|---|---|---|---|---|---|---|---|---|---|
+| DIA | 0.93 | +0.12 bps | 0.06 bps a side | −1.74 (−1.90) | −1.33 (−0.91) | −2.24 (−2.24) | −4.5% | −0.66 | −36.2% | 0.45 |
+| XLK | 0.88 | +5.02 | 2.51 | +2.63 (2.01) | +2.54 (1.44) | +2.74 (1.40) | +6.4% | 0.69 | −13.1% | 0.80 |
+| SMH | 0.88 | +5.00 | 2.50 | +2.63 (1.58) | +2.61 (1.21) | +2.65 (1.03) | +6.1% | 0.55 | −19.9% | 0.57 |
+| GLD | 0.88 | +1.08 | 0.54 | −0.81 (−1.16) | −1.26 (−1.52) | −0.26 (−0.22) | −2.1% | −0.40 | −20.4% | 0.02 |
+| TLT | 0.90 | +1.42 | 0.71 | −0.52 (−0.72) | −0.52 (−0.47) | −0.53 (−0.58) | −1.5% | −0.25 | −17.7% | −0.10 |
+| Pool of the five | | | | +0.44 (0.67) | +0.41 (0.45) | +0.47 (0.50) | +1.0% | 0.23 | −10.0% | |
+| Pool without XLK and SMH | | | | −1.02 (−2.28) | −1.04 (−1.64) | −1.01 (−1.58) | −2.6% | −0.78 | −21.1% | |
+
+- **Only XLK passes**, at t = 2.01 with both halves up. It is the fund
+  that holds most of what QQQ holds, and its daily returns move with
+  QQQ's run (correlation 0.80), so it is QQQ's result again, as the plan
+  said a pass on XLK alone would be.
+- **SMH** makes as much a day as XLK but is noisier (t = 1.58), and
+  fails.
+- **Away from the Nasdaq-heavy funds there is nothing.** DIA, a stock
+  index like SPY, has no edge before costs (+0.12 bps a trade). Gold and
+  bonds earn 1 to 1.4 bps a trade before costs, under the 2 bps a round
+  trip costs. The pool without XLK and SMH loses 1.02 bps a day
+  (t = −2.28).
+- **Long only** passes nowhere: XLK +1.74 (1.91), SMH +1.01 (0.92), and
+  DIA, GLD and TLT below zero at 1 bps. XLK's long-only run is ahead of
+  its 14.1% share of holding from open to close by 1.13 bps a day
+  (t = 1.33); the others are not ahead with any confidence.
+- **XLK, long and short, by year** at 1 bps: 2018 (from May) +15.9%,
+  2019 −2.2%, 2020 −3.9%, 2021 +6.3%, 2022 +13.6%, 2023 +9.6%, 2024
+  +17.5%, 2025 −1.8%, 2026 (to October) +1.2%.
+
+**Found while running.**
+- **The script is a rewrite.** The first test's script was not kept, so
+  it was written again from the rules above. It reproduces the first
+  test closely but not exactly. QQQ long and short at 1 bps gives +3.44
+  bps a day (t = 2.80) against +3.48 (2.83), with the same Sharpe (0.97)
+  and worst fall (−10.6%). SPY gives +0.94 (1.00) against +0.99 (1.06),
+  and IWM −3.85 (−3.12) against −3.64 (−2.94). The verdicts are the same:
+  QQQ passes, SPY and IWM fail. It makes 0.87 to 0.98 trades a day
+  against 0.82 to 0.93. Part of the gap is the data: SPY, QQQ and IWM
+  were imported again for this test, and the first test's bars from Feb
+  2025 on were EQUS.MINI's (#74), while these are XNAS throughout. H1
+  also differs a little (QQQ +3.25 against +3.42), so one detail of the
+  rule must differ too. Two readings were tried on SPY, QQQ and IWM only,
+  before any new symbol was scored: no reversal at the same check, and
+  checking the bar that opens at each half hour. Neither came closer, so
+  the script was kept as first written.
+- **The data:** the eight symbols were imported on Dec 9 (XNAS.ITCH
+  `ohlcv-1m`, 2,138 sessions each, $6.04 in all). The share of minutes
+  with a bar: DIA 98.2%, XLK 99.7%, SMH 99.8%, GLD 98.0%, TLT 98.3%,
+  and 100% on SPY, QQQ and IWM.
+- **The split rule** was applied on SMH's 2-for-1 split (May 5 2023) and
+  XLK's (Dec 5 2025). The rule was read as making the previous close equal
+  to the day's open, so neither bound uses the unadjusted close from
+  before the split.
+- **Seen before scoring:** the script was first run on DIA's first 316
+  sessions (May 2018 – Aug 2019), to check that it ran, before the
+  import was complete. Nothing was changed after that run.
+
+**Verdict.** The noise area is not built. QQQ's pass is put down to one
+index over one period, as planned. XLK repeats it, and nothing outside
+the Nasdaq-heavy funds does.
+
 ## Summary
 
 | Strategy | Market | Verdict |
@@ -1788,7 +1853,7 @@ put down to one index over one period and nothing is built.
 | `breakout` chandelier stop (`trail_bars = 22`, `trail_atr = 3`, pre-registered) | Kraken BTC/USD 2016–2026, A8, 11 pairs 2018–2021; 7 Binance.US pairs 2022–2026 | Fails: behind the 20/10 Turtle's 10-day-low trail on every data set (BTC: +0.39% a trade over drift against +4.21%; Sharpe 0.72 against 1.26; worst fall −69.5% against −56.6%). On Kraken's bars it is the tighter stop: more trades, held for fewer bars |
 | `squeeze_breakout`, the defaults (pre-registered) | The same crypto data sets, and 43 stocks and ETFs, daily | Fails: +5.19% a trade over drift on crypto (125 trades, t = 1.44) but −0.50% on stocks (179, t = −0.57); pooled t = 1.17. Beats its random entries on crypto (2.00 standard errors over 12 pairs), not on stocks (45.8% over 15). Without its 5 best stock trades, −1.89% a trade |
 | VWAP trend (Zarattini and Aziz), long above the session VWAP and short below (pre-registered) | SPY, QQQ and IWM, 1m, May 2018 – Oct 2026 | Fails: the paper's QQQ result reproduces with no costs (+41.5% a year, Sharpe 2.05, to 2022; +9.4% since), but the average trade is +0.65 bps, so it loses 42% a year at 1 bps a side. Long only and midday off no better |
-| Noise area (Zarattini, Aziz and Barbon), half-hourly breaks of the day's usual range with a VWAP stop (pre-registered) | The same | Fails as written: on SPY +0.99 bps a day at 1 bps a side (t = 1.06) and flat since 2023; loses on IWM. QQQ alone passes (+3.48 bps a day, t = 2.83, Sharpe 0.97, both halves up, under one trade a day); to retest on other symbols |
+| Noise area (Zarattini, Aziz and Barbon), half-hourly breaks of the day's usual range with a VWAP stop (pre-registered) | The same | Fails as written: on SPY +0.99 bps a day at 1 bps a side (t = 1.06) and flat since 2023; loses on IWM. QQQ alone passes (+3.48 bps a day, t = 2.83, Sharpe 0.97, both halves up, under one trade a day). Retested on DIA, XLK, SMH, GLD and TLT (pre-registered): only XLK passes (+2.63, t = 2.01; correlation 0.80 with QQQ's run), and the pool of the five does not (+0.44, t = 0.67), so it is not built |
 | Session VWAP band reversion, 2 deviations on 5m bars (pre-registered) | The same | Fails: nothing before costs on any of the three (average trade −0.29 to +0.18 bps, half won); the ADX filter makes it worse |
 
 ## Market maker (ZEC/USDT)
