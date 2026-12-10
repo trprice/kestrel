@@ -135,8 +135,22 @@ helpers (`Submit`, `RoundDownToLot`, `ReceivedOnBuy`, `ClosedUnfilled`) are in
   HTTP round trip (about 0.13 s on Binance.US once the connection is open)
   on this thread. Polling for
   fills does not use this thread.
-- **Exceptions:** a hook that throws is logged and the runner moves on to the
-  next event. Do not rely on that; handle errors where they happen.
+- **Exceptions:** an exception is a bug, not a way to report an error;
+  return or log errors where they happen. A hook that throws stops the
+  strategy: an `OnStart` that throws fails startup (after cancelling any
+  entries placed so far), and a backtest fails at the first exception. In
+  `run`, an exception from a later hook is logged as an error, no more of the
+  strategy's hooks run, its venue (and, with `[risk]`, its symbols) refuse new
+  orders, and its open entries are cancelled. Protective stops stay, and the
+  risk gate and any other `[[strategies]]` slots keep running.
+- **Size from `available`:** in the quote asset, `GetBalances` reports as
+  `available` the cash not already promised: the venue's free balance less
+  the buys open or awaiting an answer (the strategy's own, and with
+  `[[strategies]]` those of the other slots on that asset) that the venue
+  has not set aside yet; `locked` grows to match. Another slot can spend
+  the rest between two of your orders, so check each order's result rather
+  than counting on the balance you read. See [Sharing the
+  cash](configuration.md#strategies-several-strategies-in-one-process).
 - **Check every result:** `PlaceOrder` returns a `Result`. It can fail (a risk
   limit, the venue, an order under the symbol's minimum), or succeed with an
   acknowledgement that is already closed (for example an unfillable

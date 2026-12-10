@@ -41,7 +41,7 @@ const MomentumRotationParams& Checked(const MomentumRotationParams& params) {
 MomentumRotation::MomentumRotation(MomentumRotationParams params)
     : mParams(std::move(params)),
       mBook(Checked(mParams).symbols, mParams.timeframe,
-            mParams.default_quote_asset),
+            mParams.default_quote_asset, mParams.allocation),
       mGate(mParams.symbols.size()) {
     if (mParams.lookback_bars == 0 || mParams.rebalance_bars == 0 ||
         mParams.top_n == 0) {

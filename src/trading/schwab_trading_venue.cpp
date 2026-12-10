@@ -3140,8 +3140,8 @@ Result<json> SchwabTradingVenue::FetchOrder(const std::string& hash,
 
 Result<std::optional<std::vector<std::string>>>
 SchwabTradingVenue::TradedOrderIds(const std::string& hash,
-                                   types::Timestamp since,
-                                   types::Timestamp now) const {
+                                   types::Timestamp since, types::Timestamp now,
+                                   const SymbolFilter& is_ours) const {
     auto response = SendGet(
         AccountUrl(hash, "/transactions"),
         {{"startDate", types::FormatIso8601(since - kQueryClockSkew)},
@@ -3167,7 +3167,7 @@ SchwabTradingVenue::TradedOrderIds(const std::string& hash,
             continue;
         }
         if (const auto symbol = TransactionSymbol(transaction);
-            symbol && !IsOurs(*symbol)) {
+            symbol && !is_ours(*symbol)) {
             continue;
         }
         auto id = IdMember(transaction, "orderId");
@@ -3199,24 +3199,68 @@ Result<std::vector<types::Fill>> SchwabTradingVenue::GetFillsUntilStopped(
         return MakeError(ErrorCategory::kInternal, "schwab: cancelled");
     }
     const auto now = mOptions.clock();
+    const SymbolFilter is_ours = [this](const types::Symbol& s) {
+        return IsOurs(s);
+    };
     if (!OldestWorkingSince(since) && since < now &&
         since > now - kMaxOrderQuerySpan) {
-        if (auto fills = FillsInWindow(*hash, since, now, stop)) {
+        if (auto fills = FillsInWindow(*hash, since, now, is_ours, stop)) {
             return std::move(*fills);
         }
         if (stop.stop_requested()) {
             return MakeError(ErrorCategory::kInternal, "schwab: cancelled");
         }
     }
-    return FillsFromOrders(*hash, since, now, stop);
+    return FillsFromOrders(*hash, since, now, is_ours, /*use_scans=*/true,
+                           stop);
+}
+
+Result<std::vector<types::Fill>> SchwabTradingVenue::GetFillsForSymbols(
+    std::span<const types::Symbol> symbols, types::Timestamp since,
+    const std::stop_token& stop) {
+    if (symbols.empty()) {
+        return GetFillsUntilStopped(since, stop);
+    }
+    std::unordered_set<types::Symbol> target;
+    target.reserve(symbols.size());
+    for (const auto& raw : symbols) {
+        target.insert(types::NormalizeSymbol(raw).value_or(raw));
+    }
+    if (!mSymbols.empty() && target == mSymbols) {
+        return GetFillsUntilStopped(since, stop);
+    }
+    if (stop.stop_requested()) {
+        return MakeError(ErrorCategory::kInternal, "schwab: cancelled");
+    }
+    auto hash = AccountHash();
+    if (!hash) {
+        return std::unexpected(hash.error());
+    }
+    if (stop.stop_requested()) {
+        return MakeError(ErrorCategory::kInternal, "schwab: cancelled");
+    }
+    const auto now = mOptions.clock();
+    const SymbolFilter is_ours = [&target](const types::Symbol& s) {
+        return target.contains(s);
+    };
+    if (since < now && since > now - kMaxOrderQuerySpan) {
+        if (auto fills = FillsInWindow(*hash, since, now, is_ours, stop)) {
+            return std::move(*fills);
+        }
+        if (stop.stop_requested()) {
+            return MakeError(ErrorCategory::kInternal, "schwab: cancelled");
+        }
+    }
+    return FillsFromOrders(*hash, since, now, is_ours, /*use_scans=*/false,
+                           stop);
 }
 
 std::optional<Result<std::vector<types::Fill>>>
 SchwabTradingVenue::FillsInWindow(const std::string& hash,
-                                  types::Timestamp since,
-                                  types::Timestamp now,
+                                  types::Timestamp since, types::Timestamp now,
+                                  const SymbolFilter& is_ours,
                                   const std::stop_token& stop) {
-    auto traded = TradedOrderIds(hash, since, now);
+    auto traded = TradedOrderIds(hash, since, now, is_ours);
     if (!traded || !*traded) {
         if (!traded) {
             spdlog::warn("schwab: reading fills from the orders instead: {}",
@@ -3263,7 +3307,6 @@ SchwabTradingVenue::FillsInWindow(const std::string& hash,
     std::vector<types::Fill> fills;
     std::unordered_set<std::string> seen_fills;
     const auto client_ids = ClientIds();
-    const auto is_ours = [this](const types::Symbol& s) { return IsOurs(s); };
     for (const auto& item : *orders) {
         if (auto ok = CollectFillsFromJson(item, since, client_ids, is_ours,
                                            mBadFills, fills, seen_fills);
@@ -3271,24 +3314,37 @@ SchwabTradingVenue::FillsInWindow(const std::string& hash,
             return std::unexpected(ok.error());
         }
     }
-    return OurFillsInOrder(std::move(fills));
+    return FillsInOrder(std::move(fills), is_ours);
 }
 
-std::vector<types::Fill> SchwabTradingVenue::OurFillsInOrder(
-    std::vector<types::Fill> fills) const {
-    std::erase_if(fills,
-                  [this](const types::Fill& f) { return !IsOurs(f.symbol); });
+std::vector<types::Fill> SchwabTradingVenue::FillsInOrder(
+    std::vector<types::Fill> fills, const SymbolFilter& is_ours) {
+    std::erase_if(
+        fills, [&](const types::Fill& f) { return !is_ours(f.symbol); });
     std::ranges::stable_sort(fills, {}, &types::Fill::time);
     return fills;
 }
 
+std::vector<types::Fill> SchwabTradingVenue::OurFillsInOrder(
+    std::vector<types::Fill> fills) const {
+    return FillsInOrder(std::move(fills), [this](const types::Symbol& s) {
+        return IsOurs(s);
+    });
+}
+
 Result<std::vector<types::Fill>> SchwabTradingVenue::FillsFromOrders(
     const std::string& hash, types::Timestamp since, types::Timestamp now,
-    const std::stop_token& stop) {
+    const SymbolFilter& is_ours, bool use_scans, const std::stop_token& stop) {
     if (stop.stop_requested()) {
         return MakeError(ErrorCategory::kInternal, "schwab: cancelled");
     }
-    const auto from = OrdersFrom(since, now);
+    const auto uncached_from = [&] {
+        const auto earliest = now - kMaxOrderQuerySpan;
+        const auto start = std::min(since, now);
+        return start > earliest + kOrderLookback ? start - kOrderLookback
+                                                 : earliest;
+    };
+    const auto from = use_scans ? OrdersFrom(since, now) : uncached_from();
     auto parsed = FetchOrders(hash, from,
                               std::max(now, since) + kQueryClockSkew, stop);
     if (!parsed) {
@@ -3299,7 +3355,6 @@ Result<std::vector<types::Fill>> SchwabTradingVenue::FillsFromOrders(
     std::unordered_set<std::string> seen_fills;
     types::Timestamp oldest_working = now;
     const auto client_ids = ClientIds();
-    const auto is_ours = [this](const types::Symbol& s) { return IsOurs(s); };
     for (const auto& item : *parsed) {
         if (auto ok = CollectFillsFromJson(item, since, client_ids, is_ours,
                                            mBadFills, fills, seen_fills);
@@ -3325,13 +3380,15 @@ Result<std::vector<types::Fill>> SchwabTradingVenue::FillsFromOrders(
             continue;
         }
         std::erase_if(
-            nested, [this](const OrderStatus& o) { return !IsOurs(o.symbol); });
+            nested, [&](const OrderStatus& o) { return !is_ours(o.symbol); });
         if (auto working = WorkingSince(item, nested, now, from)) {
             oldest_working = std::min(oldest_working, *working);
         }
     }
-    RecordScan(now, oldest_working);
-    return OurFillsInOrder(std::move(fills));
+    if (use_scans) {
+        RecordScan(now, oldest_working);
+    }
+    return FillsInOrder(std::move(fills), is_ours);
 }
 
 Result<std::vector<types::Position>> SchwabTradingVenue::GetPositions() {

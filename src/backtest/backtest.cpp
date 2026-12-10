@@ -4,6 +4,8 @@
 
 #include <algorithm>
 #include <array>
+#include <map>
+#include <set>
 #include <utility>
 #include <vector>
 
@@ -27,11 +29,30 @@ struct Replayed {
     bool is_quote = false;
     // A bar of BacktestOptions::fill_timeframe: for the venue only.
     bool fill_only = false;
-    const types::Symbol* symbol = nullptr;  // in the strategy's Requirements
+    std::size_t symbol_index = 0;
+    const types::Symbol* symbol = nullptr;
     types::Timeframe timeframe{};
     types::Bar bar;
     const types::Quote* quote = nullptr;  // in the ReplayDataSource
 };
+
+struct SymbolReplaySpec {
+    types::Symbol symbol;
+    types::Symbol norm_symbol;
+    std::vector<types::Timeframe> bar_timeframes;
+    bool uses_quotes = false;
+    bool has_fill_bars = false;
+    std::size_t slot_index = 0;  // the owning [[strategies]] slot; 0 alone
+};
+
+bool HasAnyRiskLimit(const trading::RiskLimits& r) {
+    return r.max_order_notional || r.max_position_notional ||
+           r.max_total_notional || r.max_symbol_share || r.max_open_orders ||
+           r.max_orders_per_minute || r.max_daily_loss ||
+           r.max_orders_per_day || r.max_consecutive_losses || r.max_drawdown ||
+           r.max_drawdown_close || r.max_loss_per_position ||
+           !r.allowed_symbols.empty() || r.max_price_age || r.max_quote_age;
+}
 
 // Whether `bars` (oldest first) reaches from `first` to the end of the window
 // [first, to), give or take a bar at each end. On a market that closes, the
@@ -167,28 +188,79 @@ FlagCounts ApplyFlags(std::vector<types::Bar>& bars,
 types::Result<std::shared_ptr<ReplayDataSource>> LoadReplayData(
     data::DataSource& source, const strategy::Requirements& needs,
     types::Timestamp from, types::Timestamp to, StoredData stored) {
+    return LoadReplayData(source, std::span(&needs, 1), from, to, stored);
+}
+
+types::Result<std::shared_ptr<ReplayDataSource>> LoadReplayData(
+    data::DataSource& source,
+    std::span<const strategy::Requirements> slot_needs, types::Timestamp from,
+    types::Timestamp to, StoredData stored,
+    std::optional<types::Timeframe> fill_timeframe) {
     if (to <= from) {
         return MakeError(ErrorCategory::kInvalidArgument,
                          "the end of a backtest must be after its start");
     }
-    auto replay = std::make_shared<ReplayDataSource>();
-    replay->SetHours(source.Hours());
-    // Where each timeframe's bars start, the same for every symbol.
-    std::vector<types::Timestamp> firsts;
-    for (const types::Timeframe timeframe : needs.bar_timeframes) {
-        const auto length = types::FixedDuration(timeframe);
-        if (!length) {
-            return MakeError(ErrorCategory::kUnsupported,
-                             "backtests cannot replay calendar timeframe " +
-                                 std::string(types::ToString(timeframe)));
+    if (fill_timeframe && !types::FixedDuration(*fill_timeframe)) {
+        return MakeError(ErrorCategory::kUnsupported,
+                         "backtests cannot replay calendar timeframe " +
+                             std::string(types::ToString(*fill_timeframe)));
+    }
+    for (const strategy::Requirements& needs : slot_needs) {
+        for (const types::Timeframe timeframe : needs.bar_timeframes) {
+            if (!types::FixedDuration(timeframe)) {
+                return MakeError(ErrorCategory::kUnsupported,
+                                 "backtests cannot replay calendar timeframe " +
+                                     std::string(types::ToString(timeframe)));
+            }
         }
-        firsts.push_back(WarmupStart(from, *length, needs.warmup_bars,
-                                     replay->Hours().get()));
     }
     if (stored.bars_only && !stored.bars) {
         return MakeError(ErrorCategory::kInvalidArgument,
                          "bars only from the database need a database");
     }
+
+    struct SymbolPlan {
+        types::Symbol symbol;
+        types::Symbol norm_symbol;
+        std::vector<std::pair<types::Timeframe, std::size_t>> timeframes;
+        bool quotes = false;
+    };
+    std::vector<SymbolPlan> plans;
+    const auto find_or_add_plan = [&](const types::Symbol& sym) -> SymbolPlan& {
+        const types::Symbol norm = types::NormalizeSymbol(sym).value_or(sym);
+        for (SymbolPlan& p : plans) {
+            if (p.norm_symbol == norm) {
+                return p;
+            }
+        }
+        plans.push_back(SymbolPlan{sym, norm, {}, false});
+        return plans.back();
+    };
+    const auto add_plan_tf = [](SymbolPlan& plan, types::Timeframe tf,
+                                std::size_t warmup) {
+        for (auto& [existing_tf, existing_warmup] : plan.timeframes) {
+            if (existing_tf == tf) {
+                existing_warmup = std::max(existing_warmup, warmup);
+                return;
+            }
+        }
+        plan.timeframes.emplace_back(tf, warmup);
+    };
+    for (const strategy::Requirements& needs : slot_needs) {
+        for (const types::Symbol& symbol : needs.symbols) {
+            SymbolPlan& plan = find_or_add_plan(symbol);
+            plan.quotes = plan.quotes || needs.quotes;
+            for (const types::Timeframe tf : needs.bar_timeframes) {
+                add_plan_tf(plan, tf, needs.warmup_bars);
+            }
+            if (fill_timeframe && !needs.quotes) {
+                add_plan_tf(plan, *fill_timeframe, 0);
+            }
+        }
+    }
+
+    auto replay = std::make_shared<ReplayDataSource>();
+    replay->SetHours(source.Hours());
     // Logs a series' flags in the window, drops its bad bars and cuts its bad
     // wicks to the body, unless told to keep them. When filtering is active,
     // a flag table that cannot be read is an error rather than a silent
@@ -241,7 +313,9 @@ types::Result<std::shared_ptr<ReplayDataSource>> LoadReplayData(
         }
         return {};
     };
-    for (const types::Symbol& symbol : needs.symbols) {
+
+    for (const SymbolPlan& plan : plans) {
+        const types::Symbol& symbol = plan.symbol;
         auto info = source.GetSymbolInfo(symbol);
         // A pair the venue says it does not know, in its own answer (a
         // delisted one, not a 404 or an odd response), is replayed from the
@@ -256,10 +330,10 @@ types::Result<std::shared_ptr<ReplayDataSource>> LoadReplayData(
             return std::unexpected(info.error());
         }
         bool stored_any = false;  // under bars_only, in the window
-        for (std::size_t i = 0; i < needs.bar_timeframes.size(); ++i) {
-            const types::Timeframe timeframe = needs.bar_timeframes[i];
+        for (const auto& [timeframe, warmup] : plan.timeframes) {
             const auto length = types::FixedDuration(timeframe);
-            const auto first = firsts[i];
+            const auto first =
+                WarmupStart(from, *length, warmup, replay->Hours().get());
             const std::string name(types::ToString(timeframe));
             if (stored.bars_only) {
                 auto saved = stored.bars->Load(std::string(source.Name()),
@@ -334,9 +408,9 @@ types::Result<std::shared_ptr<ReplayDataSource>> LoadReplayData(
         if (unknown) {
             bool stored_ever = stored_any;
             for (std::size_t i = 0;
-                 !stored_ever && i < needs.bar_timeframes.size(); ++i) {
+                 !stored_ever && i < plan.timeframes.size(); ++i) {
                 auto any = stored.bars->Any(std::string(source.Name()), symbol,
-                                            needs.bar_timeframes[i]);
+                                            plan.timeframes[i].first);
                 if (!any) {
                     return std::unexpected(any.error());
                 }
@@ -352,7 +426,7 @@ types::Result<std::shared_ptr<ReplayDataSource>> LoadReplayData(
             info = FallbackSymbolInfo(symbol);
         }
         replay->SetSymbolInfo(*info);
-        if (needs.quotes && stored.quotes_from_trades) {
+        if (plan.quotes && stored.quotes_from_trades) {
             if (!stored.trades) {
                 return MakeError(ErrorCategory::kNotFound,
                                  "quotes from trades need the database's "
@@ -375,7 +449,7 @@ types::Result<std::shared_ptr<ReplayDataSource>> LoadReplayData(
             spdlog::info("{}: {} quotes built from {} stored trades", symbol,
                          quotes.size(), trades->size());
             replay->AddQuotes(symbol, std::move(quotes));
-        } else if (needs.quotes) {
+        } else if (plan.quotes) {
             if (!stored.quotes) {
                 return MakeError(ErrorCategory::kNotFound,
                                  "the strategy needs quotes, which are only "
@@ -535,7 +609,6 @@ struct Timeline {
     std::vector<Replayed> events;
     std::size_t bar_count = 0;
     std::size_t fill_bar_count = 0;
-    bool fill_bars = false;
 };
 
 // Every bar and quote to replay in [options.start, options.end), ordered by
@@ -543,26 +616,41 @@ struct Timeline {
 // (so the venue has walked up to a strategy bar's close before the strategy
 // sees it), then the strategy's bars, finer timeframes first (the finest is
 // the one walked, so a coarser bar is seen once the venue has walked up to its
-// close), each timeframe's in the order of `needs.symbols`. Each item's
-// `symbol` points into `needs.symbols` and `quote` into `data`.
-types::Result<Timeline> BuildTimeline(const ReplayDataSource& data,
-                                      const strategy::Requirements& needs,
-                                      const BacktestOptions& options) {
+// close), each timeframe's in the order of `specs`. Each item's `symbol`
+// points into `specs` and `quote` into `data`.
+types::Result<Timeline> BuildTimeline(
+    const ReplayDataSource& data,
+    std::span<const SymbolReplaySpec> specs,
+    const BacktestOptions& options) {
     Timeline out;
-    for (types::Timeframe timeframe : needs.bar_timeframes) {
+    std::vector<types::Timeframe> timeframes;
+    for (const SymbolReplaySpec& spec : specs) {
+        for (types::Timeframe tf : spec.bar_timeframes) {
+            if (std::ranges::find(timeframes, tf) == timeframes.end()) {
+                timeframes.push_back(tf);
+            }
+        }
+    }
+    for (types::Timeframe timeframe : timeframes) {
         const auto step = types::FixedDuration(timeframe);
         if (!step) {
             return MakeError(ErrorCategory::kUnsupported,
                              "backtests cannot replay calendar timeframe " +
                                  std::string(types::ToString(timeframe)));
         }
-        for (const types::Symbol& symbol : needs.symbols) {
-            for (const types::Bar& bar : data.Series(symbol, timeframe)) {
+        for (std::size_t idx = 0; idx < specs.size(); ++idx) {
+            const SymbolReplaySpec& spec = specs[idx];
+            if (std::ranges::find(spec.bar_timeframes, timeframe) ==
+                spec.bar_timeframes.end()) {
+                continue;
+            }
+            for (const types::Bar& bar : data.Series(spec.symbol, timeframe)) {
                 if (bar.open_time >= options.start &&
                     bar.open_time < options.end) {
                     Replayed item;
                     item.time = bar.open_time + *step;
-                    item.symbol = &symbol;
+                    item.symbol_index = idx;
+                    item.symbol = &spec.symbol;
                     item.timeframe = timeframe;
                     item.bar = bar;
                     out.events.push_back(item);
@@ -571,22 +659,23 @@ types::Result<Timeline> BuildTimeline(const ReplayDataSource& data,
         }
     }
     out.bar_count = out.events.size();
-    // A fill timeframe the strategy also takes already drives the venue.
-    out.fill_bars = options.fill_timeframe &&
-                    std::ranges::find(needs.bar_timeframes,
-                                      *options.fill_timeframe) ==
-                        needs.bar_timeframes.end();
-    if (out.fill_bars) {
+
+    if (options.fill_timeframe) {
         const auto step = *types::FixedDuration(*options.fill_timeframe);
-        for (const types::Symbol& symbol : needs.symbols) {
+        for (std::size_t idx = 0; idx < specs.size(); ++idx) {
+            const SymbolReplaySpec& spec = specs[idx];
+            if (!spec.has_fill_bars) {
+                continue;
+            }
             for (const types::Bar& bar :
-                 data.Series(symbol, *options.fill_timeframe)) {
+                 data.Series(spec.symbol, *options.fill_timeframe)) {
                 if (bar.open_time >= options.start &&
                     bar.open_time < options.end) {
                     Replayed item;
                     item.time = bar.open_time + step;
                     item.fill_only = true;
-                    item.symbol = &symbol;
+                    item.symbol_index = idx;
+                    item.symbol = &spec.symbol;
                     item.timeframe = *options.fill_timeframe;
                     item.bar = bar;
                     out.events.push_back(item);
@@ -595,75 +684,76 @@ types::Result<Timeline> BuildTimeline(const ReplayDataSource& data,
         }
     }
     out.fill_bar_count = out.events.size() - out.bar_count;
-    if (needs.quotes) {
-        for (const types::Symbol& symbol : needs.symbols) {
-            for (const types::Quote& quote : data.QuotesFor(symbol)) {
-                if (quote.received_time >= options.start &&
-                    quote.received_time < options.end) {
-                    Replayed item;
-                    item.time = quote.received_time;
-                    item.is_quote = true;
-                    item.symbol = &symbol;
-                    item.quote = &quote;
-                    out.events.push_back(item);
-                }
+
+    for (std::size_t idx = 0; idx < specs.size(); ++idx) {
+        const SymbolReplaySpec& spec = specs[idx];
+        if (!spec.uses_quotes) {
+            continue;
+        }
+        for (const types::Quote& quote : data.QuotesFor(spec.symbol)) {
+            if (quote.received_time >= options.start &&
+                quote.received_time < options.end) {
+                Replayed item;
+                item.time = quote.received_time;
+                item.is_quote = true;
+                item.symbol_index = idx;
+                item.symbol = &spec.symbol;
+                item.quote = &quote;
+                out.events.push_back(item);
             }
         }
     }
+
     std::stable_sort(out.events.begin(), out.events.end(),
-                     [](const Replayed& a, const Replayed& b) {
+                     [&specs](const Replayed& a, const Replayed& b) {
                          const auto rank = [](const Replayed& r) {
                              return r.is_quote ? 0 : r.fill_only ? 1 : 2;
                          };
                          if (a.time != b.time) {
                              return a.time < b.time;
                          }
-                         if (rank(a) != rank(b)) {
-                             return rank(a) < rank(b);
+                         const int ra = rank(a);
+                         const int rb = rank(b);
+                         if (ra != rb) {
+                             return ra < rb;
                          }
-                         // Strategy bars closing together: the finer
-                         // timeframe first, as it is the one walked.
-                         return rank(a) == 2 &&
-                                *types::FixedDuration(a.timeframe) <
-                                    *types::FixedDuration(b.timeframe);
+                         if (ra == 1) {
+                             return a.symbol_index < b.symbol_index;
+                         }
+                         if (ra == 2) {
+                             // Strategy bars closing together: slot by slot
+                             // in declaration order (the venue has walked
+                             // every symbol up to now already), then within
+                             // a slot the finer timeframe first, as it is the
+                             // one walked.
+                             const std::size_t sa =
+                                 specs[a.symbol_index].slot_index;
+                             const std::size_t sb =
+                                 specs[b.symbol_index].slot_index;
+                             if (sa != sb) {
+                                 return sa < sb;
+                             }
+                             const auto da = *types::FixedDuration(a.timeframe);
+                             const auto db = *types::FixedDuration(b.timeframe);
+                             if (da != db) {
+                                 return da < db;
+                             }
+                             return a.symbol_index < b.symbol_index;
+                         }
+                         return false;
                      });
     return out;
 }
 
-}  // namespace
-
-types::Result<BacktestResult> RunBacktest(
-    const std::shared_ptr<ReplayDataSource>& data,
-    std::unique_ptr<strategy::Strategy> strategy,
-    const BacktestOptions& options) {
-    if (options.end <= options.start) {
-        return MakeError(ErrorCategory::kInvalidArgument,
-                         "the end of a backtest must be after its start");
-    }
-    const strategy::Requirements needs = strategy->Needs();
-    if (auto checked = CheckFillOptions(
-            needs, options.fill_timeframe, options.fill_delay,
-            options.fill_at_close, data->Hours().get());
-        !checked) {
-        return std::unexpected(checked.error());
-    }
-    auto built_timeline = BuildTimeline(*data, needs, options);
-    if (!built_timeline) {
-        return std::unexpected(built_timeline.error());
-    }
-    const auto& [timeline, bar_count, fill_bar_count, fill_bars] =
-        *built_timeline;
-
-    types::Timestamp now = options.start;
-    data->SetTime(now);
-    auto clock = [&now] { return now; };
-    trading::PaperOptions paper = options.paper;
-    paper.deferred_fill_delay = options.fill_delay;
-    auto venue =
-        std::make_shared<trading::PaperTradingVenue>(data, paper, clock);
-
+strategy::RunnerOptions MakeRunnerOptions(const BacktestOptions& options,
+                                          bool any_slot_risk) {
     strategy::RunnerOptions runner_options;
+    runner_options.fail_on_hook_exception = true;
+    runner_options.default_quote_asset = options.paper.default_quote_asset;
     runner_options.risk = options.risk;
+    if (!runner_options.risk && any_slot_risk) {
+        runner_options.risk = trading::RiskLimits{};
+    }
     if (runner_options.risk) {
         runner_options.risk->shorts = options.paper.allow_short;
         runner_options.risk->default_quote_asset =
@@ -675,37 +765,77 @@ types::Result<BacktestResult> RunBacktest(
     runner_options.late_bar_error = std::chrono::milliseconds::zero();
     runner_options.clock_skew_warning = std::chrono::milliseconds::zero();
     runner_options.max_queued_bars = 0;  // each bar is drained as it is emitted
-    strategy::Runner runner(data, venue, std::move(strategy), runner_options,
-                            clock);
+    return runner_options;
+}
+
+types::Result<BacktestResult> RunReplayCore(
+    const std::shared_ptr<ReplayDataSource>& data,
+    const std::shared_ptr<trading::PaperTradingVenue>& venue,
+    strategy::Runner& runner, types::Timestamp& now,
+    std::span<const SymbolReplaySpec> specs, const Timeline& built_timeline,
+    const BacktestOptions& options,
+    std::vector<SlotSummaryBuilder>& slot_summaries,
+    std::map<types::Symbol, std::string> symbol_labels) {
+    const auto& [timeline, bar_count, fill_bar_count] = built_timeline;
+
     if (auto begun = runner.Begin(); !begun) {
         return std::unexpected(begun.error());
     }
+
+    std::vector<types::Symbol> all_symbols;
+    all_symbols.reserve(specs.size());
+    for (const SymbolReplaySpec& spec : specs) {
+        all_symbols.push_back(spec.symbol);
+    }
     auto summary = SummaryBuilder::Create(
-        needs.symbols, options.paper.default_quote_asset,
+        all_symbols, options.paper.default_quote_asset,
         options.paper.initial_balances, options.start, options.equity_interval);
+    const bool any_summary = summary.has_value() || !slot_summaries.empty();
+
     std::unique_ptr<data::Subscription> summary_fills;
-    if (summary) {
+    if (any_summary) {
         if (auto sub = venue->StreamExecutions(
-                [&summary](const trading::ExecutionUpdate& update) {
+                [&summary, &slot_summaries](
+                    const trading::ExecutionUpdate& update) {
                     if (update.fill) {
-                        summary->NoteFill(*update.fill);
+                        if (summary) {
+                            summary->NoteFill(*update.fill);
+                        }
+                        for (auto& sb : slot_summaries) {
+                            sb.NoteFill(*update.fill);
+                        }
                     }
                 })) {
             summary_fills = std::move(*sub);
         }
     }
+
+    const auto fail_hook = [&]() -> std::unexpected<types::Error> {
+        venue->SetDeferMatching(false);
+        if (summary_fills) {
+            summary_fills->Stop();
+        }
+        runner.End();
+        return std::unexpected(*runner.HookError());
+    };
+
     types::Timestamp summary_fill_cursor = options.start;
     types::Timestamp next_summary_fill_sync =
         options.start + std::chrono::minutes(1);
     const auto sync_delayed_fills = [&] {
-        if (!summary ||
+        if (!any_summary ||
             options.paper.report_latency <= std::chrono::milliseconds::zero() ||
             now < next_summary_fill_sync) {
             return;
         }
         if (auto fills = venue->GetFills(summary_fill_cursor)) {
             for (const types::Fill& fill : *fills) {
-                summary->NoteFill(fill);
+                if (summary) {
+                    summary->NoteFill(fill);
+                }
+                for (auto& sb : slot_summaries) {
+                    sb.NoteFill(fill);
+                }
                 if (fill.time > summary_fill_cursor) {
                     summary_fill_cursor = fill.time;
                 }
@@ -713,35 +843,29 @@ types::Result<BacktestResult> RunBacktest(
         }
         next_summary_fill_sync = now + std::chrono::minutes(1);
     };
+
     struct Fed {
         std::optional<Decimal> price;
         bool fresh = false;
     };
-    std::vector<Fed> fed(needs.symbols.size());
+    std::vector<Fed> fed(specs.size());
     const auto symbol_index =
         [&](const types::Symbol& symbol) -> std::optional<std::size_t> {
-        for (std::size_t k = 0; k < needs.symbols.size(); ++k) {
-            if (needs.symbols[k] == symbol) {
+        const types::Symbol norm =
+            types::NormalizeSymbol(symbol).value_or(symbol);
+        for (std::size_t k = 0; k < specs.size(); ++k) {
+            if (specs[k].symbol == symbol || specs[k].norm_symbol == norm) {
                 return k;
             }
         }
         return std::nullopt;
     };
+
     // Called after each event or simultaneous bar-close batch, once the
     // strategy and the venue have seen it.
-    auto observe = [&](const types::Symbol& symbol,
-                       std::optional<Decimal> mark) {
-        if (!summary) {
-            return;
-        }
-        sync_delayed_fills();
-        if (auto balances = venue->GetBalances()) {
-            summary->Observe(now, symbol, mark, *balances);
-        }
-    };
     auto observe_batch =
         [&](std::vector<std::pair<types::Symbol, Decimal>>& marks) {
-            if (!summary) {
+            if (!any_summary) {
                 return;
             }
             for (const auto& [symbol, mark] : marks) {
@@ -752,19 +876,34 @@ types::Result<BacktestResult> RunBacktest(
             // A symbol walking a coarser bar may have traded mid-bar with no
             // bar closing here; include the latest price fed to it so a new
             // balance is not valued against a stale mark.
-            if (!needs.quotes) {
-                for (std::size_t k = 0; k < needs.symbols.size(); ++k) {
-                    if (fed[k].fresh && fed[k].price) {
-                        marks.emplace_back(needs.symbols[k], *fed[k].price);
-                        fed[k].fresh = false;
-                    }
+            for (std::size_t k = 0; k < specs.size(); ++k) {
+                if (!specs[k].uses_quotes && fed[k].fresh && fed[k].price) {
+                    marks.emplace_back(specs[k].symbol, *fed[k].price);
+                    fed[k].fresh = false;
                 }
             }
             sync_delayed_fills();
-            if (auto balances = venue->GetBalances()) {
-                summary->Observe(now, marks, *balances);
+            if (summary) {
+                if (auto balances = venue->GetBalances()) {
+                    summary->Observe(now, marks, *balances);
+                }
+            }
+            for (auto& sb : slot_summaries) {
+                sb.Observe(now, marks);
             }
         };
+    std::vector<std::pair<types::Symbol, Decimal>> batch_marks;
+    auto observe = [&](const types::Symbol& symbol,
+                       std::optional<Decimal> mark) {
+        if (!any_summary) {
+            return;
+        }
+        batch_marks.clear();
+        if (mark) {
+            batch_marks.emplace_back(symbol, *mark);
+        }
+        observe_batch(batch_marks);
+    };
 
     // Session hooks and timer ticks due before `until` run at their own
     // times.
@@ -780,27 +919,34 @@ types::Result<BacktestResult> RunBacktest(
             now = std::max(now, *due);
             data->SetTime(now);
             runner.Drain();
+            if (runner.HookError()) {
+                return false;
+            }
         }
+        return true;
     };
+
     // Without recorded quotes the venue trades on the bars of each symbol's
     // finest series that has any (a coarser one would replay prices it has
     // already seen), so a symbol missing the finer data still trades.
-    std::vector<std::optional<types::Timeframe>> driving(needs.symbols.size());
+    std::vector<std::optional<types::Timeframe>> driving(specs.size());
     for (const Replayed& item : timeline) {
         if (item.is_quote || item.fill_only) {
             continue;
         }
-        auto& finest = driving[static_cast<std::size_t>(item.symbol -
-                                                        needs.symbols.data())];
+        auto& finest = driving[item.symbol_index];
         if (!finest || *types::FixedDuration(item.timeframe) <
                            *types::FixedDuration(*finest)) {
             finest = item.timeframe;
         }
     }
+
     // A quote at `price` for the venue at `t`; the strategy has not run yet.
     const auto feed = [&](const types::Symbol& symbol, const Decimal& price,
                           types::Timestamp t) {
-        run_sessions(t);
+        if (!run_sessions(t)) {
+            return false;
+        }
         now = std::max(now, t);
         data->SetTime(now);
         if (const auto idx = symbol_index(symbol)) {
@@ -812,26 +958,18 @@ types::Result<BacktestResult> RunBacktest(
         quote.received_time = now;
         quote.bid = quote.ask = quote.last = price;
         venue->OnQuote(quote);
+        return !runner.HookError();
     };
     // The same, then the strategy runs.
     const auto quote_at = [&](const types::Symbol& symbol, const Decimal& price,
                               types::Timestamp t) {
-        feed(symbol, price, t);
+        if (!feed(symbol, price, t)) {
+            return false;
+        }
         runner.Drain();
+        return !runner.HookError();
     };
-    // Walks each driving or fill-timeframe bar for the venue: open, the
-    // extreme nearer the open, the other extreme, close, a third of the bar
-    // apart, and on each leg the price of every resting order it passes, so a
-    // stop or limit inside the bar trades at its own price (and one the open
-    // gaps through, at the open). Every step is scheduled at its own time and
-    // merged across symbols, so symbols sharing a timeframe walk side by side
-    // and a symbol falling back to a coarser bar still walks at its real open
-    // and thirds instead of waiting until its close.
-    // On a market that closes, only the part of the bar in its first session
-    // is walked (a daily bar trades between the open and the close, not
-    // across the whole day), and session hooks due at its start run inside
-    // Drain() right after its open: an order placed there trades against the
-    // open (a buy-stop it gapped through fills at it, as does a market order).
+
     const auto hours = data->Hours();
     struct Walk {
         const types::Symbol* symbol = nullptr;
@@ -878,27 +1016,24 @@ types::Result<BacktestResult> RunBacktest(
         all_walks.push_back(Walk{&symbol, {price, price, price, price}});
         steps.push_back({close, id, 4});
     };
+
     // With fill-timeframe bars, the open of the last one walked for each
     // symbol: a strategy bar none of them opened inside is walked itself.
-    std::vector<std::optional<types::Timestamp>> last_fill(
-        needs.symbols.size());
-    std::vector<std::optional<types::Timestamp>> last_fill_end(
-        needs.symbols.size());
+    std::vector<std::optional<types::Timestamp>> last_fill(specs.size());
+    std::vector<std::optional<types::Timestamp>> last_fill_end(specs.size());
     std::size_t walked_without = 0;
-    const auto index_of = [&](const Replayed& item) {
-        return static_cast<std::size_t>(item.symbol - needs.symbols.data());
-    };
     for (const Replayed& item : timeline) {
         if (item.is_quote) {
             continue;
         }
-        const auto index = index_of(item);
+        const std::size_t index = item.symbol_index;
+        const SymbolReplaySpec& spec = specs[index];
         if (item.fill_only) {
             add_walk(*item.symbol, item.bar, item.time);
             last_fill[index] = item.bar.open_time;
             last_fill_end[index] = item.time;
-        } else if (!needs.quotes && item.timeframe == driving[index]) {
-            if (!fill_bars) {
+        } else if (!spec.uses_quotes && item.timeframe == driving[index]) {
+            if (!spec.has_fill_bars) {
                 add_walk(*item.symbol, item.bar, item.time);
             } else if (!last_fill[index] ||
                        *last_fill[index] < item.bar.open_time) {
@@ -924,19 +1059,26 @@ types::Result<BacktestResult> RunBacktest(
                          };
                          return rank(a.stage) < rank(b.stage);
                      });
+
     std::vector<Decimal> leg_at;
     const auto run_steps = [&](std::size_t from, std::size_t until,
                                types::Timestamp t) {
         if (from == until) {
-            return;
+            return true;
         }
         for (std::size_t k = from; k < until; ++k) {
             const Step& step = steps[k];
             const Walk& w = all_walks[step.walk];
             const int point = step.stage == 4 ? 3 : step.stage;
-            feed(*w.symbol, w.points[static_cast<std::size_t>(point)], t);
+            if (!feed(*w.symbol, w.points[static_cast<std::size_t>(point)],
+                      t)) {
+                return false;
+            }
         }
         runner.Drain();
+        if (runner.HookError()) {
+            return false;
+        }
         leg_at.resize(until - from);
         for (std::size_t k = from; k < until; ++k) {
             if (steps[k].stage < 3) {
@@ -973,12 +1115,16 @@ types::Result<BacktestResult> RunBacktest(
                 }
                 if (next) {
                     at = *next;
-                    quote_at(*w.symbol, at, t);
+                    if (!quote_at(*w.symbol, at, t)) {
+                        return false;
+                    }
                     progressed = true;
                 }
             }
         }
+        return true;
     };
+
     std::vector<std::size_t> walk_group(all_walks.size(), 0);
     std::size_t next_group = 0;
     const auto next_step_batch = [&](std::size_t from, types::Timestamp t,
@@ -993,7 +1139,7 @@ types::Result<BacktestResult> RunBacktest(
         }
         return end;
     };
-    std::vector<std::pair<types::Symbol, Decimal>> batch_marks;
+
     for (std::size_t s = 0, i = 0; s < steps.size() || i < timeline.size();) {
         types::Timestamp t = s < steps.size() ? steps[s].time
                                               : timeline[i].time;
@@ -1003,17 +1149,24 @@ types::Result<BacktestResult> RunBacktest(
         while (i < timeline.size() && timeline[i].time == t &&
                timeline[i].is_quote) {
             const Replayed& item = timeline[i++];
-            run_sessions(item.time);
+            if (!run_sessions(item.time)) {
+                return fail_hook();
+            }
             now = std::max(now, item.time);
             data->SetTime(now);
             data->EmitQuote(*item.quote);
             runner.Drain();
+            if (runner.HookError()) {
+                return fail_hook();
+            }
             observe(*item.symbol, SummaryBuilder::MarkOf(*item.quote));
         }
         // Stop before repeating a walk so zero-length bars step stage by stage.
         while (s < steps.size() && steps[s].time == t && steps[s].stage > 0) {
             const std::size_t s_end = next_step_batch(s, t, /*opening=*/false);
-            run_steps(s, s_end, t);
+            if (!run_steps(s, s_end, t)) {
+                return fail_hook();
+            }
             s = s_end;
         }
         while (i < timeline.size() && timeline[i].time == t) {
@@ -1025,7 +1178,9 @@ types::Result<BacktestResult> RunBacktest(
                    timeline[end].timeframe == first.timeframe) {
                 ++end;
             }
-            run_sessions(t);
+            if (!run_sessions(t)) {
+                return fail_hook();
+            }
             now = std::max(now, t);
             data->SetTime(now);
             batch_marks.clear();
@@ -1046,9 +1201,12 @@ types::Result<BacktestResult> RunBacktest(
                 data->Emit(*item.symbol, item.timeframe, item.bar);
                 runner.Drain();
                 venue->SetDeferMatching(false);
+                if (runner.HookError()) {
+                    return fail_hook();
+                }
                 // With quotes the venue trades on them, so they alone set the
                 // marks.
-                if (!needs.quotes) {
+                if (!specs[item.symbol_index].uses_quotes) {
                     batch_marks.emplace_back(*item.symbol, item.bar.close);
                 }
             }
@@ -1057,15 +1215,22 @@ types::Result<BacktestResult> RunBacktest(
         }
         while (s < steps.size() && steps[s].time == t && steps[s].stage == 0) {
             const std::size_t s_end = next_step_batch(s, t, /*opening=*/true);
-            run_steps(s, s_end, t);
+            if (!run_steps(s, s_end, t)) {
+                return fail_hook();
+            }
             s = s_end;
         }
     }
     // And those after the last event, up to the end.
-    run_sessions(options.end);
+    if (!run_sessions(options.end)) {
+        return fail_hook();
+    }
     runner.End();
     if (summary_fills) {
         summary_fills->Stop();
+    }
+    if (runner.HookError()) {
+        return std::unexpected(*runner.HookError());
     }
 
     BacktestResult result;
@@ -1095,7 +1260,283 @@ types::Result<BacktestResult> RunBacktest(
         spdlog::warn("backtest: no summary: {}",
                      result.summary.error().ToString());
     }
+    result.slots.reserve(slot_summaries.size());
+    for (auto& sb : slot_summaries) {
+        result.slots.push_back(sb.Finish(options.end, result.fills));
+    }
+    result.symbol_labels = std::move(symbol_labels);
     return result;
+}
+
+}  // namespace
+
+types::Result<BacktestResult> RunBacktest(
+    const std::shared_ptr<ReplayDataSource>& data,
+    std::unique_ptr<strategy::Strategy> strategy,
+    const BacktestOptions& options) {
+    if (!data) {
+        return MakeError(ErrorCategory::kInvalidArgument,
+                         "backtest data source is null");
+    }
+    if (!strategy) {
+        return MakeError(ErrorCategory::kInvalidArgument, "strategy is null");
+    }
+    if (options.end <= options.start) {
+        return MakeError(ErrorCategory::kInvalidArgument,
+                         "the end of a backtest must be after its start");
+    }
+    const strategy::Requirements needs = strategy->Needs();
+    if (auto checked = CheckFillOptions(
+            needs, options.fill_timeframe, options.fill_delay,
+            options.fill_at_close, data->Hours().get());
+        !checked) {
+        return std::unexpected(checked.error());
+    }
+
+    const bool has_fill_bars =
+        options.fill_timeframe && !needs.quotes &&
+        std::ranges::find(needs.bar_timeframes, *options.fill_timeframe) ==
+            needs.bar_timeframes.end();
+    std::vector<SymbolReplaySpec> specs;
+    specs.reserve(needs.symbols.size());
+    std::set<types::Symbol> seen_norm;
+    for (const types::Symbol& symbol : needs.symbols) {
+        const types::Symbol norm =
+            types::NormalizeSymbol(symbol).value_or(symbol);
+        if (seen_norm.insert(norm).second) {
+            specs.push_back(SymbolReplaySpec{
+                symbol, norm, needs.bar_timeframes, needs.quotes,
+                has_fill_bars});
+        }
+    }
+    auto built_timeline = BuildTimeline(*data, specs, options);
+    if (!built_timeline) {
+        return std::unexpected(built_timeline.error());
+    }
+
+    types::Timestamp now = options.start;
+    data->SetTime(now);
+    auto clock = [&now] { return now; };
+    trading::PaperOptions paper = options.paper;
+    paper.deferred_fill_delay = options.fill_delay;
+    auto venue =
+        std::make_shared<trading::PaperTradingVenue>(data, paper, clock);
+
+    const strategy::RunnerOptions runner_options =
+        MakeRunnerOptions(options, /*any_slot_risk=*/false);
+    strategy::Runner runner(data, venue, std::move(strategy), runner_options,
+                            clock);
+    std::vector<SlotSummaryBuilder> slot_summaries;
+    return RunReplayCore(data, venue, runner, now, specs, *built_timeline,
+                         options, slot_summaries, {});
+}
+
+types::Result<BacktestResult> RunBacktest(
+    const std::shared_ptr<ReplayDataSource>& data,
+    std::vector<BacktestSlot> slots, const BacktestOptions& options) {
+    if (!data) {
+        return MakeError(ErrorCategory::kInvalidArgument,
+                         "backtest data source is null");
+    }
+    if (options.end <= options.start) {
+        return MakeError(ErrorCategory::kInvalidArgument,
+                         "the end of a backtest must be after its start");
+    }
+    if (slots.empty()) {
+        return MakeError(ErrorCategory::kInvalidArgument,
+                         "at least one strategy slot is required");
+    }
+
+    struct PreparedSlot {
+        std::string label;
+        std::string strategy_name;
+        std::vector<types::Symbol> norm_symbols;
+        Decimal allocation;
+    };
+
+    std::set<std::string> seen_labels;
+    std::map<types::Symbol, std::size_t> symbol_owner;
+    std::map<std::string, std::size_t> base_owner;
+    std::set<std::string> session_quote_assets;
+    std::map<types::Symbol, std::string> symbol_labels;
+    std::vector<SymbolReplaySpec> specs;
+    std::vector<PreparedSlot> prepared;
+    prepared.reserve(slots.size());
+    bool any_slot_risk = false;
+
+    for (std::size_t i = 0; i < slots.size(); ++i) {
+        BacktestSlot& slot = slots[i];
+        if (!slot.strategy) {
+            return MakeError(ErrorCategory::kInvalidArgument,
+                             "strategy slot '" + slot.label +
+                                 "' has a null strategy");
+        }
+        const std::string strategy_name =
+            !slot.strategy_name.empty()
+                ? slot.strategy_name
+                : std::string(slot.strategy->Name());
+        if (slot.label.empty()) {
+            slot.label = strategy_name;
+        }
+        if (slot.label.empty()) {
+            return MakeError(ErrorCategory::kInvalidArgument,
+                             "strategy slot has an empty label");
+        }
+        if (!seen_labels.insert(slot.label).second) {
+            return MakeError(ErrorCategory::kInvalidArgument,
+                             "duplicate strategy slot label '" + slot.label +
+                                 "'");
+        }
+        if (slot.allocation.IsNegative()) {
+            return MakeError(ErrorCategory::kInvalidArgument,
+                             "slot '" + slot.label +
+                                 "' allocation cannot be negative");
+        }
+
+        const strategy::Requirements needs = slot.strategy->Needs();
+        if (needs.symbols.empty()) {
+            return MakeError(ErrorCategory::kInvalidArgument,
+                             "strategy slot '" + slot.label +
+                                 "' needs no symbols");
+        }
+        if (!needs.quotes && needs.bar_timeframes.empty()) {
+            return MakeError(
+                ErrorCategory::kInvalidArgument,
+                "strategy slot '" + slot.label +
+                    "' subscribes to neither quotes nor bars");
+        }
+        if (auto checked = CheckFillOptions(
+                needs, options.fill_timeframe, options.fill_delay,
+                options.fill_at_close, data->Hours().get());
+            !checked) {
+            return std::unexpected(checked.error());
+        }
+
+        const bool has_fill_bars =
+            options.fill_timeframe && !needs.quotes &&
+            std::ranges::find(needs.bar_timeframes, *options.fill_timeframe) ==
+                needs.bar_timeframes.end();
+        std::set<types::Symbol> slot_seen_norm;
+        std::vector<types::Symbol> slot_norm_symbols;
+        std::string slot_quote;
+        for (const types::Symbol& raw_sym : needs.symbols) {
+            auto norm = types::NormalizeSymbol(raw_sym);
+            if (!norm) {
+                return std::unexpected(norm.error());
+            }
+            auto parts = types::SplitSymbol(*norm);
+            if (!parts) {
+                return std::unexpected(parts.error());
+            }
+            const std::string quote =
+                parts->quote.value_or(options.paper.default_quote_asset);
+            if (slot_quote.empty()) {
+                slot_quote = quote;
+            } else if (quote != slot_quote) {
+                std::string msg = "slot '";
+                msg += slot.label;
+                msg += "' symbols do not share a quote asset (";
+                msg += slot_quote;
+                msg += " and ";
+                msg += quote;
+                msg += ")";
+                return MakeError(ErrorCategory::kInvalidArgument,
+                                 std::move(msg));
+            }
+            if (const auto [it, inserted] =
+                    symbol_owner.try_emplace(*norm, i);
+                !inserted && it->second != i) {
+                return MakeError(ErrorCategory::kInvalidArgument,
+                                 "symbol " + *norm +
+                                     " is shared by strategy slots '" +
+                                     slots[it->second].label + "' and '" +
+                                     slot.label + "'");
+            }
+            if (const auto [bit, binserted] =
+                    base_owner.try_emplace(parts->base, i);
+                !binserted && bit->second != i) {
+                return MakeError(ErrorCategory::kInvalidArgument,
+                                 "base asset " + parts->base +
+                                     " is shared by strategy slots '" +
+                                     slots[bit->second].label + "' and '" +
+                                     slot.label + "'");
+            }
+            if (slot_seen_norm.insert(*norm).second) {
+                slot_norm_symbols.push_back(*norm);
+                symbol_labels[*norm] = slot.label;
+                specs.push_back(SymbolReplaySpec{raw_sym, *norm,
+                                                 needs.bar_timeframes,
+                                                 needs.quotes, has_fill_bars,
+                                                 i});
+            }
+        }
+        session_quote_assets.insert(slot_quote);
+        any_slot_risk = any_slot_risk || HasAnyRiskLimit(slot.risk_overrides);
+        prepared.push_back(PreparedSlot{slot.label, strategy_name,
+                                        std::move(slot_norm_symbols),
+                                        slot.allocation});
+    }
+
+    // One slot's quote asset may not be another's base (ETH/BTC beside
+    // BTC/USD): that asset would be one slot's cash and the other's position.
+    for (std::size_t i = 0; i < prepared.size(); ++i) {
+        for (const types::Symbol& norm : prepared[i].norm_symbols) {
+            const auto parts = types::SplitSymbol(norm);
+            if (!parts) {
+                continue;
+            }
+            const std::string quote =
+                parts->quote.value_or(options.paper.default_quote_asset);
+            if (const auto it = base_owner.find(quote);
+                it != base_owner.end() && it->second != i) {
+                return MakeError(ErrorCategory::kInvalidArgument,
+                                 "slot '" + prepared[i].label +
+                                     "' quotes in " + quote + ", which slot '" +
+                                     prepared[it->second].label +
+                                     "' trades as a base asset");
+            }
+        }
+    }
+
+    auto built_timeline = BuildTimeline(*data, specs, options);
+    if (!built_timeline) {
+        return std::unexpected(built_timeline.error());
+    }
+
+    std::vector<SlotSummaryBuilder> slot_summaries;
+    slot_summaries.reserve(prepared.size());
+    for (const PreparedSlot& p : prepared) {
+        auto sb = SlotSummaryBuilder::Create(
+            p.label, p.strategy_name, p.norm_symbols,
+            options.paper.default_quote_asset, p.allocation,
+            options.paper.initial_balances, session_quote_assets);
+        if (!sb) {
+            return std::unexpected(sb.error());
+        }
+        slot_summaries.push_back(std::move(*sb));
+    }
+
+    types::Timestamp now = options.start;
+    data->SetTime(now);
+    auto clock = [&now] { return now; };
+    trading::PaperOptions paper = options.paper;
+    paper.deferred_fill_delay = options.fill_delay;
+    auto venue =
+        std::make_shared<trading::PaperTradingVenue>(data, paper, clock);
+
+    std::vector<strategy::RunnerSlot> runner_slots;
+    runner_slots.reserve(slots.size());
+    for (BacktestSlot& slot : slots) {
+        runner_slots.push_back(strategy::RunnerSlot{
+            std::move(slot.label), std::move(slot.strategy),
+            std::move(slot.risk_overrides), nullptr});
+    }
+    const strategy::RunnerOptions runner_options =
+        MakeRunnerOptions(options, any_slot_risk);
+    strategy::Runner runner(data, venue, std::move(runner_slots),
+                            runner_options, clock);
+    return RunReplayCore(data, venue, runner, now, specs, *built_timeline,
+                         options, slot_summaries, std::move(symbol_labels));
 }
 
 }  // namespace kestrel::backtest

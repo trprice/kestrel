@@ -26,16 +26,37 @@ struct Components {
     std::unique_ptr<trading::TradingVenue> venue;
 };
 
+namespace detail {
+types::Result<Components> CreateAllComponents(
+    const config::Configuration& configuration);
+types::Result<Components> CreateActiveComponents(
+    const config::Configuration& configuration,
+    std::span<const types::Symbol> active_symbols);
+
+struct CreateComponentsFn {
+    types::Result<Components> operator()(
+        const config::Configuration& configuration) const {
+        return CreateAllComponents(configuration);
+    }
+    types::Result<Components> operator()(
+        const config::Configuration& configuration,
+        std::span<const types::Symbol> active_symbols) const {
+        return CreateActiveComponents(configuration, active_symbols);
+    }
+};
+}  // namespace detail
+
 // Builds the provider's DataSource and a TradingVenue chosen by
 // configuration.GetMode(): a PaperTradingVenue in paper mode, the provider's
-// live venue in live mode. Starts no streams (the Runner streams the quotes a
-// paper venue needs). Callers use only the abstract interfaces.
+// live venue in live mode (scoped to `active_symbols`, or
+// configuration.GetSymbols() when omitted). Starts no streams (the Runner
+// streams the quotes a paper venue needs). Callers use only the abstract
+// interfaces.
 //
 // Live mode fails with kAuth if the provider's credentials are not configured.
 // Schwab needs them in paper mode too, with a token file from `kestrel_app
 // authorize`, since its market data is behind OAuth.
-types::Result<Components> CreateComponents(
-    const config::Configuration& configuration);
+inline constexpr detail::CreateComponentsFn CreateComponents{};
 
 // Just the provider's DataSource, for work that needs no venue (backtests).
 // Schwab's needs its credentials and tokens, as above.
@@ -56,11 +77,34 @@ types::Result<std::unique_ptr<strategy::Strategy>> CreateStrategy(
     const std::string& name, const config::Configuration& configuration,
     const config::StrategyParams& params);
 
+// One validated slot built from a [[strategies]] entry.
+struct ConfiguredStrategySlot {
+    std::string label;
+    std::string strategy_name;
+    std::unique_ptr<strategy::Strategy> strategy;
+    std::vector<types::Symbol> symbols;
+    types::Decimal allocation;
+    trading::RiskLimits risk_overrides;
+};
+
+// Validated multi-strategy session built from [[strategies]].
+struct ConfiguredSession {
+    std::vector<ConfiguredStrategySlot> slots;
+    std::vector<types::Symbol> symbols;  // ordered deduplicated union U
+    std::optional<trading::RiskLimits> risk;  // [risk] base limits
+    bool has_effective_risk = false;  // [risk] or any [risk.<label>] limit
+};
+
+types::Result<ConfiguredSession> BuildConfiguredSession(
+    const config::Configuration& configuration,
+    bool use_paper_quote_asset = false);
+
 // The risk limits for the named strategy: [risk] with [risk.<strategy>]
 // overrides laid over it (see Configuration::GetRiskLimits). Absent when no
 // limit applies. kInvalidArgument if a [risk.<name>] section names a strategy
 // that does not exist, since a misspelled section would otherwise be ignored
-// and its limits silently not applied.
+// and its limits silently not applied. With [[strategies]], `strategy` and
+// the sections name slot labels instead.
 types::Result<std::optional<trading::RiskLimits>> ResolveRiskLimits(
     const std::string& strategy, const config::Configuration& configuration);
 
@@ -81,6 +125,9 @@ std::optional<trading::RiskLimits> ManualOrderLimits(
 types::Result<void> ValidateForRun(
     const config::Configuration& configuration,
     const std::optional<trading::RiskLimits>& limits);
+types::Result<void> ValidateForRun(
+    const config::Configuration& configuration,
+    const ConfiguredSession& session);
 
 // How CreateRunner gets its provider connection; CreateComponents by default.
 // Tests pass one that returns fakes.
@@ -98,9 +145,31 @@ using TradeLogFactory =
     std::function<types::Result<std::shared_ptr<trading::TradeLog>>(
         const config::Configuration&, const std::string& strategy,
         const std::string& venue)>;
-types::Result<std::shared_ptr<trading::TradeLog>> OpenTradeLog(
+
+namespace detail {
+types::Result<std::shared_ptr<trading::TradeLog>> OpenAllSymbolsTradeLog(
     const config::Configuration& configuration, const std::string& strategy,
     const std::string& venue);
+types::Result<std::shared_ptr<trading::TradeLog>> OpenScopedTradeLog(
+    const config::Configuration& configuration, const std::string& strategy,
+    const std::string& venue, const std::vector<types::Symbol>& symbols);
+
+struct OpenTradeLogFn {
+    types::Result<std::shared_ptr<trading::TradeLog>> operator()(
+        const config::Configuration& configuration,
+        const std::string& strategy, const std::string& venue) const {
+        return OpenAllSymbolsTradeLog(configuration, strategy, venue);
+    }
+    types::Result<std::shared_ptr<trading::TradeLog>> operator()(
+        const config::Configuration& configuration,
+        const std::string& strategy, const std::string& venue,
+        const std::vector<types::Symbol>& symbols) const {
+        return OpenScopedTradeLog(configuration, strategy, venue, symbols);
+    }
+};
+}  // namespace detail
+
+inline constexpr detail::OpenTradeLogFn OpenTradeLog{};
 
 // Where a strategy that keeps state across restarts (Requirements::state)
 // keeps it, for the provider named (the data source's name, so a paper run's
@@ -184,6 +253,21 @@ types::Result<std::unique_ptr<strategy::Runner>> CreateRunner(
     const AccountFillsFactory& make_account_fills = OpenAccountFills,
     const AccountSyncFactory& make_account_sync = OpenAccountSync);
 
+// Multi-strategy [[strategies]] runner builders.
+types::Result<std::unique_ptr<strategy::Runner>> CreateRunner(
+    const config::Configuration& configuration);
+
+types::Result<std::unique_ptr<strategy::Runner>> CreateRunner(
+    const config::Configuration& configuration, ConfiguredSession session);
+
+types::Result<std::unique_ptr<strategy::Runner>> CreateRunner(
+    const config::Configuration& configuration,
+    const ComponentsFactory& make_components,
+    const TradeLogFactory& make_log = OpenTradeLog,
+    const StateStoreFactory& make_state = OpenStateStore,
+    const AccountFillsFactory& make_account_fills = OpenAccountFills,
+    const AccountSyncFactory& make_account_sync = OpenAccountSync);
+
 // Host-local advisory OS file locks (flock) held for the lifetime of a live
 // `run` on each `(provider, account, symbol)` and pair base asset the strategy
 // trades, preventing two live runs sharing a lock directory from fighting over
@@ -216,6 +300,10 @@ types::Result<LiveRunLock> AcquireLiveRunLock(
 
 types::Result<LiveRunLock> AcquireLiveRunLock(
     const std::string& strategy_name,
+    const config::Configuration& configuration,
+    const std::filesystem::path& lock_dir = {});
+
+types::Result<LiveRunLock> AcquireLiveRunLock(
     const config::Configuration& configuration,
     const std::filesystem::path& lock_dir = {});
 

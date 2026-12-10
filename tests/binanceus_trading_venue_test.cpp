@@ -1,5 +1,8 @@
 #include "kestrel/trading/binanceus_trading_venue.hpp"
 
+#include "kestrel/trading/risk_gate.hpp"
+#include "kestrel/trading/session_gated_venue.hpp"
+
 #include <gtest/gtest.h>
 
 #include <spdlog/sinks/ringbuffer_sink.h>
@@ -3072,6 +3075,55 @@ TEST(BinanceUSStreamExecutions, CountsReconnectsAndPreservesCountAfterStop) {
 
     (*sub)->Stop();
     EXPECT_EQ((*sub)->ReconnectCount(), 2u);
+}
+
+TEST(BinanceUSTradingVenue,
+     GetFillsForSymbolsFetchesExtraAccountSymbolsThroughWrappers) {
+    Fixture f;
+    // Active venue is scoped to ZEC/USDT only (multi-slot active symbols U).
+    std::shared_ptr<TradingVenue> raw = f.Venue({"ZEC/USDT"});
+    RiskLimits limits;
+    limits.max_open_orders = 5;
+    auto gated = std::make_shared<RiskGatedVenue>(raw, limits);
+    SessionGatedVenue wrapped(gated, types::MarketHours::AlwaysOpen(),
+                              [&] { return f.now; });
+
+    f.http->Push("/api/v3/myTrades",
+                 "[" + Trade("1", "11", kNowMs - 100, true, true) + "]");
+    f.http->Push(
+        "/api/v3/myTrades",
+        "[" +
+            std::string("{\"symbol\":\"BTCUSDT\",\"id\":9,\"orderId\":22,"
+                        "\"price\":\"60000.00\",\"qty\":\"0.001\","
+                        "\"quoteQty\":\"60\",\"commission\":\"0\","
+                        "\"commissionAsset\":\"USDT\",\"time\":") +
+            std::to_string(kNowMs - 500) +
+            ",\"isBuyer\":true,\"isMaker\":false,\"isBestMatch\":true}]");
+
+    // Duplicate/unnormalized symbols are normalized and queried once each.
+    const std::vector<types::Symbol> account_syms = {
+        "ZEC/USDT", "btc/usdt", "BTC/USDT"};
+    auto synced = wrapped.GetFillsForSymbols(account_syms, f.now - 1h);
+    ASSERT_OK(synced);
+    ASSERT_EQ(synced->size(), 2u);
+    EXPECT_EQ((*synced)[0].fill_id, "BTCUSDT:9");
+    EXPECT_EQ((*synced)[0].symbol, "BTC/USDT");
+    EXPECT_EQ((*synced)[1].fill_id, "ZECUSDT:1");
+    EXPECT_EQ((*synced)[1].symbol, "ZEC/USDT");
+
+    // Regular GetFills remains strictly scoped to active symbol ZEC/USDT.
+    f.http->Push("/api/v3/myTrades",
+                 "[" + Trade("2", "12", kNowMs - 50, false, true) + "]");
+    auto active_only = wrapped.GetFills(f.now - 1h);
+    ASSERT_OK(active_only);
+    ASSERT_EQ(active_only->size(), 1u);
+    EXPECT_EQ((*active_only)[0].fill_id, "ZECUSDT:2");
+
+    const auto sent = f.http->To("/api/v3/myTrades");
+    ASSERT_EQ(sent.size(), 3u);
+    EXPECT_EQ(QueryValue(sent[0].raw_query, "symbol"), "ZECUSDT");
+    EXPECT_EQ(QueryValue(sent[1].raw_query, "symbol"), "BTCUSDT");
+    EXPECT_EQ(QueryValue(sent[2].raw_query, "symbol"), "ZECUSDT");
 }
 
 }  // namespace kestrel::trading

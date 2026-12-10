@@ -83,16 +83,135 @@ RiskGatedVenue::RiskGatedVenue(std::shared_ptr<TradingVenue> venue,
                                RiskLimits limits,
                                std::function<types::Timestamp()> clock,
                                std::shared_ptr<const types::MarketHours> hours)
+    : RiskGatedVenue(std::move(venue), std::move(limits),
+                     std::vector<SlotRiskConfig>{}, std::move(clock), hours) {}
+
+RiskGatedVenue::RiskGatedVenue(
+    std::shared_ptr<TradingVenue> venue, RiskLimits limits,
+    std::vector<SlotRiskConfig> slots, std::function<types::Timestamp()> clock,
+    const std::shared_ptr<const types::MarketHours>& hours)
     : mVenue(std::move(venue)),
       mLimits(std::move(limits)),
-      mClock(std::move(clock)),
+      mClock(clock ? std::move(clock)
+                   : std::function<types::Timestamp()>(types::Now)),
       // The closes are market orders, which a live venue holds for the
       // regular session.
       mHours((hours ? hours : types::MarketHours::AlwaysOpen())->Regular()),
       mPnl(mLimits.shorts, mLimits.default_quote_asset) {
+    mSlots.reserve(slots.size());
+    for (std::size_t i = 0; i < slots.size(); ++i) {
+        auto& cfg = slots[i];
+        mSlots.push_back(SlotRiskState{});
+        SlotRiskState& state = mSlots.back();
+        state.label = std::move(cfg.label);
+        state.overrides = std::move(cfg.overrides);
+        std::set<types::Symbol> norm_allowed;
+        for (const auto& sym : state.overrides.allowed_symbols) {
+            norm_allowed.insert(types::NormalizeSymbol(sym).value_or(sym));
+        }
+        state.overrides.allowed_symbols = std::move(norm_allowed);
+        for (const auto& sym : cfg.symbols) {
+            types::Symbol norm = types::NormalizeSymbol(sym).value_or(sym);
+            if (auto prev = mSymbolSlot.find(norm);
+                prev != mSymbolSlot.end() && prev->second != i) {
+                mSlots[prev->second].symbols.erase(norm);
+            }
+            state.symbols.insert(norm);
+            mSymbolSlot[std::move(norm)] = i;
+        }
+    }
+    const auto has_counting = [](const RiskLimits& lim) {
+        return lim.max_daily_loss || lim.max_consecutive_losses ||
+               lim.max_drawdown || lim.max_drawdown_close ||
+               lim.max_loss_per_position;
+    };
+    const auto has_price_watch = [](const RiskLimits& lim) {
+        return lim.max_drawdown || lim.max_drawdown_close ||
+               lim.max_loss_per_position;
+    };
+    mHasLossCounting =
+        has_counting(mLimits) ||
+        std::ranges::any_of(mSlots, [&](const SlotRiskState& s) {
+            return !s.symbols.empty() && has_counting(s.overrides);
+        });
+    mHasPriceWatch =
+        has_price_watch(mLimits) ||
+        std::ranges::any_of(mSlots, [&](const SlotRiskState& s) {
+            return !s.symbols.empty() && has_price_watch(s.overrides);
+        });
+    mHasPositionLossLimit =
+        mLimits.max_loss_per_position ||
+        std::ranges::any_of(mSlots, [](const SlotRiskState& s) {
+            return !s.symbols.empty() &&
+                   s.overrides.max_loss_per_position.has_value();
+        });
+    mHasMaxQuoteAge =
+        mLimits.max_quote_age ||
+        std::ranges::any_of(mSlots, [](const SlotRiskState& s) {
+            return !s.symbols.empty() &&
+                   s.overrides.max_quote_age.has_value();
+        });
     mPnl.SetPriceLookup([this](const types::Symbol& symbol) {
         return FeePriceFor(symbol, mCatchUpNow);
     });
+}
+
+const RiskGatedVenue::SlotRiskState* RiskGatedVenue::FindSlot(
+    const types::Symbol& norm) const {
+    const auto it = mSymbolSlot.find(norm);
+    return it != mSymbolSlot.end() ? &mSlots[it->second] : nullptr;
+}
+
+RiskGatedVenue::SlotRiskState* RiskGatedVenue::FindSlot(
+    const types::Symbol& norm) {
+    const auto it = mSymbolSlot.find(norm);
+    return it != mSymbolSlot.end() ? &mSlots[it->second] : nullptr;
+}
+
+std::optional<Decimal> RiskGatedVenue::MaxOrderNotionalFor(
+    const types::Symbol& norm) const {
+    if (const auto* slot = FindSlot(norm);
+        slot && slot->overrides.max_order_notional) {
+        return slot->overrides.max_order_notional;
+    }
+    return mLimits.max_order_notional;
+}
+
+std::optional<Decimal> RiskGatedVenue::MaxPositionNotionalFor(
+    const types::Symbol& norm) const {
+    if (const auto* slot = FindSlot(norm);
+        slot && slot->overrides.max_position_notional) {
+        return slot->overrides.max_position_notional;
+    }
+    return mLimits.max_position_notional;
+}
+
+std::optional<Decimal> RiskGatedVenue::MaxLossPerPositionFor(
+    const types::Symbol& norm) const {
+    if (const auto* slot = FindSlot(norm);
+        slot && slot->overrides.max_loss_per_position) {
+        return slot->overrides.max_loss_per_position;
+    }
+    return mLimits.max_loss_per_position;
+}
+
+std::optional<std::chrono::milliseconds> RiskGatedVenue::MaxPriceAgeFor(
+    const types::Symbol& norm) const {
+    if (const auto* slot = FindSlot(norm);
+        slot && slot->overrides.max_price_age) {
+        return slot->overrides.max_price_age;
+    }
+    return mLimits.max_price_age;
+}
+
+std::optional<std::chrono::milliseconds> RiskGatedVenue::MaxQuoteAgeFor(
+    const types::Symbol& symbol) const {
+    const types::Symbol norm = types::NormalizeSymbol(symbol).value_or(symbol);
+    if (const auto* slot = FindSlot(norm);
+        slot && slot->overrides.max_quote_age) {
+        return slot->overrides.max_quote_age;
+    }
+    return mLimits.max_quote_age;
 }
 
 void RiskGatedVenue::NoteReferencePrice(const types::Symbol& symbol,
@@ -103,8 +222,7 @@ void RiskGatedVenue::NoteReferencePrice(const types::Symbol& symbol,
         std::lock_guard lock(mPriceMutex);
         mPrices[norm] = ReferencePrice{price, now};
     }
-    if (!mLimits.max_drawdown && !mLimits.max_drawdown_close &&
-        !mLimits.max_loss_per_position) {
+    if (!mHasPriceWatch) {
         return;
     }
     // An order being placed measures the losses itself; prices keep coming.
@@ -214,6 +332,11 @@ void RiskGatedVenue::ResetBaseline(
         }
     }
     mConsecutiveLosses = 0;
+    for (auto& slot : mSlots) {
+        slot.consecutive_losses = 0;
+        slot.loss_notice_day.reset();
+        slot.orders_notice_day.reset();
+    }
     mTotalRealized = Decimal();
     mPeakEquity = Decimal();
     mClosing.clear();
@@ -369,6 +492,9 @@ void RiskGatedVenue::ReleaseEntryHold(const types::Symbol& symbol,
 void RiskGatedVenue::NewDay(std::chrono::sys_days day) {
     mPnl.ResetRealized();
     mConsecutiveLosses = 0;
+    for (auto& slot : mSlots) {
+        slot.consecutive_losses = 0;
+    }
     mDay = day;
 }
 
@@ -506,6 +632,10 @@ types::Result<void> RiskGatedVenue::CatchUpFills(types::Timestamp now) {
                                  : mLimits.shorts && held.IsNegative();
         if (closing) {
             mConsecutiveLosses = gained.Sign() < 0 ? mConsecutiveLosses + 1 : 0;
+            if (auto* slot = FindSlot(fill_norm)) {
+                slot->consecutive_losses =
+                    gained.Sign() < 0 ? slot->consecutive_losses + 1 : 0;
+            }
         }
         if (!mHeldEntries.empty() && !fill.order_id.empty() &&
             fill.quantity.Sign() > 0) {
@@ -1250,44 +1380,51 @@ types::Result<void> RiskGatedVenue::Watch(types::Timestamp now) {
                              cancelled.error().ToString());
             }
         }
-    } else if (mLimits.max_loss_per_position) {
+    } else if (mHasPositionLossLimit) {
         for (const auto& position : mPnl.Positions()) {
             if (position.quantity.Sign() == 0) {
                 continue;
             }
-            const auto price = ReferencePriceFor(position.symbol, now);
+            const types::Symbol pos_norm =
+                types::NormalizeSymbol(position.symbol)
+                    .value_or(position.symbol);
+            const auto max_loss = MaxLossPerPositionFor(pos_norm);
+            if (!max_loss) {
+                continue;
+            }
+            const auto price = ReferencePriceFor(pos_norm, now);
             if (!price) {
                 continue;  // not known: the strategy's own stop stands
             }
             if (position.quantity.Sign() > 0 &&
-                IsDustLocked(position.symbol, position.quantity, price)) {
+                IsDustLocked(pos_norm, position.quantity, price)) {
                 continue;
             }
             const Decimal loss =
                 position.quantity * (position.average_price - *price);
-            if (loss < *mLimits.max_loss_per_position) {
+            if (loss < *max_loss) {
                 continue;
             }
-            const auto last = mLastClose.find(position.symbol);
+            const auto last = mLastClose.find(pos_norm);
             if (last != mLastClose.end() &&
                 now - last->second < kCloseInterval) {
                 continue;  // closing already
             }
             const std::string reason =
                 "position loss limit reached (down " + loss.ToString() +
-                ", limit " + mLimits.max_loss_per_position->ToString() + ")";
+                ", limit " + max_loss->ToString() + ")";
             const auto day = DayOf(now);
-            const auto stopped = mStopped.find(position.symbol);
+            const auto stopped = mStopped.find(pos_norm);
             const bool paused =
                 stopped != mStopped.end() && stopped->second == day;
-            mStopped[position.symbol] = day;
-            if (HasOpenMarketPrice(position.symbol, now)) {
-                closing[position.symbol] = reason;
+            mStopped[pos_norm] = day;
+            if (HasOpenMarketPrice(pos_norm, now)) {
+                closing[pos_norm] = reason;
             } else if (!paused) {
                 // A quote from a shut market can be far from where it opens:
                 // it pauses the symbol, and only a loss that stands at a
                 // price from the open session sells.
-                util::Notice("risk: no new positions in " + position.symbol +
+                util::Notice("risk: no new positions in " + pos_norm +
                              " today: " + reason +
                              "; that is not at a price from the open market, "
                              "so the position is closed only if the loss "
@@ -1441,13 +1578,14 @@ types::Result<Decimal> RiskGatedVenue::Equity(const types::Symbol& symbol,
 
 std::optional<Decimal> RiskGatedVenue::ReferencePriceFor(
     const types::Symbol& symbol, types::Timestamp now) const {
+    const types::Symbol norm = types::NormalizeSymbol(symbol).value_or(symbol);
+    const auto max_age = MaxPriceAgeFor(norm);
     std::lock_guard lock(mPriceMutex);
-    auto it = mPrices.find(symbol);
+    auto it = mPrices.find(norm);
     if (it == mPrices.end()) {
         return std::nullopt;
     }
-    if (mLimits.max_price_age &&
-        now - it->second.time > *mLimits.max_price_age) {
+    if (max_age && now - it->second.time > *max_age) {
         return std::nullopt;
     }
     return it->second.price;
@@ -1474,9 +1612,10 @@ bool RiskGatedVenue::HasOpenMarketPrice(const types::Symbol& symbol,
     // The session open now, or else the next one, which no price is from
     // yet (none on a market that never closes). The last session's closing
     // price is no nearer this open than a quote between them.
+    const types::Symbol norm = types::NormalizeSymbol(symbol).value_or(symbol);
     const auto session = mHours.CurrentOrNext(now);
     std::lock_guard lock(mPriceMutex);
-    const auto it = mPrices.find(symbol);
+    const auto it = mPrices.find(norm);
     return it != mPrices.end() &&
            (!session || it->second.time >= session->start);
 }
@@ -1501,11 +1640,11 @@ types::Result<void> RiskGatedVenue::CheckSize(
     const Decimal position = SideExposure(request.symbol, held, open,
                                           request.side, request.quantity) *
                              price;
-    if (mLimits.max_position_notional &&
-        position > *mLimits.max_position_notional) {
+    const auto max_position_notional = MaxPositionNotionalFor(request.symbol);
+    if (max_position_notional && position > *max_position_notional) {
         return Reject("position notional " + position.ToString() +
                       " would exceed limit " +
-                      mLimits.max_position_notional->ToString());
+                      max_position_notional->ToString());
     }
 
     if (mLimits.max_total_notional) {
@@ -1515,7 +1654,11 @@ types::Result<void> RiskGatedVenue::CheckSize(
             symbols.insert(symbol);
         }
         for (const auto& order : open) {
-            symbols.insert(order.symbol);
+            if (!order.symbol.empty()) {
+                symbols.insert(
+                    types::NormalizeSymbol(order.symbol).value_or(
+                        order.symbol));
+            }
         }
         Decimal total;
         for (const auto& symbol : symbols) {
@@ -1803,8 +1946,17 @@ types::Result<void> RiskGatedVenue::Admit(const types::OrderRequest& request,
         return MakeError(ErrorCategory::kInvalidArgument,
                          "order quantity must be positive");
     }
-    if (!mLimits.allowed_symbols.empty() &&
-        !mLimits.allowed_symbols.contains(request.symbol)) {
+    SlotRiskState* slot = FindSlot(request.symbol);
+    const auto slot_prefix = [slot]() -> std::string {
+        return (slot && !slot->label.empty()) ? "slot " + slot->label + ": "
+                                              : "";
+    };
+    const auto& allowed_symbols =
+        (slot && !slot->overrides.allowed_symbols.empty())
+            ? slot->overrides.allowed_symbols
+            : mLimits.allowed_symbols;
+    if (!allowed_symbols.empty() &&
+        !allowed_symbols.contains(request.symbol)) {
         return Reject("symbol " + request.symbol + " is not allowed");
     }
 
@@ -1815,10 +1967,7 @@ types::Result<void> RiskGatedVenue::Admit(const types::OrderRequest& request,
     // before this order is judged.
     std::optional<std::string> blocked;
     bool caught_up = false;  // the fills are applied to mPnl
-    const bool counting = mLimits.max_daily_loss ||
-                          mLimits.max_consecutive_losses ||
-                          mLimits.max_drawdown || mLimits.max_drawdown_close ||
-                          mLimits.max_loss_per_position;
+    const bool counting = mHasLossCounting;
     if (counting) {
         auto watched = Watch(now);
         // Halted, an exit can still pass on the venue's position alone.
@@ -1851,7 +2000,8 @@ types::Result<void> RiskGatedVenue::Admit(const types::OrderRequest& request,
                           " has not settled yet");
         }
     }
-    bool loss_limit = false;  // blocked by a reached loss limit, not a halt
+    // Points to the notice-day tracker when blocked by a reached loss limit.
+    std::optional<std::chrono::sys_days>* notice_day = nullptr;
     if (mHalted) {
         blocked = "trading is halted";
     } else if (symbol_halted) {
@@ -1860,8 +2010,18 @@ types::Result<void> RiskGatedVenue::Admit(const types::OrderRequest& request,
     } else if (counting) {
         if (auto losses = Losses(now)) {
             blocked = std::move(losses->reason);
-            loss_limit = losses->limit_reached;
+            if (losses->limit_reached) {
+                notice_day = &mLossNoticeDay;
+            }
         }
+    }
+    if (!blocked && slot && slot->overrides.max_consecutive_losses &&
+        slot->consecutive_losses >= *slot->overrides.max_consecutive_losses) {
+        blocked =
+            slot_prefix() + std::to_string(slot->consecutive_losses) +
+            " consecutive losing sells (limit " +
+            std::to_string(*slot->overrides.max_consecutive_losses) + ")";
+        notice_day = &slot->loss_notice_day;
     }
     if (!blocked) {
         if (const auto stopped = mStopped.find(request.symbol);
@@ -1870,11 +2030,12 @@ types::Result<void> RiskGatedVenue::Admit(const types::OrderRequest& request,
                       " reached its loss limit today";
         }
     }
-    if (!blocked && mLimits.max_quote_age) {
+    const auto max_quote_age = MaxQuoteAgeFor(request.symbol);
+    if (!blocked && max_quote_age) {
         std::lock_guard lock(mPriceMutex);
         if (mStaleQuotes.contains(request.symbol)) {
             blocked = "no quotes for " + request.symbol + " for over " +
-                      std::to_string(mLimits.max_quote_age->count()) + " ms";
+                      std::to_string(max_quote_age->count()) + " ms";
         }
     }
     if (mLimits.max_orders_per_day) {
@@ -1887,14 +2048,30 @@ types::Result<void> RiskGatedVenue::Admit(const types::OrderRequest& request,
                       std::to_string(*mLimits.max_orders_per_day) + ")";
         }
     }
+    if (slot && slot->overrides.max_orders_per_day) {
+        if (DayOf(now) != slot->order_day) {
+            slot->order_day = DayOf(now);
+            slot->orders_today = 0;
+        }
+        if (!blocked &&
+            slot->orders_today + orders > *slot->overrides.max_orders_per_day) {
+            blocked =
+                slot_prefix() + std::to_string(slot->orders_today) +
+                " orders today (limit " +
+                std::to_string(*slot->overrides.max_orders_per_day) + ")";
+            notice_day = &slot->orders_notice_day;
+        }
+    }
 
     // Holdings are needed to tell whether a blocked order reduces a position
     // and to size positions: the venue's, or what the gate has seen fill
     // since it started counting if that is more. A venue may report none
     // (Binance.US spot has no positions), and a halted gate must still let
     // the exit of what it bought through.
-    const bool sizing = mLimits.max_position_notional ||
-                        mLimits.max_total_notional || mLimits.max_symbol_share;
+    const auto max_order_notional = MaxOrderNotionalFor(request.symbol);
+    const auto max_position_notional = MaxPositionNotionalFor(request.symbol);
+    const bool sizing = max_position_notional || mLimits.max_total_notional ||
+                        mLimits.max_symbol_share;
     std::map<types::Symbol, Decimal> holdings;
     if (blocked || sizing) {
         if (!cached_positions) {
@@ -1925,15 +2102,17 @@ types::Result<void> RiskGatedVenue::Admit(const types::OrderRequest& request,
     const bool reduces = !buy ? request.quantity <= held
                               : mLimits.shorts && request.quantity <= -held;
     if (blocked && !reduces) {
-        if (loss_limit && mLossNoticeDay != DayOf(now)) {
+        if (notice_day && *notice_day != DayOf(now)) {
             // Once a day: the strategy may try again at every bar.
-            mLossNoticeDay = DayOf(now);
+            *notice_day = DayOf(now);
             util::Notice("risk: refusing orders that add to a position: " +
                          *blocked + " (exits still pass)");
         }
         return Reject(*blocked);
     }
 
+    const bool check_slot_open =
+        slot && slot->overrides.max_open_orders.has_value();
     std::vector<types::OrderStatus> open;
     if (blocked) {
         // An exit, as the order limits do not apply to it. Exits already
@@ -1953,7 +2132,7 @@ types::Result<void> RiskGatedVenue::Admit(const types::OrderRequest& request,
                               held.Abs().ToString() + " held");
             }
         }
-    } else if (mLimits.max_open_orders || sizing) {
+    } else if (mLimits.max_open_orders || check_slot_open || sizing) {
         auto fetched = mVenue->GetOpenOrders();
         if (!fetched) {
             return Reject("could not read open orders: " +
@@ -1966,22 +2145,37 @@ types::Result<void> RiskGatedVenue::Admit(const types::OrderRequest& request,
                           " open orders (limit " +
                           std::to_string(*mLimits.max_open_orders) + ")");
         }
+        if (check_slot_open) {
+            std::size_t slot_open = 0;
+            for (const auto& ord : open) {
+                const types::Symbol ord_norm =
+                    types::NormalizeSymbol(ord.symbol).value_or(ord.symbol);
+                if (slot->symbols.contains(ord_norm)) {
+                    ++slot_open;
+                }
+            }
+            if (slot_open + orders > *slot->overrides.max_open_orders) {
+                return Reject(
+                    slot_prefix() + "already " + std::to_string(slot_open) +
+                    " open orders (limit " +
+                    std::to_string(*slot->overrides.max_open_orders) + ")");
+            }
+        }
     }
 
     // A position-reducing order that got past a halt skips the size limits;
     // it still counts towards the order rate.
     if (!blocked) {
-        if (mLimits.max_order_notional || sizing) {
+        if (max_order_notional || sizing) {
             const auto price = PriceFor(request, now);
             if (!price || price->Sign() <= 0) {
                 return Reject("no current price for " + request.symbol);
             }
             const Decimal notional = request.quantity * *price;
-            if (mLimits.max_order_notional &&
-                notional > *mLimits.max_order_notional) {
+            if (max_order_notional && notional > *max_order_notional) {
                 return Reject("order notional " + notional.ToString() +
                               " exceeds limit " +
-                              mLimits.max_order_notional->ToString());
+                              max_order_notional->ToString());
             }
             // A buy adds to a long; with shorts, a sale past what is held
             // adds to a short. Other orders, a buy covering a short among
@@ -2007,10 +2201,31 @@ types::Result<void> RiskGatedVenue::Admit(const types::OrderRequest& request,
                           std::to_string(*mLimits.max_orders_per_minute) +
                           " orders in the last minute");
         }
+    }
+    if (slot && slot->overrides.max_orders_per_minute) {
+        while (!slot->recent_orders.empty() &&
+               now - slot->recent_orders.front() >= kRateWindow) {
+            slot->recent_orders.pop_front();
+        }
+        if (slot->recent_orders.size() + orders >
+            *slot->overrides.max_orders_per_minute) {
+            return Reject(
+                slot_prefix() + "more than " +
+                std::to_string(*slot->overrides.max_orders_per_minute) +
+                " orders in the last minute");
+        }
+    }
+    if (mLimits.max_orders_per_minute) {
         mRecentOrders.insert(mRecentOrders.end(), orders, now);
+    }
+    if (slot && slot->overrides.max_orders_per_minute) {
+        slot->recent_orders.insert(slot->recent_orders.end(), orders, now);
     }
     if (mLimits.max_orders_per_day) {
         mOrdersToday += orders;
+    }
+    if (slot && slot->overrides.max_orders_per_day) {
+        slot->orders_today += orders;
     }
     return {};
 }

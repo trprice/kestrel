@@ -2893,4 +2893,575 @@ TEST_F(RiskGateTest, AnUnansweredCloseIsLookedForWhenAStrategyAsks) {
     ASSERT_OK(gate->PlaceOrder(Market(Side::kSell, "0.6")));
 }
 
+using trading::SlotRiskConfig;
+
+OrderRequest LimitOn(const char* symbol, Side side, const char* quantity,
+                     const char* price) {
+    OrderRequest r = Market(side, quantity, symbol);
+    r.type = OrderType::kLimit;
+    r.limit_price = D(price);
+    return r;
+}
+
+types::Position HoldingOn(const char* symbol, const char* quantity,
+                          const char* average_price) {
+    types::Position p;
+    p.symbol = symbol;
+    p.quantity = D(quantity);
+    p.average_price = D(average_price);
+    return p;
+}
+
+types::Fill FillOn(const char* id, const char* symbol, Side side,
+                   const char* quantity, const char* price,
+                   types::Timestamp time) {
+    types::Fill f = FillOf(id, side, quantity, price, time);
+    f.symbol = symbol;
+    return f;
+}
+
+class RiskGateMultiSlotTest : public RiskGateTest {
+   protected:
+    void BuildSlots(std::vector<SlotRiskConfig> slot_configs) {
+        gate = std::make_unique<RiskGatedVenue>(
+            venue, limits, std::move(slot_configs), [this] { return now; });
+    }
+};
+
+TEST_F(RiskGateMultiSlotTest,
+       MaxQuoteAgeQueriesAndStaleQuoteBlockingUsePerSymbolOverrides) {
+    // 1. Default 4-arg constructor: no quote-age limit anywhere.
+    Build();
+    EXPECT_FALSE(gate->HasMaxQuoteAge());
+    EXPECT_FALSE(gate->MaxQuoteAge().has_value());
+    EXPECT_FALSE(gate->MaxQuoteAgeFor("SPY").has_value());
+
+    // 2. Only a slot sets max_quote_age (with lowercase/padded symbol):
+    // MaxQuoteAge() stays nullopt, HasMaxQuoteAge() is true, and stale quotes
+    // block only that slot's symbol (allowing exits on it).
+    SlotRiskConfig spy;
+    spy.label = "spy_mr";
+    // Duplicate entries that normalize to the same symbol within one slot must
+    // deduplicate cleanly without out-of-bounds access or erasing the symbol.
+    spy.symbols = {"SPY", " spy ", "spy"};
+    spy.overrides.max_quote_age = std::chrono::milliseconds(5000);
+    SlotRiskConfig qqq{"qqq_mr", {"QQQ"}, {}};
+    BuildSlots({spy, qqq});
+
+    EXPECT_FALSE(gate->MaxQuoteAge().has_value());
+    EXPECT_TRUE(gate->HasMaxQuoteAge());
+    EXPECT_EQ(gate->MaxQuoteAgeFor("SPY"), std::chrono::milliseconds(5000));
+    EXPECT_EQ(gate->MaxQuoteAgeFor("spy"), std::chrono::milliseconds(5000));
+    EXPECT_FALSE(gate->MaxQuoteAgeFor("QQQ").has_value());
+    EXPECT_FALSE(gate->MaxQuoteAgeFor("AAPL").has_value());
+
+    venue->positions = {HoldingOn("SPY", "2", "500")};
+    gate->SetQuotesStale("SPY", true);
+    gate->SetQuotesStale("QQQ", true);
+    auto refused = gate->PlaceOrder(Market(Side::kBuy, "1", "SPY"));
+    ASSERT_FALSE(refused);
+    EXPECT_EQ(refused.error().category, ErrorCategory::kRejected);
+    EXPECT_NE(refused.error().message.find("5000 ms"), std::string::npos)
+        << refused.error().message;
+    // Exit on SPY and entry on QQQ (no effective max_quote_age) both pass.
+    ASSERT_OK(gate->PlaceOrder(Market(Side::kSell, "1", "SPY")));
+    ASSERT_OK(gate->PlaceOrder(Market(Side::kBuy, "1", "QQQ")));
+
+    // 3. Key-by-key replacement can both relax and tighten global
+    // max_quote_age.
+    limits.max_quote_age = std::chrono::milliseconds(10000);
+    spy.overrides.max_quote_age = std::chrono::milliseconds(30000);
+    SlotRiskConfig iwm{"iwm_mr", {"IWM"}, {}};
+    iwm.overrides.max_quote_age = std::chrono::milliseconds(2000);
+    BuildSlots({spy, qqq, iwm});
+
+    EXPECT_EQ(gate->MaxQuoteAge(), std::chrono::milliseconds(10000));
+    EXPECT_TRUE(gate->HasMaxQuoteAge());
+    EXPECT_EQ(gate->MaxQuoteAgeFor("SPY"), std::chrono::milliseconds(30000));
+    EXPECT_EQ(gate->MaxQuoteAgeFor("QQQ"), std::chrono::milliseconds(10000));
+    EXPECT_EQ(gate->MaxQuoteAgeFor("IWM"), std::chrono::milliseconds(2000));
+
+    gate->SetQuotesStale("SPY", true);
+    gate->SetQuotesStale("QQQ", true);
+    auto spy_err = gate->PlaceOrder(Market(Side::kBuy, "1", "SPY"));
+    ASSERT_FALSE(spy_err);
+    EXPECT_NE(spy_err.error().message.find("30000 ms"), std::string::npos);
+    auto qqq_err = gate->PlaceOrder(Market(Side::kBuy, "1", "QQQ"));
+    ASSERT_FALSE(qqq_err);
+    EXPECT_NE(qqq_err.error().message.find("10000 ms"), std::string::npos);
+}
+
+TEST_F(RiskGateMultiSlotTest,
+       PerSymbolOrderAndPositionNotionalRelaxAndTightenAlongsideTotalNotional) {
+    // Matches the TOML spec example: [risk] max_order_notional = 3000,
+    // max_position_notional = 6000, max_total_notional = 25000; [risk.spy_mr]
+    // relaxes to 5000 / 10000; [risk.iwm_mr] tightens to 1500 / 2500;
+    // [risk.qqq_mr] inherits [risk].
+    limits.max_order_notional = D("3000");
+    limits.max_position_notional = D("6000");
+    limits.max_total_notional = D("14500");
+
+    SlotRiskConfig spy{"spy_mr", {"SPY"}, {}};
+    spy.overrides.max_order_notional = D("5000");
+    spy.overrides.max_position_notional = D("10000");
+    SlotRiskConfig qqq{"qqq_mr", {"QQQ"}, {}};
+    SlotRiskConfig iwm{"iwm_mr", {"IWM"}, {}};
+    iwm.overrides.max_order_notional = D("1500");
+    iwm.overrides.max_position_notional = D("2500");
+
+    venue->positions = {HoldingOn("SPY", "55", "100"),
+                        HoldingOn("QQQ", "30", "100")};
+    BuildSlots({spy, qqq, iwm});
+    gate->NoteReferencePrice("SPY", D("100"));
+    gate->NoteReferencePrice("QQQ", D("100"));
+    gate->NoteReferencePrice("IWM", D("100"));
+
+    // Order notional: SPY allows 4500 (relaxed > 3000), rejects 5001; QQQ
+    // rejects 3500, allows 3000; IWM rejects 1600 (tightened < 3000).
+    ASSERT_OK(gate->PlaceOrder(LimitOn("SPY", Side::kBuy, "45", "100")));
+    ExpectRejected(LimitOn("SPY", Side::kBuy, "45.01", "100"));  // pos > 10000
+    ExpectRejected(LimitOn("SPY", Side::kBuy, "50.01", "100"));  // ord > 5000
+    ExpectRejected(LimitOn("QQQ", Side::kBuy, "35", "100"));     // ord > 3000
+    ExpectRejected(LimitOn("QQQ", Side::kBuy, "30.01", "100"));  // pos > 6000
+    ASSERT_OK(gate->PlaceOrder(LimitOn("QQQ", Side::kBuy, "30", "100")));
+    ExpectRejected(LimitOn("IWM", Side::kBuy, "16", "100"));  // ord > 1500
+    ASSERT_OK(gate->PlaceOrder(LimitOn("IWM", Side::kBuy, "15", "100")));
+
+    // Position notional on IWM (tightened to 2500) vs session-wide
+    // max_total_notional (14500): with SPY=10000 and QQQ=3000 held (13000),
+    // IWM buying 1500 passes slot order/position limits (1500 <= 2500) and hits
+    // 14500 total exactly, while 1501 is rejected by max_total_notional!
+    venue->positions = {HoldingOn("SPY", "100", "100"),
+                        HoldingOn("QQQ", "30", "100")};
+    ASSERT_OK(gate->PlaceOrder(LimitOn("IWM", Side::kBuy, "15", "100")));
+    venue->positions.push_back(HoldingOn("IWM", "5", "100"));  // total = 13500
+    auto total_err = gate->PlaceOrder(LimitOn("IWM", Side::kBuy, "11", "100"));
+    ASSERT_FALSE(total_err);
+    EXPECT_NE(total_err.error().message.find("total notional"),
+              std::string::npos)
+        << total_err.error().message;
+
+    // Slot-only max_order_notional / max_position_notional when [risk] is
+    // empty: unconfigured sibling slot skips unnecessary venue reads.
+    limits = RiskLimits{};
+    venue = std::make_shared<RecordingVenue>();
+    venue->fail_reads = true;
+    SlotRiskConfig only_spy{"spy_mr", {"SPY"}, {}};
+    only_spy.overrides.max_position_notional = D("1000");
+    BuildSlots({only_spy, SlotRiskConfig{"qqq_mr", {"QQQ"}, {}}});
+    gate->NoteReferencePrice("SPY", D("100"));
+    ExpectRejected(LimitOn("SPY", Side::kBuy, "5", "100"));  // fail_reads
+    ASSERT_OK(gate->PlaceOrder(LimitOn("QQQ", Side::kBuy, "50", "100")));
+}
+
+TEST_F(RiskGateMultiSlotTest, PerSymbolMaxPriceAgeAndAllowedSymbolsOverrides) {
+    limits.max_order_notional = D("1000");
+    limits.max_price_age = std::chrono::seconds(30);
+    limits.allowed_symbols = {"SPY", "QQQ", "IWM", "TLT"};
+
+    SlotRiskConfig spy{"spy_mr", {"SPY"}, {}};
+    spy.overrides.max_price_age = std::chrono::seconds(120);  // relaxed
+    SlotRiskConfig qqq{"qqq_mr", {"QQQ"}, {}};
+    qqq.overrides.max_price_age = std::chrono::seconds(10);  // tightened
+    SlotRiskConfig trend{"trend", {"IWM", "TLT"}, {}};
+    trend.overrides.allowed_symbols = {"iwm"};  // normalized subset of S_i
+
+    BuildSlots({spy, qqq, trend});
+    for (const char* sym : {"SPY", "QQQ", "IWM", "TLT"}) {
+        gate->NoteReferencePrice(sym, D("100"));
+    }
+
+    // allowed_symbols: TLT is in slot `trend` but excluded by [risk.trend]'s
+    // override; AAPL is excluded by [risk]; SPY, QQQ, and IWM pass.
+    ExpectRejected(Market(Side::kBuy, "1", "TLT"));
+    ExpectRejected(Market(Side::kBuy, "1", "AAPL"));
+    ASSERT_OK(gate->PlaceOrder(Market(Side::kBuy, "1", "IWM")));
+
+    // max_price_age: at 15s QQQ (>10s) is stale, IWM (<=30s) and SPY (<=120s)
+    // remain fresh.
+    now += std::chrono::seconds(15);
+    ExpectRejected(Market(Side::kBuy, "1", "QQQ"));
+    ASSERT_OK(gate->PlaceOrder(Market(Side::kBuy, "1", "IWM")));
+    ASSERT_OK(gate->PlaceOrder(Market(Side::kBuy, "1", "SPY")));
+
+    // At 45s IWM (>30s default) is stale, while SPY (45s <= 120s) still passes!
+    now += std::chrono::seconds(30);
+    ExpectRejected(Market(Side::kBuy, "1", "IWM"));
+    ASSERT_OK(gate->PlaceOrder(Market(Side::kBuy, "1", "SPY")));
+
+    // At 121s SPY (>120s) expires too.
+    now += std::chrono::seconds(76);
+    ExpectRejected(Market(Side::kBuy, "1", "SPY"));
+}
+
+TEST_F(RiskGateMultiSlotTest,
+       PerSymbolMaxLossPerPositionWatchesWithoutGlobalLimitAndStaysPerSymbol) {
+    // 1. [risk] sets NO loss limits at all; [risk.trend] (multi-symbol IWM+TLT)
+    // sets max_loss_per_position = 30, while [risk.qqq_mr] has none.
+    SlotRiskConfig trend{"trend", {"IWM", "TLT"}, {}};
+    trend.overrides.max_loss_per_position = D("30");
+    SlotRiskConfig qqq{"qqq_mr", {"QQQ"}, {}};
+
+    venue->positions = {HoldingOn("IWM", "1", "100"),
+                        HoldingOn("TLT", "1", "100"),
+                        HoldingOn("QQQ", "1", "100")};
+    venue->open_orders = {OpenOrder("iwm-stop", "IWM", Side::kSell, "1"),
+                          OpenOrder("tlt-buy", "TLT", Side::kBuy, "1")};
+    BuildSlots({trend, qqq});
+    ASSERT_OK(gate->ResetDailyBaseline());
+
+    // QQQ has no effective max_loss_per_position: dropping 60 does not close.
+    gate->NoteReferencePrice("QQQ", D("40"));
+    EXPECT_TRUE(venue->orders.empty());
+
+    // IWM drops 30: NoteReferencePrice runs Watch, cancels only IWM's open
+    // order, market-closes IWM, and pauses IWM for the day — while TLT (in the
+    // SAME multi-symbol slot!) and QQQ continue trading normally.
+    now += std::chrono::seconds(2);
+    gate->NoteReferencePrice("IWM", D("70"));
+    EXPECT_EQ(venue->cancels, std::vector<std::string>{"iwm-stop"});
+    ASSERT_EQ(venue->orders.size(), 1u);
+    EXPECT_EQ(venue->orders[0].symbol, "IWM");
+    EXPECT_EQ(venue->orders[0].side, Side::kSell);
+
+    venue->fills = {FillOn("f-iwm", "IWM", Side::kSell, "1", "70", now)};
+    venue->positions = {HoldingOn("TLT", "1", "100"),
+                        HoldingOn("QQQ", "1", "100")};
+    venue->open_orders.clear();
+    ExpectRejected(Market(Side::kBuy, "1", "IWM"));
+    ASSERT_OK(gate->PlaceOrder(Market(Side::kBuy, "1", "TLT")));
+    ASSERT_OK(gate->PlaceOrder(Market(Side::kBuy, "1", "QQQ")));
+
+    // 2. Key-by-key replacement both relaxes and tightens global
+    // max_loss_per_position.
+    limits = RiskLimits{};
+    limits.max_loss_per_position = D("50");
+    SlotRiskConfig spy{"spy_mr", {"SPY"}, {}};
+    spy.overrides.max_loss_per_position = D("80");  // relaxed
+    qqq.overrides.max_loss_per_position = D("20");  // tightened
+    venue = std::make_shared<RecordingVenue>();
+    venue->positions = {HoldingOn("SPY", "1", "100"),
+                        HoldingOn("QQQ", "1", "100")};
+    BuildSlots({spy, qqq});
+    ASSERT_OK(gate->ResetDailyBaseline());
+
+    // SPY down 60 (< 80 relaxed) is untouched; QQQ down 25 (>= 20 tightened)
+    // is closed and stopped for the day.
+    gate->NoteReferencePrice("SPY", D("40"));
+    EXPECT_TRUE(venue->orders.empty());
+    now += std::chrono::seconds(2);
+    gate->NoteReferencePrice("QQQ", D("75"));
+    ASSERT_EQ(venue->orders.size(), 1u);
+    EXPECT_EQ(venue->orders[0].symbol, "QQQ");
+    ASSERT_OK(gate->PlaceOrder(Market(Side::kBuy, "1", "SPY")));
+}
+
+TEST_F(RiskGateMultiSlotTest,
+       PerSlotMaxOpenOrdersAggregatesAcrossSlotSymbolsAndCountsOcoAsTwo) {
+    venue->oco = true;
+    limits.max_open_orders = 4;
+
+    SlotRiskConfig trend{"trend", {"IWM", "TLT"}, {}};
+    trend.overrides.max_open_orders = 2;
+    SlotRiskConfig spy{"spy_mr", {"SPY"}, {}};
+    spy.overrides.max_open_orders = 3;
+    BuildSlots({trend, spy});
+
+    // 1 open on IWM + 1 open on TLT = 2 in slot `trend` (at slot limit 2).
+    venue->open_orders = {OpenOrder("o1", "IWM", Side::kBuy, "1"),
+                          OpenOrder("o2", "tlt", Side::kBuy, "1")};
+    auto slot_err = gate->PlaceOrder(Market(Side::kBuy, "1", "IWM"));
+    ASSERT_FALSE(slot_err);
+    EXPECT_EQ(slot_err.error().category, ErrorCategory::kRejected);
+    EXPECT_NE(slot_err.error().message.find("slot trend"), std::string::npos);
+    ExpectRejected(Market(Side::kBuy, "1", "TLT"));
+    // Sibling slot SPY has 0 of 3 open (and global has 2 of 4) -> SPY OCO (2)
+    // fits both slot (0 + 2 <= 3) and global (2 + 2 <= 4)!
+    types::OcoRequest spy_oco{"SPY", Side::kSell, D("1"), D("520"), D("480")};
+    ASSERT_OK(gate->PlaceOco(spy_oco));
+
+    // With 1 open in `trend` and 0 on SPY, a 2-leg OCO on TLT exceeds `trend`'s
+    // max_open_orders (1 + 2 > 2), while a single order on TLT passes.
+    venue->open_orders = {OpenOrder("o1", "IWM", Side::kBuy, "1")};
+    types::OcoRequest tlt_oco{"TLT", Side::kSell, D("1"), D("110"), D("90")};
+    EXPECT_FALSE(gate->PlaceOco(tlt_oco).has_value());
+    ASSERT_OK(gate->PlaceOrder(Market(Side::kBuy, "1", "TLT")));
+
+    // Global max_open_orders = 4 blocks `trend` even when `trend` has only 1 of
+    // 2 open, if SPY holds 3 open orders (3 + 1 == 4).
+    venue->open_orders = {OpenOrder("s1", "SPY", Side::kBuy, "1"),
+                          OpenOrder("s2", "SPY", Side::kBuy, "1"),
+                          OpenOrder("s3", "SPY", Side::kBuy, "1"),
+                          OpenOrder("t1", "IWM", Side::kBuy, "1")};
+    ExpectRejected(Market(Side::kBuy, "1", "TLT"));
+}
+
+TEST_F(RiskGateMultiSlotTest,
+       OrderRateAndDailyCountersDualEnforceWithoutConsumingQuotaOnRejection) {
+    venue->oco = true;
+    limits.max_orders_per_minute = 4;
+    limits.max_orders_per_day = 7;
+
+    SlotRiskConfig trend{"trend", {"IWM", "TLT"}, {}};
+    trend.overrides.max_orders_per_minute = 2;
+    trend.overrides.max_orders_per_day = 3;
+    SlotRiskConfig spy{"spy_mr", {"SPY"}, {}};
+    spy.overrides.max_orders_per_minute = 3;
+    spy.overrides.max_orders_per_day = 3;
+    SlotRiskConfig qqq{"qqq_mr", {"QQQ"}, {}};
+    BuildSlots({trend, spy, qqq});
+
+    // 1 on IWM + 1 on TLT = 2 orders in `trend` (hits `trend` per-minute = 2;
+    // global is at 2/4 minute, 2/7 day).
+    ASSERT_OK(gate->PlaceOrder(Market(Side::kBuy, "1", "IWM")));
+    ASSERT_OK(gate->PlaceOrder(Market(Side::kBuy, "1", "TLT")));
+
+    // Rejected 3rd order in `trend` MUST NOT consume global minute/day quota or
+    // `trend` daily quota!
+    ExpectRejected(Market(Side::kBuy, "1", "IWM"));
+    ExpectRejected(Market(Side::kBuy, "1", "TLT"));
+
+    // Proof global minute quota is still 2/4: SPY places a 2-order OCO (2+2=4)!
+    types::OcoRequest spy_oco{"SPY", Side::kBuy, D("1"), D("490"), D("510")};
+    ASSERT_OK(gate->PlaceOco(spy_oco));
+
+    // Now global minute is at 4/4, while SPY slot is at 2/3 minute and 2/3 day.
+    // Rejected SPY order (blocked by global minute limit 4) MUST NOT consume
+    // SPY's remaining 1/3 daily slot quota!
+    ExpectRejected(Market(Side::kBuy, "1", "SPY"));
+
+    // Advance 60s so the sliding minute window clears.
+    now += std::chrono::seconds(60);
+    // SPY still has its 3rd daily order intact, then hits slot daily limit 3.
+    ASSERT_OK(gate->PlaceOrder(Market(Side::kBuy, "1", "SPY")));
+    ExpectRejected(Market(Side::kBuy, "1", "SPY"));
+
+    // `trend` is at 2/3 orders_today: a 2-order entry OCO on IWM (2 + 2 > 3) is
+    // rejected without consuming `trend`'s 3rd daily order or global quota!
+    types::OcoRequest iwm_oco{"IWM", Side::kBuy, D("1"), D("195"), D("205")};
+    EXPECT_FALSE(gate->PlaceOco(iwm_oco).has_value());
+    ASSERT_OK(gate->PlaceOrder(Market(Side::kBuy, "1", "TLT")));  // 3/3 today
+
+    // `trend` is now in slot-only reduce-only mode (3/3 today): new entries on
+    // IWM and TLT are refused, position-reducing exits on IWM still pass, and
+    // sibling QQQ trades normally!
+    venue->positions = {HoldingOn("IWM", "2", "200")};
+    ExpectRejected(Market(Side::kBuy, "1", "IWM"));
+    ExpectRejected(Market(Side::kBuy, "1", "TLT"));
+    ASSERT_OK(gate->PlaceOrder(Market(Side::kSell, "1", "IWM")));  // global 7/7
+    now += std::chrono::seconds(60);
+    // Global max_orders_per_day (7/7) is now reached too -> blocks QQQ entries,
+    // while exits still pass; next UTC day resets both global and slot counts.
+    ExpectRejected(Market(Side::kBuy, "1", "QQQ"));
+    ASSERT_OK(gate->PlaceOrder(Market(Side::kSell, "1", "IWM")));
+
+    now += std::chrono::hours(24);
+    ASSERT_OK(gate->PlaceOrder(Market(Side::kBuy, "1", "IWM")));
+    ASSERT_OK(gate->PlaceOrder(Market(Side::kBuy, "1", "SPY")));
+    ASSERT_OK(gate->PlaceOrder(Market(Side::kBuy, "1", "QQQ")));
+}
+
+TEST_F(RiskGateMultiSlotTest,
+       PerSlotConsecutiveLossesIsolateBlastRadiusNoticesWinsAndResets) {
+    kestrel::testing::Notices notices;
+    // No global loss limits in [risk]: verifies Admit's counting runs from slot
+    // overrides alone.
+    SlotRiskConfig trend{"trend", {"IWM", "TLT"}, {}};
+    trend.overrides.max_consecutive_losses = 2;
+    SlotRiskConfig spy{"spy_mr", {"SPY"}, {}};
+    spy.overrides.max_consecutive_losses = 2;
+    BuildSlots({trend, spy});
+    ASSERT_OK(gate->ResetDailyBaseline());
+
+    auto round_trip = [&](const char* id1, const char* id2, const char* sym,
+                          const char* buy_px, const char* sell_px) {
+        now += std::chrono::seconds(1);
+        venue->fills.push_back(FillOn(id1, sym, Side::kBuy, "1", buy_px, now));
+        now += std::chrono::seconds(1);
+        venue->fills.push_back(
+            FillOn(id2, sym, Side::kSell, "1", sell_px, now));
+    };
+
+    // Loss 1 on IWM (trend streak = 1), followed by a WIN on sibling SPY:
+    // SPY's win MUST NOT reset `trend`'s streak!
+    round_trip("b1", "s1", "IWM", "100", "90");
+    round_trip("b2", "s2", "SPY", "500", "520");
+    // Loss 2 on TLT (second symbol in `trend`) brings `trend` streak to 2!
+    round_trip("b3", "s3", "TLT", "100", "95");
+
+    // `trend` (both IWM and TLT) is now reduce-only, emitting one notice for
+    // `trend` today across repeated refusals on IWM and TLT.
+    venue->positions = {HoldingOn("IWM", "2", "100"),
+                        HoldingOn("TLT", "2", "100")};
+    ExpectRejected(Market(Side::kBuy, "1", "IWM"));
+    ExpectRejected(Market(Side::kBuy, "1", "TLT"));
+    EXPECT_EQ(notices.Count("slot trend: 2 consecutive losing sells"), 1u);
+
+    // Position-reducing exit on IWM passes, and sibling SPY trades normally!
+    ASSERT_OK(gate->PlaceOrder(Market(Side::kSell, "1", "IWM")));
+    ASSERT_OK(gate->PlaceOrder(Market(Side::kBuy, "1", "SPY")));
+
+    // Another winning close on SPY still leaves `trend` blocked.
+    round_trip("b4", "s4", "SPY", "500", "510");
+    ExpectRejected(Market(Side::kBuy, "1", "IWM"));
+
+    // Now SPY suffers 2 consecutive losses: `spy_mr` trips independently and
+    // posts its own per-slot notice on the same UTC day!
+    round_trip("b5", "s5", "SPY", "500", "490");
+    round_trip("b6", "s6", "SPY", "500", "480");
+    ExpectRejected(Market(Side::kBuy, "1", "SPY"));
+    EXPECT_EQ(notices.Count("slot spy_mr: 2 consecutive losing sells"), 1u);
+    EXPECT_EQ(notices.Count("slot trend: 2 consecutive losing sells"), 1u);
+
+    // A winning close on TLT (selling 1 of the held TLT above its 100 cost,
+    // seeded via AdoptPositions) resets ONLY `trend`'s streak; `spy_mr` stays
+    // in reduce-only mode!
+    ASSERT_OK(gate->AdoptPositions({HoldingOn("TLT", "1", "100")}));
+    now += std::chrono::seconds(1);
+    venue->fills.push_back(FillOn("s-win", "TLT", Side::kSell, "1", "120",
+                                  now));
+    ASSERT_OK(gate->PlaceOrder(Market(Side::kBuy, "1", "IWM")));
+    ASSERT_OK(gate->PlaceOrder(Market(Side::kBuy, "1", "TLT")));
+    ExpectRejected(Market(Side::kBuy, "1", "SPY"));
+
+    // Next UTC day resets `spy_mr`'s consecutive_losses via NewDay.
+    now += std::chrono::hours(24);
+    ASSERT_OK(gate->PlaceOrder(Market(Side::kBuy, "1", "SPY")));
+
+    // Trip `spy_mr` on Day 2 (posts Day 2 notice), then ResetDailyBaseline
+    // clears both `consecutive_losses` and `loss_notice_day`.
+    round_trip("b7", "s7", "SPY", "500", "490");
+    round_trip("b8", "s8", "SPY", "500", "480");
+    ExpectRejected(Market(Side::kBuy, "1", "SPY"));
+    EXPECT_EQ(notices.Count("slot spy_mr: 2 consecutive losing sells"), 2u);
+
+    gate->ResetDailyBaseline({}, now);
+    ASSERT_OK(gate->PlaceOrder(Market(Side::kBuy, "1", "SPY")));
+    round_trip("b9", "s9", "SPY", "500", "490");
+    round_trip("b10", "s10", "SPY", "500", "480");
+    ExpectRejected(Market(Side::kBuy, "1", "SPY"));
+    EXPECT_EQ(notices.Count("slot spy_mr: 2 consecutive losing sells"), 3u);
+}
+
+TEST_F(RiskGateMultiSlotTest,
+       SessionWideLossLimitsBlockAllSlotsAndKeepNoticeIndependentOfSlotNotice) {
+    kestrel::testing::Notices notices;
+    limits.max_daily_loss = D("100");
+    limits.max_consecutive_losses = 3;
+
+    SlotRiskConfig spy{"spy_mr", {"SPY"}, {}};
+    spy.overrides.max_consecutive_losses = 2;
+    SlotRiskConfig qqq{"qqq_mr", {"QQQ"}, {}};
+    BuildSlots({spy, qqq});
+    ASSERT_OK(gate->ResetDailyBaseline());
+
+    auto lose = [&](const char* b_id, const char* s_id, const char* sym,
+                    const char* loss_sell_px) {
+        now += std::chrono::seconds(1);
+        venue->fills.push_back(FillOn(b_id, sym, Side::kBuy, "1", "100", now));
+        now += std::chrono::seconds(1);
+        venue->fills.push_back(
+            FillOn(s_id, sym, Side::kSell, "1", loss_sell_px, now));
+    };
+
+    // Two small losses on SPY (-20 each = -40): trips slot `spy_mr` (2/2) and
+    // emits slot notice, while QQQ still trades (global streak 2/3, loss 40).
+    lose("b1", "s1", "SPY", "80");
+    lose("b2", "s2", "SPY", "80");
+    ExpectRejected(Market(Side::kBuy, "1", "SPY"));
+    EXPECT_EQ(notices.Count("slot spy_mr: 2 consecutive losing sells"), 1u);
+    ASSERT_OK(gate->PlaceOrder(Market(Side::kBuy, "1", "QQQ")));
+
+    // One large loss on QQQ (-70 -> total daily loss -110 >= 100, and global
+    // streak 3/3): blocks ALL slots, allows exits across all slots, and still
+    // emits the session-wide daily-loss notice (mLossNoticeDay != slot day).
+    lose("b3", "s3", "QQQ", "30");
+    venue->positions = {HoldingOn("SPY", "1", "100"),
+                        HoldingOn("QQQ", "1", "100")};
+    ExpectRejected(Market(Side::kBuy, "1", "QQQ"));
+    ExpectRejected(Market(Side::kBuy, "1", "SPY"));
+    EXPECT_EQ(notices.Count("daily loss limit reached"), 1u);
+    ASSERT_OK(gate->PlaceOrder(Market(Side::kSell, "1", "SPY")));
+    ASSERT_OK(gate->PlaceOrder(Market(Side::kSell, "1", "QQQ")));
+}
+
+TEST_F(RiskGateMultiSlotTest,
+       EmptyOrSupersededSlotDoesNotEnableQuoteAgeOrLossWatchFlags) {
+    // An empty-symbol slot and a slot whose only symbol is superseded by a
+    // later unconfigured slot own no symbols, so they must neither report
+    // HasMaxQuoteAge() nor poll GetFills on price updates or orders.
+    SlotRiskConfig empty_slot{"empty", {}, {}};
+    empty_slot.overrides.max_quote_age = std::chrono::milliseconds(5000);
+    empty_slot.overrides.max_loss_per_position = D("10");
+    empty_slot.overrides.max_consecutive_losses = 1;
+
+    SlotRiskConfig superseded{"old_spy", {"SPY"}, empty_slot.overrides};
+    SlotRiskConfig active_spy{"spy_mr", {"spy", "SPY"}, {}};
+
+    venue->fail_fills = true;
+    BuildSlots({empty_slot, superseded, active_spy});
+
+    EXPECT_FALSE(gate->HasMaxQuoteAge());
+    EXPECT_FALSE(gate->MaxQuoteAgeFor("SPY").has_value());
+    gate->NoteReferencePrice("SPY", D("500"));
+    EXPECT_EQ(venue->get_fills_calls.load(), 0);
+    ASSERT_OK(gate->PlaceOrder(Market(Side::kBuy, "1", "SPY")));
+    EXPECT_EQ(venue->get_fills_calls.load(), 0);
+}
+
+TEST_F(RiskGateMultiSlotTest,
+       PerSlotMaxOrdersPerDayEmitsOncePerUtcDayNoticeIndependentOfLossNotice) {
+    kestrel::testing::Notices notices;
+    SlotRiskConfig spy{"spy_mr", {"SPY"}, {}};
+    spy.overrides.max_consecutive_losses = 1;
+    spy.overrides.max_orders_per_day = 2;
+    SlotRiskConfig qqq{"qqq_mr", {"QQQ"}, {}};
+
+    venue->positions = {HoldingOn("SPY", "3", "100")};
+    BuildSlots({spy, qqq});
+    ASSERT_OK(gate->ResetDailyBaseline());
+
+    // 1. Losing close on SPY trips `loss_notice_day` once on this UTC day.
+    now += std::chrono::seconds(1);
+    venue->fills.push_back(FillOn("s1", "SPY", Side::kSell, "1", "85", now));
+    ExpectRejected(Market(Side::kBuy, "1", "SPY"));
+    ExpectRejected(Market(Side::kBuy, "1", "SPY"));
+    EXPECT_EQ(notices.Count("slot spy_mr: 1 consecutive losing sells"), 1u);
+
+    // 2. Winning close on SPY resets streak; 2 SPY buys fill the daily budget.
+    now += std::chrono::seconds(1);
+    venue->fills.push_back(FillOn("s2", "SPY", Side::kSell, "1", "115", now));
+    ASSERT_OK(gate->PlaceOrder(Market(Side::kBuy, "1", "SPY")));
+    ASSERT_OK(gate->PlaceOrder(Market(Side::kBuy, "1", "SPY")));
+
+    // Reducing exit passes (bumping orders_today to 3) without emitting an
+    // order-cap notice.
+    ASSERT_OK(gate->PlaceOrder(Market(Side::kSell, "1", "SPY")));
+    EXPECT_EQ(notices.Count("orders today (limit 2)"), 0u);
+
+    // 3. Refused entries on the same UTC day emit `orders_notice_day` exactly
+    // once (even though `loss_notice_day` already fired today), while QQQ
+    // trades normally.
+    ExpectRejected(Market(Side::kBuy, "1", "SPY"));
+    ExpectRejected(Market(Side::kBuy, "1", "SPY"));
+    EXPECT_EQ(notices.Count("slot spy_mr: 3 orders today (limit 2)"), 1u);
+    EXPECT_EQ(notices.Count("orders today (limit 2)"), 1u);
+    ASSERT_OK(gate->PlaceOrder(Market(Side::kBuy, "1", "QQQ")));
+
+    // 4. Next UTC day resets `orders_today` and emits the notice once again
+    // when the new day's cap is reached; ResetDailyBaseline also resets it.
+    now += std::chrono::hours(24);
+    ASSERT_OK(gate->PlaceOrder(Market(Side::kBuy, "1", "SPY")));
+    ASSERT_OK(gate->PlaceOrder(Market(Side::kBuy, "1", "SPY")));
+    ExpectRejected(Market(Side::kBuy, "1", "SPY"));
+    ExpectRejected(Market(Side::kBuy, "1", "SPY"));
+    EXPECT_EQ(notices.Count("slot spy_mr: 2 orders today (limit 2)"), 1u);
+    EXPECT_EQ(notices.Count("orders today (limit 2)"), 2u);
+
+    ASSERT_OK(gate->ResetDailyBaseline());
+    ExpectRejected(Market(Side::kBuy, "1", "SPY"));
+    EXPECT_EQ(notices.Count("slot spy_mr: 2 orders today (limit 2)"), 2u);
+    EXPECT_EQ(notices.Count("orders today (limit 2)"), 3u);
+}
+
 }  // namespace

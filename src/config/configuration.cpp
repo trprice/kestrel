@@ -7,6 +7,7 @@
 #include <charconv>
 #include <cstdlib>
 #include <fstream>
+#include <set>
 #include <sstream>
 #include <toml++/toml.hpp>
 
@@ -210,22 +211,178 @@ class ConfigParser {
             }
         }
 
-        const auto* symbols = general->get_as<toml::array>("symbols");
-        if (!symbols || symbols->empty()) {
+        if (root.contains("strategy") && root.contains("strategies")) {
+            return MakeError(
+                ErrorCategory::kInvalidArgument,
+                "[strategy] and [[strategies]] cannot both be set");
+        }
+        if (root.contains("strategy") && !root["strategy"].is_table()) {
+            return MakeError(ErrorCategory::kInvalidArgument,
+                             "[strategy] must be a table");
+        }
+
+        std::vector<types::Symbol> slot_symbol_union;
+        std::set<types::Symbol> seen_union_symbols;
+        std::map<std::string, std::set<types::Symbol>> slot_symbols_by_label;
+        if (root.contains("strategies")) {
+            const auto* entries = root["strategies"].as_array();
+            if (!entries || entries->empty() ||
+                !entries->is_array_of_tables() ||
+                !std::ranges::all_of(
+                    *entries, [](const auto& e) { return e.is_table(); })) {
+                return MakeError(
+                    ErrorCategory::kInvalidArgument,
+                    "[[strategies]] must be a non-empty array of tables");
+            }
+            for (const auto& elem : *entries) {
+                const auto& entry = *elem.as_table();
+                const auto* strat_node = entry.get("strategy");
+                const auto strat_name =
+                    strat_node && strat_node->is_string()
+                        ? strat_node->value<std::string>()
+                        : std::nullopt;
+                if (!strat_name || strat_name->empty()) {
+                    return MakeError(
+                        ErrorCategory::kInvalidArgument,
+                        "[[strategies]] entry requires a non-empty 'strategy' "
+                        "string");
+                }
+                std::string label = *strat_name;
+                if (const auto* label_node = entry.get("label")) {
+                    if (!label_node->is_string()) {
+                        return MakeError(
+                            ErrorCategory::kInvalidArgument,
+                            "[[strategies]] label must be a string");
+                    }
+                    label = *label_node->value<std::string>();
+                }
+                if (!IsValidSlotLabel(label)) {
+                    return MakeError(
+                        ErrorCategory::kInvalidArgument,
+                        "[[strategies]] label '" + label +
+                            "' must be 1-64 characters of A-Z, a-z, 0-9, '_' "
+                            "or '-' and not a reserved name");
+                }
+                if (slot_symbols_by_label.contains(label)) {
+                    return MakeError(ErrorCategory::kInvalidArgument,
+                                     "duplicate [[strategies]] label '" +
+                                         label + "'");
+                }
+
+                const auto* sym_node = entry.get("symbol");
+                const auto* syms_node = entry.get("symbols");
+                if ((sym_node == nullptr) == (syms_node == nullptr)) {
+                    return MakeError(
+                        ErrorCategory::kInvalidArgument,
+                        "[[strategies]] slot '" + label +
+                            "' must set exactly one of 'symbol' or 'symbols'");
+                }
+                std::set<types::Symbol> slot_symbols;
+                const auto add_slot_symbol =
+                    [&](std::string_view raw_sym) -> Result<void> {
+                    auto norm = types::NormalizeSymbol(raw_sym);
+                    if (!norm) {
+                        return std::unexpected(norm.error());
+                    }
+                    slot_symbols.insert(*norm);
+                    if (seen_union_symbols.insert(*norm).second) {
+                        slot_symbol_union.push_back(*norm);
+                    }
+                    return {};
+                };
+                if (sym_node) {
+                    if (!sym_node->is_string()) {
+                        return MakeError(ErrorCategory::kInvalidArgument,
+                                         "[[strategies]] slot '" + label +
+                                             "' symbol must be a string");
+                    }
+                    if (auto ok =
+                            add_slot_symbol(*sym_node->value<std::string>());
+                        !ok) {
+                        return std::unexpected(ok.error());
+                    }
+                } else {
+                    const auto* arr = syms_node->as_array();
+                    if (!arr || arr->empty() ||
+                        !std::ranges::all_of(*arr, [](const auto& e) {
+                            return e.is_string();
+                        })) {
+                        return MakeError(
+                            ErrorCategory::kInvalidArgument,
+                            "[[strategies]] slot '" + label +
+                                "' symbols must be a non-empty array of "
+                                "strings");
+                    }
+                    for (const auto& item : *arr) {
+                        const auto s = item.value<std::string>();
+                        if (!s || s->empty() ||
+                            s->find(',') != std::string::npos) {
+                            return MakeError(
+                                ErrorCategory::kInvalidArgument,
+                                "[[strategies]] slot '" + label +
+                                    "' symbols entries must be non-empty "
+                                    "strings without commas");
+                        }
+                        if (auto ok = add_slot_symbol(*s); !ok) {
+                            return std::unexpected(ok.error());
+                        }
+                    }
+                }
+
+                StrategySpec spec;
+                spec.strategy = *strat_name;
+                spec.label = label;
+                for (const auto& [key, node] : entry) {
+                    if (key.str() == "strategy" || key.str() == "label") {
+                        continue;
+                    }
+                    auto text = ParamText(node, "[[strategies]] (" + label +
+                                                    ") " + std::string(key));
+                    if (!text) {
+                        return std::unexpected(text.error());
+                    }
+                    spec.params[std::string(key.str())] = std::move(*text);
+                }
+                slot_symbols_by_label.emplace(label, std::move(slot_symbols));
+                c.strategies.push_back(std::move(spec));
+            }
+        }
+
+        if (const auto* symbols_node = general->get("symbols")) {
+            const auto* symbols = symbols_node->as_array();
+            if (!symbols || symbols->empty()) {
+                return MakeError(
+                    ErrorCategory::kInvalidArgument,
+                    "[general] symbols must list at least one symbol");
+            }
+            for (const auto& s : *symbols) {
+                const auto text = s.value<std::string>();
+                if (!text) {
+                    return MakeError(ErrorCategory::kInvalidArgument,
+                                     "[general] symbols must be strings");
+                }
+                auto sym = types::NormalizeSymbol(*text);
+                if (!sym) {
+                    return std::unexpected(sym.error());
+                }
+                c.symbols.push_back(*sym);
+            }
+            if (!c.strategies.empty()) {
+                for (const auto& sym : slot_symbol_union) {
+                    if (std::find(c.symbols.begin(), c.symbols.end(), sym) ==
+                        c.symbols.end()) {
+                        return MakeError(
+                            ErrorCategory::kInvalidArgument,
+                            "[[strategies]] symbol '" + sym +
+                                "' is not in [general] symbols");
+                    }
+                }
+            }
+        } else if (!c.strategies.empty()) {
+            c.symbols = std::move(slot_symbol_union);
+        } else {
             return MakeError(ErrorCategory::kInvalidArgument,
                              "[general] symbols must list at least one symbol");
-        }
-        for (const auto& s : *symbols) {
-            const auto text = s.value<std::string>();
-            if (!text) {
-                return MakeError(ErrorCategory::kInvalidArgument,
-                                 "[general] symbols must be strings");
-            }
-            auto sym = types::NormalizeSymbol(*text);
-            if (!sym) {
-                return std::unexpected(sym.error());
-            }
-            c.symbols.push_back(*sym);
         }
 
         auto secrets = Secrets(root, options);
@@ -241,31 +398,98 @@ class ConfigParser {
             c.database = std::move(*db);
         }
 
+        if (root.contains("risk") && !root["risk"].is_table()) {
+            return MakeError(ErrorCategory::kInvalidArgument,
+                             "[risk] must be a table");
+        }
         if (const auto* risk = root["risk"].as_table()) {
             auto limits = Risk(*risk, "[risk]", true);
             if (!limits) {
                 return std::unexpected(limits.error());
+            }
+            if (!c.strategies.empty()) {
+                if (const auto* allowed =
+                        risk->get_as<toml::array>("allowed_symbols")) {
+                    if (allowed->empty()) {
+                        return MakeError(
+                            ErrorCategory::kInvalidArgument,
+                            "[risk] allowed_symbols must not be empty");
+                    }
+                    for (const auto& sym : (*limits)->allowed_symbols) {
+                        if (std::find(c.symbols.begin(), c.symbols.end(),
+                                      sym) == c.symbols.end()) {
+                            return MakeError(
+                                ErrorCategory::kInvalidArgument,
+                                "[risk] allowed_symbols symbol '" + sym +
+                                    "' is not in [general] symbols");
+                        }
+                    }
+                }
             }
             c.risk = std::move(*limits);
             for (const auto& [name, node] : *risk) {
                 if (!node.is_table()) {
                     continue;
                 }
-                const std::string section =
-                    "[risk." + std::string(name.str()) + "]";
-                auto overrides = Risk(*node.as_table(), section, false);
+                const std::string label(name.str());
+                const std::string section = "[risk." + label + "]";
+                const auto* subtable = node.as_table();
+                if (!c.strategies.empty()) {
+                    if (!slot_symbols_by_label.contains(label)) {
+                        return MakeError(
+                            ErrorCategory::kInvalidArgument,
+                            section +
+                                " does not match any [[strategies]] label");
+                    }
+                    for (const auto portfolio_key : kAccountOnlyRiskKeys) {
+                        if (subtable->contains(portfolio_key)) {
+                            return MakeError(
+                                ErrorCategory::kInvalidArgument,
+                                section + " cannot set account-only limit '" +
+                                    std::string(portfolio_key) + "'");
+                        }
+                    }
+                }
+                auto overrides = Risk(*subtable, section, false);
                 if (!overrides) {
                     return std::unexpected(overrides.error());
                 }
+                if (!c.strategies.empty()) {
+                    if (const auto* allowed =
+                            subtable->get_as<toml::array>("allowed_symbols")) {
+                        if (allowed->empty()) {
+                            return MakeError(
+                                ErrorCategory::kInvalidArgument,
+                                section + " allowed_symbols must not be empty");
+                        }
+                        const auto& slot_syms = slot_symbols_by_label.at(label);
+                        for (const auto& sym : (*overrides)->allowed_symbols) {
+                            if (!slot_syms.contains(sym)) {
+                                std::string msg = section;
+                                msg += " allowed_symbols symbol '";
+                                msg += sym;
+                                msg += "' is not in slot '";
+                                msg += label;
+                                msg += "' symbols";
+                                return MakeError(
+                                    ErrorCategory::kInvalidArgument,
+                                    std::move(msg));
+                            }
+                        }
+                    }
+                }
                 if (*overrides) {
-                    c.strategy_risk[std::string(name.str())] =
-                        std::move(**overrides);
+                    c.strategy_risk[label] = std::move(**overrides);
                 }
             }
         }
 
         if (const auto* strategy = root["strategy"].as_table()) {
             for (const auto& [key, node] : *strategy) {
+                if (key.str() == "symbol" && !node.is_string()) {
+                    return MakeError(ErrorCategory::kInvalidArgument,
+                                     "[strategy] symbol must be a string");
+                }
                 auto text = ParamText(node, "[strategy] " + std::string(key));
                 if (!text) {
                     return std::unexpected(text.error());
@@ -504,11 +728,32 @@ class ConfigParser {
         return ParsedCommon{std::move(c), std::move(*secrets)};
     }
 
-    // A scalar TOML value as the text a strategy parses; an array of whole
-    // numbers as them joined with commas ("5,10,20").
+    // A scalar TOML value as the text a strategy parses; an array of non-empty
+    // comma-free strings or whole numbers as them joined with commas.
     static Result<std::string> ParamText(const toml::node& node,
                                          const std::string& name) {
         if (const auto* array = node.as_array()) {
+            if (array->empty()) {
+                return MakeError(ErrorCategory::kInvalidArgument,
+                                 name + " must not be empty");
+            }
+            if (std::ranges::all_of(
+                    *array, [](const auto& e) { return e.is_string(); })) {
+                std::string text;
+                for (const auto& element : *array) {
+                    const auto s = element.value<std::string>();
+                    if (!s || s->empty() ||
+                        s->find(',') != std::string::npos) {
+                        return MakeError(
+                            ErrorCategory::kInvalidArgument,
+                            name +
+                                " strings must be non-empty and contain no "
+                                "commas");
+                    }
+                    text += (text.empty() ? "" : ",") + *s;
+                }
+                return text;
+            }
             std::string text;
             for (const auto& element : *array) {
                 const auto v = element.is_integer()
@@ -536,10 +781,11 @@ class ConfigParser {
             }
             return d->ToString();
         }
-        return MakeError(ErrorCategory::kInvalidArgument,
-                         name +
-                             " must be a string, a number, a boolean or an "
-                             "array of whole numbers");
+        return MakeError(
+            ErrorCategory::kInvalidArgument,
+            name +
+                " must be a string, a number, a boolean or an array of "
+                "strings or whole numbers");
     }
 
     static Result<std::optional<Decimal>> RiskAmount(const toml::table& t,
@@ -575,30 +821,47 @@ class ConfigParser {
         return std::optional<std::size_t>(static_cast<std::size_t>(*n));
     }
 
+    static constexpr std::string_view kRiskKeys[] = {
+        "max_order_notional",     "max_position_notional",
+        "max_open_orders",        "max_orders_per_minute",
+        "max_daily_loss",         "allowed_symbols",
+        "max_price_age_ms",       "max_orders_per_day",
+        "max_consecutive_losses", "max_drawdown",
+        "max_drawdown_close",     "max_loss_per_position",
+        "max_total_notional",     "max_symbol_share",
+        "max_quote_age_ms"};
+
+    static constexpr std::string_view kAccountOnlyRiskKeys[] = {
+        "max_total_notional", "max_symbol_share", "max_daily_loss",
+        "max_drawdown", "max_drawdown_close"};
+
+    static bool IsRiskScalarKey(std::string_view key) {
+        return std::find(std::begin(kRiskKeys), std::end(kRiskKeys), key) !=
+               std::end(kRiskKeys);
+    }
+
+    static bool IsValidSlotLabel(std::string_view label) {
+        if (label.empty() || label.size() > 64 || label == "slot" ||
+            IsRiskScalarKey(label)) {
+            return false;
+        }
+        return std::ranges::all_of(label, [](char c) {
+            return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+                   (c >= '0' && c <= '9') || c == '_' || c == '-';
+        });
+    }
+
     // Unknown keys are errors: a misspelled limit would otherwise be silently
     // unset, which is the wrong way for a safety setting to fail. In the
     // global table, sub-tables are the per-strategy sections, read separately.
     static Result<std::optional<trading::RiskLimits>> Risk(
         const toml::table& section, const std::string& where,
         bool allow_tables) {
-        static constexpr std::string_view kKeys[] = {
-            "max_order_notional",     "max_position_notional",
-            "max_open_orders",        "max_orders_per_minute",
-            "max_daily_loss",         "allowed_symbols",
-            "max_price_age_ms",       "max_orders_per_day",
-            "max_consecutive_losses", "max_drawdown",
-            "max_drawdown_close",     "max_loss_per_position",
-            "max_total_notional",     "max_symbol_share",
-            "max_quote_age_ms"};
         for (const auto& [key, node] : section) {
             if (allow_tables && node.is_table()) {
                 continue;
             }
-            bool known = false;
-            for (auto k : kKeys) {
-                known = known || k == key.str();
-            }
-            if (!known) {
+            if (!IsRiskScalarKey(key.str())) {
                 return MakeError(ErrorCategory::kInvalidArgument,
                                  where + " has an unknown key '" +
                                      std::string(key.str()) + "'");
@@ -994,9 +1257,10 @@ class ConfigParser {
     // The tables a config may have (every provider's, whichever this is).
     static Result<void> RejectUnknownTables(const toml::table& root) {
         static constexpr std::string_view kTables[] = {
-            "general",   "database",  "risk",   "strategy",
-            "recording", "http",      "alerts", "paper",
-            "kraken",    "binanceus", "schwab", "databento"};
+            "general",    "database",  "risk",      "strategy",
+            "strategies", "recording", "http",      "alerts",
+            "paper",      "kraken",    "binanceus", "schwab",
+            "databento"};
         for (const auto& [key, node] : root) {
             if (std::find(std::begin(kTables), std::end(kTables), key.str()) ==
                 std::end(kTables)) {

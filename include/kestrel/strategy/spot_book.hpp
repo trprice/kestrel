@@ -24,14 +24,19 @@ namespace kestrel::strategy {
 class SpotBook {
    public:
     // A symbol without a quote asset (a stock, "SPY") is quoted in
-    // `default_quote`. Throws std::invalid_argument when a symbol has no
-    // quote asset and there is no default, is listed twice, shares its base
-    // asset with another ("SPY" and "SPY/USD": their holdings would be one
-    // balance), or the quote assets differ.
+    // `default_quote`. `allocation` optionally caps the quote-asset budget
+    // (cash plus holdings and open buy orders; 0 uses the whole available
+    // quote balance). Throws std::invalid_argument when `allocation` is
+    // negative, or when a symbol has no quote asset and there is no default,
+    // is listed twice, shares its base asset with another ("SPY" and
+    // "SPY/USD": their holdings would be one balance), or the quote assets
+    // differ.
     SpotBook(const std::vector<types::Symbol>& symbols,
-             types::Timeframe timeframe, const std::string& default_quote = {});
+             types::Timeframe timeframe, const std::string& default_quote = {},
+             const types::Decimal& allocation = {});
 
     const std::string& Quote() const { return mQuote; }
+    const types::Decimal& Allocation() const { return mAllocation; }
 
     // For OnStart: with `adopt`, counts the universe's coins the account
     // holds (their free part) as held, so a restarted run sells or keeps
@@ -69,9 +74,10 @@ class SpotBook {
                             const types::Symbol& symbol) const;
     std::optional<types::Decimal> LastClose(Context& context,
                                             const types::Symbol& symbol) const;
-    // The total quote balance (free and locked) plus holdings at their last
-    // close; nullopt if the balances cannot be read or a holding has no
-    // price.
+    // Holdings at their last close, plus this book's own open/unanswered buy
+    // reserve and free quote cash (capped to `allocation` when positive, and
+    // excluding quote cash locked by other slots); nullopt if balances cannot
+    // be read or a holding or open buy order has no price.
     std::optional<types::Decimal> Equity(Context& context) const;
     std::optional<types::Decimal> FreeCash(Context& context) const;
 
@@ -102,6 +108,7 @@ class SpotBook {
    private:
     const types::Timeframe mTimeframe;
     std::string mQuote;                          // the shared quote asset
+    types::Decimal mAllocation;                  // quote budget cap; 0 = none
     std::map<types::Symbol, std::string> mBase;  // each symbol's base asset
     std::map<types::Symbol, types::Decimal> mHeld;
     std::map<types::Symbol, types::Decimal> mAdopted;
@@ -110,7 +117,16 @@ class SpotBook {
         types::Symbol symbol;
         types::Decimal quantity;  // ordered
         types::Decimal filled;    // seen as fills
+        std::optional<types::Decimal> placed_price;
+        // What the venue says filled (an acknowledgement as kFilled, or an
+        // update while it stays open): paid for, but not counted in mHeld
+        // until its fills come. Under the runner, OpenBuyReserve adds the part
+        // beyond `filled`, which the runner's reserve no longer holds.
+        types::Decimal venue_filled;
     };
+    std::optional<types::Decimal> AvailableQuote(Context& context) const;
+    std::optional<types::Decimal> HeldValue(Context& context) const;
+    std::optional<types::Decimal> OpenBuyReserve(Context& context) const;
     // Counts what a closed order's status says filled beyond the fills seen,
     // and notes it so those fills are not counted again when they come.
     void CountFilled(const std::string& order_id, const OrderInfo& info,
@@ -122,6 +138,7 @@ class SpotBook {
         std::string client_order_id;
         types::Decimal quantity;
         types::Decimal filled;
+        std::optional<types::Decimal> placed_price;
         trading::PendingPlacement placement;
     };
     std::map<std::string, OrderInfo> mOrders;  // active orders by ID

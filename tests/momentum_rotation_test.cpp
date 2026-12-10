@@ -509,6 +509,77 @@ TEST(MomentumRotation, RefusesBadParameters) {
     bad = stocks;
     bad.symbols = {"AAPL", "USD"};
     EXPECT_THROW(MomentumRotation{bad}, std::invalid_argument);
+    bad = Params();
+    bad.allocation = D("-0.01");
+    EXPECT_THROW(MomentumRotation{bad}, std::invalid_argument);
+}
+
+TEST(MomentumRotation,
+     AllocationCapsBudgetExcludesSiblingLocksAndClampsAboveCap) {
+    // 1. Account has 1000 USD, allocation = 400, invest_fraction = 0.95:
+    // day 2 buys A/USD at 12 for at most 400 * 0.95 = 380 USD (31.666 units),
+    // leaving over 600 USD untouched for sibling slots.
+    auto budgeted_params = Params();
+    budgeted_params.allocation = D("400");
+    MomentumRotation budgeted(budgeted_params);
+    FakeContext ctx;
+    ctx.Set(Rotating());
+    ctx.Cash("1000");
+    ctx.Close(budgeted, 2);
+    ASSERT_EQ(ctx.venue.orders.size(), 1u);
+    EXPECT_EQ(ctx.venue.orders[0].symbol, "A/USD");
+    EXPECT_EQ(ctx.venue.orders[0].side, Side::kBuy);
+    EXPECT_EQ(ctx.venue.orders[0].quantity, D("31.666"));
+
+    // 2. Holdings appreciating above allocation (top_n = 2, allocation = 400):
+    // A/USD bought earlier appreciates to 500 (> 400) while 700 USD sits in
+    // the account; when B/USD enters top 2 alongside kept A/USD, FreeCash == 0
+    // prevents spending sibling cash on B/USD.
+    auto two_slot = Params();
+    two_slot.top_n = 2;
+    two_slot.allocation = D("400");
+    MomentumRotation kept_risen(two_slot);
+    FakeContext risen_ctx;
+    risen_ctx.Set({{"A/USD", {"10", "11", "12", "13", "50"}},
+                   {"B/USD", {"10", "10", "10", "10", "15"}},
+                   {"C/USD", {"10", "9", "8", "7", "6"}}});
+    risen_ctx.Cash("1000");
+    risen_ctx.Close(kept_risen, 2);  // only A has positive momentum -> buys A
+    ASSERT_EQ(risen_ctx.venue.orders.size(), 1u);
+    kept_risen.OnFill(risen_ctx,
+                      FillOf("order-1", "A/USD", Side::kBuy, "15", "12"));
+    kept_risen.OnOrderUpdate(risen_ctx, Filled("order-1", "A/USD"));
+    risen_ctx.Cash("820");  // 1000 - 180
+    // Day 4: A is at 50 (H = 15 x 50 = 750 > 400), B rises to 15 (top 2).
+    risen_ctx.Close(kept_risen, 4);
+    EXPECT_EQ(risen_ctx.venue.orders.size(), 1u);  // FreeCash == 0 -> no B buy
+
+    // 3. Sibling locked cash (total 1000, available 300, locked 700) is
+    // excluded for both allocation == 0 and allocation == 600 (> available).
+    for (const char* alloc : {"0", "600"}) {
+        auto p = Params();
+        p.allocation = D(alloc);
+        MomentumRotation shared(p);
+        FakeContext shared_ctx;
+        shared_ctx.Set(Rotating());
+        shared_ctx.venue.balances = {{"USD", D("1000"), D("300"), D("700")}};
+        shared_ctx.Close(shared, 2);
+        ASSERT_EQ(shared_ctx.venue.orders.size(), 1u);
+        // 300 * 0.95 = 285 USD at 12 -> 23.75 units (excludes locked 700).
+        EXPECT_EQ(shared_ctx.venue.orders[0].quantity, D("23.75"));
+    }
+
+    // 4. End-to-end RunBacktest rotation with allocation = 400 on 1000 USD
+    // account: initial buy and rotation re-entry both stay capped to ~380 USD.
+    const auto trades = Rotate(Data(Rotating()), budgeted_params);
+    ASSERT_EQ(trades.size(), 3u);
+    EXPECT_EQ(trades[0].side, Side::kBuy);
+    EXPECT_LE(trades[0].quantity * trades[0].price, D("420"));
+    EXPECT_EQ(trades[2].symbol, "B/USD");
+    EXPECT_EQ(trades[2].side, Side::kBuy);
+    // After selling A at a profit, account cash exceeds 1000 USD, yet B is
+    // still sized from allocation = 400 (~380 USD), not the 1000+ USD account.
+    EXPECT_LE(trades[2].quantity * trades[2].price, D("381"));
 }
 
 // Consecutive US equity trading days starting at or after `first`.

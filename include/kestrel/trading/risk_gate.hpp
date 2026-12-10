@@ -122,6 +122,14 @@ struct RiskLimits {
     std::chrono::milliseconds watch_interval{1000};
 };
 
+struct SlotRiskConfig {
+    std::string label;
+    std::vector<types::Symbol> symbols;
+    // Raw [risk.<label>] overrides (only keys explicitly set in
+    // [risk.<label>]).
+    RiskLimits overrides;
+};
+
 // A TradingVenue that checks every order against RiskLimits before passing it
 // to the real venue. Strategies that only hold the gate cannot bypass it.
 // Rejected orders fail with kRejected and a message starting "risk:" and never
@@ -183,6 +191,11 @@ class RiskGatedVenue : public TradingVenue {
     RiskGatedVenue(std::shared_ptr<TradingVenue> venue, RiskLimits limits,
                    std::function<types::Timestamp()> clock = types::Now,
                    std::shared_ptr<const types::MarketHours> hours =
+                       types::MarketHours::AlwaysOpen());
+    RiskGatedVenue(std::shared_ptr<TradingVenue> venue, RiskLimits limits,
+                   std::vector<SlotRiskConfig> slots,
+                   std::function<types::Timestamp()> clock = types::Now,
+                   const std::shared_ptr<const types::MarketHours>& hours =
                        types::MarketHours::AlwaysOpen());
 
     // Latest price for valuing market orders, stamped with the clock. With
@@ -313,6 +326,9 @@ class RiskGatedVenue : public TradingVenue {
     std::optional<std::chrono::milliseconds> MaxQuoteAge() const {
         return mLimits.max_quote_age;
     }
+    std::optional<std::chrono::milliseconds> MaxQuoteAgeFor(
+        const types::Symbol& symbol) const;
+    bool HasMaxQuoteAge() const { return mHasMaxQuoteAge; }
 
     // Shared owned-order registry so Runner and RiskGatedVenue share one set
     // of placed/adopted order IDs and GetOrder ownership lookups.
@@ -350,6 +366,11 @@ class RiskGatedVenue : public TradingVenue {
     types::Result<std::vector<types::Fill>> GetFillsUntilStopped(
         types::Timestamp since, const std::stop_token& stop) override {
         return mVenue->GetFillsUntilStopped(since, stop);
+    }
+    types::Result<std::vector<types::Fill>> GetFillsForSymbols(
+        std::span<const types::Symbol> symbols, types::Timestamp since,
+        const std::stop_token& stop = {}) override {
+        return mVenue->GetFillsForSymbols(symbols, since, stop);
     }
     types::Result<std::unique_ptr<data::Subscription>> StreamExecutions(
         ExecutionCallback callback) override {
@@ -535,8 +556,36 @@ class RiskGatedVenue : public TradingVenue {
     std::optional<types::Decimal> PriceFor(const types::OrderRequest& request,
                                            types::Timestamp now) const;
 
+    struct SlotRiskState {
+        std::string label;
+        std::set<types::Symbol> symbols;
+        RiskLimits overrides;
+        std::deque<types::Timestamp> recent_orders;
+        std::size_t orders_today = 0;
+        std::chrono::sys_days order_day{};
+        std::size_t consecutive_losses = 0;
+        std::optional<std::chrono::sys_days> loss_notice_day;
+        std::optional<std::chrono::sys_days> orders_notice_day;
+    };
+    const SlotRiskState* FindSlot(const types::Symbol& norm) const;
+    SlotRiskState* FindSlot(const types::Symbol& norm);
+    std::optional<types::Decimal> MaxOrderNotionalFor(
+        const types::Symbol& norm) const;
+    std::optional<types::Decimal> MaxPositionNotionalFor(
+        const types::Symbol& norm) const;
+    std::optional<types::Decimal> MaxLossPerPositionFor(
+        const types::Symbol& norm) const;
+    std::optional<std::chrono::milliseconds> MaxPriceAgeFor(
+        const types::Symbol& norm) const;
+
     const std::shared_ptr<TradingVenue> mVenue;
     const RiskLimits mLimits;
+    std::vector<SlotRiskState> mSlots;
+    std::map<types::Symbol, std::size_t> mSymbolSlot;
+    bool mHasLossCounting = false;
+    bool mHasPriceWatch = false;
+    bool mHasPositionLossLimit = false;
+    bool mHasMaxQuoteAge = false;
     const std::function<types::Timestamp()> mClock;
     const types::MarketHours mHours;  // the regular session
     const std::shared_ptr<OwnedOrders> mOrders =

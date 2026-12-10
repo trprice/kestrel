@@ -598,6 +598,26 @@ void BinanceUSTradingVenue::SetRunId(std::int64_t run_id) {
     mRunId.store(run_id, std::memory_order_relaxed);
 }
 
+void BinanceUSTradingVenue::SetSymbolRunId(const types::Symbol& symbol,
+                                           std::int64_t run_id) {
+    if (symbol.empty() || run_id <= 0) {
+        return;
+    }
+    const types::Symbol norm = types::NormalizeSymbol(symbol).value_or(symbol);
+    const std::uint64_t next_seq =
+        mNextClientId.load(std::memory_order_relaxed);
+    if (!FormatRunClientOrderId(run_id, RunTag(), next_seq,
+                                kMaxClientOrderIdLen) &&
+        !mWarnedRunIdFallback.exchange(true, std::memory_order_relaxed)) {
+        spdlog::warn(
+            "binanceus: run_id {} client order ID at seq {} exceeds "
+            "{}-char limit; falling back to random process tag",
+            run_id, next_seq, kMaxClientOrderIdLen);
+    }
+    std::lock_guard lock(mRunIdMutex);
+    mSymbolRunIds[norm] = run_id;
+}
+
 std::string BinanceUSTradingVenue::ClientOrderIdPrefix() const {
     const std::int64_t run_id = mRunId.load(std::memory_order_relaxed);
     if (run_id > 0 && !mRunIdOverflowed.load(std::memory_order_relaxed)) {
@@ -615,12 +635,45 @@ bool BinanceUSTradingVenue::OwnsClientOrderId(
                           FormatRunClientOrderIdPrefix(run_id, RunTag()))) {
         return true;
     }
+    {
+        std::lock_guard lock(mRunIdMutex);
+        for (const auto& [sym, sym_run_id] : mSymbolRunIds) {
+            (void)sym;
+            if (sym_run_id > 0 &&
+                client_order_id.starts_with(
+                    FormatRunClientOrderIdPrefix(sym_run_id, RunTag()))) {
+                return true;
+            }
+        }
+    }
     return client_order_id.starts_with("kst-" + mClientTag + "-");
 }
 
-std::string BinanceUSTradingVenue::NextClientOrderId() {
+std::string BinanceUSTradingVenue::NextClientOrderId(
+    const types::Symbol& norm_symbol) {
     const std::uint64_t seq =
         mNextClientId.fetch_add(1, std::memory_order_relaxed);
+    std::int64_t sym_run_id = 0;
+    if (!norm_symbol.empty()) {
+        std::lock_guard lock(mRunIdMutex);
+        const auto it = mSymbolRunIds.find(norm_symbol);
+        if (it != mSymbolRunIds.end()) {
+            sym_run_id = it->second;
+        }
+    }
+    if (sym_run_id > 0) {
+        if (auto formatted = FormatRunClientOrderId(
+                sym_run_id, RunTag(), seq, kMaxClientOrderIdLen)) {
+            return *formatted;
+        }
+        if (!mWarnedRunIdFallback.exchange(true, std::memory_order_relaxed)) {
+            spdlog::warn(
+                "binanceus: run_id {} client order ID at seq {} exceeds "
+                "{}-char limit; falling back to random process tag",
+                sym_run_id, seq, kMaxClientOrderIdLen);
+        }
+        return "kst-" + mClientTag + "-" + std::to_string(seq);
+    }
     const std::int64_t run_id = mRunId.load(std::memory_order_relaxed);
     if (run_id > 0 && !mRunIdOverflowed.load(std::memory_order_relaxed)) {
         if (auto formatted = FormatRunClientOrderId(
@@ -676,8 +729,8 @@ Result<BinanceUSApi::Params> BinanceUSTradingVenue::OrderParams(
         return std::unexpected(binance.error());
     }
     native = *binance;
-    client_id =
-        raw.client_order_id.empty() ? NextClientOrderId() : raw.client_order_id;
+    client_id = raw.client_order_id.empty() ? NextClientOrderId(*symbol)
+                                            : raw.client_order_id;
     if (!ValidClientOrderId(client_id)) {
         return MakeError(ErrorCategory::kInvalidArgument,
                          "binanceus client order IDs are 1-36 letters, "
@@ -973,7 +1026,7 @@ Result<types::OcoAcknowledgement> BinanceUSTradingVenue::PlaceOco(
                          "an OCO's limit " + *price + " and stop " +
                              *stop_price + " are not apart on the tick");
     }
-    const std::string list_id = NextClientOrderId();
+    const std::string list_id = NextClientOrderId(ruled_limit.symbol);
     const auto verify_legs =
         [&](const types::OrderStatus& lim,
             const types::OrderStatus& stp) -> std::optional<types::Error> {
@@ -1433,12 +1486,36 @@ Result<std::vector<types::Fill>> BinanceUSTradingVenue::GetFills(
 
 Result<std::vector<types::Fill>> BinanceUSTradingVenue::GetFillsUntilStopped(
     types::Timestamp since, const std::stop_token& stop) {
+    return FetchFills(mSymbols, since, stop);
+}
+
+Result<std::vector<types::Fill>> BinanceUSTradingVenue::GetFillsForSymbols(
+    std::span<const types::Symbol> symbols, types::Timestamp since,
+    const std::stop_token& stop) {
+    if (symbols.empty()) {
+        return GetFillsUntilStopped(since, stop);
+    }
+    std::vector<types::Symbol> target;
+    target.reserve(symbols.size());
+    std::set<types::Symbol> seen;
+    for (const auto& raw : symbols) {
+        const types::Symbol norm = types::NormalizeSymbol(raw).value_or(raw);
+        if (seen.insert(norm).second) {
+            target.push_back(norm);
+        }
+    }
+    return FetchFills(target, since, stop);
+}
+
+Result<std::vector<types::Fill>> BinanceUSTradingVenue::FetchFills(
+    std::span<const types::Symbol> symbols, types::Timestamp since,
+    const std::stop_token& stop) {
     const auto now =
         mClock() + std::chrono::milliseconds(
                        std::max<std::int64_t>(0, mApi.ClockOffsetMs()));
     std::vector<types::Fill> out;
 
-    for (const auto& symbol : mSymbols) {
+    for (const auto& symbol : symbols) {
         if (stop.stop_requested()) {
             return MakeError(ErrorCategory::kInternal, "binanceus: cancelled");
         }

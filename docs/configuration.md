@@ -14,7 +14,7 @@ market-making setup. Unknown keys, in any table, and
 unknown tables are errors when the config is loaded, so a misspelled setting
 is never silently replaced by its default. One exception: a config may
 carry all three provider tables, and only its own provider's is read and
-checked. Unknown `[strategy]` keys are errors too,
+checked. Unknown `[strategy]` and `[[strategies]]` keys are errors too,
 but only when a strategy is built (`run` and `backtest`), since the valid
 keys depend on the strategy.
 
@@ -24,7 +24,7 @@ keys depend on the strategy.
 |---|---|
 | `provider` | `kraken`, `binanceus`, `schwab` or `databento` |
 | `mode` | `paper` (simulated venue; no credentials except Schwab's for market data) or `live` |
-| `symbols` | the symbols to trade and stream |
+| `symbols` | the symbols to trade and stream; with [`[[strategies]]`](#strategies-several-strategies-in-one-process), optional (see there) |
 | `secrets_file` | where the secrets file is (default: `secrets.toml` next to the config, if present) |
 
 Symbols are normalized everywhere outside provider classes: `BTC/USD`, `AAPL`.
@@ -172,7 +172,9 @@ omit one to leave it unchecked. Amounts are in the quote asset.
 | `max_quote_age_ms` | refuse new positions in a symbol whose quotes have stopped this long while its market is open, until they return (checked every 10 s; strategies that take quotes) |
 
 `[risk.<strategy>]` lays keys over `[risk]` for that strategy only (a section
-naming an unknown strategy is an error). When a loss, drawdown, order-count
+naming an unknown strategy is an error). With `[[strategies]]` the section
+names a slot's label instead, and works differently; see [Risk limits per
+slot](#risk-limits-per-slot). When a loss, drawdown, order-count
 or stale-quote limit is hit, only orders that reduce a position are allowed.
 Only `max_drawdown_close` and `max_loss_per_position` close positions: with
 market orders the gate sends itself, outside the other limits, rounded down to
@@ -228,6 +230,103 @@ Each strategy's document lists its parameters:
 | `mean_reversion` | [strategies/mean-reversion.md](strategies/mean-reversion.md#parameters) |
 | `squeeze_breakout` | [strategies/squeeze-breakout.md](strategies/squeeze-breakout.md#parameters) |
 | `ma_crossover` | [strategies/ma-crossover.md](strategies/ma-crossover.md#parameters) |
+
+## `[[strategies]]`: several strategies in one process
+
+Instead of `[strategy]`, a config may list several strategies ("slots") as
+`[[strategies]]` tables, and `run` and `backtest` are then given no strategy
+name. The slots share one process and one provider session: one data
+source (each bar or quote subscribed to once), one trading venue, one
+account, one risk gate and, with `[database]`, one connection. Each slot
+keeps its own symbols, orders, fills, saved state, log lines (tagged with
+its label), faults and, with `[recording]`, its own recorded run.
+
+```toml
+[[strategies]]
+label = "trend"
+strategy = "trend_ensemble"
+symbols = ["BTC/USDT", "SOL/USDT"]
+allocation = "5000"
+
+[[strategies]]
+label = "zec_bo"
+strategy = "breakout"
+symbol = "ZEC/USDT"
+quantity = "100"
+risk_fraction = "0.01"
+allocation = "2000"
+```
+
+- **Each entry** has `strategy`, an optional `label` (default: the
+  strategy's name) and the strategy's parameters, as `[strategy]` takes
+  them, where a list may also be of strings. A label is 1 to 64 of
+  `A-Z a-z 0-9 _ -`, unique, and neither `slot` nor a `[risk]` key's name.
+  `[strategy]` and `[[strategies]]` together are an error, as is an empty
+  `[[strategies]]`.
+- **Symbols.** Every entry names its own: `symbols = [...]` for
+  `trend_ensemble` and `momentum_rotation`, `symbol` for the others; none
+  falls back to `[general] symbols`. Without `[general] symbols`, it is the
+  slots' symbols in the order declared. If given, it must hold them all;
+  any more are used only to reconcile the account (the fills synced into
+  `account_fills`), and are neither streamed nor traded nor cancelled.
+- **No two slots may share a symbol or a coin** (`BTC/USD` and `BTC/USDT`
+  are both BTC), and **one slot's quote asset may not be another's coin**
+  (ETH/BTC beside BTC/USD: the account's BTC would be one slot's cash and
+  the other's position, and nothing tells them apart). Run such pairs on
+  separate accounts. A symbol without a quote asset (a stock) is in
+  `[paper] default_quote_asset` in paper mode and USD live.
+- **Sharing the cash.** Slots on the same quote asset share its balance.
+  Each sees as available the cash not already promised: the balance less
+  every slot's open or unanswered buys that open or add to a position,
+  each at its limit price (stop price for a stop, the higher of the two for
+  an OCO, the last quote or close for a market buy), counting only what the
+  venue has not already set aside. A slot that sizes by a share of what it
+  sees should be given its own `allocation`, a cap on what it may spend:
+  `trend_ensemble` and `momentum_rotation` (as a decimal, default 0: all of
+  it) and `breakout` with `risk_fraction`. When two or more slots share a
+  quote asset, every one of those that sizes by a share (`invest_fraction`,
+  or `breakout`'s `risk_fraction`) must set `allocation` above 0. With it,
+  `trend_ensemble` and `momentum_rotation` count as their equity what they
+  hold, what they have on order to buy, and as cash what is left of
+  `allocation` (no more than the shared free cash); `breakout` sizes from
+  the smaller of the free cash and `allocation`. A slot with a fixed `quantity` takes
+  what it needs while the cash lasts. A single strategy, `[strategy]`
+  included, sees its cash the same way, less its own orders only.
+- **Saved state** (`[strategy]` keys such as `market_maker`'s) is kept per
+  slot: its keys gain `slot/<label>/` (see
+  [database.md](database.md#tables)), so a strategy moved from `[strategy]`
+  into `[[strategies]]` starts without its old state.
+- **Faults.** A slot that fails to start (an error, or an exception from
+  its `OnStart`) stops the whole `run` or `backtest`, after cancelling the
+  entries the slots before it placed (their stops stay). In `run`, a slot
+  that throws later is stopped alone: its symbols are halted at the risk
+  gate, its entries cancelled (its stops stay), and it is called no more,
+  while the others carry on. In `backtest`, any exception fails the
+  backtest.
+
+### Risk limits per slot
+
+`[risk]` still applies to the whole account; `[risk.<label>]` sets a slot's
+own, and a section matching no label is an error.
+
+- **Account-wide limits** may be set only in `[risk]`: `max_total_notional`,
+  `max_symbol_share`, `max_daily_loss`, `max_drawdown` and
+  `max_drawdown_close`.
+- **Per-symbol limits** in `[risk.<label>]` replace `[risk]`'s, key by key,
+  for the slot's symbols: `max_order_notional`, `max_position_notional`,
+  `max_loss_per_position`, `max_price_age_ms`, `max_quote_age_ms` and
+  `allowed_symbols` (there, a non-empty list of the slot's own symbols). A
+  key left out keeps `[risk]`'s value. In `[risk]`, `allowed_symbols` must
+  be among `[general] symbols`.
+- **Order and loss counters** in `[risk.<label>]` count the slot's own
+  orders and fills: `max_open_orders`, `max_orders_per_minute`,
+  `max_orders_per_day` and `max_consecutive_losses`. An order must pass both
+  the slot's and `[risk]`'s, and one refused by either counts toward
+  neither. When a slot's daily order count or losing streak trips, only
+  that slot is held to orders that reduce a position, until the next UTC
+  day or its own next winning close; when `[risk]`'s trips, every slot is.
+- A live `run` still needs at least one limit, which may be in a
+  `[risk.<label>]` alone.
 
 ## `[recording]`
 

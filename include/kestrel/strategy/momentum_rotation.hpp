@@ -26,6 +26,9 @@ struct MomentumRotationParams {
     // Count the coins of the universe the account holds at startup as held
     // (so a restarted run sells or keeps them); for an account of its own.
     bool adopt_holdings = false;
+    // Optional cap on the quote-asset budget (cash plus holdings) the strategy
+    // sizes from and spends; zero uses the whole available quote balance.
+    types::Decimal allocation;
 };
 
 // Cross-sectional momentum, long only; see

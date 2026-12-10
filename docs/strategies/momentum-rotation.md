@@ -41,8 +41,9 @@ that stays significant once the market and size are allowed for.
 
 ## How it works
 
-The universe is every symbol in `[general] symbols`: two or more, none listed
-twice, no two of one coin (`SPY` beside `SPY/USD` would share one balance),
+The universe is every symbol in `[general] symbols` (in a
+[`[[strategies]]`](../configuration.md#strategies-several-strategies-in-one-process)
+entry, its own `symbols`): two or more, none listed twice, no two of one coin (`SPY` beside `SPY/USD` would share one balance),
 all with one quote asset (the cash). Stocks have none (`SPY`): they are in
 `[paper] default_quote_asset` in paper mode, USD live.
 
@@ -50,7 +51,7 @@ Every `rebalance_bars` bars it ranks the symbols by their return over
 `lookback_bars` and holds the strongest `top_n`, each with `invest_fraction`
 of equity divided by `top_n`. Equity is the account's whole quote balance
 plus the strategy's holdings at the last close, so run it on an account of
-its own. With
+its own, or set `allocation` to give it a share of one. With
 `positive_only` (absolute momentum), only symbols that rose are held, so in a
 falling market it sits in cash. The rest of equity is room for fees and moves
 between the sizing and the fill.
@@ -124,3 +125,4 @@ In the `[strategy]` table (see [configuration.md](../configuration.md#strategy))
 | `positive_only` | hold only symbols whose momentum is above zero, else cash (default `true`) |
 | `invest_fraction` | share of equity invested, split over the `top_n` slots; the rest covers fees and the move to the fill (default 0.95; above 0, at most 1) |
 | `adopt_holdings` | count the coins of the universe the account holds at startup as held, to keep or sell (default `false`); see [What it holds](#how-it-works) |
+| `allocation` | the most of the quote asset it may put in, for a share of an account (default 0: the whole balance; not negative): its equity is then what it holds, what it has on order to buy, and as cash what is left of `allocation`, no more than the account's free cash. Required above 0 when another `[[strategies]]` slot shares the quote asset |

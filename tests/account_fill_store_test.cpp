@@ -801,6 +801,67 @@ TEST(RunFillCheckTest, GetFillsUntilStoppedAbortsBetweenSymbolsOnCancel) {
     EXPECT_EQ(http->To("/api/v3/myTrades").size(), 1u);
 }
 
+TEST_F(AccountFillStoreTest,
+       SyncAccountFillsFetchesExtraGeneralSymbolsBeyondSlotActiveSet) {
+    // Scoped BinanceUSTradingVenue whose active slot symbol is only ZEC/USDT,
+    // while [general] symbols also lists BTC/USDT for account reconciliation.
+    class NamedBinanceVenue final : public trading::BinanceUSTradingVenue {
+       public:
+        using BinanceUSTradingVenue::BinanceUSTradingVenue;
+        explicit NamedBinanceVenue(
+            std::string venue_name, config::BinanceUSCredentials creds,
+            std::vector<types::Symbol> active_symbols,
+            std::shared_ptr<net::HttpClient> http,
+            const trading::BinanceUSApi::Options& opts)
+            : BinanceUSTradingVenue(std::move(creds), nullptr,
+                                    std::move(active_symbols), std::move(http),
+                                    opts),
+              mName(std::move(venue_name)) {}
+        std::string_view Name() const override { return mName; }
+
+       private:
+        std::string mName;
+    };
+
+    auto http = std::make_shared<kestrel::testing::RoutedHttp>();
+    http->Push("/api/v3/time", "{\"serverTime\":1700000100000}");
+    http->Push(
+        "/api/v3/myTrades",
+        "[{\"symbol\":\"ZECUSDT\",\"id\":1,\"orderId\":10,"
+        "\"price\":\"40.00\",\"qty\":\"1.0\",\"quoteQty\":\"40\","
+        "\"commission\":\"0\",\"commissionAsset\":\"USDT\","
+        "\"time\":1700000050000,\"isBuyer\":true,\"isMaker\":true,"
+        "\"isBestMatch\":true}]");
+    http->Push(
+        "/api/v3/myTrades",
+        "[{\"symbol\":\"BTCUSDT\",\"id\":2,\"orderId\":20,"
+        "\"price\":\"50000.00\",\"qty\":\"0.01\",\"quoteQty\":\"500\","
+        "\"commission\":\"0\",\"commissionAsset\":\"USDT\","
+        "\"time\":1700000060000,\"isBuyer\":true,\"isMaker\":false,"
+        "\"isBestMatch\":true}]");
+
+    trading::BinanceUSApi::Options opts;
+    opts.clock = [] { return At(100); };
+    opts.sleeper = [](std::chrono::milliseconds) {};
+    opts.weight_per_second = 100'000;
+    opts.weight_burst = 100'000;
+    NamedBinanceVenue venue(kVenue, {"key", "secret"}, {"ZEC/USDT"}, http,
+                            opts);
+
+    const std::vector<types::Symbol> general_symbols = {"ZEC/USDT", "BTC/USDT"};
+    auto synced = db::SyncAccountFills(venue, *mStore, general_symbols, At(0),
+                                       [] { return At(100); });
+    ASSERT_OK(synced);
+    EXPECT_EQ(synced->fetched, 2u);
+    EXPECT_EQ(synced->stored, 2u);
+
+    auto stored = mStore->Load(kVenue, At(0), At(200));
+    ASSERT_OK(stored);
+    ASSERT_EQ(stored->size(), 2u);
+    EXPECT_EQ((*stored)[0].symbol, "ZEC/USDT");
+    EXPECT_EQ((*stored)[1].symbol, "BTC/USDT");
+}
+
 types::Result<config::BinanceUSConfiguration> ParseLiveBinanceConfig() {
     const std::string toml =
         "[general]\n"

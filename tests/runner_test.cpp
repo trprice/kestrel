@@ -15,16 +15,22 @@
 
 #include "binanceus_trading_test_support.hpp"
 #include "error_lines.hpp"
+#include "kestrel/config/configuration.hpp"
 #include "kestrel/data/schwab_auth.hpp"
+#include "kestrel/factory.hpp"
 #include "kestrel/strategy/breakout.hpp"
 #include "kestrel/strategy/market_maker.hpp"
 #include "kestrel/strategy/momentum_rotation.hpp"
 #include "kestrel/strategy/single_order_position.hpp"
 #include "kestrel/strategy/spot_book.hpp"
 #include "kestrel/strategy/trend_ensemble.hpp"
+#include "kestrel/trading/binanceus_trading_venue.hpp"
+#include "kestrel/trading/client_order_id.hpp"
+#include "kestrel/trading/kraken_trading_venue.hpp"
 #include "kestrel/trading/paper_trading_venue.hpp"
 #include "kestrel/trading/schwab_trading_venue.hpp"
 #include "kestrel/util/notice.hpp"
+#include "kestrel/util/url.hpp"
 #include "strategy_fakes.hpp"
 #include "test_helpers.hpp"
 
@@ -157,6 +163,7 @@ class RecordingStrategy : public strategy::Strategy {
     Requirements Needs() const override { return requirements; }
 
     void OnStart(strategy::Context& context) override {
+        start_context = &context;
         if (track_on_start) {
             context.TrackOrder(*track_on_start);
         }
@@ -245,6 +252,7 @@ class RecordingStrategy : public strategy::Strategy {
     std::function<void()> on_timer;
     bool throw_on_bar = false;
     bool throw_on_fill = false;
+    strategy::Context* start_context = nullptr;  // from OnStart
     int orders_on_start = 0;
     std::optional<types::OrderStatus> track_on_start;
     std::function<void()> on_quote;         // after a quote is recorded
@@ -636,15 +644,75 @@ TEST_F(RunnerTest, DoesNotSubscribeToQuotesNobodyWants) {
     EXPECT_FALSE(data->quote_callback);
 }
 
-TEST_F(RunnerTest, SurvivesAHookThatThrows) {
+// CancelAll frees only what the venue says it cancelled: an order it left
+// open keeps its cash reserved.
+TEST_F(RunnerTest, CancelAllKeepsTheReserveOfAnOrderLeftOpen) {
+    strategy->orders_on_start = 2;  // limit buys of 1 @ 10: order-1, order-2
+    venue->balances = {types::Balance{"USD", types::Decimal::FromInt(1000),
+                                      types::Decimal::FromInt(1000), {}}};
+    Build();
+    ASSERT_OK(runner->Begin());
+    ASSERT_NE(strategy->start_context, nullptr);
+    auto& scoped = strategy->start_context->Venue();
+    venue->cancel_all_result = {"order-1"};  // order-2 stays open
+    ASSERT_OK(scoped.CancelAll());
+    auto bals = scoped.GetBalances();
+    ASSERT_OK(bals);
+    ASSERT_EQ(bals->size(), 1u);
+    EXPECT_EQ((*bals)[0].available, types::Decimal::FromInt(990));
+    runner->End();
+}
+
+// A hook that throws in `run` faults the strategy, even the only one: no more
+// of its hooks run, its open entries are cancelled, its venue refuses new
+// orders, and the run itself carries on to a clean stop (no OnStop).
+TEST_F(RunnerTest, FaultsAStrategyWhoseHookThrows) {
     strategy->throw_on_bar = true;
-    Start();
+    strategy->orders_on_start = 1;  // a resting limit buy entry: "order-1"
+    Build();
+    ASSERT_OK(runner->Begin());
+    venue->open_orders = {StatusOf("order-1", types::OrderState::kNew)};
+    venue->open_orders[0].symbol = kSymbol;
+    venue->open_orders[0].side = types::Side::kBuy;
+
+    data->Close(5);  // throws
+    EXPECT_TRUE(runner->Drain());
+    data->Close(6);  // not delivered
+    EXPECT_TRUE(runner->Drain());
+    EXPECT_EQ(strategy->bars, (std::vector<types::Timestamp>{Hour(5)}));
+    EXPECT_EQ(venue->cancels, (std::vector<std::string>{"order-1"}));
+
+    ASSERT_NE(strategy->start_context, nullptr);
+    types::OrderRequest buy;
+    buy.symbol = kSymbol;
+    buy.quantity = types::Decimal::FromInt(1);
+    const int attempts = venue->attempts;
+    auto placed = strategy->start_context->Venue().PlaceOrder(buy);
+    ASSERT_FALSE(placed);
+    EXPECT_EQ(placed.error().category, ErrorCategory::kRejected);
+    EXPECT_NE(placed.error().message.find("halted"), std::string::npos);
+    EXPECT_EQ(venue->attempts, attempts);
+
+    runner->End();
+    EXPECT_FALSE(strategy->stopped);
+}
+
+// With a risk gate, the faulted strategy's symbols are halted there too.
+TEST_F(RunnerTest, FaultingAStrategyHaltsItsSymbolsAtTheRiskGate) {
+    options.risk = trading::RiskLimits{};
+    strategy->throw_on_bar = true;
+    Build();
+    ASSERT_OK(runner->Begin());
     data->Close(5);
-    data->Close(6);
-    Finish();
-    ASSERT_OK(result);
-    EXPECT_EQ(strategy->bars,
-              (std::vector<types::Timestamp>{Hour(5), Hour(6)}));
+    EXPECT_TRUE(runner->Drain());
+
+    types::OrderRequest buy;
+    buy.symbol = kSymbol;
+    buy.quantity = types::Decimal::FromInt(1);
+    auto r = runner->RiskGate()->PlaceOrder(buy);
+    ASSERT_FALSE(r);
+    EXPECT_EQ(r.error().category, ErrorCategory::kRejected);
+    runner->End();
 }
 
 TEST_F(RunnerTest, StopEndsTheStreamsAndCallsOnStop) {
@@ -1617,14 +1685,18 @@ TEST_F(RunnerTest, EndDoesNothingWhenBeginFailed) {
     EXPECT_FALSE(strategy->stopped);
 }
 
-TEST_F(RunnerTest, SurvivesAFillHookThatThrows) {
+// The same for OnFill: the fill after the one that threw is not delivered,
+// and the run goes on.
+TEST_F(RunnerTest, FaultsAStrategyWhoseFillHookThrows) {
     strategy->throw_on_fill = true;
     venue->fills = {FillAt("f1", 6), FillAt("f2", 7)};
     Build();
     ASSERT_OK(runner->Begin());
     EXPECT_TRUE(runner->Drain());
-    EXPECT_EQ(strategy->fills, (std::vector<std::string>{"f1", "f2"}));
+    EXPECT_EQ(strategy->fills, (std::vector<std::string>{"f1"}));
+    EXPECT_TRUE(runner->Drain());
     runner->End();
+    EXPECT_FALSE(strategy->stopped);
 }
 
 TEST_F(RunnerTest, TradesThroughTheRiskGateWhenConfigured) {
@@ -4438,7 +4510,7 @@ TEST_F(RunnerTest, PopulatesPerStrategyLogContextAndExposesItToHooks) {
     // Begin() adds symbol=<symbol> for a single-symbol strategy.
     EXPECT_EQ(runner->Log().Prefix(), "recording run=7 symbol=BTC/USD");
 
-    data->Close(5);  // throws "boom", logged by Runner::Guarded
+    data->Close(5);  // throws "boom", logged as the strategy is faulted
     EXPECT_TRUE(runner->Drain());
     runner->End();
 
@@ -8281,6 +8353,3321 @@ TEST_F(RunnerTest, BareTickerOwnDustTreatedAsFlatDoesNotTriggerHoldingsDrift) {
     ASSERT_OK(r->Run());
     EXPECT_EQ(strat->fills, (Ids{"aapl-dust-1"}));
     EXPECT_FALSE(captured.Saw("holdings mismatch"));
+}
+
+// ============================================================================
+// Multi-Slot Runner, OrderTracker Reserved-Cash Overlay, ScopedVenue,
+// Per-Symbol run_id, and Fault Isolation Tests
+// ============================================================================
+
+class MultiSlotDataSource : public FakeDataSource {
+   public:
+    struct BarSubRecord {
+        std::vector<std::string> symbols;
+        Timeframe timeframe;
+        data::BarCallback cb;
+    };
+
+    std::vector<BarSubRecord> bar_subs;
+    std::vector<std::vector<std::string>> quote_subs;
+
+    types::Result<std::unique_ptr<data::Subscription>> StreamBars(
+        const std::vector<std::string>& syms, Timeframe tf,
+        data::BarCallback cb) override {
+        if (fail_stream_bars) {
+            return types::MakeError(ErrorCategory::kNotImplemented, "no");
+        }
+        bar_callback = cb;
+        bar_subs.push_back(BarSubRecord{syms, tf, std::move(cb)});
+        return std::unique_ptr<data::Subscription>(new Sub(stops));
+    }
+
+    types::Result<std::unique_ptr<data::Subscription>> StreamQuotes(
+        const std::vector<std::string>& syms, data::QuoteCallback cb) override {
+        if (fail_stream_quotes) {
+            return types::MakeError(ErrorCategory::kNetwork, "no quotes");
+        }
+        quote_subs.push_back(syms);
+        quote_callback = std::move(cb);
+        if (quote_on_subscribe) {
+            quote_callback(*quote_on_subscribe);
+        }
+        return std::unique_ptr<data::Subscription>(new Sub(stops));
+    }
+
+    types::Result<types::SymbolInfo> GetSymbolInfo(
+        const types::Symbol& sym) override {
+        if (unknown_symbol) {
+            return types::MakeError(ErrorCategory::kNotFound, "none");
+        }
+        return types::SymbolInfo{sym,
+                                 types::Decimal(1, 2),
+                                 types::Decimal(1, 3),
+                                 types::Decimal(1, 3),
+                                 {}};
+    }
+
+    void EmitBar(const types::Symbol& sym, Timeframe tf,
+                 const types::Bar& bar) {
+        for (const auto& sub : bar_subs) {
+            if (sub.timeframe == tf &&
+                std::ranges::find(sub.symbols, sym) != sub.symbols.end()) {
+                sub.cb(sym, tf, bar);
+            }
+        }
+    }
+};
+
+class InMemoryStateStore : public strategy::StateStore {
+   public:
+    std::map<std::string, std::string> kv;
+
+    types::Result<std::optional<std::string>> Load(
+        const std::string& key) override {
+        const auto it = kv.find(key);
+        if (it == kv.end()) {
+            return std::optional<std::string>{std::nullopt};
+        }
+        return std::optional<std::string>{it->second};
+    }
+
+    types::Result<void> Save(const std::string& key,
+                             const std::string& value) override {
+        kv[key] = value;
+        return {};
+    }
+
+    types::Result<void> Erase(const std::string& key) override {
+        kv.erase(key);
+        return {};
+    }
+};
+
+class ProbeSlotStrategy : public strategy::Strategy {
+   public:
+    explicit ProbeSlotStrategy(std::string strat_name, Requirements req)
+        : mName(std::move(strat_name)), requirements(std::move(req)) {}
+
+    std::string_view Name() const override { return mName; }
+    Requirements Needs() const override { return requirements; }
+    bool MayAdopt() const override { return !adopted_positions.empty(); }
+    std::map<types::Symbol, types::Decimal> AdoptedPositions() const override {
+        return adopted_positions;
+    }
+    std::optional<std::map<types::Symbol, types::Decimal>> HeldPositions()
+        const override {
+        return held_positions;
+    }
+
+    void OnStart(strategy::Context& ctx) override {
+        saved_ctx = &ctx;
+        log_prefix_on_start = std::string(ctx.Log().Prefix());
+        if (on_start) {
+            on_start(ctx);
+        }
+        started = true;
+    }
+
+    void OnBar(strategy::Context& ctx, const types::Symbol& sym, Timeframe tf,
+               const types::Bar& bar) override {
+        bars_seen.emplace_back(sym, tf, bar.open_time);
+        last_window_size = ctx.Bars(sym, tf).size();
+        if (on_bar) {
+            on_bar(ctx, sym, tf, bar);
+        }
+    }
+
+    void OnQuote(strategy::Context& ctx, const types::Quote& q) override {
+        quotes_seen.push_back(q.symbol);
+        if (on_quote) {
+            on_quote(ctx, q);
+        }
+    }
+
+    void OnFill(strategy::Context& ctx, const types::Fill& f) override {
+        fills_seen.push_back(f.fill_id);
+        if (on_fill) {
+            on_fill(ctx, f);
+        }
+    }
+
+    void OnOrderUpdate(strategy::Context& ctx,
+                       const types::OrderStatus& st) override {
+        updates_seen.emplace_back(st.order_id, st.state);
+        if (on_update) {
+            on_update(ctx, st);
+        }
+    }
+
+    void OnTimer(strategy::Context& ctx) override {
+        ++timers_seen;
+        if (on_timer) {
+            on_timer(ctx);
+        }
+    }
+
+    void OnSessionOpen(strategy::Context& ctx) override {
+        ++session_opens;
+        if (on_session_open) {
+            on_session_open(ctx);
+        }
+    }
+
+    void OnSessionClosing(strategy::Context& ctx,
+                          types::Timestamp close) override {
+        ++session_closings;
+        if (on_session_closing) {
+            on_session_closing(ctx, close);
+        }
+    }
+
+    void OnStop(strategy::Context& ctx) override {
+        stopped = true;
+        if (on_stop) {
+            on_stop(ctx);
+        }
+    }
+
+    std::string mName;
+    Requirements requirements;
+    std::map<types::Symbol, types::Decimal> adopted_positions;
+    std::optional<std::map<types::Symbol, types::Decimal>> held_positions;
+
+    strategy::Context* saved_ctx = nullptr;
+    std::string log_prefix_on_start;
+    bool started = false;
+    bool stopped = false;
+    int timers_seen = 0;
+    int session_opens = 0;
+    int session_closings = 0;
+    std::size_t last_window_size = 0;
+    std::vector<std::tuple<types::Symbol, Timeframe, types::Timestamp>>
+        bars_seen;
+    std::vector<types::Symbol> quotes_seen;
+    std::vector<std::string> fills_seen;
+    std::vector<std::pair<std::string, types::OrderState>> updates_seen;
+
+    std::function<void(strategy::Context&)> on_start;
+    std::function<void(strategy::Context&, const types::Symbol&, Timeframe,
+                       const types::Bar&)>
+        on_bar;
+    std::function<void(strategy::Context&, const types::Quote&)> on_quote;
+    std::function<void(strategy::Context&, const types::Fill&)> on_fill;
+    std::function<void(strategy::Context&, const types::OrderStatus&)>
+        on_update;
+    std::function<void(strategy::Context&)> on_timer;
+    std::function<void(strategy::Context&)> on_session_open;
+    std::function<void(strategy::Context&, types::Timestamp)>
+        on_session_closing;
+    std::function<void(strategy::Context&)> on_stop;
+};
+
+TEST(RunnerTestMultiSlot, PerSymbolRunIdOnPaperBinanceUSAndKraken) {
+    using kestrel::testing::D;
+    using kestrel::testing::QueryValue;
+    using kestrel::testing::RoutedHttp;
+
+    // 1. PaperTradingVenue::SetSymbolRunId & DefaultQuoteAsset().
+    {
+        auto ds = std::make_shared<MultiSlotDataSource>();
+        trading::PaperOptions popts;
+        popts.default_quote_asset = "USDT";
+        popts.initial_balances = {{"USD", D("100000")}, {"USDT", D("100000")}};
+        trading::PaperTradingVenue paper(ds, popts);
+        EXPECT_EQ(paper.DefaultQuoteAsset(), "USDT");
+
+        paper.SetRunId(10);
+        paper.SetSymbolRunId("btc-usd", 101);
+        paper.SetSymbolRunId("ETH/USD", 202);
+
+        for (const char* sym : {"BTC/USD", "ETH/USD", "SOL/USD"}) {
+            types::Quote q;
+            q.symbol = sym;
+            q.bid = D("100");
+            q.ask = D("101");
+            paper.OnQuote(q);
+        }
+
+        types::OrderRequest req;
+        req.side = Side::kBuy;
+        req.type = OrderType::kLimit;
+        req.quantity = D("1");
+        req.limit_price = D("90");
+
+        req.symbol = "BTC/USD";
+        auto ack_btc = paper.PlaceOrder(req);
+        ASSERT_OK(ack_btc);
+        EXPECT_TRUE(ack_btc->order_id.starts_with("PAPER-101-O"))
+            << ack_btc->order_id;
+
+        req.symbol = "ETH/USD";
+        auto ack_eth = paper.PlaceOrder(req);
+        ASSERT_OK(ack_eth);
+        EXPECT_TRUE(ack_eth->order_id.starts_with("PAPER-202-O"))
+            << ack_eth->order_id;
+
+        req.symbol = "SOL/USD";
+        auto ack_sol = paper.PlaceOrder(req);
+        ASSERT_OK(ack_sol);
+        EXPECT_TRUE(ack_sol->order_id.starts_with("PAPER-10-O"))
+            << ack_sol->order_id;
+
+        types::OcoRequest oco;
+        oco.symbol = "BTC/USD";
+        oco.side = Side::kBuy;
+        oco.quantity = D("1");
+        oco.limit_price = D("95");
+        oco.stop_price = D("105");
+        auto oco_ack = paper.PlaceOco(oco);
+        ASSERT_OK(oco_ack);
+        EXPECT_TRUE(oco_ack->limit.order_id.starts_with("PAPER-101-O"))
+            << oco_ack->limit.order_id;
+        auto open_st = paper.GetOrder(oco_ack->limit.order_id);
+        ASSERT_OK(open_st);
+        EXPECT_TRUE(open_st->oco_id.starts_with("PAPER-101-OCO"))
+            << open_st->oco_id;
+    }
+
+    // 2. BinanceUSTradingVenue::SetSymbolRunId & OwnsClientOrderId.
+    {
+        class RulesDs : public FakeDataSource {
+           public:
+            types::Result<types::SymbolInfo> GetSymbolInfo(
+                const types::Symbol& sym) override {
+                return types::SymbolInfo{sym, D("0.01"), D("0.001"), D("0.001"),
+                                         D("1")};
+            }
+        };
+        constexpr std::int64_t kNowMs = 1'700'000'000'000;
+        auto http = std::make_shared<RoutedHttp>();
+        http->Push("/api/v3/time",
+                   "{\"serverTime\":" + std::to_string(kNowMs) + "}");
+        trading::BinanceUSApi::Options bopts;
+        bopts.clock = [] { return types::FromEpochMillis(kNowMs); };
+        bopts.weight_per_second = 100'000;
+        bopts.weight_burst = 100'000;
+        bopts.orders_per_second = 100'000;
+        bopts.order_burst = 100'000;
+
+        trading::BinanceUSTradingVenue binance(
+            config::BinanceUSCredentials{"key", "secret"},
+            std::make_shared<RulesDs>(), {"BTC/USDT", "ETH/USDT", "SOL/USDT"},
+            http, bopts);
+        binance.SetRunId(10);
+        binance.SetSymbolRunId("btc-usdt", 101);
+        binance.SetSymbolRunId("ETH/USDT", 202);
+
+        auto push_order_reply = [&](const std::string& native_sym, int id) {
+            http->PushBodyFn(
+                "/api/v3/order", [=](const net::HttpRequest& r) -> std::string {
+                    const std::string cid =
+                        QueryValue(r.raw_query, "newClientOrderId");
+                    return "{\"symbol\":\"" + native_sym +
+                           "\",\"orderId\":" + std::to_string(id) +
+                           ",\"clientOrderId\":\"" + cid +
+                           "\",\"price\":\"90.00\",\"origQty\":\"1.000\","
+                           "\"executedQty\":\"0.000\","
+                           "\"cummulativeQuoteQty\":\"0.00\","
+                           "\"status\":\"NEW\",\"timeInForce\":\"GTC\","
+                           "\"type\":\"LIMIT\",\"side\":\"BUY\","
+                           "\"stopPrice\":\"0.00\",\"transactTime\":1700000000"
+                           "000}";
+                });
+        };
+
+        push_order_reply("BTCUSDT", 1);
+        types::OrderRequest req;
+        req.symbol = "BTC/USDT";
+        req.side = Side::kBuy;
+        req.type = OrderType::kLimit;
+        req.quantity = D("1");
+        req.limit_price = D("90");
+        auto ack1 = binance.PlaceOrder(req);
+        ASSERT_OK(ack1);
+        EXPECT_TRUE(ack1->client_order_id.starts_with("kst-101-"))
+            << ack1->client_order_id;
+
+        http->Push("/api/v3/order/test", "{}");
+        req.symbol = "ETH/USDT";
+        ASSERT_OK(binance.TestOrder(req));
+        const auto test_reqs = http->To("/api/v3/order/test");
+        ASSERT_EQ(test_reqs.size(), 1u);
+        const std::string eth_cid =
+            QueryValue(test_reqs[0].raw_query, "newClientOrderId");
+        EXPECT_TRUE(eth_cid.starts_with("kst-202-")) << eth_cid;
+
+        push_order_reply("SOLUSDT", 2);
+        req.symbol = "SOL/USDT";
+        auto ack3 = binance.PlaceOrder(req);
+        ASSERT_OK(ack3);
+        EXPECT_TRUE(ack3->client_order_id.starts_with("kst-10-"))
+            << ack3->client_order_id;
+
+        http->PushBodyFn(
+            "/api/v3/order/oco", [](const net::HttpRequest& r) -> std::string {
+                const std::string lim_cid =
+                    QueryValue(r.raw_query, "limitClientOrderId");
+                const std::string stp_cid =
+                    QueryValue(r.raw_query, "stopClientOrderId");
+                const std::string lst_cid =
+                    QueryValue(r.raw_query, "listClientOrderId");
+                EXPECT_TRUE(lst_cid.starts_with("kst-101-")) << lst_cid;
+                return "{\"orderListId\":55,\"listClientOrderId\":\"" +
+                       lst_cid +
+                       "\",\"symbol\":\"BTCUSDT\",\"orders\":["
+                       "{\"symbol\":\"BTCUSDT\",\"orderId\":11,"
+                       "\"clientOrderId\":\"" +
+                       lim_cid +
+                       "\"},{\"symbol\":\"BTCUSDT\",\"orderId\":12,"
+                       "\"clientOrderId\":\"" +
+                       stp_cid +
+                       "\"}],\"orderReports\":["
+                       "{\"symbol\":\"BTCUSDT\",\"orderId\":11,"
+                       "\"orderListId\":55,\"clientOrderId\":\"" +
+                       lim_cid +
+                       "\",\"transactTime\":1700000000000,\"price\":\"90.00\","
+                       "\"origQty\":\"1.000\",\"executedQty\":\"0.000\","
+                       "\"cummulativeQuoteQty\":\"0.00\",\"status\":\"NEW\","
+                       "\"timeInForce\":\"GTC\",\"type\":\"LIMIT_MAKER\","
+                       "\"side\":\"BUY\"},"
+                       "{\"symbol\":\"BTCUSDT\",\"orderId\":12,"
+                       "\"orderListId\":55,\"clientOrderId\":\"" +
+                       stp_cid +
+                       "\",\"transactTime\":1700000000000,\"price\":\"0.00\","
+                       "\"origQty\":\"1.000\",\"executedQty\":\"0.000\","
+                       "\"cummulativeQuoteQty\":\"0.00\",\"status\":\"NEW\","
+                       "\"timeInForce\":\"GTC\",\"type\":\"STOP_LOSS\","
+                       "\"side\":\"BUY\",\"stopPrice\":\"110.00\"}]}";
+            });
+        types::OcoRequest oco;
+        oco.symbol = "BTC/USDT";
+        oco.side = Side::kBuy;
+        oco.quantity = D("1");
+        oco.limit_price = D("90");
+        oco.stop_price = D("110");
+        auto oco_ack = binance.PlaceOco(oco);
+        ASSERT_OK(oco_ack);
+        EXPECT_TRUE(oco_ack->limit.client_order_id.starts_with("kst-101-"));
+        EXPECT_TRUE(oco_ack->stop.client_order_id.starts_with("kst-101-"));
+
+        EXPECT_TRUE(binance.OwnsClientOrderId(ack1->client_order_id));
+        EXPECT_TRUE(binance.OwnsClientOrderId(eth_cid));
+        EXPECT_TRUE(binance.OwnsClientOrderId(ack3->client_order_id));
+        EXPECT_FALSE(binance.OwnsClientOrderId("kst-999-zzzz-1"));
+    }
+
+    // 3. KrakenTradingVenue::SetSymbolRunId & OwnsClientOrderId.
+    {
+        constexpr const char* kKrakenSecret =
+            "kQH5HW/8p1uGOVjbgWA7FunAmGO8lsSUXNsu3eow76sz84Q18fWxnyRzBHCd3pd5nE"
+            "9qa99HAZtuZuj6F1huXg==";
+        auto http = std::make_shared<RoutedHttp>();
+        auto ds = std::make_shared<MultiSlotDataSource>();
+        trading::KrakenTradingVenue::Options kopts;
+        kopts.rest_base_url = "https://api.kraken.test";
+        kopts.counter_per_second = 10'000;
+        kopts.counter_burst = 10'000;
+        kopts.orders_per_second = 10'000;
+        kopts.order_burst = 10'000;
+        kopts.clock = [] {
+            return types::FromEpochMillis(1'700'000'000'123);
+        };
+
+        trading::KrakenTradingVenue kraken(
+            config::KrakenCredentials{"kraken-key", kKrakenSecret}, ds,
+            {"BTC/USD", "ETH/USD", "SOL/USD"}, http, kopts);
+        kraken.SetRunId(10);
+        kraken.SetSymbolRunId("btc-usd", 101);
+        kraken.SetSymbolRunId("ETH/USD", 202);
+
+        auto form_val = [](std::string_view body, std::string_view key) {
+            while (!body.empty()) {
+                const auto amp = body.find('&');
+                const auto part = body.substr(0, amp);
+                const auto eq = part.find('=');
+                if (eq != std::string_view::npos &&
+                    util::UrlDecode(part.substr(0, eq)) == key) {
+                    return util::UrlDecode(part.substr(eq + 1));
+                }
+                if (amp == std::string_view::npos) {
+                    break;
+                }
+                body.remove_prefix(amp + 1);
+            }
+            return std::string{};
+        };
+
+        http->Push("/0/private/AddOrder",
+                   "{\"error\":[],\"result\":{\"txid\":[\"O-BTC-1\"]}}");
+        types::OrderRequest req;
+        req.symbol = "BTC/USD";
+        req.side = Side::kBuy;
+        req.type = OrderType::kLimit;
+        req.quantity = D("1");
+        req.limit_price = D("90");
+        auto k_btc = kraken.PlaceOrder(req);
+        ASSERT_OK(k_btc);
+        EXPECT_TRUE(k_btc->client_order_id.starts_with("kst-101-"))
+            << k_btc->client_order_id;
+        EXPECT_LE(k_btc->client_order_id.size(), 18u);
+
+        http->Push("/0/private/AddOrder",
+                   "{\"error\":[],\"result\":{\"descr\":{\"order\":\"ok\"}}}");
+        req.symbol = "ETH/USD";
+        ASSERT_OK(kraken.TestOrder(req));
+        ASSERT_EQ(http->requests.size(), 2u);
+        const std::string k_eth_cid =
+            form_val(http->requests[1].body, "cl_ord_id");
+        EXPECT_TRUE(k_eth_cid.starts_with("kst-202-")) << k_eth_cid;
+
+        http->Push("/0/private/AddOrder",
+                   "{\"error\":[],\"result\":{\"txid\":[\"O-SOL-1\"]}}");
+        req.symbol = "SOL/USD";
+        auto k_sol = kraken.PlaceOrder(req);
+        ASSERT_OK(k_sol);
+        EXPECT_TRUE(k_sol->client_order_id.starts_with("kst-10-"))
+            << k_sol->client_order_id;
+
+        EXPECT_TRUE(kraken.OwnsClientOrderId(k_btc->client_order_id));
+        EXPECT_TRUE(kraken.OwnsClientOrderId(k_eth_cid));
+        EXPECT_TRUE(kraken.OwnsClientOrderId(k_sol->client_order_id));
+        EXPECT_FALSE(kraken.OwnsClientOrderId("kst-999-zzzz-1"));
+    }
+}
+
+TEST(RunnerTestMultiSlot, ValidatesSlotsAndDisjointSymbolsAndBaseAssets) {
+    auto ds = std::make_shared<MultiSlotDataSource>();
+    ds->history = {BarAt(3), BarAt(4)};
+    auto rv = std::make_shared<RecordingVenue>();
+
+    // 1. Empty slots vector.
+    {
+        strategy::Runner r(ds, rv, std::vector<strategy::RunnerSlot>{}, {},
+                           [] { return Hour(5); });
+        const auto res = r.Begin();
+        ASSERT_FALSE(res.has_value());
+        EXPECT_EQ(res.error().category, ErrorCategory::kInvalidArgument);
+    }
+
+    // 2. Null strategy pointer in a slot.
+    {
+        std::vector<strategy::RunnerSlot> slots;
+        slots.push_back(strategy::RunnerSlot{"null_slot", nullptr, {}, {}});
+        strategy::Runner r(ds, rv, std::move(slots), {},
+                           [] { return Hour(5); });
+        const auto res = r.Begin();
+        ASSERT_FALSE(res.has_value());
+        EXPECT_EQ(res.error().category, ErrorCategory::kInvalidArgument);
+    }
+
+    // 3. Empty Needs().symbols.
+    {
+        Requirements req;
+        req.bar_timeframes = {Timeframe::kH1};
+        std::vector<strategy::RunnerSlot> slots;
+        slots.push_back(strategy::RunnerSlot{
+            "no_sym", std::make_unique<ProbeSlotStrategy>("p", req), {}, {}});
+        strategy::Runner r(ds, rv, std::move(slots), {},
+                           [] { return Hour(5); });
+        const auto res = r.Begin();
+        ASSERT_FALSE(res.has_value());
+        EXPECT_EQ(res.error().category, ErrorCategory::kInvalidArgument);
+    }
+
+    // 4. Subscribes to neither quotes nor bars.
+    {
+        Requirements req;
+        req.symbols = {"BTC/USD"};
+        std::vector<strategy::RunnerSlot> slots;
+        slots.push_back(strategy::RunnerSlot{
+            "no_feed", std::make_unique<ProbeSlotStrategy>("p", req), {}, {}});
+        strategy::Runner r(ds, rv, std::move(slots), {},
+                           [] { return Hour(5); });
+        const auto res = r.Begin();
+        ASSERT_FALSE(res.has_value());
+        EXPECT_EQ(res.error().category, ErrorCategory::kInvalidArgument);
+    }
+
+    // 5. Duplicate normalized symbol ("BTC/USD" vs "btc-usd").
+    {
+        Requirements req_a;
+        req_a.symbols = {"BTC/USD"};
+        req_a.bar_timeframes = {Timeframe::kH1};
+        Requirements req_b;
+        req_b.symbols = {"btc-usd"};
+        req_b.bar_timeframes = {Timeframe::kH1};
+        std::vector<strategy::RunnerSlot> slots;
+        slots.push_back(strategy::RunnerSlot{
+            "a", std::make_unique<ProbeSlotStrategy>("a", req_a), {}, {}});
+        slots.push_back(strategy::RunnerSlot{
+            "b", std::make_unique<ProbeSlotStrategy>("b", req_b), {}, {}});
+        strategy::Runner r(ds, rv, std::move(slots), {},
+                           [] { return Hour(5); });
+        const auto res = r.Begin();
+        ASSERT_FALSE(res.has_value());
+        EXPECT_EQ(res.error().category, ErrorCategory::kInvalidArgument);
+    }
+
+    // 6. Shared pair base asset ("BTC/USD" vs "BTC/USDT").
+    {
+        Requirements req_a;
+        req_a.symbols = {"BTC/USD"};
+        req_a.bar_timeframes = {Timeframe::kH1};
+        Requirements req_b;
+        req_b.symbols = {"BTC/USDT"};
+        req_b.bar_timeframes = {Timeframe::kH1};
+        std::vector<strategy::RunnerSlot> slots;
+        slots.push_back(strategy::RunnerSlot{
+            "btc_usd", std::make_unique<ProbeSlotStrategy>("a", req_a), {},
+            {}});
+        slots.push_back(strategy::RunnerSlot{
+            "btc_usdt", std::make_unique<ProbeSlotStrategy>("b", req_b), {},
+            {}});
+        strategy::Runner r(ds, rv, std::move(slots), {},
+                           [] { return Hour(5); });
+        const auto res = r.Begin();
+        ASSERT_FALSE(res.has_value());
+        EXPECT_EQ(res.error().category, ErrorCategory::kInvalidArgument);
+    }
+
+    // 6b. One slot's quote is another's base ("ETH/BTC" beside "BTC/USD").
+    {
+        Requirements req_a;
+        req_a.symbols = {"ETH/BTC"};
+        req_a.bar_timeframes = {Timeframe::kH1};
+        Requirements req_b;
+        req_b.symbols = {"BTC/USD"};
+        req_b.bar_timeframes = {Timeframe::kH1};
+        std::vector<strategy::RunnerSlot> slots;
+        slots.push_back(strategy::RunnerSlot{
+            "eth_btc", std::make_unique<ProbeSlotStrategy>("a", req_a), {},
+            {}});
+        slots.push_back(strategy::RunnerSlot{
+            "btc_usd", std::make_unique<ProbeSlotStrategy>("b", req_b), {},
+            {}});
+        strategy::Runner r(ds, rv, std::move(slots), {},
+                           [] { return Hour(5); });
+        const auto res = r.Begin();
+        ASSERT_FALSE(res.has_value());
+        EXPECT_EQ(res.error().category, ErrorCategory::kInvalidArgument);
+        EXPECT_NE(res.error().message.find("quotes in BTC"), std::string::npos)
+            << res.error().message;
+    }
+
+    // 7. Empty or duplicate resolved slot labels in multi-slot mode.
+    {
+        Requirements req_a;
+        req_a.symbols = {"BTC/USD"};
+        req_a.bar_timeframes = {Timeframe::kH1};
+        std::vector<strategy::RunnerSlot> empty_lbl;
+        empty_lbl.push_back(strategy::RunnerSlot{
+            "", std::make_unique<ProbeSlotStrategy>("", req_a), {}, {}});
+        strategy::Runner r_empty(ds, rv, std::move(empty_lbl), {},
+                                 [] { return Hour(5); });
+        const auto res_empty = r_empty.Begin();
+        ASSERT_FALSE(res_empty.has_value());
+        EXPECT_EQ(res_empty.error().category, ErrorCategory::kInvalidArgument);
+
+        Requirements req_b;
+        req_b.symbols = {"ETH/USD"};
+        req_b.bar_timeframes = {Timeframe::kH1};
+        std::vector<strategy::RunnerSlot> dup_lbl;
+        dup_lbl.push_back(strategy::RunnerSlot{
+            "", std::make_unique<ProbeSlotStrategy>("mr", req_a), {}, {}});
+        dup_lbl.push_back(strategy::RunnerSlot{
+            "", std::make_unique<ProbeSlotStrategy>("mr", req_b), {}, {}});
+        strategy::Runner r_dup(ds, rv, std::move(dup_lbl), {},
+                               [] { return Hour(5); });
+        const auto res_dup = r_dup.Begin();
+        ASSERT_FALSE(res_dup.has_value());
+        EXPECT_EQ(res_dup.error().category, ErrorCategory::kInvalidArgument);
+    }
+}
+
+// A slot trades and sees only its own symbols: it cannot place on, cancel,
+// or read a sibling's orders, fills or positions, and a faulted slot's venue
+// refuses new orders while its siblings trade on.
+TEST(RunnerTestMultiSlot, ScopedVenueKeepsEachSlotToItsOwnSymbols) {
+    using kestrel::testing::D;
+    auto ds = std::make_shared<MultiSlotDataSource>();
+    types::Bar b300 = BarAt(4);
+    b300.open = b300.high = b300.low = b300.close = D("300");
+    ds->history = {b300};
+    auto rv = std::make_shared<RecordingVenue>();
+    rv->balances = {types::Balance{"USD", D("10000"), D("10000"), D("0")}};
+
+    Requirements req_a;
+    req_a.symbols = {"BTC/USD"};
+    req_a.bar_timeframes = {Timeframe::kH1};
+    req_a.warmup_bars = 1;
+    Requirements req_b = req_a;
+    req_b.symbols = {"ETH/USD"};
+    auto sa_own = std::make_unique<ProbeSlotStrategy>("sa", req_a);
+    auto sb_own = std::make_unique<ProbeSlotStrategy>("sb", req_b);
+    auto* sa = sa_own.get();
+    auto* sb = sb_own.get();
+    std::vector<strategy::RunnerSlot> slots;
+    slots.push_back(strategy::RunnerSlot{"slot_a", std::move(sa_own), {}, {}});
+    slots.push_back(strategy::RunnerSlot{"slot_b", std::move(sb_own), {}, {}});
+    strategy::Runner r(ds, rv, std::move(slots), {}, [] { return Hour(5); });
+    ASSERT_OK(r.Begin());
+
+    types::OrderRequest btc;
+    btc.symbol = "BTC/USD";
+    btc.type = OrderType::kLimit;
+    btc.quantity = D("1");
+    btc.limit_price = D("1000");
+
+    // Slot b may not place on slot a's symbol: refused before the venue.
+    const int attempts = rv->attempts;
+    auto foreign = sb->saved_ctx->Venue().PlaceOrder(btc);
+    ASSERT_FALSE(foreign);
+    EXPECT_EQ(foreign.error().category, ErrorCategory::kRejected);
+    EXPECT_EQ(rv->attempts, attempts);
+
+    auto own = sa->saved_ctx->Venue().PlaceOrder(btc);
+    ASSERT_OK(own);
+    types::OrderStatus own_status;
+    own_status.order_id = own->order_id;
+    own_status.symbol = "BTC/USD";
+    own_status.state = types::OrderState::kNew;
+    rv->order_states[own->order_id] = own_status;
+
+    // Slot b can neither cancel nor read it.
+    auto cancel = sb->saved_ctx->Venue().CancelOrder(own->order_id);
+    ASSERT_FALSE(cancel);
+    EXPECT_EQ(cancel.error().category, ErrorCategory::kNotFound);
+    EXPECT_TRUE(rv->cancels.empty());
+    auto read = sb->saved_ctx->Venue().GetOrder(own->order_id);
+    ASSERT_FALSE(read);
+    EXPECT_EQ(read.error().category, ErrorCategory::kNotFound);
+    ASSERT_OK(sa->saved_ctx->Venue().GetOrder(own->order_id));
+
+    // Each slot's own reserve, B_self = R_i(Q), for SpotBook.
+    auto ra = sa->saved_ctx->OwnBuyReserve("USD");
+    auto rb = sb->saved_ctx->OwnBuyReserve("USD");
+    ASSERT_OK(ra);
+    ASSERT_OK(rb);
+    EXPECT_EQ(*ra, D("1000"));
+    EXPECT_EQ(*rb, D("0"));
+
+    // Fills and positions: each slot sees its own symbols only.
+    types::Fill fa;
+    fa.fill_id = "fa";
+    fa.symbol = "BTC/USD";
+    fa.time = Hour(5);
+    types::Fill fb = fa;
+    fb.fill_id = "fb";
+    fb.symbol = "ETH/USD";
+    rv->fills = {fa, fb};
+    rv->positions = {types::Position{"BTC/USD", D("1"), D("300"), {}},
+                     types::Position{"ETH/USD", D("2"), D("300"), {}}};
+    auto fills_b = sb->saved_ctx->Venue().GetFills(Hour(0));
+    ASSERT_OK(fills_b);
+    for (const auto& f : *fills_b) {
+        EXPECT_EQ(f.symbol, "ETH/USD");
+    }
+    auto pos_b = sb->saved_ctx->Venue().GetPositions();
+    ASSERT_OK(pos_b);
+    ASSERT_EQ(pos_b->size(), 1u);
+    EXPECT_EQ((*pos_b)[0].symbol, "ETH/USD");
+
+    // Slot a throws: its venue refuses from then on, slot b still trades.
+    sa->on_bar = [](strategy::Context&, const types::Symbol&, Timeframe,
+                    const types::Bar&) { throw std::runtime_error("boom"); };
+    ds->EmitBar("BTC/USD", Timeframe::kH1, BarAt(5));
+    r.Drain();
+    auto halted = sa->saved_ctx->Venue().PlaceOrder(btc);
+    ASSERT_FALSE(halted);
+    EXPECT_NE(halted.error().message.find("halted"), std::string::npos);
+    types::OrderRequest eth = btc;
+    eth.symbol = "ETH/USD";
+    EXPECT_TRUE(sb->saved_ctx->Venue().PlaceOrder(eth).has_value());
+    r.End();
+}
+
+// A market buy no price is known for reserves the whole quote asset until it
+// resolves, instead of nothing, so no slot spends cash it may need.
+TEST(RunnerTestMultiSlot, UnpricedMarketBuyHoldsBackItsQuoteAsset) {
+    using kestrel::testing::D;
+    auto ds = std::make_shared<MultiSlotDataSource>();  // no bars: no price
+    auto rv = std::make_shared<RecordingVenue>();
+    rv->balances = {types::Balance{"USD", D("10000"), D("10000"), D("0")}};
+
+    Requirements req_a;
+    req_a.symbols = {"BTC/USD"};
+    req_a.bar_timeframes = {Timeframe::kH1};
+    Requirements req_b = req_a;
+    req_b.symbols = {"ETH/USD"};
+    auto sa_own = std::make_unique<ProbeSlotStrategy>("sa", req_a);
+    auto sb_own = std::make_unique<ProbeSlotStrategy>("sb", req_b);
+    auto* sa = sa_own.get();
+    auto* sb = sb_own.get();
+    std::vector<strategy::RunnerSlot> slots;
+    slots.push_back(strategy::RunnerSlot{"slot_a", std::move(sa_own), {}, {}});
+    slots.push_back(strategy::RunnerSlot{"slot_b", std::move(sb_own), {}, {}});
+    strategy::Runner r(ds, rv, std::move(slots), {}, [] { return Hour(5); });
+    ASSERT_OK(r.Begin());
+
+    types::OrderRequest mkt;
+    mkt.symbol = "BTC/USD";
+    mkt.type = OrderType::kMarket;
+    mkt.quantity = D("1");
+    ASSERT_OK(sa->saved_ctx->Venue().PlaceOrder(mkt));  // acked kNew
+
+    auto bals = sb->saved_ctx->Venue().GetBalances();
+    ASSERT_OK(bals);
+    ASSERT_EQ(bals->size(), 1u);
+    EXPECT_EQ((*bals)[0].available, D("0"));
+    EXPECT_EQ((*bals)[0].locked, D("10000"));
+    auto own = sa->saved_ctx->OwnBuyReserve("USD");
+    ASSERT_FALSE(own);
+    EXPECT_EQ(own.error().category, ErrorCategory::kNotFound);
+    auto other = sb->saved_ctx->OwnBuyReserve("USD");
+    ASSERT_OK(other);
+    EXPECT_EQ(*other, D("0"));
+    r.End();
+}
+
+TEST(RunnerTestMultiSlot, ReservedCashOverlayAcrossOrderTypesPaperAndShorts) {
+    using kestrel::testing::D;
+
+    // 1. Non-locking venue: kLimit, kStop, buy OCO, deferred kMarket,
+    // immediate kFilled kMarket exclusion, and unanswered buy placement.
+    {
+        auto ds = std::make_shared<MultiSlotDataSource>();
+        types::Bar b300 = BarAt(4);
+        b300.open = b300.high = b300.low = b300.close = D("300");
+        ds->history = {b300};
+
+        auto rv = std::make_shared<RecordingVenue>();
+        rv->oco = true;
+        rv->balances = {types::Balance{"USD", D("10000"), D("10000"), D("0")}};
+
+        Requirements req_a;
+        req_a.symbols = {"BTC/USD"};
+        req_a.bar_timeframes = {Timeframe::kH1};
+        req_a.warmup_bars = 1;
+        Requirements req_b;
+        req_b.symbols = {"ETH/USD"};
+        req_b.bar_timeframes = {Timeframe::kH1};
+        req_b.warmup_bars = 1;
+        Requirements req_c;
+        req_c.symbols = {"SOL/USD"};
+        req_c.bar_timeframes = {Timeframe::kH1};
+        req_c.warmup_bars = 1;
+
+        auto sa_own = std::make_unique<ProbeSlotStrategy>("sa", req_a);
+        auto sb_own = std::make_unique<ProbeSlotStrategy>("sb", req_b);
+        auto sc_own = std::make_unique<ProbeSlotStrategy>("sc", req_c);
+        auto* sa = sa_own.get();
+        auto* sb = sb_own.get();
+        auto* sc = sc_own.get();
+
+        std::vector<strategy::RunnerSlot> slots;
+        slots.push_back(
+            strategy::RunnerSlot{"slot_a", std::move(sa_own), {}, {}});
+        slots.push_back(
+            strategy::RunnerSlot{"slot_b", std::move(sb_own), {}, {}});
+        slots.push_back(
+            strategy::RunnerSlot{"slot_c", std::move(sc_own), {}, {}});
+
+        strategy::Runner r(ds, rv, std::move(slots), {},
+                           [] { return Hour(5); });
+        ASSERT_OK(r.Begin());
+
+        auto check_usd = [&](strategy::Context* ctx, const char* exp_avail,
+                             const char* exp_locked, const char* exp_total) {
+            auto bals = ctx->Venue().GetBalances();
+            ASSERT_OK(bals);
+            ASSERT_EQ(bals->size(), 1u);
+            EXPECT_EQ((*bals)[0].available, D(exp_avail));
+            EXPECT_EQ((*bals)[0].locked, D(exp_locked));
+            EXPECT_EQ((*bals)[0].total, D(exp_total));
+        };
+
+        // Limit buy 1 BTC @ 1000 -> R = 1000.
+        types::OrderRequest lim;
+        lim.symbol = "BTC/USD";
+        lim.side = Side::kBuy;
+        lim.type = OrderType::kLimit;
+        lim.quantity = D("1");
+        lim.limit_price = D("1000");
+        ASSERT_OK(sa->saved_ctx->Venue().PlaceOrder(lim));
+        check_usd(sa->saved_ctx, "9000", "1000", "10000");
+        check_usd(sb->saved_ctx, "9000", "1000", "10000");
+
+        // Stop buy 2 ETH @ 500 -> R += 1000 => 2000.
+        types::OrderRequest stp;
+        stp.symbol = "ETH/USD";
+        stp.side = Side::kBuy;
+        stp.type = OrderType::kStop;
+        stp.quantity = D("2");
+        stp.stop_price = D("500");
+        ASSERT_OK(sb->saved_ctx->Venue().PlaceOrder(stp));
+        check_usd(sa->saved_ctx, "8000", "2000", "10000");
+
+        // Buy OCO 1 BTC (limit 900, stop 1200) -> reserves 1 * max(900, 1200)
+        // = 1200 ONCE => R = 3200.
+        types::OcoRequest oco;
+        oco.symbol = "BTC/USD";
+        oco.side = Side::kBuy;
+        oco.quantity = D("1");
+        oco.limit_price = D("900");
+        oco.stop_price = D("1200");
+        ASSERT_OK(sa->saved_ctx->Venue().PlaceOco(oco));
+        check_usd(sb->saved_ctx, "6800", "3200", "10000");
+
+        // Deferred market buy 1 SOL (ack_state = kNew) at ref price 300 ->
+        // R += 300 => 3500.
+        types::OrderRequest mkt_def;
+        mkt_def.symbol = "SOL/USD";
+        mkt_def.side = Side::kBuy;
+        mkt_def.type = OrderType::kMarket;
+        mkt_def.quantity = D("1");
+        ASSERT_OK(sc->saved_ctx->Venue().PlaceOrder(mkt_def));
+        check_usd(sa->saved_ctx, "6500", "3500", "10000");
+
+        // Immediate kFilled market buy -> excluded from R_all (venue already
+        // deducted 200 from total/available).
+        rv->ack_state = types::OrderState::kFilled;
+        rv->balances = {types::Balance{"USD", D("9800"), D("9800"), D("0")}};
+        ASSERT_OK(sc->saved_ctx->Venue().PlaceOrder(mkt_def));
+        rv->ack_state = types::OrderState::kNew;
+        check_usd(sa->saved_ctx, "6300", "3500", "9800");
+
+        // Unanswered limit buy (kTimeout -> MayHaveTakenEffect) 1 ETH @ 400 ->
+        // R += 400 => 3900, available = 9800 - 3900 = 5900.
+        rv->reject_category = ErrorCategory::kTimeout;
+        types::OrderRequest unans;
+        unans.symbol = "ETH/USD";
+        unans.side = Side::kBuy;
+        unans.type = OrderType::kLimit;
+        unans.quantity = D("1");
+        unans.limit_price = D("400");
+        EXPECT_FALSE(sb->saved_ctx->Venue().PlaceOrder(unans).has_value());
+        rv->reject_category.reset();
+        check_usd(sa->saved_ctx, "5900", "3900", "9800");
+
+        r.End();
+    }
+
+    // 2. PaperTradingVenue non-double-subtraction.
+    {
+        auto ds = std::make_shared<MultiSlotDataSource>();
+        ds->history = {BarAt(4)};
+        trading::PaperOptions popts;
+        popts.initial_balances = {{"USD", D("10000")}};
+        auto paper = std::make_shared<trading::PaperTradingVenue>(ds, popts);
+        types::Quote q_btc;
+        q_btc.symbol = "BTC/USD";
+        q_btc.bid = D("100");
+        q_btc.ask = D("101");
+        paper->OnQuote(q_btc);
+
+        Requirements req_a;
+        req_a.symbols = {"BTC/USD"};
+        req_a.bar_timeframes = {Timeframe::kH1};
+        req_a.warmup_bars = 1;
+        Requirements req_b;
+        req_b.symbols = {"ETH/USD"};
+        req_b.bar_timeframes = {Timeframe::kH1};
+        req_b.warmup_bars = 1;
+
+        auto sa_own = std::make_unique<ProbeSlotStrategy>("sa", req_a);
+        auto sb_own = std::make_unique<ProbeSlotStrategy>("sb", req_b);
+        auto* sa = sa_own.get();
+        auto* sb = sb_own.get();
+        std::vector<strategy::RunnerSlot> slots;
+        slots.push_back(
+            strategy::RunnerSlot{"a", std::move(sa_own), {}, {}});
+        slots.push_back(
+            strategy::RunnerSlot{"b", std::move(sb_own), {}, {}});
+
+        strategy::Runner r(ds, paper, std::move(slots), {},
+                           [] { return Hour(5); });
+        ASSERT_OK(r.Begin());
+
+        types::OrderRequest lim;
+        lim.symbol = "BTC/USD";
+        lim.side = Side::kBuy;
+        lim.type = OrderType::kLimit;
+        lim.quantity = D("10");
+        lim.limit_price = D("90");  // Paper locks 900 immediately
+        ASSERT_OK(sa->saved_ctx->Venue().PlaceOrder(lim));
+
+        auto bals = sb->saved_ctx->Venue().GetBalances();
+        ASSERT_OK(bals);
+        auto usd = std::ranges::find(*bals, "USD", &types::Balance::asset);
+        ASSERT_NE(usd, bals->end());
+        EXPECT_EQ(usd->total, D("10000"));
+        // Paper locks 900 + 40 bps fee = 903.60 -> available = 9096.40;
+        // overlay computes min(9096.40, 10000 - 900) = 9096.40 (no double
+        // subtraction).
+        EXPECT_EQ(usd->available, D("9096.4"));
+        EXPECT_EQ(usd->locked, D("903.6"));
+        r.End();
+    }
+
+    // 3. Short-cover exclusion when allow_short = true.
+    {
+        auto ds = std::make_shared<MultiSlotDataSource>();
+        ds->history = {BarAt(4)};
+        auto rv = std::make_shared<RecordingVenue>();
+        rv->positions = {types::Position{"AAPL", D("-3"), D("100"), D("0")}};
+        rv->balances = {types::Balance{"USD", D("10000"), D("10000"), D("0")}};
+
+        Requirements req_a;
+        req_a.symbols = {"AAPL"};
+        req_a.bar_timeframes = {Timeframe::kH1};
+        req_a.warmup_bars = 1;
+        auto sa_own = std::make_unique<ProbeSlotStrategy>("sa", req_a);
+        auto* sa = sa_own.get();
+
+        std::vector<strategy::RunnerSlot> slots;
+        slots.push_back(
+            strategy::RunnerSlot{"aapl", std::move(sa_own), {}, {}});
+        strategy::RunnerOptions opts;
+        trading::RiskLimits rlim;
+        rlim.shorts = true;
+        opts.risk = rlim;
+
+        strategy::Runner r(ds, rv, std::move(slots), opts,
+                           [] { return Hour(5); });
+        ASSERT_OK(r.Begin());
+
+        // Buy stop for 2 AAPL @ 110 covers 2 of the -3 short -> reserves 0.
+        types::OrderRequest cover;
+        cover.symbol = "AAPL";
+        cover.side = Side::kBuy;
+        cover.type = OrderType::kStop;
+        cover.quantity = D("2");
+        cover.stop_price = D("110");
+        ASSERT_OK(sa->saved_ctx->Venue().PlaceOrder(cover));
+        auto bals1 = sa->saved_ctx->Venue().GetBalances();
+        ASSERT_OK(bals1);
+        EXPECT_EQ((*bals1)[0].available, D("10000"));
+
+        // Buy limit for 3 AAPL @ 90: 1 covers remaining short, 2 excess ->
+        // reserves 2 * 90 = 180.
+        types::OrderRequest flip;
+        flip.symbol = "AAPL";
+        flip.side = Side::kBuy;
+        flip.type = OrderType::kLimit;
+        flip.quantity = D("3");
+        flip.limit_price = D("90");
+        ASSERT_OK(sa->saved_ctx->Venue().PlaceOrder(flip));
+        auto bals2 = sa->saved_ctx->Venue().GetBalances();
+        ASSERT_OK(bals2);
+        EXPECT_EQ((*bals2)[0].available, D("9820"));
+        EXPECT_EQ((*bals2)[0].locked, D("180"));
+        r.End();
+    }
+
+    // 4. FIFO short-cover room order regardless of lexicographic order_id
+    // ("order-10" placed first @ 120, "order-2" placed second @ 90).
+    {
+        auto ds = std::make_shared<MultiSlotDataSource>();
+        ds->history = {BarAt(4)};
+        auto rv = std::make_shared<RecordingVenue>();
+        rv->positions = {types::Position{"AAPL", D("-2"), D("100"), D("0")}};
+        rv->balances = {types::Balance{"USD", D("10000"), D("10000"), D("0")}};
+
+        Requirements req_a;
+        req_a.symbols = {"AAPL"};
+        req_a.bar_timeframes = {Timeframe::kH1};
+        req_a.warmup_bars = 1;
+        auto sa_own = std::make_unique<ProbeSlotStrategy>("sa", req_a);
+        auto* sa = sa_own.get();
+
+        std::vector<strategy::RunnerSlot> slots;
+        slots.push_back(
+            strategy::RunnerSlot{"aapl", std::move(sa_own), {}, {}});
+        strategy::RunnerOptions opts;
+        trading::RiskLimits rlim;
+        rlim.shorts = true;
+        opts.risk = rlim;
+
+        strategy::Runner r(ds, rv, std::move(slots), opts,
+                           [] { return Hour(5); });
+        ASSERT_OK(r.Begin());
+
+        rv->ack_override = types::OrderAcknowledgement{
+            "order-10", "", types::OrderState::kNew, Hour(5)};
+        types::OrderRequest first_cover;
+        first_cover.symbol = "AAPL";
+        first_cover.side = Side::kBuy;
+        first_cover.type = OrderType::kStop;
+        first_cover.quantity = D("2");
+        first_cover.stop_price = D("120");
+        ASSERT_OK(sa->saved_ctx->Venue().PlaceOrder(first_cover));
+
+        rv->ack_override = types::OrderAcknowledgement{
+            "order-2", "", types::OrderState::kNew, Hour(5)};
+        types::OrderRequest second_excess;
+        second_excess.symbol = "AAPL";
+        second_excess.side = Side::kBuy;
+        second_excess.type = OrderType::kLimit;
+        second_excess.quantity = D("2");
+        second_excess.limit_price = D("90");
+        ASSERT_OK(sa->saved_ctx->Venue().PlaceOrder(second_excess));
+        rv->ack_override.reset();
+
+        // FIFO: "order-10" consumes the 2-share short cover room; "order-2"
+        // reserves 2 * 90 = 180 (NOT 2 * 120 = 240).
+        auto bals = sa->saved_ctx->Venue().GetBalances();
+        ASSERT_OK(bals);
+        EXPECT_EQ((*bals)[0].available, D("9820"));
+        EXPECT_EQ((*bals)[0].locked, D("180"));
+        r.End();
+    }
+
+    // 5. Same-hook CancelOrder on single buy and buy OCO immediately releases
+    // ReservedQuoteCash() before Drain(), ignores stale kPartiallyFilled push,
+    // and still delivers OnOrderUpdate(kCancelled) on Drain().
+    {
+        auto ds = std::make_shared<MultiSlotDataSource>();
+        ds->history = {BarAt(4)};
+        auto rv = std::make_shared<RecordingVenue>();
+        rv->oco = true;
+        rv->pushes = true;
+        rv->cancel_result = trading::CancelOutcome::kCancelled;
+        rv->balances = {types::Balance{"USD", D("10000"), D("10000"), D("0")}};
+
+        Requirements req_a;
+        req_a.symbols = {"BTC/USD"};
+        req_a.bar_timeframes = {Timeframe::kH1};
+        req_a.warmup_bars = 1;
+        auto sa_own = std::make_unique<ProbeSlotStrategy>("sa", req_a);
+        auto* sa = sa_own.get();
+
+        std::vector<strategy::RunnerSlot> slots;
+        slots.push_back(
+            strategy::RunnerSlot{"btc", std::move(sa_own), {}, {}});
+        strategy::Runner r(ds, rv, std::move(slots), {},
+                           [] { return Hour(5); });
+        ASSERT_OK(r.Begin());
+
+        types::OrderRequest buy;
+        buy.symbol = "BTC/USD";
+        buy.side = Side::kBuy;
+        buy.type = OrderType::kStop;
+        buy.quantity = D("2");
+        buy.stop_price = D("500");
+        auto buy_ack = sa->saved_ctx->Venue().PlaceOrder(buy);
+        ASSERT_OK(buy_ack);
+
+        types::OcoRequest oco;
+        oco.symbol = "BTC/USD";
+        oco.side = Side::kBuy;
+        oco.quantity = D("1");
+        oco.limit_price = D("900");
+        oco.stop_price = D("1200");
+        auto oco_ack = sa->saved_ctx->Venue().PlaceOco(oco);
+        ASSERT_OK(oco_ack);
+
+        auto before = sa->saved_ctx->Venue().GetBalances();
+        ASSERT_OK(before);
+        EXPECT_EQ((*before)[0].available, D("7800"));
+
+        // Cancel single buy -> immediately releases 1000 before Drain()!
+        ASSERT_OK(sa->saved_ctx->Venue().CancelOrder(buy_ack->order_id));
+        auto mid = sa->saved_ctx->Venue().GetBalances();
+        ASSERT_OK(mid);
+        EXPECT_EQ((*mid)[0].available, D("8800"));
+
+        // Cancel ONE leg of buy OCO -> immediately releases BOTH legs (1200)!
+        ASSERT_OK(sa->saved_ctx->Venue().CancelOrder(oco_ack->limit.order_id));
+        auto after = sa->saved_ctx->Venue().GetBalances();
+        ASSERT_OK(after);
+        EXPECT_EQ((*after)[0].available, D("10000"));
+        EXPECT_EQ((*after)[0].locked, D("0"));
+
+        // Stale out-of-order kPartiallyFilled push cannot re-reserve cancelled
+        // order, and terminal kCancelled still delivers to OnOrderUpdate!
+        types::OrderStatus stale;
+        stale.order_id = buy_ack->order_id;
+        stale.symbol = "BTC/USD";
+        stale.side = Side::kBuy;
+        stale.type = OrderType::kStop;
+        stale.quantity = D("2");
+        stale.filled_quantity = D("0.5");
+        stale.stop_price = D("500");
+        stale.state = types::OrderState::kPartiallyFilled;
+        rv->Push(trading::ExecutionUpdate{.order = stale});
+        EXPECT_TRUE(r.Drain());
+        auto after_stale = sa->saved_ctx->Venue().GetBalances();
+        ASSERT_OK(after_stale);
+        EXPECT_EQ((*after_stale)[0].available, D("10000"));
+
+        types::OrderStatus c1 = stale;
+        c1.state = types::OrderState::kCancelled;
+        types::OrderStatus c2;
+        c2.order_id = oco_ack->limit.order_id;
+        c2.symbol = "BTC/USD";
+        c2.state = types::OrderState::kCancelled;
+        types::OrderStatus c3;
+        c3.order_id = oco_ack->stop.order_id;
+        c3.symbol = "BTC/USD";
+        c3.state = types::OrderState::kCancelled;
+        rv->order_states[c1.order_id] = c1;
+        rv->order_states[c2.order_id] = c2;
+        rv->order_states[c3.order_id] = c3;
+        EXPECT_TRUE(r.Drain());
+
+        const bool saw_c1 = std::ranges::any_of(
+            sa->updates_seen, [&](const auto& u) {
+                return u.first == buy_ack->order_id &&
+                       u.second == types::OrderState::kCancelled;
+            });
+        const bool saw_c2 = std::ranges::any_of(
+            sa->updates_seen, [&](const auto& u) {
+                return u.first == oco_ack->limit.order_id &&
+                       u.second == types::OrderState::kCancelled;
+            });
+        EXPECT_TRUE(saw_c1);
+        EXPECT_TRUE(saw_c2);
+        r.End();
+    }
+}
+
+TEST(RunnerTestMultiSlot, ScopedVenueContextIsolationBarsStateAndLogs) {
+    using kestrel::testing::D;
+    using kestrel::testing::FakeTradeLog;
+
+    auto ds = std::make_shared<MultiSlotDataSource>();
+    for (int h = 0; h <= 10; ++h) {
+        ds->history.push_back(BarAt(h));
+    }
+    auto rv = std::make_shared<RecordingVenue>();
+    rv->cancel_result = trading::CancelOutcome::kCancelled;
+
+    auto backing_state = std::make_shared<InMemoryStateStore>();
+    auto log_spy = std::make_shared<FakeTradeLog>();
+    log_spy->run_id = 41;
+    auto log_qqq = std::make_shared<FakeTradeLog>();
+    log_qqq->run_id = 42;
+    auto log_iwm = std::make_shared<FakeTradeLog>();
+    log_iwm->run_id = 43;
+
+    Requirements req_spy;
+    req_spy.symbols = {"SPY"};
+    req_spy.bar_timeframes = {Timeframe::kH1};
+    req_spy.warmup_bars = 2;
+    req_spy.state = true;
+
+    Requirements req_qqq;
+    req_qqq.symbols = {"QQQ"};
+    req_qqq.bar_timeframes = {Timeframe::kH1};
+    req_qqq.warmup_bars = 5;
+    req_qqq.state = true;
+
+    Requirements req_multi;
+    req_multi.symbols = {"IWM", "TLT"};
+    req_multi.bar_timeframes = {Timeframe::kH1};
+    req_multi.warmup_bars = 3;
+    req_multi.state = false;
+
+    auto s_spy_own = std::make_unique<ProbeSlotStrategy>("mr", req_spy);
+    auto s_qqq_own = std::make_unique<ProbeSlotStrategy>("mr", req_qqq);
+    auto s_mul_own = std::make_unique<ProbeSlotStrategy>("te", req_multi);
+    auto* s_spy = s_spy_own.get();
+    auto* s_qqq = s_qqq_own.get();
+    auto* s_mul = s_mul_own.get();
+
+    std::vector<strategy::RunnerSlot> slots;
+    slots.push_back(
+        strategy::RunnerSlot{"spy_mr", std::move(s_spy_own), {}, log_spy});
+    slots.push_back(
+        strategy::RunnerSlot{"qqq_mr", std::move(s_qqq_own), {}, log_qqq});
+    slots.push_back(
+        strategy::RunnerSlot{"", std::move(s_mul_own), {}, log_iwm});
+
+    strategy::RunnerOptions opts;
+    opts.state_store = backing_state;
+    opts.log = strategy::LogContext("base").With("mode", "live");
+
+    strategy::Runner r(ds, rv, std::move(slots), opts,
+                       [] { return Hour(6); });
+    ASSERT_OK(r.Begin());
+
+    // LogContext per slot: single-symbol adds symbol=<S>, multi-symbol omits.
+    EXPECT_EQ(s_spy->log_prefix_on_start, "spy_mr mode=live symbol=SPY");
+    EXPECT_EQ(s_qqq->log_prefix_on_start, "qqq_mr mode=live symbol=QQQ");
+    EXPECT_EQ(s_mul->log_prefix_on_start, "te mode=live");
+
+    // Bars clamped per slot warmup_bars.
+    EXPECT_EQ(s_spy->saved_ctx->Bars("SPY", Timeframe::kH1).size(), 2u);
+    EXPECT_EQ(s_qqq->saved_ctx->Bars("QQQ", Timeframe::kH1).size(), 5u);
+    EXPECT_EQ(s_mul->saved_ctx->Bars("IWM", Timeframe::kH1).size(), 3u);
+
+    ds->EmitBar("SPY", Timeframe::kH1, BarAt(6));
+    ds->EmitBar("QQQ", Timeframe::kH1, BarAt(6));
+    ds->EmitBar("IWM", Timeframe::kH1, BarAt(6));
+    EXPECT_TRUE(r.Drain());
+    EXPECT_EQ(s_spy->last_window_size, 2u);
+    EXPECT_EQ(s_qqq->last_window_size, 5u);
+    EXPECT_EQ(s_mul->last_window_size, 3u);
+
+    // ScopedStateStore("slot/<label>/") for state=true; nullptr when false.
+    ASSERT_NE(s_spy->saved_ctx->State(), nullptr);
+    ASSERT_NE(s_qqq->saved_ctx->State(), nullptr);
+    EXPECT_EQ(s_mul->saved_ctx->State(), nullptr);
+    ASSERT_OK(s_spy->saved_ctx->State()->Save("mr/state", "spy-v1"));
+    ASSERT_OK(s_qqq->saved_ctx->State()->Save("mr/state", "qqq-v1"));
+    EXPECT_EQ(backing_state->kv["slot/spy_mr/mr/state"], "spy-v1");
+    EXPECT_EQ(backing_state->kv["slot/qqq_mr/mr/state"], "qqq-v1");
+
+    // ScopedVenue client_order_id stamping & OwnsClientOrderId.
+    types::OrderRequest o_spy;
+    o_spy.symbol = "SPY";
+    o_spy.side = Side::kBuy;
+    o_spy.type = OrderType::kLimit;
+    o_spy.quantity = D("10");
+    o_spy.limit_price = D("100");
+    auto ack_spy = s_spy->saved_ctx->Venue().PlaceOrder(o_spy);
+    ASSERT_OK(ack_spy);
+    EXPECT_TRUE(ack_spy->client_order_id.starts_with("kst-41-"))
+        << ack_spy->client_order_id;
+
+    types::OrderRequest o_qqq = o_spy;
+    o_qqq.symbol = "QQQ";
+    auto ack_qqq = s_qqq->saved_ctx->Venue().PlaceOrder(o_qqq);
+    ASSERT_OK(ack_qqq);
+    EXPECT_TRUE(ack_qqq->client_order_id.starts_with("kst-42-"))
+        << ack_qqq->client_order_id;
+
+    EXPECT_TRUE(
+        s_spy->saved_ctx->Venue().OwnsClientOrderId(ack_spy->client_order_id));
+    EXPECT_TRUE(
+        s_spy->saved_ctx->Venue().OwnsClientOrderId(ack_qqq->client_order_id));
+
+    // ScopedVenue GetOpenOrders() filtering and CancelAll() scoping.
+    types::OrderStatus st_spy;
+    st_spy.order_id = ack_spy->order_id;
+    st_spy.symbol = "SPY";
+    st_spy.state = types::OrderState::kNew;
+    types::OrderStatus st_qqq;
+    st_qqq.order_id = ack_qqq->order_id;
+    st_qqq.symbol = "QQQ";
+    st_qqq.state = types::OrderState::kNew;
+    rv->open_orders = {st_spy, st_qqq};
+
+    auto open_spy = s_spy->saved_ctx->Venue().GetOpenOrders();
+    ASSERT_OK(open_spy);
+    ASSERT_EQ(open_spy->size(), 1u);
+    EXPECT_EQ((*open_spy)[0].order_id, ack_spy->order_id);
+
+    const int cancel_all_before = rv->cancel_all_calls;
+    auto cancelled_spy = s_spy->saved_ctx->Venue().CancelAll();
+    ASSERT_OK(cancelled_spy);
+    EXPECT_EQ(rv->cancel_all_calls, cancel_all_before);
+    EXPECT_EQ(*cancelled_spy, (std::vector<std::string>{ack_spy->order_id}));
+    EXPECT_EQ(rv->cancels, (std::vector<std::string>{ack_spy->order_id}));
+
+    r.End();
+
+    // ScopedVenue::CancelAll() attempts every owned order even when an earlier
+    // owned order's CancelOrder fails, and ScopedVenue stamps client_order_id
+    // via dynamic_cast even if a mock venue reports Name() == "binanceus".
+    {
+        class PartialFailVenue : public RecordingVenue {
+           public:
+            PartialFailVenue() : RecordingVenue("binanceus") {}
+            std::set<std::string> fail_cancel_ids;
+            types::Result<trading::CancelOutcome> CancelOrder(
+                const std::string& id) override {
+                cancels.push_back(id);
+                if (fail_cancel_ids.contains(id)) {
+                    return types::MakeError(ErrorCategory::kNetwork,
+                                            "cancel timeout");
+                }
+                return trading::CancelOutcome::kCancelled;
+            }
+        };
+
+        auto pfv = std::make_shared<PartialFailVenue>();
+        auto p_log = std::make_shared<FakeTradeLog>();
+        p_log->run_id = 77;
+        auto s_a_own = std::make_unique<ProbeSlotStrategy>("mr", req_spy);
+        auto s_b_own = std::make_unique<ProbeSlotStrategy>("mr", req_qqq);
+        auto* s_a = s_a_own.get();
+
+        std::vector<strategy::RunnerSlot> pslots;
+        pslots.push_back(
+            strategy::RunnerSlot{"spy_s", std::move(s_a_own), {}, p_log});
+        pslots.push_back(
+            strategy::RunnerSlot{"qqq_s", std::move(s_b_own), {}, {}});
+        strategy::Runner pr(ds, pfv, std::move(pslots), {},
+                            [] { return Hour(6); });
+        ASSERT_OK(pr.Begin());
+
+        auto a1 = s_a->saved_ctx->Venue().PlaceOrder(o_spy);
+        ASSERT_OK(a1);
+        EXPECT_TRUE(a1->client_order_id.starts_with("kst-77-"))
+            << a1->client_order_id;
+        auto a2 = s_a->saved_ctx->Venue().PlaceOrder(o_spy);
+        ASSERT_OK(a2);
+
+        types::OrderStatus os1;
+        os1.order_id = a1->order_id;
+        os1.symbol = "SPY";
+        os1.state = types::OrderState::kNew;
+        types::OrderStatus os2;
+        os2.order_id = a2->order_id;
+        os2.symbol = "SPY";
+        os2.state = types::OrderState::kNew;
+        types::OrderStatus osq;
+        osq.order_id = "qqq-1";
+        osq.symbol = "QQQ";
+        osq.state = types::OrderState::kNew;
+        pfv->open_orders = {os1, osq, os2};
+        pfv->fail_cancel_ids.insert(a1->order_id);
+
+        const auto cres = s_a->saved_ctx->Venue().CancelAll();
+        ASSERT_FALSE(cres.has_value());
+        EXPECT_EQ(cres.error().category, ErrorCategory::kNetwork);
+        EXPECT_EQ(pfv->cancels,
+                  (std::vector<std::string>{a1->order_id, a2->order_id}));
+        pr.End();
+    }
+}
+
+TEST(RunnerTestMultiSlot,
+     MergedSubscriptionsRoutingTimersRecordersAndAdoption) {
+    using kestrel::testing::D;
+    using kestrel::testing::FakeTradeLog;
+    using namespace std::chrono_literals;
+
+    auto ds = std::make_shared<MultiSlotDataSource>();
+    ds->hours = std::make_shared<types::MarketHours>(
+        std::make_shared<MorningCalendar>(), false);
+    for (int h = 0; h <= 4; ++h) {
+        types::Bar b = BarAt(h);
+        b.open = b.high = b.low = b.close = D("100");
+        ds->history.push_back(b);
+    }
+
+    auto rv = std::make_shared<RecordingVenue>();
+    rv->balances = {types::Balance{"BTC", D("2"), D("2"), D("0")},
+                    types::Balance{"ETH", D("3"), D("3"), D("0")},
+                    types::Balance{"USD", D("50000"), D("50000"), D("0")}};
+
+    auto tlog0 = std::make_shared<FakeTradeLog>();
+    tlog0->run_id = 51;
+    auto tlog1 = std::make_shared<FakeTradeLog>();
+    tlog1->run_id = 52;
+    auto tlog2 = std::make_shared<FakeTradeLog>();
+    tlog2->run_id = 53;
+
+    Requirements req0;
+    req0.symbols = {"BTC/USD"};
+    req0.bar_timeframes = {Timeframe::kH1};
+    req0.quotes = true;
+    req0.warmup_bars = 1;
+    req0.timer_interval = 10s;
+
+    Requirements req1;
+    req1.symbols = {"ETH/USD"};
+    req1.bar_timeframes = {Timeframe::kH1};
+    req1.quotes = false;
+    req1.warmup_bars = 1;
+    req1.timer_interval = 15s;
+
+    Requirements req2;
+    req2.symbols = {"SOL/USD"};
+    req2.bar_timeframes = {Timeframe::kD1};
+    req2.quotes = false;
+    req2.warmup_bars = 0;
+    req2.timer_interval = 10s;
+
+    auto s0_own = std::make_unique<ProbeSlotStrategy>("s0", req0);
+    auto s1_own = std::make_unique<ProbeSlotStrategy>("s1", req1);
+    auto s2_own = std::make_unique<ProbeSlotStrategy>("s2", req2);
+    auto* s0 = s0_own.get();
+    auto* s1 = s1_own.get();
+    auto* s2 = s2_own.get();
+
+    // Both s0 and s1 adopt holdings; s0 places an order inside OnStart
+    // (triggering BeforeOrder -> AdoptForGateSlot(0)), and s1's adoption must
+    // STILL be counted once s1's OnStart completes!
+    s0->adopted_positions = {{"BTC/USD", D("2")}};
+    s1->adopted_positions = {{"ETH/USD", D("3")}};
+    s0->on_start = [](strategy::Context& ctx) {
+        types::OrderRequest buy;
+        buy.symbol = "BTC/USD";
+        buy.side = Side::kBuy;
+        buy.type = OrderType::kLimit;
+        buy.quantity = D("1");
+        buy.limit_price = D("50");
+        ASSERT_OK(ctx.Venue().PlaceOrder(buy));
+    };
+
+    std::vector<std::string> event_order;
+    s0->on_timer = [&](strategy::Context&) { event_order.push_back("T0"); };
+    s1->on_timer = [&](strategy::Context&) { event_order.push_back("T1"); };
+    s2->on_timer = [&](strategy::Context&) { event_order.push_back("T2"); };
+    s0->on_session_closing = [&](strategy::Context&, types::Timestamp) {
+        event_order.push_back("C0");
+    };
+    s1->on_session_closing = [&](strategy::Context&, types::Timestamp) {
+        event_order.push_back("C1");
+    };
+    s2->on_session_closing = [&](strategy::Context&, types::Timestamp) {
+        event_order.push_back("C2");
+    };
+
+    trading::RiskLimits over0;
+    over0.max_order_notional = D("200");  // Per-slot override without global!
+    trading::RiskLimits over1;
+    over1.max_order_notional = D("1000");
+
+    std::vector<strategy::RunnerSlot> slots;
+    slots.push_back(
+        strategy::RunnerSlot{"btc_slot", std::move(s0_own), over0, tlog0});
+    slots.push_back(
+        strategy::RunnerSlot{"eth_slot", std::move(s1_own), over1, tlog1});
+    slots.push_back(
+        strategy::RunnerSlot{"sol_slot", std::move(s2_own), {}, tlog2});
+
+    std::atomic<int> latency_drains{0};
+    std::atomic<int> sync_calls{0};
+    types::Timestamp now = Hour(4);
+    strategy::RunnerOptions opts;
+    opts.session_closing_lead = std::chrono::minutes(5);
+    opts.latency_interval = 60s;
+    opts.latency_source = [&] {
+        ++latency_drains;
+        return std::vector<types::EndpointLatency>{
+            types::EndpointLatency{"GET /test", 1, 0, 100, 100, 100, 100}};
+    };
+    opts.account_sync_interval = 3600s;
+    opts.account_sync = [&]() -> types::Result<types::FillSync> {
+        ++sync_calls;
+        return types::FillSync{now, now, 1, 1};
+    };
+
+    strategy::Runner r(ds, rv, std::move(slots), opts, [&] { return now; });
+    ASSERT_NE(r.RiskGate(), nullptr);
+    ASSERT_OK(r.Begin());
+
+    // Merged StreamBars: 1 subscription for H1 ({BTC/USD, ETH/USD}) and 1 for
+    // D1 ({SOL/USD}); 1 quote subscription across all 3 symbols.
+    ASSERT_EQ(ds->bar_subs.size(), 2u);
+    EXPECT_EQ(ds->bar_subs[0].timeframe, Timeframe::kH1);
+    EXPECT_EQ(ds->bar_subs[0].symbols,
+              (std::vector<std::string>{"BTC/USD", "ETH/USD"}));
+    EXPECT_EQ(ds->bar_subs[1].timeframe, Timeframe::kD1);
+    EXPECT_EQ(ds->bar_subs[1].symbols, (std::vector<std::string>{"SOL/USD"}));
+    ASSERT_EQ(ds->quote_subs.size(), 1u);
+
+    // Per-slot RiskGate override enforced: >200 rejected on BTC/USD, 500
+    // allowed on ETH/USD.
+    types::OrderRequest big_btc;
+    big_btc.symbol = "BTC/USD";
+    big_btc.side = Side::kBuy;
+    big_btc.type = OrderType::kLimit;
+    big_btc.quantity = D("3");
+    big_btc.limit_price = D("100");
+    EXPECT_FALSE(s0->saved_ctx->Venue().PlaceOrder(big_btc).has_value());
+
+    types::OrderRequest ok_eth = big_btc;
+    ok_eth.symbol = "ETH/USD";
+    ok_eth.quantity = D("5");
+    auto eth_ack = s1->saved_ctx->Venue().PlaceOrder(ok_eth);
+    ASSERT_OK(eth_ack);
+
+    // Verify s1's AdoptedPositions(3 ETH) was ALSO adopted by RiskGate: halt
+    // gate and verify selling 3 ETH is permitted as position-reducing!
+    ASSERT_OK(r.RiskGate()->Halt("check-adoption"));
+    types::OrderRequest sell_adopted_eth;
+    sell_adopted_eth.symbol = "ETH/USD";
+    sell_adopted_eth.side = Side::kSell;
+    sell_adopted_eth.type = OrderType::kLimit;
+    sell_adopted_eth.quantity = D("3");
+    sell_adopted_eth.limit_price = D("100");
+    EXPECT_TRUE(
+        s1->saved_ctx->Venue().PlaceOrder(sell_adopted_eth).has_value());
+    r.RiskGate()->Resume();
+
+    // Selective OnQuote: quotes for BTC/USD and ETH/USD only trigger OnQuote
+    // on s0 (quotes=true), never s1 (quotes=false).
+    types::Quote q_btc;
+    q_btc.symbol = "BTC/USD";
+    q_btc.bid = D("100");
+    q_btc.ask = D("100");
+    types::Quote q_eth = q_btc;
+    q_eth.symbol = "ETH/USD";
+    ds->quote_callback(q_btc);
+    ds->quote_callback(q_eth);
+    EXPECT_TRUE(r.Drain());
+    EXPECT_EQ(s0->quotes_seen, (std::vector<types::Symbol>{"BTC/USD"}));
+    EXPECT_TRUE(s1->quotes_seen.empty());
+
+    // Independent timers & declaration-order dispatch.
+    EXPECT_EQ(r.NextTimer(), Hour(4) + 10s);
+    now = Hour(4) + 10s;
+    EXPECT_TRUE(r.Drain());
+    EXPECT_EQ(event_order, (std::vector<std::string>{"T0", "T2"}));
+
+    event_order.clear();
+    now = Hour(4) + 15s;
+    EXPECT_TRUE(r.Drain());
+    EXPECT_EQ(event_order, (std::vector<std::string>{"T1"}));
+
+    event_order.clear();
+    now = Hour(4) + 30s;  // T0 (due 20s->40s), T1 (due 30s), T2 (due 20s->40s)
+    EXPECT_TRUE(r.Drain());
+    EXPECT_EQ(event_order, (std::vector<std::string>{"T0", "T1", "T2"}));
+
+    // Session closing dispatches across slots in declaration order 0, 1, 2.
+    event_order.clear();
+    now = Hour(6) - std::chrono::minutes(5);
+    EXPECT_TRUE(r.Drain());
+    EXPECT_EQ(event_order,
+              (std::vector<std::string>{"C0", "C1", "C2", "T0", "T1", "T2"}));
+
+    // Fills and RecordedOrders route strictly to owning slot's TradeLog.
+    types::Fill f_btc;
+    f_btc.fill_id = "fill-btc-1";
+    f_btc.order_id = "order-1";
+    f_btc.symbol = "BTC/USD";
+    f_btc.side = Side::kBuy;
+    f_btc.quantity = D("1");
+    f_btc.price = D("50");
+    f_btc.time = Hour(4) + 1s;
+
+    types::Fill f_eth = f_btc;
+    f_eth.fill_id = "fill-eth-1";
+    f_eth.order_id = eth_ack->order_id;
+    f_eth.symbol = "ETH/USD";
+    rv->fills = {f_btc, f_eth};
+    EXPECT_TRUE(r.Drain());
+
+    EXPECT_EQ(s0->fills_seen, (std::vector<std::string>{"fill-btc-1"}));
+    EXPECT_EQ(s1->fills_seen, (std::vector<std::string>{"fill-eth-1"}));
+    EXPECT_TRUE(s2->fills_seen.empty());
+
+    r.End();
+
+    ASSERT_EQ(tlog0->fills.size(), 1u);
+    EXPECT_EQ(tlog0->fills[0].fill_id, "fill-btc-1");
+    ASSERT_EQ(tlog1->fills.size(), 1u);
+    EXPECT_EQ(tlog1->fills[0].fill_id, "fill-eth-1");
+    EXPECT_TRUE(tlog2->fills.empty());
+
+    ASSERT_EQ(tlog0->orders.size(), 1u);
+    EXPECT_EQ(tlog0->orders[0].symbol, "BTC/USD");
+    EXPECT_EQ(tlog0->orders[0].run_id, std::optional<std::int64_t>(51));
+    ASSERT_EQ(tlog1->orders.size(), 2u);
+    EXPECT_EQ(tlog1->orders[0].symbol, "ETH/USD");
+    EXPECT_EQ(tlog1->orders[0].run_id, std::optional<std::int64_t>(52));
+
+    // Coordinator-only latency drain & final account sync: written ONLY to
+    // tlog0 (never duplicated across tlog1 / tlog2).
+    EXPECT_EQ(latency_drains.load(), 2);  // 1 startup reset + 1 Finish window
+    EXPECT_EQ(tlog0->latency.size(), 1u);
+    EXPECT_TRUE(tlog1->latency.empty());
+    EXPECT_TRUE(tlog2->latency.empty());
+    EXPECT_EQ(sync_calls.load(), 1);
+}
+
+TEST(RunnerTestMultiSlot,
+     OnStartFailFastAndRuntimeFaultIsolationAndBacktestLatch) {
+    using kestrel::testing::D;
+    using kestrel::testing::FakeTradeLog;
+    using namespace std::chrono_literals;
+
+    // 1. OnStart exception fails fast in Begin(), cancels earlier slot's open
+    // entry orders while keeping protective stops, stops streams, and skips
+    // OnStop.
+    {
+        auto ds = std::make_shared<MultiSlotDataSource>();
+        ds->history = {BarAt(4)};
+        auto rv = std::make_shared<RecordingVenue>();
+        rv->positions = {types::Position{"BTC/USD", D("1"), D("100"), D("0")}};
+        rv->balances = {types::Balance{"USD", D("10000"), D("10000"), D("0")}};
+        rv->cancel_result = trading::CancelOutcome::kCancelled;
+
+        Requirements req0;
+        req0.symbols = {"BTC/USD"};
+        req0.bar_timeframes = {Timeframe::kH1};
+        req0.warmup_bars = 1;
+        Requirements req1 = req0;
+        req1.symbols = {"ETH/USD"};
+
+        Requirements req2 = req0;
+        req2.symbols = {"SOL/USD"};
+
+        auto s0_own = std::make_unique<ProbeSlotStrategy>("s0", req0);
+        auto s1_own = std::make_unique<ProbeSlotStrategy>("s1", req1);
+        auto s2_own = std::make_unique<ProbeSlotStrategy>("s2", req2);
+        auto* s0 = s0_own.get();
+        auto* s1 = s1_own.get();
+        auto* s2 = s2_own.get();
+
+        s0->on_start = [&](strategy::Context& ctx) {
+            types::OrderRequest stop_sell;
+            stop_sell.symbol = "BTC/USD";
+            stop_sell.side = Side::kSell;
+            stop_sell.type = OrderType::kStop;
+            stop_sell.quantity = D("1");
+            stop_sell.stop_price = D("90");
+            auto stop_ack = ctx.Venue().PlaceOrder(stop_sell);
+            ASSERT_OK(stop_ack);
+
+            types::OrderRequest buy_entry;
+            buy_entry.symbol = "BTC/USD";
+            buy_entry.side = Side::kBuy;
+            buy_entry.type = OrderType::kLimit;
+            buy_entry.quantity = D("1");
+            buy_entry.limit_price = D("80");
+            auto entry_ack = ctx.Venue().PlaceOrder(buy_entry);
+            ASSERT_OK(entry_ack);
+
+            types::OrderStatus st_stop;
+            st_stop.order_id = stop_ack->order_id;
+            st_stop.symbol = "BTC/USD";
+            st_stop.side = Side::kSell;
+            st_stop.type = OrderType::kStop;
+            st_stop.quantity = D("1");
+            st_stop.stop_price = D("90");
+            st_stop.state = types::OrderState::kNew;
+
+            types::OrderStatus st_entry;
+            st_entry.order_id = entry_ack->order_id;
+            st_entry.symbol = "BTC/USD";
+            st_entry.side = Side::kBuy;
+            st_entry.type = OrderType::kLimit;
+            st_entry.quantity = D("1");
+            st_entry.limit_price = D("80");
+            st_entry.state = types::OrderState::kNew;
+            rv->open_orders = {st_stop, st_entry};
+        };
+        s1->on_start = [&](strategy::Context& ctx) {
+            types::OrderRequest eth_buy;
+            eth_buy.symbol = "ETH/USD";
+            eth_buy.side = Side::kBuy;
+            eth_buy.type = OrderType::kMarket;
+            eth_buy.quantity = D("1");
+            auto eth_ack = ctx.Venue().PlaceOrder(eth_buy);
+            ASSERT_OK(eth_ack);
+
+            types::Fill eth_fill;
+            eth_fill.fill_id = "eth-init-fill";
+            eth_fill.order_id = eth_ack->order_id;
+            eth_fill.symbol = "ETH/USD";
+            eth_fill.side = Side::kBuy;
+            eth_fill.quantity = D("1");
+            eth_fill.price = D("200");
+            eth_fill.time = Hour(5);
+            rv->fills.push_back(eth_fill);
+
+            throw std::runtime_error("slot1 init boom");
+        };
+
+        auto tlog_init = std::make_shared<FakeTradeLog>();
+        tlog_init->run_id = 59;
+        auto tlog_throw = std::make_shared<FakeTradeLog>();
+        tlog_throw->run_id = 60;
+        std::vector<strategy::RunnerSlot> slots;
+        slots.push_back(
+            strategy::RunnerSlot{"btc", std::move(s0_own), {}, tlog_init});
+        slots.push_back(
+            strategy::RunnerSlot{"eth", std::move(s1_own), {}, tlog_throw});
+        slots.push_back(
+            strategy::RunnerSlot{"sol", std::move(s2_own), {}, {}});
+
+        strategy::Runner r(ds, rv, std::move(slots), {},
+                           [] { return Hour(5); });
+        const auto begun = r.Begin();
+        ASSERT_FALSE(begun.has_value());
+        EXPECT_EQ(begun.error().category, ErrorCategory::kInternal);
+        // Entry order-2 cancelled; protective stop order-1 preserved!
+        EXPECT_EQ(rv->cancels, (std::vector<std::string>{"order-2"}));
+        EXPECT_GE(ds->stops.load(), 1);
+        // Earlier slot's started RunRecorder flushed orders and finished!
+        EXPECT_GE(tlog_init->orders.size(), 2u);
+        EXPECT_TRUE(tlog_init->finished.has_value());
+        // Throwing slot's fill is recorded in its TradeLog and finished, while
+        // OnFill is NOT called on the throwing slot or unstarted slot!
+        ASSERT_EQ(tlog_throw->fills.size(), 1u);
+        EXPECT_EQ(tlog_throw->fills[0].fill_id, "eth-init-fill");
+        EXPECT_TRUE(tlog_throw->finished.has_value());
+        EXPECT_TRUE(s1->fills_seen.empty());
+        EXPECT_TRUE(s2->fills_seen.empty());
+        r.End();
+        EXPECT_FALSE(s0->stopped);
+        EXPECT_FALSE(s1->stopped);
+        EXPECT_FALSE(s2->stopped);
+    }
+
+    // 2. Runtime fault isolation in multi-slot mode: faulted slot is halted on
+    // RiskGate, its entry orders are cancelled (protective stops preserved),
+    // its hooks/timer/OnStop stop firing, its recorder still records fills,
+    // and sibling slots continue trading normally.
+    {
+        auto ds = std::make_shared<MultiSlotDataSource>();
+        types::Bar b4 = BarAt(4);
+        b4.open = b4.high = b4.low = b4.close = D("100");
+        ds->history = {b4};
+
+        auto rv = std::make_shared<RecordingVenue>();
+        rv->positions = {types::Position{"BTC/USD", D("1"), D("100"), D("0")}};
+        rv->balances = {types::Balance{"BTC", D("1"), D("1"), D("0")},
+                        types::Balance{"ETH", D("0"), D("0"), D("0")},
+                        types::Balance{"USD", D("10000"), D("10000"), D("0")}};
+        rv->cancel_result = trading::CancelOutcome::kCancelled;
+
+        auto tlog0 = std::make_shared<FakeTradeLog>();
+        tlog0->run_id = 61;
+        auto tlog1 = std::make_shared<FakeTradeLog>();
+        tlog1->run_id = 62;
+
+        Requirements req0;
+        req0.symbols = {"BTC/USD"};
+        req0.bar_timeframes = {Timeframe::kH1};
+        req0.warmup_bars = 1;
+        req0.timer_interval = 10s;
+        Requirements req1;
+        req1.symbols = {"ETH/USD"};
+        req1.bar_timeframes = {Timeframe::kH1};
+        req1.warmup_bars = 1;
+
+        auto s0_own = std::make_unique<ProbeSlotStrategy>("s0", req0);
+        auto s1_own = std::make_unique<ProbeSlotStrategy>("s1", req1);
+        auto* s0 = s0_own.get();
+        auto* s1 = s1_own.get();
+
+        std::string btc_stop_id;
+        std::string btc_entry_id;
+        std::string eth_entry_id;
+
+        s0->on_start = [&](strategy::Context& ctx) {
+            types::OrderRequest stop_sell;
+            stop_sell.symbol = "BTC/USD";
+            stop_sell.side = Side::kSell;
+            stop_sell.type = OrderType::kStop;
+            stop_sell.quantity = D("1");
+            stop_sell.stop_price = D("90");
+            auto a1 = ctx.Venue().PlaceOrder(stop_sell);
+            ASSERT_OK(a1);
+            btc_stop_id = a1->order_id;
+
+            types::OrderRequest buy_entry;
+            buy_entry.symbol = "BTC/USD";
+            buy_entry.side = Side::kBuy;
+            buy_entry.type = OrderType::kLimit;
+            buy_entry.quantity = D("1");
+            buy_entry.limit_price = D("80");
+            auto a2 = ctx.Venue().PlaceOrder(buy_entry);
+            ASSERT_OK(a2);
+            btc_entry_id = a2->order_id;
+        };
+        s1->on_start = [&](strategy::Context& ctx) {
+            types::OrderRequest buy_eth;
+            buy_eth.symbol = "ETH/USD";
+            buy_eth.side = Side::kBuy;
+            buy_eth.type = OrderType::kLimit;
+            buy_eth.quantity = D("2");
+            buy_eth.limit_price = D("50");
+            auto a3 = ctx.Venue().PlaceOrder(buy_eth);
+            ASSERT_OK(a3);
+            eth_entry_id = a3->order_id;
+        };
+
+        s0->on_bar = [](strategy::Context&, const types::Symbol&, Timeframe,
+                        const types::Bar&) {
+            throw std::runtime_error("btc runtime crash");
+        };
+        s1->on_bar = [](strategy::Context& ctx, const types::Symbol&, Timeframe,
+                        const types::Bar&) {
+            types::OrderRequest buy;
+            buy.symbol = "ETH/USD";
+            buy.side = Side::kBuy;
+            buy.type = OrderType::kLimit;
+            buy.quantity = D("1");
+            buy.limit_price = D("55");
+            ASSERT_OK(ctx.Venue().PlaceOrder(buy));
+        };
+
+        std::vector<strategy::RunnerSlot> slots;
+        slots.push_back(
+            strategy::RunnerSlot{"btc_s", std::move(s0_own), {}, tlog0});
+        slots.push_back(
+            strategy::RunnerSlot{"eth_s", std::move(s1_own), {}, tlog1});
+
+        types::Timestamp now = Hour(5);
+        strategy::RunnerOptions opts;
+        opts.risk = trading::RiskLimits{};
+        strategy::Runner r(ds, rv, std::move(slots), opts, [&] { return now; });
+        ASSERT_OK(r.Begin());
+
+        types::OrderStatus st1;
+        st1.order_id = btc_stop_id;
+        st1.symbol = "BTC/USD";
+        st1.side = Side::kSell;
+        st1.type = OrderType::kStop;
+        st1.quantity = D("1");
+        st1.stop_price = D("90");
+        st1.state = types::OrderState::kNew;
+
+        types::OrderStatus st2;
+        st2.order_id = btc_entry_id;
+        st2.symbol = "BTC/USD";
+        st2.side = Side::kBuy;
+        st2.type = OrderType::kLimit;
+        st2.quantity = D("1");
+        st2.limit_price = D("80");
+        st2.state = types::OrderState::kNew;
+
+        types::OrderStatus st3;
+        st3.order_id = eth_entry_id;
+        st3.symbol = "ETH/USD";
+        st3.side = Side::kBuy;
+        st3.type = OrderType::kLimit;
+        st3.quantity = D("2");
+        st3.limit_price = D("50");
+        st3.state = types::OrderState::kNew;
+        rv->open_orders = {st1, st2, st3};
+
+        // BTC/USD bar throws -> faults ONLY btc_s!
+        ds->EmitBar("BTC/USD", Timeframe::kH1, BarAt(5));
+        EXPECT_TRUE(r.Drain());
+        EXPECT_TRUE(r.RiskGate()->IsSymbolHalted("BTC/USD"));
+        EXPECT_FALSE(r.RiskGate()->IsSymbolHalted("ETH/USD"));
+        EXPECT_EQ(rv->cancels, (std::vector<std::string>{btc_entry_id}));
+        EXPECT_EQ(r.NextTimer(), std::nullopt);  // btc_s timer cleared!
+
+        // Further BTC/USD bars & timer advance do NOT call s0, while ETH/USD
+        // keeps receiving bars and placing orders!
+        now = Hour(5) + 20s;
+        ds->EmitBar("BTC/USD", Timeframe::kH1, BarAt(6));
+        ds->EmitBar("ETH/USD", Timeframe::kH1, BarAt(6));
+        EXPECT_TRUE(r.Drain());
+        EXPECT_EQ(s0->bars_seen.size(), 1u);
+        EXPECT_EQ(s0->timers_seen, 0);
+        EXPECT_EQ(s1->bars_seen.size(), 1u);
+
+        // Resting protective stop on BTC/USD fills -> recorded in tlog0, s0
+        // OnFill skipped!
+        types::Fill stop_fill;
+        stop_fill.fill_id = "btc-stop-fill";
+        stop_fill.order_id = btc_stop_id;
+        stop_fill.symbol = "BTC/USD";
+        stop_fill.side = Side::kSell;
+        stop_fill.quantity = D("1");
+        stop_fill.price = D("90");
+        stop_fill.time = Hour(5) + 5s;
+        rv->fills = {stop_fill};
+        EXPECT_TRUE(r.Drain());
+        EXPECT_TRUE(s0->fills_seen.empty());
+
+        r.End();
+        EXPECT_FALSE(s0->stopped);
+        EXPECT_TRUE(s1->stopped);
+        ASSERT_EQ(tlog0->fills.size(), 1u);
+        EXPECT_EQ(tlog0->fills[0].fill_id, "btc-stop-fill");
+    }
+
+    // 3. fail_on_hook_exception = true latches HookError() and stops Drain().
+    {
+        auto ds = std::make_shared<MultiSlotDataSource>();
+        ds->history = {BarAt(4)};
+        auto rv = std::make_shared<RecordingVenue>();
+
+        Requirements req0;
+        req0.symbols = {"BTC/USD"};
+        req0.bar_timeframes = {Timeframe::kH1};
+        req0.warmup_bars = 1;
+        Requirements req1 = req0;
+        req1.symbols = {"ETH/USD"};
+
+        auto s0_own = std::make_unique<ProbeSlotStrategy>("s0", req0);
+        auto s1_own = std::make_unique<ProbeSlotStrategy>("s1", req1);
+        auto* s0 = s0_own.get();
+        auto* s1 = s1_own.get();
+        s0->on_bar = [](strategy::Context&, const types::Symbol&, Timeframe,
+                        const types::Bar&) {
+            throw std::runtime_error("backtest boom");
+        };
+
+        std::vector<strategy::RunnerSlot> slots;
+        slots.push_back(
+            strategy::RunnerSlot{"btc", std::move(s0_own), {}, {}});
+        slots.push_back(
+            strategy::RunnerSlot{"eth", std::move(s1_own), {}, {}});
+
+        strategy::RunnerOptions opts;
+        opts.fail_on_hook_exception = true;
+        strategy::Runner r(ds, rv, std::move(slots), opts,
+                           [] { return Hour(5); });
+        ASSERT_OK(r.Begin());
+        EXPECT_FALSE(r.HookError().has_value());
+
+        ds->EmitBar("BTC/USD", Timeframe::kH1, BarAt(5));
+        ds->EmitBar("ETH/USD", Timeframe::kH1, BarAt(5));
+        EXPECT_FALSE(r.Drain());
+        ASSERT_TRUE(r.HookError().has_value());
+        EXPECT_EQ(r.HookError()->category, ErrorCategory::kInternal);
+        // Drain stopped right after BTC/USD threw; ETH/USD bar did not run.
+        EXPECT_TRUE(s1->bars_seen.empty());
+        r.End();
+    }
+
+    // 4. fail_on_hook_exception = true stops DeliverPolled mid-fill-batch AND
+    // makes Runner::Run() exit and return ErrorCategory::kInternal.
+    {
+        auto ds = std::make_shared<MultiSlotDataSource>();
+        ds->history = {BarAt(4)};
+        auto rv = std::make_shared<RecordingVenue>();
+
+        Requirements req0;
+        req0.symbols = {"BTC/USD"};
+        req0.bar_timeframes = {Timeframe::kH1};
+        req0.warmup_bars = 1;
+        Requirements req1 = req0;
+        req1.symbols = {"ETH/USD"};
+
+        auto s0_own = std::make_unique<ProbeSlotStrategy>("s0", req0);
+        auto s1_own = std::make_unique<ProbeSlotStrategy>("s1", req1);
+        auto* s0 = s0_own.get();
+        auto* s1 = s1_own.get();
+        s0->on_fill = [](strategy::Context&, const types::Fill&) {
+            throw std::runtime_error("fill boom");
+        };
+
+        types::Fill f1;
+        f1.fill_id = "f-1";
+        f1.order_id = "o-1";
+        f1.symbol = "BTC/USD";
+        f1.side = Side::kBuy;
+        f1.quantity = D("1");
+        f1.price = D("100");
+        f1.time = Hour(5) + 1s;
+
+        types::Fill f2 = f1;
+        f2.fill_id = "f-2";
+        f2.order_id = "o-2";
+        f2.symbol = "ETH/USD";
+        f2.time = Hour(5) + 2s;
+        rv->fills = {f1, f2};
+
+        std::vector<strategy::RunnerSlot> slots;
+        slots.push_back(
+            strategy::RunnerSlot{"btc", std::move(s0_own), {}, {}});
+        slots.push_back(
+            strategy::RunnerSlot{"eth", std::move(s1_own), {}, {}});
+
+        strategy::RunnerOptions opts;
+        opts.fail_on_hook_exception = true;
+        strategy::Runner r(ds, rv, std::move(slots), opts,
+                           [] { return Hour(5); });
+        ASSERT_OK(r.Begin());
+        EXPECT_FALSE(r.Drain());
+        ASSERT_TRUE(r.HookError().has_value());
+        EXPECT_EQ(r.HookError()->category, ErrorCategory::kInternal);
+        EXPECT_TRUE(s1->fills_seen.empty());
+        r.End();
+
+        // Runner::Run() returns ErrorCategory::kInternal on hook throw.
+        auto r_s0_own = std::make_unique<ProbeSlotStrategy>("s0", req0);
+        auto* r_s0 = r_s0_own.get();
+        r_s0->on_bar = [](strategy::Context&, const types::Symbol&, Timeframe,
+                          const types::Bar&) {
+            throw std::runtime_error("run loop boom");
+        };
+        std::vector<strategy::RunnerSlot> rslots;
+        rslots.push_back(
+            strategy::RunnerSlot{"btc", std::move(r_s0_own), {}, {}});
+        strategy::RunnerOptions ropts;
+        ropts.fail_on_hook_exception = true;
+        ropts.fill_poll_interval = 0ms;
+        ropts.fill_backstop_interval = 0ms;
+        ropts.stale_quote_warning = 0ms;
+        ropts.late_bar_error = 0ms;
+        ropts.holdings_check_interval = 0ms;
+        ropts.max_idle_sleep = 5ms;
+        int turn = 0;
+        ropts.on_loop_turn = [&] {
+            if (++turn == 1) {
+                ds->EmitBar("BTC/USD", Timeframe::kH1, BarAt(5));
+            }
+        };
+        auto rv2 = std::make_shared<RecordingVenue>();
+        strategy::Runner rr(ds, rv2, std::move(rslots), ropts,
+                            [] { return Hour(5); });
+        const auto run_res = rr.Run();
+        ASSERT_FALSE(run_res.has_value());
+        EXPECT_EQ(run_res.error().category, ErrorCategory::kInternal);
+    }
+}
+
+TEST(RunnerTestMultiSlot,
+     HoldingsCheckAcrossHealthyAndFaultedSlotsAndDefaultQuoteAsset) {
+    using kestrel::testing::D;
+    using namespace std::chrono_literals;
+
+    // 1. RunnerOptions::default_quote_asset overrides bare equity quote asset
+    // in ScopedVenue::GetBalances() reserved-cash overlay.
+    {
+        auto ds = std::make_shared<MultiSlotDataSource>();
+        ds->history = {BarAt(4)};
+        auto rv = std::make_shared<RecordingVenue>();
+        rv->balances = {types::Balance{"EUR", D("5000"), D("5000"), D("0")},
+                        types::Balance{"USD", D("5000"), D("5000"), D("0")}};
+
+        Requirements req_a;
+        req_a.symbols = {"SAP"};
+        req_a.bar_timeframes = {Timeframe::kH1};
+        req_a.warmup_bars = 1;
+        auto sa_own = std::make_unique<ProbeSlotStrategy>("sa", req_a);
+        auto* sa = sa_own.get();
+        std::vector<strategy::RunnerSlot> slots;
+        slots.push_back(
+            strategy::RunnerSlot{"sap", std::move(sa_own), {}, {}});
+
+        strategy::RunnerOptions opts;
+        opts.default_quote_asset = "EUR";
+        strategy::Runner r(ds, rv, std::move(slots), opts,
+                           [] { return Hour(5); });
+        ASSERT_OK(r.Begin());
+
+        types::OrderRequest buy;
+        buy.symbol = "SAP";
+        buy.side = Side::kBuy;
+        buy.type = OrderType::kLimit;
+        buy.quantity = D("10");
+        buy.limit_price = D("120");
+        ASSERT_OK(sa->saved_ctx->Venue().PlaceOrder(buy));
+
+        auto bals = sa->saved_ctx->Venue().GetBalances();
+        ASSERT_OK(bals);
+        ASSERT_EQ(bals->size(), 2u);
+        EXPECT_EQ((*bals)[0].asset, "EUR");
+        EXPECT_EQ((*bals)[0].available, D("3800"));
+        EXPECT_EQ((*bals)[0].locked, D("1200"));
+        EXPECT_EQ((*bals)[1].asset, "USD");
+        EXPECT_EQ((*bals)[1].available, D("5000"));
+        r.End();
+    }
+
+    // 2. CheckHoldings in Runner::Run() sums HeldPositions() on healthy slots
+    // and falls back to mHoldingsStart + mNetBaseFills on faulted slots.
+    {
+        LogCapture captured;
+        std::atomic<std::int64_t> sim_ms{
+            std::chrono::duration_cast<std::chrono::milliseconds>(
+                Hour(5).time_since_epoch())
+                .count()};
+
+        auto ds = std::make_shared<MultiSlotDataSource>();
+        ds->history = {BarAt(4)};
+        auto rv = std::make_shared<RecordingVenue>();
+        rv->pushes = true;
+        rv->balances = {types::Balance{"BTC", D("5"), D("5"), D("0")},
+                        types::Balance{"ETH", D("2"), D("2"), D("0")},
+                        types::Balance{"USD", D("10000"), D("10000"), D("0")}};
+
+        Requirements req0;
+        req0.symbols = {"BTC/USD"};
+        req0.bar_timeframes = {Timeframe::kH1};
+        req0.warmup_bars = 1;
+        Requirements req1 = req0;
+        req1.symbols = {"ETH/USD"};
+
+        auto s0_own = std::make_unique<ProbeSlotStrategy>("s0", req0);
+        auto s1_own = std::make_unique<ProbeSlotStrategy>("s1", req1);
+        auto* s0 = s0_own.get();
+        auto* s1 = s1_own.get();
+
+        // s0 adopts 3 of 5 BTC (2 unadopted), then throws on bar and stops
+        // updating HeldPositions(); s1 adopts 2 ETH and stays healthy.
+        s0->held_positions = std::map<types::Symbol, types::Decimal>{
+            {"BTC/USD", D("3")}};
+        s1->held_positions = std::map<types::Symbol, types::Decimal>{
+            {"ETH/USD", D("2")}};
+        s0->on_bar = [](strategy::Context&, const types::Symbol&, Timeframe,
+                        const types::Bar&) {
+            throw std::runtime_error("s0 fault");
+        };
+
+        std::vector<strategy::RunnerSlot> slots;
+        slots.push_back(
+            strategy::RunnerSlot{"btc_s", std::move(s0_own), {}, {}});
+        slots.push_back(
+            strategy::RunnerSlot{"eth_s", std::move(s1_own), {}, {}});
+
+        strategy::RunnerOptions opts;
+        opts.fill_poll_interval = 0ms;
+        opts.fill_backstop_interval = 0ms;
+        opts.stale_quote_warning = 0ms;
+        opts.late_bar_error = 0ms;
+        opts.holdings_check_interval = 10s;
+        opts.max_idle_sleep = 1ms;
+
+        std::unique_ptr<strategy::Runner> r;
+        int turn = 0;
+        opts.on_loop_turn = [&] {
+            ++turn;
+            if (turn == 1) {
+                // Fault s0.
+                ds->EmitBar("BTC/USD", Timeframe::kH1, BarAt(5));
+            } else if (turn == 2) {
+                // Resting stop sells 3 BTC on faulted s0 -> account BTC drops
+                // from 5 to 2 (matching mHoldingsStart[5] + mNetBaseFills[-3]).
+                types::Fill sell;
+                sell.fill_id = "f-btc-close";
+                sell.order_id = "ord-stop";
+                sell.symbol = "BTC/USD";
+                sell.side = Side::kSell;
+                sell.quantity = D("3");
+                sell.price = D("95");
+                sell.time = types::FromEpochMillis(sim_ms.load());
+                rv->fills = {sell};
+                rv->balances = {
+                    types::Balance{"BTC", D("2"), D("2"), D("0")},
+                    types::Balance{"ETH", D("2"), D("2"), D("0")},
+                    types::Balance{"USD", D("10285"), D("10285"), D("0")}};
+                rv->Push(trading::ExecutionUpdate{.fill = sell});
+            } else if (turn == 3) {
+                sim_ms.fetch_add(15'000);  // Holdings check: 0 drift!
+            } else if (turn == 4) {
+                // External withdrawal steals 1 ETH -> s1 expects 2 ETH, account
+                // has 1 ETH => holdings mismatch warning on ETH!
+                rv->balances[1].total = D("1");
+                rv->balances[1].available = D("1");
+                sim_ms.fetch_add(15'000);
+            } else {
+                r->Stop();
+            }
+        };
+
+        r = std::make_unique<strategy::Runner>(
+            ds, rv, std::move(slots), opts,
+            [&sim_ms] { return types::FromEpochMillis(sim_ms.load()); });
+        ASSERT_OK(r->Run());
+        EXPECT_FALSE(captured.Saw("holdings mismatch on BTC"));
+        EXPECT_TRUE(captured.Saw("holdings mismatch on ETH"));
+    }
+}
+
+namespace {
+
+config::LoadOptions NoRunnerEnv(std::map<std::string, std::string> env = {}) {
+    config::LoadOptions o;
+    o.getenv = [env](const std::string& k) -> std::optional<std::string> {
+        if (const auto it = env.find(k); it != env.end()) {
+            return it->second;
+        }
+        return std::nullopt;
+    };
+    return o;
+}
+
+class ForwardingTestVenue final : public trading::TradingVenue {
+   public:
+    explicit ForwardingTestVenue(std::shared_ptr<trading::TradingVenue> inner)
+        : mInner(std::move(inner)) {}
+
+    std::string_view Name() const override { return mInner->Name(); }
+    bool HasSharedAccountFills() const override {
+        return mInner->HasSharedAccountFills();
+    }
+    std::string ClientOrderIdPrefix() const override {
+        return mInner->ClientOrderIdPrefix();
+    }
+    bool OwnsClientOrderId(std::string_view id) const override {
+        return mInner->OwnsClientOrderId(id);
+    }
+    types::Result<types::OrderAcknowledgement> PlaceOrder(
+        const types::OrderRequest& req) override {
+        return mInner->PlaceOrder(req);
+    }
+    types::Result<types::OcoAcknowledgement> PlaceOco(
+        const types::OcoRequest& req) override {
+        return mInner->PlaceOco(req);
+    }
+    types::Result<trading::CancelOutcome> CancelOrder(
+        const std::string& id) override {
+        return mInner->CancelOrder(id);
+    }
+    types::Result<std::vector<std::string>> CancelAll() override {
+        return mInner->CancelAll();
+    }
+    types::Result<types::OrderStatus> GetOrder(
+        const std::string& id) override {
+        return mInner->GetOrder(id);
+    }
+    types::Result<types::OrderStatus> GetOrder(
+        std::string_view sym, std::string_view id) override {
+        return mInner->GetOrder(sym, id);
+    }
+    types::Result<std::vector<types::OrderStatus>> GetOpenOrders() override {
+        return mInner->GetOpenOrders();
+    }
+    types::Result<std::vector<types::Fill>> GetFills(
+        types::Timestamp since) override {
+        return mInner->GetFills(since);
+    }
+    types::Result<std::vector<types::Fill>> GetFillsForSymbols(
+        std::span<const types::Symbol> symbols, types::Timestamp since,
+        const std::stop_token& stop = {}) override {
+        return mInner->GetFillsForSymbols(symbols, since, stop);
+    }
+    types::Result<std::vector<types::Position>> GetPositions() override {
+        return mInner->GetPositions();
+    }
+    types::Result<std::vector<types::Balance>> GetBalances() override {
+        return mInner->GetBalances();
+    }
+    types::Result<std::unique_ptr<data::Subscription>> StreamExecutions(
+        trading::ExecutionCallback cb) override {
+        return mInner->StreamExecutions(std::move(cb));
+    }
+
+   private:
+    std::shared_ptr<trading::TradingVenue> mInner;
+};
+
+class ThreadSafeSlotVenue final : public trading::TradingVenue {
+   public:
+    mutable std::mutex mutex;
+    std::vector<types::Balance> balances = {
+        types::Balance{"USD", types::Decimal::FromInt(100000),
+                       types::Decimal::FromInt(100000), types::Decimal()}};
+    std::vector<types::Position> positions;
+    std::vector<types::OrderStatus> open_orders;
+    std::vector<types::Fill> fills;
+    std::vector<types::OrderRequest> placed_orders;
+    // The symbols of each GetFillsForSymbols call (the account fill sync).
+    std::vector<std::vector<types::Symbol>> fills_for_symbols_calls;
+    int next_id = 0;
+
+    std::string_view Name() const override { return "fake_live"; }
+    using trading::TradingVenue::GetOrder;
+
+    types::Result<types::OrderAcknowledgement> PlaceOrder(
+        const types::OrderRequest& req) override {
+        std::lock_guard lock(mutex);
+        const std::string id = "ord-" + std::to_string(++next_id);
+        placed_orders.push_back(req);
+        types::OrderStatus st;
+        st.order_id = id;
+        st.client_order_id = req.client_order_id;
+        st.symbol = req.symbol;
+        st.side = req.side;
+        st.type = req.type;
+        st.state = types::OrderState::kNew;
+        st.quantity = req.quantity;
+        st.limit_price = req.limit_price;
+        st.stop_price = req.stop_price;
+        open_orders.push_back(st);
+        return types::OrderAcknowledgement{id, req.client_order_id, st.state,
+                                           types::Now()};
+    }
+
+    types::Result<types::OcoAcknowledgement> PlaceOco(
+        const types::OcoRequest& req) override {
+        std::lock_guard lock(mutex);
+        const std::string lim_id = "ord-" + std::to_string(++next_id);
+        const std::string stp_id = "ord-" + std::to_string(++next_id);
+        types::OrderStatus lim;
+        lim.order_id = lim_id;
+        lim.symbol = req.symbol;
+        lim.side = req.side;
+        lim.type = types::OrderType::kLimit;
+        lim.state = types::OrderState::kNew;
+        lim.quantity = req.quantity;
+        lim.limit_price = req.limit_price;
+        open_orders.push_back(lim);
+
+        types::OrderStatus stp = lim;
+        stp.order_id = stp_id;
+        stp.type = types::OrderType::kStop;
+        stp.limit_price.reset();
+        stp.stop_price = req.stop_price;
+        open_orders.push_back(stp);
+
+        const auto now = types::Now();
+        return types::OcoAcknowledgement{
+            {lim_id, "", types::OrderState::kNew, now},
+            {stp_id, "", types::OrderState::kNew, now}};
+    }
+
+    types::Result<trading::CancelOutcome> CancelOrder(
+        const std::string& id) override {
+        std::lock_guard lock(mutex);
+        open_orders.erase(
+            std::remove_if(open_orders.begin(), open_orders.end(),
+                           [&](const types::OrderStatus& o) {
+                               return o.order_id == id;
+                           }),
+            open_orders.end());
+        return trading::CancelOutcome::kCancelled;
+    }
+
+    types::Result<std::vector<std::string>> CancelAll() override {
+        std::lock_guard lock(mutex);
+        std::vector<std::string> ids;
+        for (const auto& o : open_orders) {
+            ids.push_back(o.order_id);
+        }
+        open_orders.clear();
+        return ids;
+    }
+
+    types::Result<types::OrderStatus> GetOrder(
+        const std::string& id) override {
+        std::lock_guard lock(mutex);
+        for (const auto& o : open_orders) {
+            if (o.order_id == id) {
+                return o;
+            }
+        }
+        return types::MakeError(ErrorCategory::kNotFound, "not open");
+    }
+
+    types::Result<std::vector<types::OrderStatus>> GetOpenOrders() override {
+        std::lock_guard lock(mutex);
+        return open_orders;
+    }
+
+    types::Result<std::vector<types::Fill>> GetFills(
+        types::Timestamp since) override {
+        std::lock_guard lock(mutex);
+        std::vector<types::Fill> out;
+        for (const auto& f : fills) {
+            if (f.time >= since) {
+                out.push_back(f);
+            }
+        }
+        return out;
+    }
+
+    types::Result<std::vector<types::Fill>> GetFillsForSymbols(
+        std::span<const types::Symbol> symbols, types::Timestamp since,
+        const std::stop_token& /*stop*/ = {}) override {
+        std::lock_guard lock(mutex);
+        fills_for_symbols_calls.emplace_back(symbols.begin(), symbols.end());
+        std::vector<types::Fill> out;
+        for (const auto& f : fills) {
+            if (f.time >= since && std::ranges::find(symbols, f.symbol) !=
+                                       symbols.end()) {
+                out.push_back(f);
+            }
+        }
+        return out;
+    }
+
+    types::Result<std::vector<types::Position>> GetPositions() override {
+        std::lock_guard lock(mutex);
+        return positions;
+    }
+
+    types::Result<std::vector<types::Balance>> GetBalances() override {
+        std::lock_guard lock(mutex);
+        return balances;
+    }
+};
+
+class ThreadSafeStateStore final : public strategy::StateStore {
+   public:
+    mutable std::mutex mutex;
+    std::map<std::string, std::string> kv;
+    std::vector<std::string> loaded_keys;
+    std::vector<std::string> saved_keys;
+    std::string throw_on_save_key;
+
+    types::Result<std::optional<std::string>> Load(
+        const std::string& key) override {
+        std::lock_guard lock(mutex);
+        loaded_keys.push_back(key);
+        const auto it = kv.find(key);
+        if (it == kv.end()) {
+            return std::optional<std::string>{std::nullopt};
+        }
+        return std::optional<std::string>{it->second};
+    }
+
+    types::Result<void> Save(const std::string& key,
+                             const std::string& value) override {
+        std::lock_guard lock(mutex);
+        if (!throw_on_save_key.empty() && key == throw_on_save_key) {
+            throw std::runtime_error("simulated StateStore::Save failure");
+        }
+        saved_keys.push_back(key);
+        kv[key] = value;
+        return {};
+    }
+
+    types::Result<void> Erase(const std::string& key) override {
+        std::lock_guard lock(mutex);
+        kv.erase(key);
+        return {};
+    }
+};
+
+types::Bar MakeRecentBar(types::Timestamp open_time, const char* o,
+                         const char* h, const char* l, const char* c) {
+    using kestrel::testing::D;
+    types::Bar b;
+    b.open_time = open_time;
+    b.open = D(o);
+    b.high = D(h);
+    b.low = D(l);
+    b.close = D(c);
+    b.volume = D("100");
+    return b;
+}
+
+}  // namespace
+
+// End-to-end cross-venue parity for real `Breakout` slots (`risk_fraction` +
+// `allocation`) built through `CreateRunner(cfg, ...)`: when Slot 1 has a
+// resting kStop buy, Slot 2 sizes identically against a non-locking live venue
+// (available == total) and PaperTradingVenue (available == total - locked),
+// neither over-committing shared cash nor double-subtracting locked cash.
+TEST(RunnerTestMultiSlot,
+     BreakoutAllocatedSlotsMatchReservedCashAcrossLiveAndPaperVenues) {
+    using kestrel::testing::D;
+
+    const char* toml = R"(
+[general]
+provider = "binanceus"
+mode = "paper"
+
+[paper]
+initial_balances = { USD = "12000" }
+maker_fee_bps = 0
+taker_fee_bps = 0
+slippage_bps = 0
+
+[[strategies]]
+label = "btc_bo"
+strategy = "breakout"
+symbol = "BTC/USD"
+timeframe = "1h"
+setup = "inside"
+stop_buffer_bps = "0"
+target_multiple = "0"
+risk_fraction = "0.1"
+allocation = "10000"
+quantity = "1000"
+
+[[strategies]]
+label = "eth_bo"
+strategy = "breakout"
+symbol = "ETH/USD"
+timeframe = "1h"
+setup = "inside"
+stop_buffer_bps = "0"
+target_multiple = "0"
+risk_fraction = "0.1"
+allocation = "10000"
+quantity = "1000"
+)";
+    auto cfg = config::BinanceUSConfiguration::Parse(toml, NoRunnerEnv());
+    ASSERT_OK(cfg);
+
+    const auto base_hour = types::FromEpochSeconds(
+        (types::ToEpochSeconds(types::Now()) / 3600 - 24) * 3600);
+    const auto rh = [&](int h) { return base_hour + std::chrono::hours(h); };
+
+    const auto run_scenario =
+        [&](bool use_paper_venue) -> std::pair<types::Decimal, types::Decimal> {
+        auto ds = std::make_shared<MultiSlotDataSource>();
+        ds->bars_by_symbol[{"BTC/USD", Timeframe::kH1}] = {
+            MakeRecentBar(rh(1), "95", "110", "80", "98")};
+        ds->bars_by_symbol[{"ETH/USD", Timeframe::kH1}] = {
+            MakeRecentBar(rh(1), "95", "110", "80", "98")};
+
+        std::shared_ptr<ThreadSafeSlotVenue> fv;
+        std::shared_ptr<trading::PaperTradingVenue> pv;
+        if (use_paper_venue) {
+            pv = std::make_shared<trading::PaperTradingVenue>(
+                ds, cfg->GetPaperOptions(), types::Now);
+        } else {
+            fv = std::make_shared<ThreadSafeSlotVenue>();
+            fv->balances = {
+                types::Balance{"USD", D("12000"), D("12000"), D("0")}};
+        }
+
+        auto runner = CreateRunner(
+            *cfg,
+            [&](const config::Configuration&) -> types::Result<Components> {
+                std::shared_ptr<trading::TradingVenue> shared =
+                    use_paper_venue
+                        ? std::static_pointer_cast<trading::TradingVenue>(pv)
+                        : std::static_pointer_cast<trading::TradingVenue>(fv);
+                return Components{
+                    ds, std::make_unique<ForwardingTestVenue>(shared)};
+            });
+        EXPECT_TRUE(runner.has_value());
+        if (!runner) {
+            return {};
+        }
+        const auto begun = (*runner)->Begin();
+        EXPECT_TRUE(begun.has_value());
+        if (!begun) {
+            return {};
+        }
+
+        if (use_paper_venue) {
+            for (const char* sym : {"BTC/USD", "ETH/USD"}) {
+                types::Quote q;
+                q.symbol = sym;
+                q.bid = D("98");
+                q.ask = D("98");
+                q.last = D("98");
+                q.received_time = types::Now();
+                pv->OnQuote(q);
+                if (ds->quote_callback) {
+                    ds->quote_callback(q);
+                }
+            }
+            (*runner)->Drain();
+        }
+
+        // 1. Inside bar on BTC/USD (trigger = 99.99 + tick 0.01 = 100.00) ->
+        // resting kStop buy of 99 BTC @ $100 ($9,900 reserved).
+        ds->EmitBar("BTC/USD", Timeframe::kH1,
+                    MakeRecentBar(rh(2), "97", "99.99", "96", "98"));
+        (*runner)->Drain();
+
+        // 2. Inside bar on ETH/USD while BTC/USD's kStop buy is still resting
+        // -> $2,100 effective cash remaining -> 20.79 ETH @ $100.
+        ds->EmitBar("ETH/USD", Timeframe::kH1,
+                    MakeRecentBar(rh(2), "97", "99.99", "96", "98"));
+        (*runner)->Drain();
+
+        types::Decimal btc_qty;
+        types::Decimal eth_qty;
+        const auto open =
+            use_paper_venue ? pv->GetOpenOrders() : fv->GetOpenOrders();
+        if (open) {
+            for (const auto& o : *open) {
+                if (o.symbol == "BTC/USD" && o.side == types::Side::kBuy) {
+                    btc_qty = o.quantity;
+                } else if (o.symbol == "ETH/USD" &&
+                           o.side == types::Side::kBuy) {
+                    eth_qty = o.quantity;
+                }
+            }
+        }
+        (*runner)->End();
+        return {btc_qty, eth_qty};
+    };
+
+    const auto [live_btc, live_eth] = run_scenario(/*use_paper_venue=*/false);
+    const auto [paper_btc, paper_eth] = run_scenario(/*use_paper_venue=*/true);
+    EXPECT_EQ(live_btc, D("99"));
+    EXPECT_EQ(paper_btc, D("99"));
+    EXPECT_EQ(live_eth, D("20.79"));
+    EXPECT_EQ(paper_eth, D("20.79"));
+}
+
+// End-to-end `CreateRunner(cfg, ...)` verification of:
+//  1) `slot/<label>/` vs legacy unprefixed StateStore keys on Begin(),
+//  2) 0 subscriptions for untraded `[general] symbols \ U`,
+//  3) TOML `[risk]` + `[risk.<label>]` wiring into `runner->RiskGate()` for
+//     per-symbol overrides and per-slot stateful counters/streak isolation, and
+//  4) threaded `Runner::Run()` runtime per-slot fault isolation on real
+//     `mean_reversion` slots.
+// The starting cost basis syncs account_fills for every [general] symbol,
+// including one no slot trades, through the runner's own wrappers (the
+// order tracker, the risk gate and the live-venue timing wrapper): each must
+// pass GetFillsForSymbols on, or the sync would fall back to the slots'
+// symbols and mark the others synced without fetching them.
+TEST(RunnerTestMultiSlot,
+     StartingBasisSyncReachesTheLiveVenueForEveryGeneralSymbol) {
+    using kestrel::testing::D;
+    using namespace std::chrono_literals;
+
+    auto cfg = config::BinanceUSConfiguration::Parse(
+        R"(
+[general]
+provider = "binanceus"
+mode = "live"
+symbols = ["BTC/USD", "ETH/USD", "SOL/USD", "DOGE/USD"]
+
+[database]
+host = "db.local"
+
+[risk]
+max_open_orders = 5
+
+[[strategies]]
+label = "btc_ma"
+strategy = "ma_crossover"
+symbol = "BTC/USD"
+timeframe = "1h"
+quantity = "0.01"
+
+[[strategies]]
+label = "te"
+strategy = "trend_ensemble"
+symbols = ["ETH/USD", "SOL/USD"]
+allocation = "5000"
+adopt_holdings = true
+)",
+        NoRunnerEnv({{"KESTREL_BINANCEUS_API_KEY", "k"},
+                     {"KESTREL_BINANCEUS_API_SECRET", "s"}}));
+    ASSERT_OK(cfg);
+
+    auto ds = std::make_shared<MultiSlotDataSource>();
+    auto fv = std::make_shared<ThreadSafeSlotVenue>();
+    // A fill on DOGE/USD, which [general] lists but no slot trades.
+    types::Fill doge;
+    doge.fill_id = "doge-1";
+    doge.order_id = "manual-1";
+    doge.symbol = "DOGE/USD";
+    doge.side = types::Side::kBuy;
+    doge.price = D("0.1");
+    doge.quantity = D("100");
+    doge.fee_asset = "USD";
+    doge.time = types::Now() - 1h;
+    fv->fills.push_back(doge);
+
+    int loader_calls = 0;
+    std::vector<types::Fill> loaded;
+    auto runner = CreateRunner(
+        *cfg,
+        [&](const config::Configuration&) -> types::Result<Components> {
+            return Components{ds, std::make_unique<ForwardingTestVenue>(fv)};
+        },
+        OpenTradeLog, OpenStateStore,
+        // As OpenAccountFills's loader does (db::SyncAccountFills), without
+        // the database: ask the venue it is handed for [general] symbols.
+        [&](const config::Configuration& c, const std::string&) {
+            return types::Result<strategy::RunnerOptions::StartingFillsLoader>(
+                [&, symbols = c.GetSymbols()](
+                    trading::TradingVenue& venue,
+                    const strategy::RunnerOptions::Clock& clock)
+                    -> types::Result<types::StartingFills> {
+                    ++loader_calls;
+                    auto fills =
+                        venue.GetFillsForSymbols(symbols, clock() - 24h);
+                    if (!fills) {
+                        return std::unexpected(fills.error());
+                    }
+                    loaded = *fills;
+                    return types::StartingFills{clock(), std::move(*fills)};
+                });
+        });
+    ASSERT_OK(runner);
+    ASSERT_NE((*runner)->RiskGate(), nullptr);
+    ASSERT_OK((*runner)->Begin());
+
+    EXPECT_EQ(loader_calls, 1);
+    {
+        std::lock_guard lock(fv->mutex);
+        ASSERT_EQ(fv->fills_for_symbols_calls.size(), 1u);
+        EXPECT_EQ(fv->fills_for_symbols_calls[0],
+                  (std::vector<types::Symbol>{"BTC/USD", "ETH/USD", "SOL/USD",
+                                              "DOGE/USD"}));
+    }
+    ASSERT_EQ(loaded.size(), 1u);
+    EXPECT_EQ(loaded[0].fill_id, "doge-1");
+
+    (*runner)->End();
+}
+
+TEST(RunnerTestMultiSlot,
+     CreateRunnerEndToEndStateKeysSubscriptionsRiskWiringAndThreadedRunFaults) {
+    using kestrel::testing::D;
+    using namespace std::chrono_literals;
+
+    const auto base_hour = types::FromEpochSeconds(
+        (types::ToEpochSeconds(types::Now()) / 3600 - 24) * 3600);
+    const auto rh = [&](int h) { return base_hour + std::chrono::hours(h); };
+
+    // 1 & 2. StateStore `slot/<label>/` keys (vs legacy unprefixed) + active
+    // union U subscription filtering (DOGE/USD in GetSymbols() \ U excluded).
+    {
+        auto multi_cfg = config::BinanceUSConfiguration::Parse(
+            R"(
+[general]
+provider = "binanceus"
+mode = "paper"
+symbols = ["BTC/USD", "ETH/USD", "SOL/USD", "DOGE/USD"]
+
+[database]
+dbname = "offline_fake"
+
+[[strategies]]
+label = "btc_mr"
+strategy = "mean_reversion"
+symbol = "BTC/USD"
+timeframe = "1h"
+quantity = "1"
+
+[[strategies]]
+label = "eth_mr"
+strategy = "mean_reversion"
+symbol = "ETH/USD"
+timeframe = "1h"
+quantity = "2"
+
+[[strategies]]
+label = "sol_ma"
+strategy = "ma_crossover"
+symbol = "SOL/USD"
+timeframe = "1h"
+quantity = "5"
+)",
+            NoRunnerEnv());
+        ASSERT_OK(multi_cfg);
+
+        auto ds = std::make_shared<MultiSlotDataSource>();
+        auto fv = std::make_shared<ThreadSafeSlotVenue>();
+        auto state = std::make_shared<ThreadSafeStateStore>();
+        int state_opens = 0;
+
+        auto runner = CreateRunner(
+            *multi_cfg,
+            [&](const config::Configuration&) -> types::Result<Components> {
+                return Components{ds,
+                                  std::make_unique<ForwardingTestVenue>(fv)};
+            },
+            OpenTradeLog,
+            [&](const config::Configuration&, const std::string&)
+                -> types::Result<std::shared_ptr<strategy::StateStore>> {
+                ++state_opens;
+                return std::shared_ptr<strategy::StateStore>(state);
+            });
+        ASSERT_OK(runner);
+        ASSERT_OK((*runner)->Begin());
+
+        auto count_sub = [&](std::string_view sym) {
+            int n = 0;
+            for (const auto& sub : ds->bar_subs) {
+                if (std::ranges::find(sub.symbols, sym) != sub.symbols.end()) {
+                    ++n;
+                }
+            }
+            return n;
+        };
+        EXPECT_EQ(count_sub("BTC/USD"), 1);
+        EXPECT_EQ(count_sub("ETH/USD"), 1);
+        EXPECT_EQ(count_sub("SOL/USD"), 1);
+        EXPECT_EQ(count_sub("DOGE/USD"), 0);
+
+        (*runner)->End();
+        EXPECT_EQ(state_opens, 1);
+        EXPECT_NE(std::ranges::find(state->loaded_keys,
+                                    "slot/btc_mr/mean_reversion/BTC/USD"),
+                  state->loaded_keys.end());
+        EXPECT_NE(std::ranges::find(state->loaded_keys,
+                                    "slot/eth_mr/mean_reversion/ETH/USD"),
+                  state->loaded_keys.end());
+
+        auto legacy_cfg = config::BinanceUSConfiguration::Parse(
+            R"(
+[general]
+provider = "binanceus"
+mode = "paper"
+symbols = ["BTC/USD"]
+
+[database]
+dbname = "offline_fake"
+
+[strategy]
+symbol = "BTC/USD"
+timeframe = "1h"
+quantity = "1"
+)",
+            NoRunnerEnv());
+        ASSERT_OK(legacy_cfg);
+        auto legacy_ds = std::make_shared<MultiSlotDataSource>();
+        auto legacy_fv = std::make_shared<ThreadSafeSlotVenue>();
+        auto legacy_state = std::make_shared<ThreadSafeStateStore>();
+        auto legacy_runner = CreateRunner(
+            "mean_reversion", *legacy_cfg,
+            [&](const config::Configuration&) -> types::Result<Components> {
+                return Components{
+                    legacy_ds,
+                    std::make_unique<ForwardingTestVenue>(legacy_fv)};
+            },
+            OpenTradeLog,
+            [&](const config::Configuration&, const std::string&)
+                -> types::Result<std::shared_ptr<strategy::StateStore>> {
+                return std::shared_ptr<strategy::StateStore>(legacy_state);
+            });
+        ASSERT_OK(legacy_runner);
+        ASSERT_OK((*legacy_runner)->Begin());
+        (*legacy_runner)->End();
+        EXPECT_NE(std::ranges::find(legacy_state->loaded_keys,
+                                    "mean_reversion/BTC/USD"),
+                  legacy_state->loaded_keys.end());
+    }
+
+    // 3. TOML `[risk]` + `[risk.<label>]` -> `CreateRunner` -> `RiskGate()`
+    // end-to-end per-symbol overrides and per-slot stateful counters.
+    {
+        auto risk_cfg = config::BinanceUSConfiguration::Parse(
+            R"(
+[general]
+provider = "binanceus"
+mode = "paper"
+
+[risk]
+max_total_notional = "15500"
+max_order_notional = "3000"
+max_position_notional = "6000"
+max_open_orders = 4
+max_orders_per_minute = 5
+
+[risk.btc_mr]
+max_order_notional = "5000"
+max_position_notional = "10000"
+max_consecutive_losses = 2
+
+[risk.trend]
+max_order_notional = "1500"
+allowed_symbols = ["SOL/USD"]
+max_open_orders = 2
+max_orders_per_minute = 2
+
+[[strategies]]
+label = "btc_mr"
+strategy = "mean_reversion"
+symbol = "BTC/USD"
+timeframe = "1h"
+quantity = "1"
+
+[[strategies]]
+label = "eth_mr"
+strategy = "mean_reversion"
+symbol = "ETH/USD"
+timeframe = "1h"
+quantity = "1"
+
+[[strategies]]
+label = "trend"
+strategy = "trend_ensemble"
+symbols = ["SOL/USD", "ADA/USD"]
+timeframe = "1d"
+allocation = "5000"
+)",
+            NoRunnerEnv());
+        ASSERT_OK(risk_cfg);
+
+        const auto limit_order = [](const char* sym, types::Side side,
+                                    const char* qty, const char* px) {
+            types::OrderRequest r;
+            r.symbol = sym;
+            r.side = side;
+            r.type = types::OrderType::kLimit;
+            r.quantity = D(qty);
+            r.limit_price = D(px);
+            return r;
+        };
+
+        auto ds = std::make_shared<MultiSlotDataSource>();
+        auto fv = std::make_shared<ThreadSafeSlotVenue>();
+        auto runner = CreateRunner(
+            *risk_cfg,
+            [&](const config::Configuration&) -> types::Result<Components> {
+                return Components{ds,
+                                  std::make_unique<ForwardingTestVenue>(fv)};
+            });
+        ASSERT_OK(runner);
+        ASSERT_OK((*runner)->Begin());
+        auto gate = (*runner)->RiskGate();
+        ASSERT_NE(gate, nullptr);
+
+        const auto t0 = types::Now();
+        gate->ResetDailyBaseline({}, t0);
+        for (const char* s : {"BTC/USD", "ETH/USD", "SOL/USD", "ADA/USD"}) {
+            gate->NoteReferencePrice(s, D("100"));
+        }
+
+        // 3a. Per-symbol allowed_symbols & max_order_notional overrides, plus
+        // per-slot 2/2 open & rate quotas on `trend` without exhausting the
+        // global 5/min limit.
+        const auto buy = [&](const char* sym, const char* qty) {
+            return limit_order(sym, types::Side::kBuy, qty, "100");
+        };
+        EXPECT_FALSE(gate->PlaceOrder(buy("ADA/USD", "5")).has_value());
+        EXPECT_FALSE(gate->PlaceOrder(buy("SOL/USD", "20")).has_value());
+        ASSERT_OK(gate->PlaceOrder(buy("SOL/USD", "10")));
+        ASSERT_OK(gate->PlaceOrder(buy("SOL/USD", "15")));
+        EXPECT_FALSE(gate->PlaceOrder(buy("SOL/USD", "1")).has_value());
+
+        // Clear open orders and verify `trend`'s 2/min rate limit still blocks
+        // a 3rd SOL/USD order independently of `max_open_orders = 2`.
+        fv->open_orders.clear();
+        EXPECT_FALSE(gate->PlaceOrder(buy("SOL/USD", "1")).has_value());
+
+        // Global minute quota is still 2/5 (3 left): BTC/USD relaxed 4500
+        // order passes, ETH/USD 3500 fails (> inherited 3000), ETH/USD 3000
+        // passes, and ETH/USD places the 5th order before global 5/5 blocks.
+        ASSERT_OK(gate->PlaceOrder(buy("BTC/USD", "45")));
+        EXPECT_FALSE(gate->PlaceOrder(buy("ETH/USD", "35")).has_value());
+        ASSERT_OK(gate->PlaceOrder(buy("ETH/USD", "30")));
+        fv->open_orders.clear();
+        ASSERT_OK(gate->PlaceOrder(buy("ETH/USD", "1")));
+        EXPECT_FALSE(gate->PlaceOrder(buy("ETH/USD", "1")).has_value());
+        (*runner)->End();
+
+        // 3b. Per-slot `max_consecutive_losses` in a fresh runner with clear
+        // order-rate and open-order quotas (and both SOL/USD + ADA/USD allowed
+        // on `trend`), proving that:
+        //   - losses aggregate across `trend`'s symbols (SOL/USD + ADA/USD),
+        //   - an intervening WIN on sibling `btc_mr` (BTC/USD) does NOT reset
+        //     `trend`'s streak,
+        //   - tripping `trend`'s streak blocks new entries on SOL/USD & ADA/USD
+        //     (with a consecutive-loss rejection) while allowing reducing exits
+        //     on SOL/USD and new entries on BTC/USD & ETH/USD, and
+        //   - a winning close on ADA/USD resets `trend`'s streak so SOL/USD can
+        //     enter immediately within the same minute.
+        auto streak_cfg = config::BinanceUSConfiguration::Parse(
+            R"(
+[general]
+provider = "binanceus"
+mode = "paper"
+
+[risk]
+max_open_orders = 6
+max_orders_per_minute = 10
+
+[risk.btc_mr]
+max_consecutive_losses = 2
+
+[risk.trend]
+max_open_orders = 4
+max_orders_per_minute = 4
+max_consecutive_losses = 2
+
+[[strategies]]
+label = "btc_mr"
+strategy = "mean_reversion"
+symbol = "BTC/USD"
+timeframe = "1h"
+quantity = "1"
+
+[[strategies]]
+label = "eth_mr"
+strategy = "mean_reversion"
+symbol = "ETH/USD"
+timeframe = "1h"
+quantity = "1"
+
+[[strategies]]
+label = "trend"
+strategy = "trend_ensemble"
+symbols = ["SOL/USD", "ADA/USD"]
+timeframe = "1d"
+allocation = "5000"
+)",
+            NoRunnerEnv());
+        ASSERT_OK(streak_cfg);
+
+        auto ds2 = std::make_shared<MultiSlotDataSource>();
+        auto fv2 = std::make_shared<ThreadSafeSlotVenue>();
+        auto runner2 = CreateRunner(
+            *streak_cfg,
+            [&](const config::Configuration&) -> types::Result<Components> {
+                return Components{ds2,
+                                  std::make_unique<ForwardingTestVenue>(fv2)};
+            });
+        ASSERT_OK(runner2);
+        ASSERT_OK((*runner2)->Begin());
+        auto gate2 = (*runner2)->RiskGate();
+        ASSERT_NE(gate2, nullptr);
+
+        const auto start = types::Now();
+        fv2->positions = {
+            types::Position{"SOL/USD", D("3"), D("100"), types::Decimal()},
+            types::Position{"ADA/USD", D("3"), D("100"), types::Decimal()},
+            types::Position{"BTC/USD", D("3"), D("100"), types::Decimal()}};
+        gate2->ResetDailyBaseline(fv2->positions, start);
+        for (const char* s : {"BTC/USD", "ETH/USD", "SOL/USD", "ADA/USD"}) {
+            gate2->NoteReferencePrice(s, D("100"));
+        }
+
+        const auto push_fill = [&](const char* id, const char* sym,
+                                   const char* px, int ms) {
+            types::Fill f;
+            f.fill_id = id;
+            f.symbol = sym;
+            f.side = types::Side::kSell;
+            f.quantity = D("1");
+            f.price = D(px);
+            f.fee_asset = "USD";
+            f.time = start + std::chrono::milliseconds(ms);
+            fv2->fills.push_back(f);
+        };
+
+        // 1 loss on SOL/USD + 1 WIN on sibling BTC/USD: streak on `trend` is 1
+        // (< 2), so `trend` is NOT tripped yet (sanity check that rate/open
+        // limits are completely clear). Then 2nd loss on ADA/USD brings `trend`
+        // to 2 consecutive losses (proving BTC/USD's win did not reset it!).
+        push_fill("f1", "SOL/USD", "90", 10);
+        push_fill("f2", "BTC/USD", "125", 20);
+        ASSERT_OK(gate2->PlaceOrder(
+            limit_order("SOL/USD", types::Side::kBuy, "1", "100")));
+        fv2->open_orders.clear();
+
+        push_fill("f3", "ADA/USD", "85", 30);
+
+        const auto sol_blocked = gate2->PlaceOrder(
+            limit_order("SOL/USD", types::Side::kBuy, "1", "100"));
+        ASSERT_FALSE(sol_blocked.has_value());
+        EXPECT_NE(sol_blocked.error().message.find("consecutive"),
+                  std::string::npos)
+            << sol_blocked.error().message;
+        const auto ada_blocked = gate2->PlaceOrder(
+            limit_order("ADA/USD", types::Side::kBuy, "1", "100"));
+        ASSERT_FALSE(ada_blocked.has_value());
+        EXPECT_NE(ada_blocked.error().message.find("consecutive"),
+                  std::string::npos)
+            << ada_blocked.error().message;
+
+        // Position-reducing sell on `trend` and new buys on sibling slots pass.
+        ASSERT_OK(gate2->PlaceOrder(
+            limit_order("SOL/USD", types::Side::kSell, "1", "100")));
+        ASSERT_OK(gate2->PlaceOrder(
+            limit_order("BTC/USD", types::Side::kBuy, "1", "100")));
+        ASSERT_OK(gate2->PlaceOrder(
+            limit_order("ETH/USD", types::Side::kBuy, "1", "100")));
+        fv2->open_orders.clear();
+
+        // Winning close inside `trend` (ADA/USD) resets `trend`'s loss streak,
+        // allowing SOL/USD to buy again within the same minute (3/4 minute
+        // quota used on `trend`).
+        push_fill("f4", "ADA/USD", "130", 40);
+        ASSERT_OK(gate2->PlaceOrder(
+            limit_order("SOL/USD", types::Side::kBuy, "1", "100")));
+        (*runner2)->End();
+    }
+
+    // 4. Threaded `Runner::Run()` runtime per-slot fault isolation on real
+    // `mean_reversion` slots built via `CreateRunner`.
+    {
+        auto fault_cfg = config::BinanceUSConfiguration::Parse(
+            R"(
+[general]
+provider = "binanceus"
+mode = "paper"
+
+[database]
+dbname = "offline_fake"
+
+[risk]
+max_order_notional = "50000"
+
+[[strategies]]
+label = "btc_mr"
+strategy = "mean_reversion"
+symbol = "BTC/USD"
+timeframe = "1h"
+rsi_period = 2
+oversold = 40
+overbought = 90
+atr_stop = "2"
+atr_bars = 2
+quantity = "1"
+
+[[strategies]]
+label = "eth_mr"
+strategy = "mean_reversion"
+symbol = "ETH/USD"
+timeframe = "1h"
+rsi_period = 2
+oversold = 40
+overbought = 90
+quantity = "1"
+)",
+            NoRunnerEnv());
+        ASSERT_OK(fault_cfg);
+
+        auto ds = std::make_shared<MultiSlotDataSource>();
+        ds->history = {
+            MakeRecentBar(rh(1), "100", "102", "98", "100"),
+            MakeRecentBar(rh(2), "100", "102", "98", "101"),
+            MakeRecentBar(rh(3), "101", "103", "99", "100"),
+        };
+        auto fv = std::make_shared<ThreadSafeSlotVenue>();
+        fv->positions = {
+            types::Position{"BTC/USD", D("1"), D("100"), types::Decimal()}};
+        auto state = std::make_shared<ThreadSafeStateStore>();
+        state->kv["slot/btc_mr/mean_reversion/BTC/USD"] =
+            R"({"held":"1","entry_price":"100","entry_atr":"4",)"
+            R"("stop_price":"92","bars_held":1})";
+
+        auto runner = CreateRunner(
+            *fault_cfg,
+            [&](const config::Configuration&) -> types::Result<Components> {
+                return Components{ds,
+                                  std::make_unique<ForwardingTestVenue>(fv)};
+            },
+            OpenTradeLog,
+            [&](const config::Configuration&, const std::string&)
+                -> types::Result<std::shared_ptr<strategy::StateStore>> {
+                return std::shared_ptr<strategy::StateStore>(state);
+            });
+        ASSERT_OK(runner);
+
+        std::promise<void> started;
+        std::once_flag once;
+        (*runner)->SetLoopCallback(
+            [&] { std::call_once(once, [&] { started.set_value(); }); }, 2ms);
+
+        types::Result<void> run_res;
+        std::thread loop_thread([&] { run_res = (*runner)->Run(); });
+        struct LoopThreadGuard {
+            strategy::Runner* r;
+            std::thread& t;
+            ~LoopThreadGuard() {
+                if (t.joinable()) {
+                    r->Stop();
+                    t.join();
+                }
+            }
+        } loop_guard{runner->get(), loop_thread};
+
+        if (started.get_future().wait_for(5s) != std::future_status::ready) {
+            FAIL() << "Runner::Run() failed to enter event loop within 5s";
+        }
+
+        auto gate = (*runner)->RiskGate();
+        if (!gate) {
+            FAIL() << "Expected non-null RiskGate() once Runner::Run() began";
+        }
+
+        {
+            std::lock_guard lock(fv->mutex);
+            types::OrderStatus btc_entry;
+            btc_entry.order_id = "entry-btc";
+            btc_entry.symbol = "BTC/USD";
+            btc_entry.side = types::Side::kBuy;
+            btc_entry.type = types::OrderType::kLimit;
+            btc_entry.state = types::OrderState::kNew;
+            btc_entry.quantity = D("1");
+            btc_entry.limit_price = D("95");
+            fv->open_orders.push_back(btc_entry);
+
+            types::OrderStatus eth_entry = btc_entry;
+            eth_entry.order_id = "entry-eth";
+            eth_entry.symbol = "ETH/USD";
+            fv->open_orders.push_back(eth_entry);
+        }
+        {
+            std::lock_guard lock(state->mutex);
+            state->throw_on_save_key = "slot/btc_mr/mean_reversion/BTC/USD";
+        }
+
+        // Emit runtime bar on BTC/USD -> `btc_mr` throws in `StateStore::Save`.
+        ds->EmitBar("BTC/USD", Timeframe::kH1,
+                    MakeRecentBar(rh(4), "100", "102", "99", "101"));
+
+        const auto entry_open = [&] {
+            std::lock_guard lock(fv->mutex);
+            return std::ranges::any_of(fv->open_orders, [](const auto& o) {
+                return o.order_id == "entry-btc";
+            });
+        };
+        const auto halt_deadline = std::chrono::steady_clock::now() + 5s;
+        while ((!gate->IsSymbolHalted("BTC/USD") || entry_open()) &&
+               std::chrono::steady_clock::now() < halt_deadline) {
+            std::this_thread::sleep_for(2ms);
+        }
+        EXPECT_TRUE(gate->IsSymbolHalted("BTC/USD"));
+        EXPECT_FALSE(gate->IsSymbolHalted("ETH/USD"));
+        EXPECT_FALSE(gate->IsHalted());
+
+        {
+            std::lock_guard lock(fv->mutex);
+            bool saw_btc_entry = false;
+            bool saw_btc_stop = false;
+            bool saw_eth_entry = false;
+            for (const auto& o : fv->open_orders) {
+                if (o.order_id == "entry-btc") {
+                    saw_btc_entry = true;
+                }
+                if (o.symbol == "BTC/USD" &&
+                    o.type == types::OrderType::kStop &&
+                    o.side == types::Side::kSell) {
+                    saw_btc_stop = true;
+                }
+                if (o.order_id == "entry-eth") {
+                    saw_eth_entry = true;
+                }
+            }
+            EXPECT_FALSE(saw_btc_entry);
+            EXPECT_TRUE(saw_btc_stop);
+            EXPECT_TRUE(saw_eth_entry);
+            fv->open_orders.erase(
+                std::remove_if(fv->open_orders.begin(), fv->open_orders.end(),
+                               [](const auto& o) {
+                                   return o.order_id == "entry-eth";
+                               }),
+                fv->open_orders.end());
+        }
+
+        const std::size_t btc_saves_before = [&] {
+            std::lock_guard lock(state->mutex);
+            state->throw_on_save_key.clear();
+            return static_cast<std::size_t>(std::ranges::count_if(
+                state->saved_keys, [](const std::string& k) {
+                    return k.starts_with("slot/btc_mr/");
+                }));
+        }();
+        const std::size_t orders_before = [&] {
+            std::lock_guard lock(fv->mutex);
+            return fv->placed_orders.size();
+        }();
+
+        // Emit subsequent BTC/USD bar then oversold ETH/USD bar: disabled
+        // `btc_mr` does nothing while `eth_mr` buys ETH/USD!
+        ds->EmitBar("BTC/USD", Timeframe::kH1,
+                    MakeRecentBar(rh(5), "101", "103", "98", "100"));
+        ds->EmitBar("ETH/USD", Timeframe::kH1,
+                    MakeRecentBar(rh(5), "100", "100", "75", "80"));
+
+        const auto eth_deadline = std::chrono::steady_clock::now() + 5s;
+        bool eth_traded = false;
+        while (std::chrono::steady_clock::now() < eth_deadline) {
+            {
+                std::lock_guard lock(fv->mutex);
+                for (std::size_t i = orders_before;
+                     i < fv->placed_orders.size(); ++i) {
+                    if (fv->placed_orders[i].symbol == "ETH/USD" &&
+                        fv->placed_orders[i].side == types::Side::kBuy) {
+                        eth_traded = true;
+                    }
+                }
+            }
+            if (eth_traded) {
+                break;
+            }
+            std::this_thread::sleep_for(2ms);
+        }
+        EXPECT_TRUE(eth_traded);
+
+        (*runner)->Stop();
+        loop_thread.join();
+        ASSERT_OK(run_res);
+
+        {
+            std::lock_guard lock(fv->mutex);
+            for (std::size_t i = orders_before;
+                 i < fv->placed_orders.size(); ++i) {
+                EXPECT_NE(fv->placed_orders[i].symbol, "BTC/USD");
+            }
+        }
+        {
+            std::lock_guard lock(state->mutex);
+            const auto btc_saves_after =
+                static_cast<std::size_t>(std::ranges::count_if(
+                    state->saved_keys, [](const std::string& k) {
+                        return k.starts_with("slot/btc_mr/");
+                    }));
+            EXPECT_EQ(btc_saves_after, btc_saves_before);
+        }
+    }
 }
 
 }  // namespace

@@ -678,6 +678,84 @@ TEST(TrendEnsemble, RefusesBadParameters) {
         p.timeframe = Timeframe::kH4;
         p.days_per_year = 252;
     });
+    bad([](TrendEnsembleParams& p) { p.allocation = D("-1"); });
+}
+
+TEST(TrendEnsemble, AllocationCapsBudgetExcludesSiblingLocksAndClampsAboveCap) {
+    // 1. Account has 1000 USD, allocation = 400: sizes strictly from 400.
+    auto params = Params();
+    params.allocation = D("400");
+    Live budgeted(Trending(), params);
+    budgeted.CloseDay(1);
+    budgeted.CloseDay(2);
+    budgeted.CloseDay(3);  // A 3-bar model long -> 1/4 of 400 = 100 USD at 11
+    ASSERT_EQ(budgeted.context.venue.orders.size(), 1u);
+    EXPECT_EQ(budgeted.context.venue.orders[0].symbol, "A/USD");
+    EXPECT_EQ(budgeted.context.venue.orders[0].side, Side::kBuy);
+    EXPECT_EQ(budgeted.context.venue.orders[0].quantity, D("9.09"));
+    EXPECT_GT(budgeted.context.BalanceOf("USD"), D("899"));
+
+    // 2. Holdings appreciate above allocation (held A worth > 400 while 899 USD
+    // remains in the account): when B enters a trend, FreeCash == 0 blocks B
+    // from spending sibling cash, while A is valued at Equity == H (not sold
+    // down to allocation).
+    Live risen({{"A/USD", {"10", "10", "10", "11", "12", "50"}},
+                {"B/USD", {"10", "9", "8", "8", "8", "12"}}},
+               params);
+    for (int d = 1; d <= 4; ++d) {
+        risen.CloseDay(d);
+    }
+    // After day 4, A holds ~16.84 units (~202 USD); on day 5 A jumps to 50
+    // (H > 800 > allocation 400) and B breaks out to 12.
+    const std::size_t before_jump = risen.context.venue.orders.size();
+    risen.CloseDay(5);
+    for (std::size_t i = before_jump; i < risen.context.venue.orders.size();
+         ++i) {
+        EXPECT_NE(risen.context.venue.orders[i].symbol, "B/USD");
+    }
+
+    // 3. Sibling locked cash (total 1000, available 300, B_self == 0) is
+    // excluded even when allocation == 0; and when available < allocation.
+    for (const char* alloc : {"0", "600"}) {
+        auto p = Params();
+        p.allocation = D(alloc);
+        Live shared(Trending(), p);
+        shared.context.venue.balances = {
+            {"USD", D("1000"), D("300"), D("700")}};
+        shared.CloseDay(1);
+        shared.CloseDay(2);
+        shared.context.Close(shared.strategy, 3);
+        ASSERT_EQ(shared.context.venue.orders.size(), 1u);
+        // 1/4 of 300 = 75 USD at 11 -> 6.818 units (excludes locked 700).
+        EXPECT_EQ(shared.context.venue.orders[0].quantity, D("6.818"));
+    }
+
+    // 4. End-to-end RunBacktest with PaperTradingVenue (deferred market buys
+    // lock cash while B_self > 0): never spends beyond allocation = 400.
+    auto data = std::make_shared<ReplayDataSource>();
+    for (const auto& s : Trending()) {
+        data->AddBars(s.symbol, Timeframe::kD1, Daily(s.closes));
+        data->SetSymbolInfo({s.symbol, D("0.01"), D("0.001"), D("0.01"), {}});
+    }
+    backtest::BacktestOptions o;
+    o.start = Day(3);
+    o.end = Day(9);
+    o.paper.initial_balances = {{"USD", D("1000")}};
+    o.paper.slippage = D("0");
+    o.paper.maker_fee_rate = D("0");
+    o.paper.taker_fee_rate = D("0");
+    auto bt = backtest::RunBacktest(
+        data, std::make_unique<TrendEnsemble>(params), o);
+    ASSERT_TRUE(bt.has_value()) << bt.error().ToString();
+    ASSERT_FALSE(bt->fills.empty());
+    Decimal spent;
+    for (const auto& fill : bt->fills) {
+        if (fill.side == Side::kBuy) {
+            spent += fill.quantity * fill.price;
+        }
+    }
+    // Two buys (up to half of 400 equity = ~200 USD), far below 1000 USD.
+    EXPECT_LT(spent, D("250"));
 }
 
 }  // namespace

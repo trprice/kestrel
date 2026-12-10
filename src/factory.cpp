@@ -65,7 +65,8 @@ types::Error MissingCredentials(std::string_view provider,
         .error();
 }
 
-Result<Components> BuildKraken(const config::KrakenConfiguration& cfg) {
+Result<Components> BuildKraken(const config::KrakenConfiguration& cfg,
+                               std::span<const types::Symbol> active_symbols) {
     auto http = net::MakeTimedHttpClient(cfg.GetHttp().slow_request);
     data::KrakenDataSource::Options options;
     options.rest_base_url = cfg.RestUrl();
@@ -81,12 +82,16 @@ Result<Components> BuildKraken(const config::KrakenConfiguration& cfg) {
     trading::KrakenTradingVenue::Options venue_options;
     venue_options.rest_base_url = cfg.RestUrl();
     venue_options.ws_auth_url = cfg.WsAuthUrl();
+    std::vector<types::Symbol> symbols(active_symbols.begin(),
+                                       active_symbols.end());
     return Components{ds, std::make_unique<trading::KrakenTradingVenue>(
-                              *cfg.Credentials(), ds, cfg.GetSymbols(), http,
+                              *cfg.Credentials(), ds, std::move(symbols), http,
                               std::move(venue_options))};
 }
 
-Result<Components> BuildBinanceUS(const config::BinanceUSConfiguration& cfg) {
+Result<Components> BuildBinanceUS(
+    const config::BinanceUSConfiguration& cfg,
+    std::span<const types::Symbol> active_symbols) {
     auto http = net::MakeTimedHttpClient(cfg.GetHttp().slow_request);
     data::BinanceUSDataSource::Options ds_options;
     ds_options.rest_base_url = cfg.RestUrl();
@@ -104,8 +109,10 @@ Result<Components> BuildBinanceUS(const config::BinanceUSConfiguration& cfg) {
     trading::BinanceUSApi::Options venue_options;
     venue_options.rest_base_url = cfg.RestUrl();
     venue_options.ws_api_url = cfg.WsApiUrl();
+    std::vector<types::Symbol> symbols(active_symbols.begin(),
+                                       active_symbols.end());
     return Components{ds, std::make_unique<trading::BinanceUSTradingVenue>(
-                              *cfg.Credentials(), ds, cfg.GetSymbols(), http,
+                              *cfg.Credentials(), ds, std::move(symbols), http,
                               venue_options)};
 }
 
@@ -155,7 +162,8 @@ Result<std::shared_ptr<data::SchwabDataSource>> MakeSchwabDataSource(
     return MakeSchwabDataSourceFromAuth(cfg, *auth, http);
 }
 
-Result<Components> BuildSchwab(const config::SchwabConfiguration& cfg) {
+Result<Components> BuildSchwab(const config::SchwabConfiguration& cfg,
+                               std::span<const types::Symbol> active_symbols) {
     auto http = net::MakeTimedHttpClient(cfg.GetHttp().slow_request);
     auto auth = MakeSchwabAuth(cfg, http);
     if (!auth) {
@@ -167,7 +175,7 @@ Result<Components> BuildSchwab(const config::SchwabConfiguration& cfg) {
     }
     trading::SchwabTradingVenue::Options venue_options;
     venue_options.account_number = cfg.AccountNumber();
-    venue_options.symbols = cfg.GetSymbols();
+    venue_options.symbols.assign(active_symbols.begin(), active_symbols.end());
     venue_options.streamer = ds->Streamer();
     auto trader_api = std::make_shared<data::SchwabApi>(
         *auth, http, data::SchwabApi::Options{});
@@ -201,8 +209,11 @@ using StrategyPtr = std::unique_ptr<strategy::Strategy>;
 class ParamReader {
    public:
     ParamReader(const config::StrategyParams& params,
-                const config::Configuration& cfg)
-        : mParams(params), mCfg(cfg) {}
+                const config::Configuration& cfg,
+                bool use_paper_quote_asset = false)
+        : mParams(params),
+          mCfg(cfg),
+          mUsePaperQuoteAsset(use_paper_quote_asset) {}
 
     Result<std::string> Required(const std::string& key) {
         auto it = mParams.find(key);
@@ -232,13 +243,55 @@ class ParamReader {
         return *symbol;
     }
 
+    Result<std::vector<types::Symbol>> Symbols() {
+        auto it = mParams.find("symbols");
+        if (it == mParams.end()) {
+            if (mCfg.HasMultiStrategies()) {
+                return MakeError(ErrorCategory::kInvalidArgument,
+                                 "[[strategies]] needs 'symbols'");
+            }
+            return Universe();
+        }
+        mUsed.insert("symbols");
+        std::string_view rest = it->second;
+        if (rest.empty()) {
+            return Bad("symbols", "a non-empty list of symbols");
+        }
+        const auto& allowed = mCfg.GetSymbols();
+        std::vector<types::Symbol> symbols;
+        while (true) {
+            const auto comma = rest.find(',');
+            const auto item = rest.substr(0, comma);
+            if (item.empty()) {
+                return Bad("symbols", "a non-empty list of symbols");
+            }
+            auto sym = types::NormalizeSymbol(item);
+            if (!sym) {
+                return std::unexpected(sym.error());
+            }
+            if (std::find(allowed.begin(), allowed.end(), *sym) ==
+                allowed.end()) {
+                return MakeError(ErrorCategory::kInvalidArgument,
+                                 "[strategy] symbol " + *sym +
+                                     " is not in [general] symbols");
+            }
+            symbols.push_back(*sym);
+            if (comma == std::string_view::npos) {
+                break;
+            }
+            rest.remove_prefix(comma + 1);
+        }
+        return symbols;
+    }
+
     // The [general] symbols, for a strategy that trades them all.
     const std::vector<types::Symbol>& Universe() const {
         return mCfg.GetSymbols();
     }
 
     std::string DefaultQuoteAsset() const {
-        return mCfg.GetMode() == config::Mode::kPaper
+        return (mUsePaperQuoteAsset ||
+                mCfg.GetMode() == config::Mode::kPaper)
                    ? mCfg.GetPaperOptions().default_quote_asset
                    : "USD";
     }
@@ -434,6 +487,7 @@ class ParamReader {
 
     const config::StrategyParams& mParams;
     const config::Configuration& mCfg;
+    bool mUsePaperQuoteAsset = false;
     std::set<std::string> mUsed;
 };
 
@@ -721,8 +775,8 @@ Result<StrategyPtr> BuildBreakout(ParamReader& p) {
 
 Result<StrategyPtr> BuildMomentumRotation(ParamReader& p) {
     strategy::MomentumRotationParams params;
-    params.symbols = p.Universe();
     std::optional<types::Error> error;
+    Take(p.Symbols(), params.symbols, error);
     Take(p.Timeframe("timeframe", params.timeframe), params.timeframe, error);
     Take(p.Count("lookback_bars", params.lookback_bars), params.lookback_bars,
          error);
@@ -735,6 +789,7 @@ Result<StrategyPtr> BuildMomentumRotation(ParamReader& p) {
          params.invest_fraction, error);
     Take(p.Flag("adopt_holdings", params.adopt_holdings), params.adopt_holdings,
          error);
+    Take(p.Number("allocation", params.allocation), params.allocation, error);
     params.default_quote_asset = p.DefaultQuoteAsset();
     if (error) {
         return std::unexpected(*error);
@@ -753,8 +808,8 @@ Result<StrategyPtr> BuildMomentumRotation(ParamReader& p) {
 
 Result<StrategyPtr> BuildTrendEnsemble(ParamReader& p) {
     strategy::TrendEnsembleParams params;
-    params.symbols = p.Universe();
     std::optional<types::Error> error;
+    Take(p.Symbols(), params.symbols, error);
     Take(p.Timeframe("timeframe", params.timeframe), params.timeframe, error);
     Take(p.Counts("lookbacks", params.lookbacks), params.lookbacks, error);
     Take(p.Count("vol_bars", params.vol_bars), params.vol_bars, error);
@@ -768,6 +823,7 @@ Result<StrategyPtr> BuildTrendEnsemble(ParamReader& p) {
          params.invest_fraction, error);
     Take(p.Flag("adopt_holdings", params.adopt_holdings), params.adopt_holdings,
          error);
+    Take(p.Number("allocation", params.allocation), params.allocation, error);
     params.default_quote_asset = p.DefaultQuoteAsset();
     if (error) {
         return std::unexpected(*error);
@@ -976,12 +1032,14 @@ std::vector<std::string> StrategyNames() {
     return names;
 }
 
-Result<StrategyPtr> CreateStrategy(const std::string& name,
-                                   const config::Configuration& cfg,
-                                   const config::StrategyParams& params) {
+namespace {
+
+Result<StrategyPtr> BuildStrategyWithQuoteMode(
+    const std::string& name, const config::Configuration& cfg,
+    const config::StrategyParams& params, bool use_paper_quote_asset) {
     for (const auto& entry : kStrategies) {
         if (name == entry.name) {
-            ParamReader reader(params, cfg);
+            ParamReader reader(params, cfg, use_paper_quote_asset);
             return entry.build(reader);
         }
     }
@@ -989,18 +1047,291 @@ Result<StrategyPtr> CreateStrategy(const std::string& name,
                      "unknown strategy '" + name + "'");
 }
 
+std::unexpected<types::Error> WithContext(types::Error error,
+                                          std::string_view context) {
+    error.message = std::string(context) + ": " + error.message;
+    return std::unexpected(std::move(error));
+}
+
+std::string JoinSlotLabels(const ConfiguredSession& session) {
+    std::string joined;
+    for (const auto& slot : session.slots) {
+        joined += (joined.empty() ? "" : ",") + slot.label;
+    }
+    return joined;
+}
+
+}  // namespace
+
+Result<StrategyPtr> CreateStrategy(const std::string& name,
+                                   const config::Configuration& cfg,
+                                   const config::StrategyParams& params) {
+    return BuildStrategyWithQuoteMode(name, cfg, params,
+                                      /*use_paper_quote_asset=*/false);
+}
+
 Result<StrategyPtr> CreateStrategy(const std::string& name,
                                    const config::Configuration& cfg) {
     return CreateStrategy(name, cfg, cfg.GetStrategyParams());
 }
 
+Result<ConfiguredSession> BuildConfiguredSession(
+    const config::Configuration& cfg, bool use_paper_quote_asset) {
+    const auto& specs = cfg.GetStrategies();
+    if (specs.empty()) {
+        return MakeError(ErrorCategory::kInvalidArgument,
+                         "config has no [[strategies]] entries");
+    }
+
+    std::set<std::string> active_labels;
+    for (const auto& spec : specs) {
+        const std::string& label =
+            !spec.label.empty() ? spec.label : spec.strategy;
+        if (label.empty()) {
+            return MakeError(ErrorCategory::kInvalidArgument,
+                             "[[strategies]] entry has an empty label");
+        }
+        if (!active_labels.insert(label).second) {
+            return MakeError(ErrorCategory::kInvalidArgument,
+                             "duplicate [[strategies]] label '" + label + "'");
+        }
+    }
+
+    for (const auto& [name, overrides] : cfg.GetRiskOverrides()) {
+        if (!active_labels.contains(name)) {
+            return MakeError(
+                ErrorCategory::kInvalidArgument,
+                "[risk." + name + "] does not match any [[strategies]] label");
+        }
+        if (overrides.max_total_notional || overrides.max_symbol_share ||
+            overrides.max_daily_loss || overrides.max_drawdown ||
+            overrides.max_drawdown_close) {
+            return MakeError(ErrorCategory::kInvalidArgument,
+                             "[risk." + name +
+                                 "] cannot set account-only portfolio limits");
+        }
+    }
+
+    const auto& universe = cfg.GetSymbols();
+    if (const auto& global_risk = cfg.GetRiskLimits()) {
+        for (const auto& raw_allowed : global_risk->allowed_symbols) {
+            const auto norm =
+                types::NormalizeSymbol(raw_allowed).value_or(raw_allowed);
+            if (std::find(universe.begin(), universe.end(), norm) ==
+                universe.end()) {
+                return MakeError(
+                    ErrorCategory::kInvalidArgument,
+                    "[risk] allowed_symbols symbol '" + norm +
+                        "' is not in [general] symbols");
+            }
+        }
+    }
+
+    const std::string default_quote =
+        (use_paper_quote_asset || cfg.GetMode() == config::Mode::kPaper)
+            ? cfg.GetPaperOptions().default_quote_asset
+            : "USD";
+
+    ConfiguredSession session;
+    session.slots.reserve(specs.size());
+
+    std::set<types::Symbol> union_seen;
+    std::map<types::Symbol, std::size_t> symbol_owner;
+    std::map<std::string, std::size_t> base_owner;
+    std::vector<std::set<std::string>> slot_quotes(specs.size());
+    std::vector<bool> slot_pct_sizing(specs.size(), false);
+    std::map<std::string, std::size_t> quote_slot_counts;
+
+    for (std::size_t i = 0; i < specs.size(); ++i) {
+        const auto& spec = specs[i];
+        const std::string label =
+            !spec.label.empty() ? spec.label : spec.strategy;
+        auto built = BuildStrategyWithQuoteMode(spec.strategy, cfg, spec.params,
+                                                use_paper_quote_asset);
+        if (!built) {
+            return WithContext(built.error(), "strategy '" + label + "'");
+        }
+
+        ConfiguredStrategySlot slot;
+        slot.label = label;
+        slot.strategy_name = spec.strategy;
+        slot.strategy = std::move(*built);
+
+        const auto needs = slot.strategy->Needs();
+        if (needs.symbols.empty()) {
+            return MakeError(ErrorCategory::kInvalidArgument,
+                             "strategy '" + label + "' needs no symbols");
+        }
+
+        std::set<types::Symbol> slot_seen;
+        for (const auto& raw_sym : needs.symbols) {
+            auto norm = types::NormalizeSymbol(raw_sym);
+            if (!norm) {
+                return WithContext(norm.error(), "strategy '" + label + "'");
+            }
+            if (std::find(universe.begin(), universe.end(), *norm) ==
+                universe.end()) {
+                return MakeError(ErrorCategory::kInvalidArgument,
+                                 "strategy '" + label + "' symbol " + *norm +
+                                     " is not in [general] symbols");
+            }
+            if (const auto [sit, sinserted] =
+                    symbol_owner.try_emplace(*norm, i);
+                !sinserted && sit->second != i) {
+                return MakeError(
+                    ErrorCategory::kInvalidArgument,
+                    "symbol " + *norm + " is shared by [[strategies]] slots '" +
+                        session.slots[sit->second].label + "' and '" + label +
+                        "'");
+            }
+            auto parts = types::SplitSymbol(*norm);
+            if (!parts) {
+                return WithContext(parts.error(), "strategy '" + label + "'");
+            }
+            if (const auto [bit, binserted] =
+                    base_owner.try_emplace(parts->base, i);
+                !binserted && bit->second != i) {
+                return MakeError(
+                    ErrorCategory::kInvalidArgument,
+                    "base asset " + parts->base +
+                        " is shared by [[strategies]] slots '" +
+                        session.slots[bit->second].label + "' and '" + label +
+                        "'");
+            }
+            const std::string quote = parts->quote.value_or(default_quote);
+            if (!quote.empty()) {
+                slot_quotes[i].insert(quote);
+            }
+            if (slot_seen.insert(*norm).second) {
+                slot.symbols.push_back(*norm);
+            }
+            if (union_seen.insert(*norm).second) {
+                session.symbols.push_back(*norm);
+            }
+        }
+        for (const auto& q : slot_quotes[i]) {
+            ++quote_slot_counts[q];
+        }
+
+        if (const auto it = spec.params.find("allocation");
+            it != spec.params.end()) {
+            auto alloc = types::Decimal::Parse(it->second);
+            if (!alloc || alloc->IsNegative()) {
+                return MakeError(ErrorCategory::kInvalidArgument,
+                                 "strategy '" + label +
+                                     "' allocation must be a non-negative "
+                                     "decimal");
+            }
+            slot.allocation = *alloc;
+        }
+
+        bool pct_sizing = spec.strategy == "trend_ensemble" ||
+                          spec.strategy == "momentum_rotation";
+        if (spec.strategy == "breakout") {
+            if (const auto it = spec.params.find("risk_fraction");
+                it != spec.params.end()) {
+                if (const auto rf = types::Decimal::Parse(it->second);
+                    rf && rf->Sign() > 0) {
+                    pct_sizing = true;
+                }
+            }
+        }
+        slot_pct_sizing[i] = pct_sizing;
+
+        if (const auto r_it = cfg.GetRiskOverrides().find(label);
+            r_it != cfg.GetRiskOverrides().end()) {
+            slot.risk_overrides = r_it->second;
+            for (const auto& raw_allowed :
+                 slot.risk_overrides.allowed_symbols) {
+                const auto norm =
+                    types::NormalizeSymbol(raw_allowed).value_or(raw_allowed);
+                if (!slot_seen.contains(norm)) {
+                    std::string msg = "[risk.";
+                    msg += label;
+                    msg += "] allowed_symbols symbol '";
+                    msg += norm;
+                    msg += "' is not in slot '";
+                    msg += label;
+                    msg += "' symbols";
+                    return MakeError(ErrorCategory::kInvalidArgument,
+                                     std::move(msg));
+                }
+            }
+        }
+
+        session.slots.push_back(std::move(slot));
+    }
+
+    // One slot's quote asset may not be another's base (ETH/BTC beside
+    // BTC/USD): the account's BTC would be one slot's cash and the other's
+    // position at once, and neither the reserved-cash overlay nor the
+    // holdings checks can tell the two apart.
+    for (std::size_t i = 0; i < session.slots.size(); ++i) {
+        for (const auto& q : slot_quotes[i]) {
+            if (const auto it = base_owner.find(q);
+                it != base_owner.end() && it->second != i) {
+                return MakeError(
+                    ErrorCategory::kInvalidArgument,
+                    "[[strategies]] slot '" + session.slots[i].label +
+                        "' quotes in " + q + ", which slot '" +
+                        session.slots[it->second].label +
+                        "' trades as a base asset; run them on separate "
+                        "accounts");
+            }
+        }
+    }
+
+    for (std::size_t i = 0; i < session.slots.size(); ++i) {
+        if (!slot_pct_sizing[i]) {
+            continue;
+        }
+        for (const auto& q : slot_quotes[i]) {
+            if (quote_slot_counts[q] >= 2 &&
+                session.slots[i].allocation.Sign() <= 0) {
+                return MakeError(
+                    ErrorCategory::kInvalidArgument,
+                    "strategy '" + session.slots[i].label +
+                        "' shares quote asset " + q +
+                        " with another slot and requires allocation > 0");
+            }
+        }
+    }
+
+    session.risk = cfg.GetRiskLimits();
+    bool any_slot_effective = false;
+    for (const auto& slot : session.slots) {
+        if (cfg.GetRiskLimits(slot.label).has_value()) {
+            any_slot_effective = true;
+            break;
+        }
+    }
+    session.has_effective_risk =
+        session.risk.has_value() || any_slot_effective;
+    return session;
+}
+
 Result<std::optional<trading::RiskLimits>> ResolveRiskLimits(
     const std::string& strategy, const config::Configuration& cfg) {
-    const auto names = StrategyNames();
+    // With [[strategies]], [risk.<name>] sections name slot labels (a slot's
+    // label defaults to its strategy), and `strategy` is one of them.
+    std::vector<std::string> names;
+    if (cfg.HasMultiStrategies()) {
+        for (const auto& spec : cfg.GetStrategies()) {
+            names.push_back(!spec.label.empty() ? spec.label : spec.strategy);
+        }
+    } else {
+        const auto registry = StrategyNames();
+        names.assign(registry.begin(), registry.end());
+    }
     for (const auto& [name, limits] : cfg.GetRiskOverrides()) {
         if (std::find(names.begin(), names.end(), name) == names.end()) {
             return MakeError(ErrorCategory::kInvalidArgument,
-                             "[risk." + name + "] names an unknown strategy");
+                             cfg.HasMultiStrategies()
+                                 ? "[risk." + name +
+                                       "] does not match any [[strategies]] "
+                                       "label"
+                                 : "[risk." + name +
+                                       "] names an unknown strategy");
         }
     }
     return cfg.GetRiskLimits(strategy);
@@ -1045,19 +1376,27 @@ Result<void> ValidateForRun(const config::Configuration& cfg,
     return {};
 }
 
-namespace {
-
-std::unexpected<types::Error> WithContext(types::Error error,
-                                          std::string_view context) {
-    error.message = std::string(context) + ": " + error.message;
-    return std::unexpected(std::move(error));
+Result<void> ValidateForRun(const config::Configuration& cfg,
+                            const ConfiguredSession& session) {
+    if (cfg.GetMode() != config::Mode::kLive) {
+        return {};
+    }
+    if (!session.has_effective_risk) {
+        return MakeError(ErrorCategory::kInvalidArgument,
+                         "live mode needs a [risk] section with at least one "
+                         "limit");
+    }
+    if (auto why = NoLiveVenue(cfg)) {
+        return MakeError(ErrorCategory::kNotImplemented, std::move(*why));
+    }
+    return {};
 }
 
-}  // namespace
+namespace detail {
 
-Result<std::shared_ptr<trading::TradeLog>> OpenTradeLog(
+Result<std::shared_ptr<trading::TradeLog>> OpenScopedTradeLog(
     const config::Configuration& cfg, const std::string& strategy,
-    const std::string& venue) {
+    const std::string& venue, const std::vector<types::Symbol>& symbols) {
     const auto& options = cfg.GetDatabase();
     if (!options) {
         return MakeError(ErrorCategory::kNotFound,
@@ -1075,13 +1414,21 @@ Result<std::shared_ptr<trading::TradeLog>> OpenTradeLog(
         database,
         db::RunInfo{strategy, venue,
                     std::string(config::ToString(cfg.GetMode())), types::Now(),
-                    cfg.GetSymbols()});
+                    symbols});
     if (!store) {
         return std::unexpected(store.error());
     }
     spdlog::info("recording run {} to the database", *(*store)->RunId());
     return std::shared_ptr<trading::TradeLog>(std::move(*store));
 }
+
+Result<std::shared_ptr<trading::TradeLog>> OpenAllSymbolsTradeLog(
+    const config::Configuration& cfg, const std::string& strategy,
+    const std::string& venue) {
+    return OpenScopedTradeLog(cfg, strategy, venue, cfg.GetSymbols());
+}
+
+}  // namespace detail
 
 Result<std::shared_ptr<strategy::StateStore>> OpenStateStore(
     const config::Configuration& cfg, const std::string& venue) {
@@ -1174,12 +1521,273 @@ Result<strategy::RunnerOptions::AccountSync> OpenAccountSync(
         });
 }
 
+namespace {
+
+using SlotTradeLogFactory =
+    std::function<Result<std::shared_ptr<trading::TradeLog>>(
+        const config::Configuration&, const std::string& label,
+        const std::string& venue, const std::vector<types::Symbol>& symbols)>;
+
+Result<std::unique_ptr<strategy::Runner>> BuildMultiSlotRunner(
+    const config::Configuration& cfg, ConfiguredSession session,
+    const ComponentsFactory& make_components,
+    const SlotTradeLogFactory& make_slot_log,
+    const StateStoreFactory& make_state,
+    const AccountFillsFactory& make_account_fills,
+    const AccountSyncFactory& make_account_sync) {
+    if (session.slots.empty()) {
+        return MakeError(ErrorCategory::kInvalidArgument,
+                         "config has no [[strategies]] entries");
+    }
+    for (const auto& slot : session.slots) {
+        if (!slot.strategy) {
+            return MakeError(ErrorCategory::kInvalidArgument,
+                             "strategy '" + slot.label + "': null strategy");
+        }
+    }
+    if (auto ok = ValidateForRun(cfg, session); !ok) {
+        return std::unexpected(ok.error());
+    }
+
+    const bool default_components =
+        make_components.target<detail::CreateComponentsFn>() != nullptr;
+    auto components = default_components
+                          ? CreateComponents(cfg, session.symbols)
+                          : make_components(cfg);
+    if (!components) {
+        return WithContext(components.error(), "startup");
+    }
+
+    strategy::RunnerOptions options;
+    options.default_quote_asset =
+        cfg.GetMode() == config::Mode::kPaper
+            ? cfg.GetPaperOptions().default_quote_asset
+            : "USD";
+    if (session.has_effective_risk) {
+        options.risk = session.risk.value_or(trading::RiskLimits{});
+        if (cfg.GetMode() == config::Mode::kPaper) {
+            options.risk->shorts = cfg.GetPaperOptions().allow_short;
+            options.risk->default_quote_asset =
+                cfg.GetPaperOptions().default_quote_asset;
+        } else {
+            options.risk->watch_interval =
+                cfg.GetProvider() == config::Provider::kKraken
+                    ? kKrakenLiveRiskWatchInterval
+                    : kLiveRiskWatchInterval;
+        }
+    }
+    options.cancel_entries_on_stop = true;
+    if (cfg.GetMode() == config::Mode::kLive) {
+        if (cfg.GetProvider() == config::Provider::kSchwab) {
+            options.fill_poll_interval = kSchwabFillPollInterval;
+        } else if (cfg.GetProvider() == config::Provider::kKraken) {
+            options.fill_poll_interval = kKrakenFillPollInterval;
+        }
+    }
+
+    std::vector<std::shared_ptr<trading::TradeLog>> slot_logs(
+        session.slots.size());
+    bool any_trade_log = false;
+    if (cfg.GetRecording().enabled) {
+        const std::string run_venue(
+            cfg.GetMode() == config::Mode::kPaper
+                ? components->data_source->Name()
+                : components->venue->Name());
+        auto* binance = dynamic_cast<trading::BinanceUSTradingVenue*>(
+            components->venue.get());
+        auto* kraken = dynamic_cast<trading::KrakenTradingVenue*>(
+            components->venue.get());
+        auto* paper = dynamic_cast<trading::PaperTradingVenue*>(
+            components->venue.get());
+
+        for (std::size_t i = 0; i < session.slots.size(); ++i) {
+            const auto& slot = session.slots[i];
+            auto log = make_slot_log(cfg, slot.label, run_venue, slot.symbols);
+            if (!log) {
+                return WithContext(log.error(), "recording");
+            }
+            slot_logs[i] = *log;
+            if (slot_logs[i]) {
+                any_trade_log = true;
+                if (const auto run_id = slot_logs[i]->RunId()) {
+                    for (const auto& sym : slot.symbols) {
+                        if (binance) {
+                            binance->SetSymbolRunId(sym, *run_id);
+                        } else if (kraken) {
+                            kraken->SetSymbolRunId(sym, *run_id);
+                        } else if (paper) {
+                            paper->SetSymbolRunId(sym, *run_id);
+                        }
+                    }
+                }
+            }
+        }
+        options.pnl_interval = cfg.GetRecording().pnl_interval;
+        if (cfg.GetRecording().latency) {
+            options.latency_interval = cfg.GetRecording().latency_interval;
+        }
+    }
+
+    std::vector<std::string> stateful_labels;
+    bool any_may_adopt = false;
+    for (const auto& slot : session.slots) {
+        if (slot.strategy->Needs().state) {
+            stateful_labels.push_back(slot.label);
+        }
+        if (slot.strategy->MayAdopt()) {
+            any_may_adopt = true;
+        }
+    }
+    if (!stateful_labels.empty()) {
+        auto store =
+            make_state(cfg, std::string(components->data_source->Name()));
+        if (store) {
+            options.state_store = *store;
+        } else if (cfg.GetMode() == config::Mode::kLive ||
+                   store.error().category != ErrorCategory::kNotFound) {
+            return WithContext(store.error(), "strategy state");
+        } else {
+            std::string joined;
+            for (const auto& l : stateful_labels) {
+                joined += (joined.empty() ? "" : ",") + l;
+            }
+            spdlog::warn("strategy state: {}; {} keeps none across restarts",
+                         store.error().ToString(), joined);
+        }
+    }
+
+    const bool gate_basis = !any_trade_log && session.has_effective_risk &&
+                            any_may_adopt && cfg.GetDatabase().has_value();
+    if ((any_trade_log || gate_basis) &&
+        cfg.GetMode() == config::Mode::kLive &&
+        cfg.GetProvider() != config::Provider::kSchwab &&
+        components->venue->Name() != "paper") {
+        options.account_symbols = cfg.GetSymbols();
+        auto fills =
+            make_account_fills(cfg, std::string(components->venue->Name()));
+        if (fills) {
+            options.starting_fills = std::move(*fills);
+        } else if (gate_basis) {
+            spdlog::warn(
+                "account fills: {}; the risk gate counts what the strategies "
+                "adopt at start at the startup price",
+                fills.error().ToString());
+        } else if (fills.error().category == ErrorCategory::kNotFound) {
+            options.starting_fills =
+                [](trading::TradingVenue&,
+                   const strategy::RunnerOptions::Clock& clock) {
+                    return Result<strategy::RunnerOptions::StartingFills>(
+                        strategy::RunnerOptions::StartingFills{clock(), {}});
+                };
+        } else {
+            return WithContext(fills.error(), "account fills");
+        }
+    }
+
+    std::shared_ptr<trading::TradingVenue> venue(std::move(components->venue));
+    if (any_trade_log && cfg.GetMode() == config::Mode::kLive &&
+        venue->HasSharedAccountFills() &&
+        cfg.GetRecording().account_sync_interval >
+            std::chrono::milliseconds::zero()) {
+        auto sync = make_account_sync(cfg, venue);
+        if (sync) {
+            options.account_sync = std::move(*sync);
+            options.account_sync_interval =
+                cfg.GetRecording().account_sync_interval;
+        } else if (sync.error().category != ErrorCategory::kNotFound) {
+            return WithContext(sync.error(), "account sync");
+        }
+    }
+
+    std::vector<strategy::RunnerSlot> runner_slots;
+    runner_slots.reserve(session.slots.size());
+    for (std::size_t i = 0; i < session.slots.size(); ++i) {
+        auto& slot = session.slots[i];
+        runner_slots.push_back(strategy::RunnerSlot{
+            std::move(slot.label), std::move(slot.strategy),
+            std::move(slot.risk_overrides), std::move(slot_logs[i])});
+    }
+
+    auto runner = std::make_unique<strategy::Runner>(
+        components->data_source, std::move(venue), std::move(runner_slots),
+        std::move(options));
+    if (const auto gate = runner->RiskGate()) {
+        if (auto baseline = gate->ResetDailyBaseline(); !baseline) {
+            return WithContext(baseline.error(),
+                               "cannot start the daily loss count");
+        }
+    }
+    return runner;
+}
+
+}  // namespace
+
+Result<std::unique_ptr<strategy::Runner>> CreateRunner(
+    const config::Configuration& cfg) {
+    auto session = BuildConfiguredSession(cfg);
+    if (!session) {
+        return std::unexpected(session.error());
+    }
+    if (auto ok = ValidateForRun(cfg, *session); !ok) {
+        return std::unexpected(ok.error());
+    }
+    return CreateRunner(cfg, std::move(*session));
+}
+
+Result<std::unique_ptr<strategy::Runner>> CreateRunner(
+    const config::Configuration& cfg, ConfiguredSession session) {
+    return BuildMultiSlotRunner(
+        cfg, std::move(session), CreateComponents,
+        [](const config::Configuration& c, const std::string& label,
+           const std::string& venue, const std::vector<types::Symbol>& syms) {
+            return OpenTradeLog(c, label, venue, syms);
+        },
+        OpenStateStore, OpenAccountFills, OpenAccountSync);
+}
+
+Result<std::unique_ptr<strategy::Runner>> CreateRunner(
+    const config::Configuration& cfg, const ComponentsFactory& make_components,
+    const TradeLogFactory& make_log, const StateStoreFactory& make_state,
+    const AccountFillsFactory& make_account_fills,
+    const AccountSyncFactory& make_account_sync) {
+    auto session = BuildConfiguredSession(cfg);
+    if (!session) {
+        return std::unexpected(session.error());
+    }
+    if (auto ok = ValidateForRun(cfg, *session); !ok) {
+        return std::unexpected(ok.error());
+    }
+    const bool default_log =
+        make_log.target<detail::OpenTradeLogFn>() != nullptr;
+    SlotTradeLogFactory slot_log =
+        [&make_log, default_log](const config::Configuration& c,
+                                 const std::string& label,
+                                 const std::string& venue,
+                                 const std::vector<types::Symbol>& syms) {
+            return default_log ? OpenTradeLog(c, label, venue, syms)
+                               : make_log(c, label, venue);
+        };
+    return BuildMultiSlotRunner(cfg, std::move(*session), make_components,
+                                slot_log, make_state, make_account_fills,
+                                make_account_sync);
+}
+
 Result<std::unique_ptr<strategy::Runner>> CreateRunner(
     const std::string& strategy_name, const config::Configuration& cfg,
     const ComponentsFactory& make_components, const TradeLogFactory& make_log,
     const StateStoreFactory& make_state,
     const AccountFillsFactory& make_account_fills,
     const AccountSyncFactory& make_account_sync) {
+    if (cfg.HasMultiStrategies()) {
+        if (!strategy_name.empty()) {
+            return MakeError(
+                ErrorCategory::kInvalidArgument,
+                "cannot specify strategy '" + strategy_name +
+                    "' when [[strategies]] is configured");
+        }
+        return CreateRunner(cfg, make_components, make_log, make_state,
+                            make_account_fills, make_account_sync);
+    }
     auto limits = ResolveRiskLimits(strategy_name, cfg);
     if (!limits) {
         return WithContext(limits.error(), "risk");
@@ -1351,19 +1959,25 @@ Result<std::unique_ptr<strategy::Runner>> CreateRunner(
     return runner;
 }
 
-Result<Components> CreateComponents(
-    const config::Configuration& configuration) {
+namespace detail {
+
+Result<Components> CreateActiveComponents(
+    const config::Configuration& configuration,
+    std::span<const types::Symbol> active_symbols) {
     switch (configuration.GetProvider()) {
         case config::Provider::kKraken:
-            return BuildKraken(dynamic_cast<const config::KrakenConfiguration&>(
-                configuration));
+            return BuildKraken(
+                dynamic_cast<const config::KrakenConfiguration&>(configuration),
+                active_symbols);
         case config::Provider::kBinanceUS:
             return BuildBinanceUS(
                 dynamic_cast<const config::BinanceUSConfiguration&>(
-                    configuration));
+                    configuration),
+                active_symbols);
         case config::Provider::kSchwab:
-            return BuildSchwab(dynamic_cast<const config::SchwabConfiguration&>(
-                configuration));
+            return BuildSchwab(
+                dynamic_cast<const config::SchwabConfiguration&>(configuration),
+                active_symbols);
         case config::Provider::kDatabento:
             return BuildDatabento(
                 dynamic_cast<const config::DatabentoConfiguration&>(
@@ -1371,6 +1985,13 @@ Result<Components> CreateComponents(
     }
     return MakeError(ErrorCategory::kInternal, "unknown provider");
 }
+
+Result<Components> CreateAllComponents(
+    const config::Configuration& configuration) {
+    return CreateActiveComponents(configuration, configuration.GetSymbols());
+}
+
+}  // namespace detail
 
 namespace {
 
@@ -1579,9 +2200,38 @@ Result<LiveRunLock> AcquireLiveRunLock(std::string_view strategy_name,
     return lock;
 }
 
+Result<LiveRunLock> AcquireLiveRunLock(const config::Configuration& cfg,
+                                       const std::filesystem::path& lock_dir) {
+    if (!cfg.HasMultiStrategies()) {
+        return MakeError(ErrorCategory::kInvalidArgument,
+                         "config has no [[strategies]] entries");
+    }
+    if (cfg.GetMode() != config::Mode::kLive) {
+        return LiveRunLock{};
+    }
+    auto session = BuildConfiguredSession(cfg);
+    if (!session) {
+        return std::unexpected(session.error());
+    }
+    if (auto ok = ValidateForRun(cfg, *session); !ok) {
+        return std::unexpected(ok.error());
+    }
+    return AcquireLiveRunLock(JoinSlotLabels(*session), cfg, session->symbols,
+                              lock_dir);
+}
+
 Result<LiveRunLock> AcquireLiveRunLock(const std::string& strategy_name,
                                        const config::Configuration& cfg,
                                        const std::filesystem::path& lock_dir) {
+    if (cfg.HasMultiStrategies()) {
+        if (!strategy_name.empty()) {
+            return MakeError(
+                ErrorCategory::kInvalidArgument,
+                "cannot specify strategy '" + strategy_name +
+                    "' when [[strategies]] is configured");
+        }
+        return AcquireLiveRunLock(cfg, lock_dir);
+    }
     if (cfg.GetMode() != config::Mode::kLive) {
         return LiveRunLock{};
     }

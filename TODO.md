@@ -96,11 +96,11 @@ Sections in priority order: safety first, then what is in use.
 - [#12](https://github.com/trprice/kestrel/issues/12) Record crypto quotes continuously under systemd
 - [#13](https://github.com/trprice/kestrel/issues/13) Quote retention by venue
 - [#17](https://github.com/trprice/kestrel/issues/17) Persist orders' final state and strategy decisions
-- [#19](https://github.com/trprice/kestrel/issues/19) Run several strategies in one process, sharing data subscriptions
 - [#21](https://github.com/trprice/kestrel/issues/21) GitHub release workflow
 - [#22](https://github.com/trprice/kestrel/issues/22) Run-environment `Dockerfile`
 - [#63](https://github.com/trprice/kestrel/issues/63) Clock skew: check the venue's server time at startup (Binance.US, Kraken)
 - [#64](https://github.com/trprice/kestrel/issues/64) Runner: quote subscription for the clock-skew check in runs that need no quotes
+- [#85](https://github.com/trprice/kestrel/issues/85) Multi-strategy paper run: per-slot recording, saved state, report and stop
 
 ### Backtesting and research
 - [#23](https://github.com/trprice/kestrel/issues/23) Review the paper runs once each has a few weeks of trades
@@ -135,6 +135,17 @@ Other engineering:
 - [#54](https://github.com/trprice/kestrel/issues/54) Integration tests against venue sandboxes or recorded responses
 - [#56](https://github.com/trprice/kestrel/issues/56) MSVC: a fallback for `Decimal`'s `__int128`
 
+Checks of `[[strategies]]` on real data (an old-style `[strategy]` config
+matching the previous build, and one slot matching `[strategy]`, passed on
+Dec 10 2026):
+- [#78](https://github.com/trprice/kestrel/issues/78) Slots with ample cash trade as they would alone
+- [#79](https://github.com/trprice/kestrel/issues/79) Slots sharing less cash than their allocations
+- [#80](https://github.com/trprice/kestrel/issues/80) `[risk.<label>]` limits hold back only their slot
+- [#81](https://github.com/trprice/kestrel/issues/81) Slots on different quote assets
+- [#82](https://github.com/trprice/kestrel/issues/82) Mixed timeframes, and declaration order with ample cash
+- [#83](https://github.com/trprice/kestrel/issues/83) Kraken daily archive, 2018–2021
+- [#84](https://github.com/trprice/kestrel/issues/84) Schwab stocks as slots
+
 ## Known limitations
 
 Things that work but have edges a user could trip over. Each is also noted in
@@ -164,8 +175,23 @@ the header of the code concerned.
   ahead) is missed; `clock_skew_warning` reports the skew.
 - Calendar timeframes (`1M`) get no gap backfill, and warmup sizing for them
   uses a 31-day estimate.
-- One `Runner` drives one strategy; running several means one runner (and one
-  set of data subscriptions) each.
+- One `Runner` drives one strategy, or several as `[[strategies]]` slots
+  sharing one data source, venue and risk gate. Slots may not share a symbol
+  or a base asset, and startup refuses a session where one slot's quote asset
+  is another's base (ETH/BTC beside BTC/USD; no issue filed yet). The account
+  holds one BTC balance that would be one slot's cash and the other's
+  position, and nothing tells them apart: `CheckHoldings` and adoption would
+  count the ETH/BTC slot's cash as the BTC/USD slot's holding (false drift
+  warnings, or adopting and later selling it), the BTC/USD slot's sells could
+  spend cash the ETH/BTC slot's resting buys need (the reserved-cash overlay
+  reserves buys only), the ETH/BTC slot's buys could spend BTC the other
+  counts as held, and the risk gate's position and share limits for BTC/USD
+  would include that cash. Allowing it needs a per-slot ledger for the shared
+  asset: the base slot's position from its own fills, the quote slot's cash
+  capped by a required `allocation`, the base slot's open sells reserved
+  against the quote slot's cash, and holdings checks, adoption and risk limits
+  read from the ledger instead of the balance. Until then, run such pairs on
+  separate accounts.
 - Without pushes, `OnOrderUpdate` is found by polling (`GetOpenOrders`, plus
   `GetOrder` for an order that left the list) at `fill_poll_interval`, so a
   quick state change can be seen late or have intermediate states skipped. An
@@ -1374,6 +1400,16 @@ the header of the code concerned.
       fill model
 
 ### Operations
+- [x] Several strategies in one process (`[[strategies]]`): one data
+      source, venue, risk gate and state store shared by labelled slots,
+      each with its own symbols, orders, fills, saved state
+      (`slot/<label>/` keys), log label, faults and recorded run;
+      `[risk.<label>]` per-slot limits and counters; shared quote cash
+      net of every slot's unfilled buys, with `allocation` for
+      `trend_ensemble` and `momentum_rotation`; `run` and `backtest`
+      without a strategy name, and a backtest section per slot; the
+      account fill sync covers every `[general]` symbol (Dec 10 2026,
+      [#19](https://github.com/trprice/kestrel/issues/19)).
 - [x] Quote `seq` numbered at each flush under one advisory lock
       (`QuoteStore::Append`), continuing from the highest stored value, so
       two recorders of one symbol no longer interleave

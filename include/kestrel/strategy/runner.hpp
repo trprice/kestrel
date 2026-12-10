@@ -33,6 +33,19 @@ namespace kestrel::strategy {
 class OrderTracker;
 class RunRecorder;
 
+// One strategy of a multi-slot Runner ([[strategies]]). Slots share the data
+// source, venue and risk gate but not symbols or base assets, and one slot's
+// quote asset may not be another's base (ETH/BTC beside BTC/USD): Begin()
+// refuses that, as the asset would be one slot's cash and the other's
+// position at once, which the reserved-cash overlay and CheckHoldings cannot
+// tell apart (see TODO.md, Known limitations).
+struct RunnerSlot {
+    std::string label;
+    std::unique_ptr<Strategy> strategy;
+    trading::RiskLimits risk_overrides;
+    std::shared_ptr<trading::TradeLog> trade_log;
+};
+
 struct RunnerOptions {
     // When set, the strategy gets a RiskGatedVenue with these limits instead
     // of the venue itself, fed with prices from the bars and quotes. The
@@ -191,6 +204,17 @@ struct RunnerOptions {
     // logging an error, releasing the hold, and ending it with OnOrderUpdate
     // (under 1 is taken as 1).
     std::size_t unanswered_order_polls = 3;
+    // Default quote asset for symbols without one (equities) in reserved-cash
+    // accounting; empty derives from risk->default_quote_asset, else
+    // PaperTradingVenue::DefaultQuoteAsset(), else "USD".
+    std::string default_quote_asset;
+    // When true (backtests), an uncaught runtime hook exception latches
+    // HookError() with ErrorCategory::kInternal and stops Drain(). Otherwise
+    // (`run`), it faults the strategy that threw, one slot or the only one:
+    // no more of its hooks run, its venue and (with a risk gate) its symbols
+    // refuse new orders, and its open entries are cancelled, while protective
+    // stops, the risk gate's watch and any other slots carry on.
+    bool fail_on_hook_exception = false;
 };
 
 // Which of `open` (the orders open on the venue) are entries, to cancel when a
@@ -309,6 +333,10 @@ class Runner : private Context {
            std::shared_ptr<trading::TradingVenue> venue,
            std::unique_ptr<Strategy> strategy, RunnerOptions options = {},
            std::function<types::Timestamp()> clock = types::Now);
+    Runner(std::shared_ptr<data::DataSource> data_source,
+           std::shared_ptr<trading::TradingVenue> venue,
+           std::vector<RunnerSlot> slots, RunnerOptions options = {},
+           std::function<types::Timestamp()> clock = types::Now);
     ~Runner() override;
 
     // Begin(), then processes events until Stop(), then End(). Blocks.
@@ -338,6 +366,10 @@ class Runner : private Context {
     // The risk gate the strategy trades through, if options.risk was set; use
     // it to halt trading from outside the strategy.
     std::shared_ptr<trading::RiskGatedVenue> RiskGate() const { return mGate; }
+
+    // Uncaught runtime hook error latched when options.fail_on_hook_exception
+    // is true.
+    const std::optional<types::Error>& HookError() const { return mHookError; }
 
     // The strategy's structured log context.
     const LogContext& Log() const override { return mLog; }
@@ -370,9 +402,32 @@ class Runner : private Context {
     // driver: Drain() calls it once the clock has reached it. Nullopt
     // without a timer, or before Begin(). The timer ignores market sessions:
     // it ticks while the market is closed too. For the driving thread only.
-    std::optional<types::Timestamp> NextTimer() const { return mNextTimer; }
+    std::optional<types::Timestamp> NextTimer() const;
 
    private:
+    class ScopedVenue;
+    class SlotContext;
+    struct RecorderRouter;
+
+    struct StrategySlot {
+        std::string label;
+        std::unique_ptr<Strategy> strategy;
+        trading::RiskLimits risk_overrides;
+        std::shared_ptr<trading::TradeLog> trade_log;
+        std::optional<std::int64_t> run_id;
+        Requirements needs;
+        std::vector<types::Symbol> symbols;
+        std::set<types::Symbol> norm_symbols;
+        LogContext log;
+        std::shared_ptr<StateStore> state;
+        std::shared_ptr<RunRecorder> recorder;
+        std::shared_ptr<ScopedVenue> venue;
+        std::unique_ptr<SlotContext> context;
+        std::chrono::milliseconds timer_interval{0};
+        std::optional<types::Timestamp> next_timer;
+        bool faulted = false;
+        bool gate_adopted = false;
+    };
     struct BarEvent {
         types::Symbol symbol;
         types::Timeframe timeframe;
@@ -469,7 +524,7 @@ class Runner : private Context {
         bool replayed = false;
     };
 
-    types::Result<void> Warmup(const Requirements& requirements);
+    types::Result<void> Warmup();
     types::Result<StartingBasis> LoadStartingBasis(bool quote_stream);
     // Works out mPendingAdoption before OnStart, so AdoptForGate itself
     // calls neither the venue nor the data source. For a strategy that may
@@ -478,10 +533,25 @@ class Runner : private Context {
     // holds beyond the venue's position and the history does not price.
     PendingAdoption PrepareAdoption(StartingBasis& basis, bool quote_stream);
     // Gives the risk gate what the strategy adopted
-    // (Strategy::AdoptedPositions) beyond the venue's positions, once: after
-    // OnStart, or at its first order if OnStart places one, so none of the
-    // run's fills is counted before it. Runner thread only.
+    // (Strategy::AdoptedPositions) beyond the venue's positions, once per slot:
+    // after OnStart, or at its first order if OnStart places one, so none of
+    // the run's fills is counted before it. Runner thread only.
     void AdoptForGate();
+    void AdoptForGateSlot(std::size_t slot_index);
+    void InitVenuesAndSlots(std::shared_ptr<trading::TradingVenue> raw_venue);
+    StrategySlot* FindSlot(std::string_view symbol);
+    const StrategySlot* FindSlot(std::string_view symbol) const;
+    StrategySlot* FindSlotForOrder(std::string_view symbol,
+                                   const std::string& order_id);
+    bool AnyMayAdopt() const;
+    bool AnyRecorder() const;
+    void FlushRecorders();
+    void CancelEntriesForSymbols(const std::vector<types::Symbol>& symbols,
+                                 const LogContext& log, bool record_stop_dust);
+    void RunHook(StrategySlot& slot, const char* hook,
+                 const std::function<void()>& call);
+    void FaultSlot(StrategySlot& slot, const char* hook,
+                   const std::string& detail);
     std::optional<StartupMark> StartupReferencePrice(
         const types::Symbol& symbol, types::Timestamp now, bool quote_stream);
     void NoteLastPrice(const types::Symbol& symbol,
@@ -599,9 +669,6 @@ class Runner : private Context {
     bool mClosingCalled = false;
     // Context::State: the store, when the strategy asked for one.
     std::shared_ptr<StateStore> mState;
-    // OnTimer: its interval, and when it is next due.
-    std::chrono::milliseconds mTimerInterval{0};
-    std::optional<types::Timestamp> mNextTimer;
     // Whether the strategy asked for quotes. When it did not, any that come
     // are the runner's own, streamed for the risk gate and the recorder, and
     // OnQuote is not called.
@@ -625,11 +692,18 @@ class Runner : private Context {
     std::shared_ptr<std::atomic<bool>> mLiveSkewSampling;
     std::shared_ptr<trading::RiskGatedVenue> mGate;  // null without risk
     std::shared_ptr<OrderTracker> mTracker;
-    std::shared_ptr<RunRecorder> mRecorder;  // null without options.trade_log
-    // What the strategy trades through: the tracker, over the gate if there is
-    // one, over the venue.
+    std::shared_ptr<RecorderRouter> mRecorderRouter;
+    std::shared_ptr<RunRecorder> mRecorder;  // first recorder, if any
+    // Underlying venue before wrapping, and the OrderTracker-wrapped venue.
+    std::shared_ptr<trading::TradingVenue> mRawVenue;
     std::shared_ptr<trading::TradingVenue> mVenue;
-    std::unique_ptr<Strategy> mStrategy;
+    std::vector<StrategySlot> mSlots;
+    std::map<types::Symbol, std::size_t> mSymbolToSlot;
+    bool mMultiSlot = false;
+    std::string mDefaultQuoteAsset = "USD";
+    std::string mClientTag4;
+    std::shared_ptr<std::atomic<std::uint64_t>> mNextClientSeq;
+    std::optional<types::Error> mHookError;
     const RunnerOptions mOptions;
     std::function<void()> mOnLoopTurn;
     std::chrono::milliseconds mMaxIdleSleep{std::chrono::seconds(30)};
@@ -708,6 +782,7 @@ class Runner : private Context {
     types::Timestamp mLastExecSkewReceived{};
     int mWarnedSkewSign = 0;  // +1 local ahead, -1 local behind, 0 clear
     std::size_t mWindowSize = 1;
+    std::map<Series, std::size_t> mSeriesWindow;
     // When Begin() ran; a fill before it counts only if its order is known.
     types::Timestamp mRunStart;
     // mRunStart - kFillStartLead: where the fill poll starts.
@@ -725,6 +800,8 @@ class Runner : private Context {
         bool is_pair = false;
     };
     std::map<std::string, BaseAssetInfo> mBaseAssets;
+    std::map<std::string, std::size_t> mBaseToSlot;
+    std::set<std::string> mBaseHasHeld;
     std::map<std::string, types::Decimal> mHoldingsStart;
     std::map<std::string, types::Decimal> mUnadoptedBase;
     std::map<std::string, types::Decimal> mNetBaseFills;
@@ -737,6 +814,7 @@ class Runner : private Context {
     // Set in Begin() for AdoptForGate, until it has run. Touched only on the
     // thread driving the strategy (OnStart, and order calls made in it).
     std::optional<PendingAdoption> mPendingAdoption;
+    std::optional<std::size_t> mCurrentOnStartSlot;
     // OnStart is running: an order TrackOrder takes over then that this run
     // did not place is adopted (OwnedOrders::NoteAdopted).
     bool mInOnStart = false;

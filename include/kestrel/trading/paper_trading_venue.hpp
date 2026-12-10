@@ -220,7 +220,11 @@ class PaperTradingVenue : public TradingVenue {
     // Scopes generated order IDs to `runs.run_id` (`PAPER-<run_id>-O000001`) so
     // recorded paper runs do not overwrite each other's `run_orders` rows.
     void SetRunId(std::int64_t run_id);
+    void SetSymbolRunId(const types::Symbol& symbol, std::int64_t run_id);
     bool AllowsShort() const { return mOptions.allow_short; }
+    const std::string& DefaultQuoteAsset() const {
+        return mOptions.default_quote_asset;
+    }
 
     using TradingVenue::GetOrder;
     std::string_view Name() const override { return "paper"; }
@@ -307,8 +311,9 @@ class PaperTradingVenue : public TradingVenue {
     types::Decimal Free(const Order& order) const;
     types::Result<void> CheckFunds(const Order& order,
                                    const types::Decimal& needed);
-    std::string NextOrderId();
-    std::string NextOcoId();
+    std::int64_t RunIdForLocked(const types::Symbol& symbol) const;
+    std::string NextOrderId(const types::Symbol& symbol = {});
+    std::string NextOcoId(const types::Symbol& symbol = {});
     // Reserves for and books an order with its ID, sending it on its way with
     // order_latency; without, the caller enters it.
     Order& Book(Order order);
@@ -397,6 +402,7 @@ class PaperTradingVenue : public TradingVenue {
     PnlTracker mPnl;  // positions and realized P&L, from the fills
     std::map<types::Symbol, types::Quote> mQuotes;
     std::int64_t mRunId = 0;
+    std::map<types::Symbol, std::int64_t> mSymbolRunIds;
     std::uint64_t mNextOrder = 1;
     std::uint64_t mNextOco = 1;
     std::uint64_t mNextFill = 1;

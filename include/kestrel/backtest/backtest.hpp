@@ -1,6 +1,7 @@
 #pragma once
 
 #include <chrono>
+#include <map>
 #include <memory>
 #include <optional>
 #include <span>
@@ -62,6 +63,14 @@ struct BacktestOptions {
     std::chrono::milliseconds fill_delay{0};
 };
 
+struct BacktestSlot {
+    std::string label;
+    std::string strategy_name;
+    std::unique_ptr<strategy::Strategy> strategy;
+    types::Decimal allocation;
+    trading::RiskLimits risk_overrides;
+};
+
 struct BacktestResult {
     std::size_t bars_replayed = 0;
     std::size_t quotes_replayed = 0;
@@ -78,6 +87,10 @@ struct BacktestResult {
     // shared quote asset, a starting balance with no price, or no price
     // replayed at all.
     types::Result<BacktestSummary> summary;
+    // Per-slot attribution in `slots` declaration order (multi-slot backtests).
+    std::vector<SlotBacktestSummary> slots;
+    // Normalized symbol -> owning slot label (multi-slot backtests).
+    std::map<types::Symbol, std::string> symbol_labels;
 };
 
 // Where LoadReplayData looks before going to the venue. Any may be null.
@@ -165,6 +178,16 @@ types::Result<std::shared_ptr<ReplayDataSource>> LoadReplayData(
     data::DataSource& source, const strategy::Requirements& needs,
     types::Timestamp from, types::Timestamp to, StoredData stored = {});
 
+// Multi-slot overload: loads symbol info and only each symbol's required
+// bar timeframes (with max warmup across slots requesting that series),
+// `fill_timeframe` bars for non-quote symbols when given, and stored quotes
+// strictly for symbols whose slot requests `quotes == true`.
+types::Result<std::shared_ptr<ReplayDataSource>> LoadReplayData(
+    data::DataSource& source,
+    std::span<const strategy::Requirements> slot_needs,
+    types::Timestamp from, types::Timestamp to, StoredData stored = {},
+    std::optional<types::Timeframe> fill_timeframe = std::nullopt);
+
 // Whether `fill_timeframe` (BacktestOptions::fill_timeframe) suits a strategy
 // with `needs`: kUnsupported for a calendar timeframe; kInvalidArgument for a
 // strategy that takes quotes, or one coarser than the strategy's finest
@@ -242,5 +265,12 @@ types::Result<BacktestResult> RunBacktest(
     const std::shared_ptr<ReplayDataSource>& data,
     std::unique_ptr<strategy::Strategy> strategy,
     const BacktestOptions& options);
+
+// Runs multiple disjoint strategy slots concurrently on one PaperTradingVenue
+// and simulated clock, producing both combined `BacktestResult::summary` and
+// per-slot `BacktestResult::slots` attribution.
+types::Result<BacktestResult> RunBacktest(
+    const std::shared_ptr<ReplayDataSource>& data,
+    std::vector<BacktestSlot> slots, const BacktestOptions& options);
 
 }  // namespace kestrel::backtest

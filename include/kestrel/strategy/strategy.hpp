@@ -5,6 +5,7 @@
 #include <map>
 #include <optional>
 #include <span>
+#include <string>
 #include <string_view>
 #include <vector>
 
@@ -80,6 +81,18 @@ class Context {
     // OnOrderUpdate just like an order acknowledged by PlaceOrder or PlaceOco.
     virtual void TrackOrder(const types::OrderStatus&) {}
 
+    // The quote cash, in `quote_asset`, the runner holds back for this
+    // strategy's own open and unanswered buys: what it deducts from
+    // Venue().GetBalances() for them, at the same prices. kUnsupported where
+    // nothing tracks the orders (the strategy values them itself);
+    // kNotFound while one of them has no price yet.
+    virtual types::Result<types::Decimal> OwnBuyReserve(
+        const std::string& quote_asset) {
+        (void)quote_asset;
+        return types::MakeError(types::ErrorCategory::kUnsupported,
+                                "this context does not track orders");
+    }
+
     // The strategy's structured log context (its name, symbol and any
     // run-specific fields).
     virtual const LogContext& Log() const {
@@ -104,9 +117,10 @@ class EntryOverride {
 };
 
 // All hooks run on the runner's single strategy thread, one at a time, so a
-// strategy needs no locking of its own. A hook that throws is logged and the
-// runner carries on with the next event. Hooks should return quickly: events
-// queue up behind a slow one.
+// strategy needs no locking of its own. A hook that throws stops the strategy
+// (see RunnerOptions::fail_on_hook_exception): OnStart fails startup, a
+// backtest fails, and in `run` no more of its hooks run and it places no more
+// orders. Hooks should return quickly: events queue up behind a slow one.
 class Strategy {
    public:
     virtual ~Strategy() = default;

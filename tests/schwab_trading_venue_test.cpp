@@ -4785,5 +4785,102 @@ TEST_F(SchwabTradingVenueTest,
     }
 }
 
+TEST_F(SchwabTradingVenueTest,
+       GetFillsForSymbolsFetchesExtraSymbolsWithoutTrustingActiveOnlyScans) {
+    // Active venue trades only SPY. Prime mScans via GetOpenOrders() at
+    // 14:00Z when SPY has no working orders, while QQQ has an older order
+    // entered 10 days earlier that fills at 14:30Z.
+    mNow = At("2026-11-05T14:00:00Z");
+    mHttp->reply = [](const net::HttpRequest& r) {
+        if (r.url.ends_with("/accounts/accountNumbers")) {
+            return Ok(kSingleAccount);
+        }
+        return Ok("[]");
+    };
+    auto venue = Venue("", {"SPY"});
+    ASSERT_OK(venue.GetOpenOrders());
+
+    mNow = At("2026-11-05T15:00:00Z");
+    types::Timestamp last_orders_from{};
+    mHttp->reply = [&](const net::HttpRequest& r) {
+        if (r.url.ends_with("/accounts/accountNumbers")) {
+            return Ok(kSingleAccount);
+        }
+        if (r.url.ends_with("/transactions")) {
+            // Force fallback to FillsFromOrders so order-window scan logic runs.
+            return HttpStatus(500, "boom");
+        }
+        last_orders_from = *types::ParseIso8601(r.query.at("fromEnteredTime"));
+        return Ok(R"([
+          {
+            "orderId": 801,
+            "status": "FILLED",
+            "orderType": "LIMIT",
+            "duration": "GOOD_TILL_CANCEL",
+            "price": 400.0,
+            "quantity": 5,
+            "filledQuantity": 5,
+            "enteredTime": "2026-10-25T14:30:00+0000",
+            "orderLegCollection": [{
+              "legId": 1,
+              "instruction": "BUY",
+              "quantity": 5,
+              "instrument": {"symbol": "QQQ", "assetType": "EQUITY"}
+            }],
+            "orderActivityCollection": [{
+              "activityId": 9101,
+              "activityType": "EXECUTION",
+              "executionType": "FILL",
+              "executionLegs": [{
+                "legId": 1, "quantity": 5, "price": 400.0,
+                "time": "2026-11-05T14:30:00+0000"
+              }]
+            }]
+          },
+          {
+            "orderId": 802,
+            "status": "FILLED",
+            "orderType": "MARKET",
+            "duration": "DAY",
+            "quantity": 2,
+            "filledQuantity": 2,
+            "enteredTime": "2026-11-05T14:35:00+0000",
+            "orderLegCollection": [{
+              "legId": 1,
+              "instruction": "BUY",
+              "quantity": 2,
+              "instrument": {"symbol": "SPY", "assetType": "EQUITY"}
+            }],
+            "orderActivityCollection": [{
+              "activityId": 9102,
+              "activityType": "EXECUTION",
+              "executionType": "FILL",
+              "executionLegs": [{
+                "legId": 1, "quantity": 2, "price": 500.0,
+                "time": "2026-11-05T14:35:00+0000"
+              }]
+            }]
+          }
+        ])");
+    };
+
+    const auto since = At("2026-11-05T14:15:00Z");
+    const std::vector<types::Symbol> account_syms = {"SPY", "qqq"};
+    auto synced = venue.GetFillsForSymbols(account_syms, since);
+    ASSERT_OK(synced);
+    // Did not clamp fromEnteredTime to 14:00Z (the SPY-only scan); looked back
+    // far enough to cover QQQ's 2026-10-25 GTC order.
+    EXPECT_LE(last_orders_from, At("2026-10-25T14:30:00Z"));
+    ASSERT_EQ(synced->size(), 2u);
+    EXPECT_EQ((*synced)[0].symbol, "QQQ");
+    EXPECT_EQ((*synced)[1].symbol, "SPY");
+
+    // Regular GetFills still uses the SPY-only filter and SPY scan window.
+    auto active_only = venue.GetFills(since);
+    ASSERT_OK(active_only);
+    ASSERT_EQ(active_only->size(), 1u);
+    EXPECT_EQ((*active_only)[0].symbol, "SPY");
+}
+
 }  // namespace
 }  // namespace kestrel::trading

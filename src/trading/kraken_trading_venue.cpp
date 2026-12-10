@@ -491,6 +491,26 @@ void KrakenTradingVenue::SetRunId(std::int64_t run_id) {
     mRunId.store(run_id, std::memory_order_relaxed);
 }
 
+void KrakenTradingVenue::SetSymbolRunId(const types::Symbol& symbol,
+                                        std::int64_t run_id) {
+    if (symbol.empty() || run_id <= 0) {
+        return;
+    }
+    const types::Symbol norm = types::NormalizeSymbol(symbol).value_or(symbol);
+    const std::uint64_t next_seq =
+        mNextClientId.load(std::memory_order_relaxed);
+    if (!FormatRunClientOrderId(run_id, RunTag(), next_seq,
+                                kMaxClientOrderIdLen) &&
+        !mWarnedRunIdFallback.exchange(true, std::memory_order_relaxed)) {
+        spdlog::warn(
+            "kraken: run_id {} client order ID at seq {} exceeds "
+            "{}-char limit; falling back to random process tag",
+            run_id, next_seq, kMaxClientOrderIdLen);
+    }
+    std::lock_guard lock(mRunIdMutex);
+    mSymbolRunIds[norm] = run_id;
+}
+
 std::string KrakenTradingVenue::ClientOrderIdPrefix() const {
     const std::int64_t run_id = mRunId.load(std::memory_order_relaxed);
     if (run_id > 0 && !mRunIdOverflowed.load(std::memory_order_relaxed)) {
@@ -509,12 +529,45 @@ bool KrakenTradingVenue::OwnsClientOrderId(
                           FormatRunClientOrderIdPrefix(run_id, RunTag()))) {
         return true;
     }
+    {
+        std::lock_guard lock(mRunIdMutex);
+        for (const auto& [sym, sym_run_id] : mSymbolRunIds) {
+            (void)sym;
+            if (sym_run_id > 0 &&
+                client_order_id.starts_with(
+                    FormatRunClientOrderIdPrefix(sym_run_id, RunTag()))) {
+                return true;
+            }
+        }
+    }
     return client_order_id.starts_with("kst" + mClientTag);
 }
 
-std::string KrakenTradingVenue::NextClientOrderId() {
+std::string KrakenTradingVenue::NextClientOrderId(
+    const types::Symbol& norm_symbol) {
     const std::uint64_t seq =
         mNextClientId.fetch_add(1, std::memory_order_relaxed);
+    std::int64_t sym_run_id = 0;
+    if (!norm_symbol.empty()) {
+        std::lock_guard lock(mRunIdMutex);
+        const auto it = mSymbolRunIds.find(norm_symbol);
+        if (it != mSymbolRunIds.end()) {
+            sym_run_id = it->second;
+        }
+    }
+    if (sym_run_id > 0) {
+        if (auto formatted = FormatRunClientOrderId(
+                sym_run_id, RunTag(), seq, kMaxClientOrderIdLen)) {
+            return *formatted;
+        }
+        if (!mWarnedRunIdFallback.exchange(true, std::memory_order_relaxed)) {
+            spdlog::warn(
+                "kraken: run_id {} client order ID at seq {} exceeds "
+                "{}-char limit; falling back to random process tag",
+                sym_run_id, seq, kMaxClientOrderIdLen);
+        }
+        return "kst" + mClientTag + std::to_string(seq);
+    }
     const std::int64_t run_id = mRunId.load(std::memory_order_relaxed);
     if (run_id > 0 && !mRunIdOverflowed.load(std::memory_order_relaxed)) {
         if (auto formatted = FormatRunClientOrderId(
@@ -695,8 +748,8 @@ Result<KrakenTradingVenue::Params> KrakenTradingVenue::OrderParams(
     if (!native) {
         return std::unexpected(native.error());
     }
-    client_id =
-        raw.client_order_id.empty() ? NextClientOrderId() : raw.client_order_id;
+    client_id = raw.client_order_id.empty() ? NextClientOrderId(*symbol)
+                                            : raw.client_order_id;
     if (!ValidClientOrderId(client_id)) {
         return MakeError(
             ErrorCategory::kInvalidArgument,
@@ -1621,11 +1674,61 @@ Result<std::vector<types::Fill>> KrakenTradingVenue::GetFills(
 
 Result<std::vector<types::Fill>> KrakenTradingVenue::GetFillsUntilStopped(
     types::Timestamp since, const std::stop_token& stop) {
+    return FetchFills(mSymbolSet, mNativeSymbols, since, stop);
+}
+
+Result<std::vector<types::Fill>> KrakenTradingVenue::GetFillsForSymbols(
+    std::span<const types::Symbol> symbols, types::Timestamp since,
+    const std::stop_token& stop) {
+    if (symbols.empty()) {
+        return GetFillsUntilStopped(since, stop);
+    }
+    std::set<types::Symbol> symbol_set;
+    std::map<std::string, types::Symbol> native_symbols = mNativeSymbols;
+    for (const auto& raw : symbols) {
+        const types::Symbol sym = types::NormalizeSymbol(raw).value_or(raw);
+        symbol_set.insert(sym);
+        if (const auto parts = types::SplitSymbol(sym); parts && parts->quote) {
+            native_symbols.emplace(parts->base + *parts->quote, sym);
+            native_symbols.emplace(parts->base + "/" + *parts->quote, sym);
+        }
+    }
+    return FetchFills(symbol_set, native_symbols, since, stop);
+}
+
+Result<std::vector<types::Fill>> KrakenTradingVenue::FetchFills(
+    const std::set<types::Symbol>& symbol_set,
+    const std::map<std::string, types::Symbol>& native_symbols,
+    types::Timestamp since, const std::stop_token& stop) {
     // TradesHistory `start` is in whole seconds (and exclusive for txids); step
     // back 1 second so fractional-second fills at `since` are never cut off,
     // then filter precisely by `fill.time >= since`.
     const std::int64_t start_sec =
         std::max<std::int64_t>(0, types::ToEpochSeconds(since) - 1);
+
+    const auto match_symbol = [&](std::string_view native)
+        -> Result<std::optional<types::Symbol>> {
+        Result<types::Symbol> resolved = [&]() -> Result<types::Symbol> {
+            if (const auto it = native_symbols.find(std::string(native));
+                it != native_symbols.end()) {
+                return it->second;
+            }
+            return ResolveSymbol(native);
+        }();
+        if (!resolved) {
+            if (!symbol_set.empty()) {
+                spdlog::debug(
+                    "kraken TradesHistory: skipping unrecognised pair {}",
+                    native);
+                return std::optional<types::Symbol>{};
+            }
+            return std::unexpected(Malformed(resolved.error().message));
+        }
+        if (!symbol_set.empty() && !symbol_set.contains(*resolved)) {
+            return std::optional<types::Symbol>{};
+        }
+        return std::optional<types::Symbol>{std::move(*resolved)};
+    };
 
     std::vector<types::Fill> out;
     std::set<std::string> seen_trades;
@@ -1685,7 +1788,7 @@ Result<std::vector<types::Fill>> KrakenTradingVenue::GetFillsUntilStopped(
             if (!raw_pair) {
                 return std::unexpected(raw_pair.error());
             }
-            auto symbol = OurSymbol(*raw_pair, "TradesHistory");
+            auto symbol = match_symbol(*raw_pair);
             if (!symbol) {
                 return std::unexpected(symbol.error());
             }

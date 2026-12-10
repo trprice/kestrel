@@ -6,6 +6,7 @@
 #include <deque>
 #include <map>
 #include <optional>
+#include <set>
 #include <span>
 #include <string>
 #include <unordered_set>
@@ -113,6 +114,92 @@ struct BacktestSummary {
     std::vector<EquityPoint> curve;
 };
 
+struct SlotBacktestSummary {
+    std::string label;
+    std::string strategy;
+    std::string quote_asset;
+    types::Decimal allocation;
+    types::Decimal realized;
+    types::Decimal unrealized;
+    types::Decimal net_pnl;
+    // Present when allocation > 0: net_pnl / allocation (rescaled to 8
+    // decimal places).
+    std::optional<types::Decimal> return_on_allocation;
+    std::size_t fills = 0;
+    std::size_t buys = 0;
+    std::size_t sells = 0;
+    std::size_t maker_fills = 0;
+    std::size_t taker_fills = 0;
+    types::Decimal volume;
+    types::Decimal fees;
+    std::size_t closing_fills = 0;
+    std::size_t winning_fills = 0;
+    std::vector<Markout> markouts;
+    std::vector<SymbolSummary> symbols;
+};
+
+namespace detail {
+
+class MarkoutTracker {
+   public:
+    void Init(std::size_t symbol_count,
+              std::span<const std::chrono::milliseconds> horizons);
+    void RecordMark(std::size_t symbol_index, types::Timestamp time,
+                    const types::Decimal& rounded_mark);
+    void OnObservedTime(types::Timestamp time);
+    void NoteFill(const types::Fill& fill,
+                  std::span<const SymbolSummary> symbols);
+    std::size_t RetainedMarks() const;
+    std::vector<Markout> Finalize(types::Timestamp end,
+                                  std::span<const types::Fill> fills,
+                                  std::span<const SymbolSummary> symbols);
+
+   private:
+    struct PendingFill {
+        std::size_t symbol_index = 0;
+        types::Side side = types::Side::kBuy;
+        types::Timestamp time;
+        types::Decimal price;
+        types::Decimal quantity;
+        types::Decimal notional;
+        bool pre_checked = false;
+        std::vector<bool> done;
+    };
+    struct EndFill {
+        std::size_t symbol_index = 0;
+        types::Side side = types::Side::kBuy;
+        types::Decimal price;
+        types::Decimal quantity;
+        types::Decimal notional;
+    };
+    struct AnonymousFillKey {
+        types::Symbol symbol;
+        types::Timestamp time;
+        types::Side side = types::Side::kBuy;
+        types::Decimal quantity;
+        types::Decimal price;
+        auto operator<=>(const AnonymousFillKey&) const = default;
+    };
+    using MarkHistory = std::deque<std::pair<types::Timestamp, types::Decimal>>;
+
+    void NoteFillImpl(const types::Fill& fill,
+                      std::span<const SymbolSummary> symbols);
+    void Advance(types::Timestamp current_time, bool final_pass);
+    void Prune(types::Timestamp current_time);
+
+    std::vector<std::chrono::milliseconds> mHorizons;
+    std::chrono::milliseconds mMaxHorizon{0};
+    std::vector<MarkHistory> mMarkHistory;
+    std::optional<types::Timestamp> mLatestObservedTime;
+    std::vector<Markout> mMarkouts;
+    std::deque<PendingFill> mPendingFills;
+    std::vector<EndFill> mEndFills;
+    std::unordered_set<std::string> mNotedFillIds;
+    std::map<AnonymousFillKey, std::size_t> mNotedAnonymousFills;
+};
+
+}  // namespace detail
+
 // Builds a BacktestSummary while a backtest replays. Call Observe after every
 // bar or quote with that event's price and the venue's balances, NoteFill as
 // fills happen so marks older than the markout horizons can be dropped, then
@@ -164,57 +251,17 @@ class SummaryBuilder {
     static std::optional<types::Decimal> MarkOf(const types::Quote& quote);
 
    private:
-    struct PendingFill {
-        std::size_t symbol_index = 0;
-        types::Side side = types::Side::kBuy;
-        types::Timestamp time;
-        types::Decimal price;
-        types::Decimal quantity;
-        types::Decimal notional;
-        bool pre_checked = false;
-        std::array<bool, std::size(kMarkoutHorizons)> done{};
-    };
-    struct EndFill {
-        std::size_t symbol_index = 0;
-        types::Side side = types::Side::kBuy;
-        types::Decimal price;
-        types::Decimal quantity;
-        types::Decimal notional;
-    };
-    struct AnonymousFillKey {
-        types::Symbol symbol;
-        types::Timestamp time;
-        types::Side side = types::Side::kBuy;
-        types::Decimal quantity;
-        types::Decimal price;
-        auto operator<=>(const AnonymousFillKey&) const = default;
-    };
-    using MarkHistory = std::deque<std::pair<types::Timestamp, types::Decimal>>;
-
     SummaryBuilder() = default;
 
     std::optional<types::Decimal> Value(
         const std::map<std::string, types::Decimal>& balances) const;
     EquityPoint Point(types::Timestamp time) const;
-    void NoteFillImpl(const types::Fill& fill);
-    void AdvanceMarkouts(types::Timestamp current_time, bool final_pass);
-    void PruneMarkHistory(types::Timestamp current_time);
-    std::vector<Markout> FinalizeMarkouts(
-        types::Timestamp end, const std::vector<types::Fill>& fills);
 
     BacktestSummary mSummary;
     std::map<std::string, types::Decimal> mStartBalances;
     std::map<std::string, types::Decimal> mBalances;
     std::vector<std::optional<types::Decimal>> mMarks;  // by symbol index
-    // Recent marks observed per symbol: the markout horizons' tail plus at
-    // least one resting anchor mark at or before the cutoff.
-    std::vector<MarkHistory> mMarkHistory;
-    std::optional<types::Timestamp> mLatestObservedTime;
-    std::vector<Markout> mMarkouts;
-    std::deque<PendingFill> mPendingFills;
-    std::vector<EndFill> mEndFills;
-    std::unordered_set<std::string> mNotedFillIds;
-    std::map<AnonymousFillKey, std::size_t> mNotedAnonymousFills;
+    detail::MarkoutTracker mMarkouts;
     types::Timestamp mStart;
     std::chrono::milliseconds mInterval{0};
     types::Timestamp mNextSample;
@@ -222,6 +269,43 @@ class SummaryBuilder {
     types::Decimal mEquity;
     types::Decimal mPeak;
     types::Timestamp mPeakTime;
+};
+
+// Builds per-slot attribution (`SlotBacktestSummary`) across a multi-slot
+// backtest replay. Holdings on `symbols` are tracked strictly from `start_held`
+// (zeroed when a base asset is used as any slot's quote bankroll in
+// `session_quote_assets`) plus fills on `symbols`, never from shared venue
+// balances. Not thread-safe.
+class SlotSummaryBuilder {
+   public:
+    static types::Result<SlotSummaryBuilder> Create(
+        std::string label, std::string strategy,
+        const std::vector<types::Symbol>& symbols,
+        const std::string& default_quote_asset,
+        const types::Decimal& allocation,
+        const std::map<std::string, types::Decimal>& start_balances,
+        const std::set<std::string>& session_quote_assets = {});
+
+    void Observe(types::Timestamp time, const types::Symbol& symbol,
+                 std::optional<types::Decimal> mark);
+    void Observe(
+        types::Timestamp time,
+        std::span<const std::pair<types::Symbol, types::Decimal>> marks);
+
+    void NoteFill(const types::Fill& fill);
+
+    std::size_t RetainedMarks() const;
+
+    SlotBacktestSummary Finish(types::Timestamp end,
+                               const std::vector<types::Fill>& all_fills);
+
+   private:
+    SlotSummaryBuilder() = default;
+
+    SlotBacktestSummary mSummary;
+    std::string mDefaultQuoteAsset = "USD";
+    std::vector<std::optional<types::Decimal>> mMarks;
+    detail::MarkoutTracker mMarkouts;
 };
 
 }  // namespace kestrel::backtest

@@ -3692,4 +3692,36 @@ TEST_F(KrakenExecutionsTest, ExecutionSubscriptionCountsReconnectsAcrossStop) {
     EXPECT_EQ((*sub)->ReconnectCount(), 2u);
 }
 
+TEST_F(KrakenTradingVenueTest,
+       GetFillsForSymbolsIncludesExtraAccountSymbolsWhileGetFillsStaysScoped) {
+    auto venue = Make({"BTC/USD"});
+    const auto since = types::FromEpochMillis(1'700'000'100'000);
+    const std::string page = R"({"error":[],"result":{"trades":{
+        "T-BTC":{"ordertxid":"O-1","pair":"XXBTZUSD","time":1700000101.0,
+                 "type":"buy","price":"50000.0","vol":"0.1","fee":"1.0","maker":true},
+        "T-ETH":{"ordertxid":"O-2","pair":"XETHZUSD","time":1700000102.0,
+                 "type":"buy","price":"2000.0","vol":"0.5","fee":"0.8","maker":false},
+        "T-ZEC":{"ordertxid":"O-3","pair":"ZECUSDT","time":1700000103.0,
+                 "type":"sell","price":"40.0","vol":"2.0","fee":"0.2","maker":true},
+        "T-SOL":{"ordertxid":"O-4","pair":"SOLUSD","time":1700000104.0,
+                 "type":"buy","price":"100.0","vol":"1.0","fee":"0.3","maker":false}
+    },"count":null,"cursor":{"next":null}}})";
+
+    http->Push(page);
+    const std::vector<types::Symbol> account_syms = {
+        "BTC/USD", "eth/usd", "ZEC/USDT"};
+    auto synced = venue->GetFillsForSymbols(account_syms, since);
+    ASSERT_OK(synced);
+    ASSERT_EQ(synced->size(), 3u);
+    EXPECT_EQ((*synced)[0].symbol, "BTC/USD");
+    EXPECT_EQ((*synced)[1].symbol, "ETH/USD");
+    EXPECT_EQ((*synced)[2].symbol, "ZEC/USDT");
+
+    http->Push(page);
+    auto active_only = venue->GetFills(since);
+    ASSERT_OK(active_only);
+    ASSERT_EQ(active_only->size(), 1u);
+    EXPECT_EQ((*active_only)[0].symbol, "BTC/USD");
+}
+
 }  // namespace

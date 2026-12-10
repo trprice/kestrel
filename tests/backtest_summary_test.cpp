@@ -536,4 +536,216 @@ TEST(BacktestSummaryTest, MarksAtTheMidOrTheLastTrade) {
     EXPECT_FALSE(SummaryBuilder::MarkOf(q));
 }
 
+TEST(BacktestSummaryTest,
+     SlotSummaryBuilderAttributesPnlReturnOnAllocationAndMarkouts) {
+    using backtest::SlotSummaryBuilder;
+
+    auto bad_alloc = SlotSummaryBuilder::Create(
+        "s0", "ma_crossover", {kZec}, "USD", D("-1"), {});
+    ASSERT_FALSE(bad_alloc);
+    EXPECT_EQ(bad_alloc.error().category, ErrorCategory::kInvalidArgument);
+
+    auto mixed_quote = SlotSummaryBuilder::Create(
+        "s0", "trend_ensemble", {kZec, "ETH/BTC"}, "USD", D("1000"), {});
+    ASSERT_FALSE(mixed_quote);
+    EXPECT_EQ(mixed_quote.error().category, ErrorCategory::kInvalidArgument);
+
+    auto sb_res = SlotSummaryBuilder::Create(
+        "zec_slot", "market_maker", {kZec}, "USD", D("2000"),
+        {{"USDT", D("10000")}, {"ZEC", D("1")}, {"BTC", D("3")}});
+    ASSERT_OK(sb_res);
+    auto& sb = *sb_res;
+
+    sb.Observe(At(10), kZec, D("100"));
+    sb.Observe(At(10), kBtc, D("50000"));  // sibling mark ignored
+
+    types::Fill zec_buy = FillOf(Side::kBuy, "2", "100", 20, "1", "USDT",
+                                 types::Liquidity::kMaker);
+    zec_buy.fill_id = "z-1";
+    types::Fill btc_buy = zec_buy;
+    btc_buy.fill_id = "b-1";
+    btc_buy.symbol = kBtc;
+    btc_buy.price = D("50000");
+
+    sb.NoteFill(zec_buy);
+    sb.NoteFill(btc_buy);
+    sb.Observe(At(21), kZec, D("110"));
+
+    types::Fill zec_sell = FillOf(Side::kSell, "1", "115", 30, "0.5", "USDT",
+                                  types::Liquidity::kTaker);
+    zec_sell.fill_id = "z-2";
+    sb.NoteFill(zec_sell);
+    sb.Observe(At(40), kZec, D("120"));
+
+    const auto s = sb.Finish(At(40), {zec_buy, btc_buy, zec_sell});
+    EXPECT_EQ(s.label, "zec_slot");
+    EXPECT_EQ(s.strategy, "market_maker");
+    EXPECT_EQ(s.quote_asset, "USDT");
+    EXPECT_EQ(s.allocation, D("2000"));
+    EXPECT_EQ(s.fills, 2u);
+    EXPECT_EQ(s.buys, 1u);
+    EXPECT_EQ(s.sells, 1u);
+    EXPECT_EQ(s.maker_fills, 1u);
+    EXPECT_EQ(s.taker_fills, 1u);
+    EXPECT_EQ(s.volume, D("315"));
+    EXPECT_EQ(s.fees, D("1.5"));
+    EXPECT_EQ(s.closing_fills, 1u);
+    EXPECT_EQ(s.winning_fills, 1u);
+
+    // Start held 1 @ 100 + buy 2 @ 100 (fee 1) -> 3 @ 100, realized = -1.
+    // Sell 1 @ 115 (fee 0.5) -> 2 @ 100, realized = -1 + 15 - 0.5 = 13.5.
+    // Remaining 2 @ 100 marked at 120 -> unrealized = 40; net_pnl = 53.5.
+    EXPECT_EQ(s.realized, D("13.5"));
+    EXPECT_EQ(s.unrealized, D("40"));
+    EXPECT_EQ(s.net_pnl, D("53.5"));
+    ASSERT_TRUE(s.return_on_allocation.has_value());
+    EXPECT_EQ(*s.return_on_allocation, D("0.02675"));
+    ASSERT_EQ(s.symbols.size(), 1u);
+    EXPECT_EQ(s.symbols[0].start_held, D("1"));
+    EXPECT_EQ(s.symbols[0].min_held, D("1"));
+    EXPECT_EQ(s.symbols[0].max_held, D("3"));
+    EXPECT_EQ(s.symbols[0].end_held, D("2"));
+    ASSERT_EQ(s.markouts.size(), 6u);
+    EXPECT_EQ(s.markouts.front().fills, 2u);
+
+    // Zero allocation -> return_on_allocation is nullopt.
+    auto sb_zero = SlotSummaryBuilder::Create(
+        "unallocated", "ma_crossover", {kZec}, "USD", D("0"), {});
+    ASSERT_OK(sb_zero);
+    sb_zero->Observe(At(10), kZec, D("100"));
+    const auto s_zero = sb_zero->Finish(At(20), {});
+    EXPECT_FALSE(s_zero.return_on_allocation.has_value());
+}
+
+TEST(BacktestSummaryTest,
+     SlotSummaryBuilderExcludesQuoteBankrollUsedBySiblingMultiQuoteSlot) {
+    using backtest::SlotSummaryBuilder;
+
+    const std::map<std::string, types::Decimal> start_balances = {
+        {"USD", D("10000")}, {"BTC", D("5")}};
+    const std::set<std::string> session_quotes = {"USD", "BTC"};
+
+    auto btc_usd = SlotSummaryBuilder::Create(
+        "btc_usd", "ma_crossover", {"BTC/USD"}, "USD", D("5000"),
+        start_balances, session_quotes);
+    auto eth_btc = SlotSummaryBuilder::Create(
+        "eth_btc", "ma_crossover", {"ETH/BTC"}, "USD", D("2"), start_balances,
+        session_quotes);
+    ASSERT_OK(btc_usd);
+    ASSERT_OK(eth_btc);
+
+    btc_usd->Observe(At(10), "BTC/USD", D("50000"));
+    btc_usd->Observe(At(20), "BTC/USD", D("60000"));
+    eth_btc->Observe(At(10), "ETH/BTC", D("0.05"));
+    eth_btc->Observe(At(20), "ETH/BTC", D("0.06"));
+
+    types::Fill eth_buy;
+    eth_buy.fill_id = "eth-1";
+    eth_buy.symbol = "ETH/BTC";
+    eth_buy.side = Side::kBuy;
+    eth_buy.quantity = D("10");
+    eth_buy.price = D("0.05");
+    eth_buy.time = At(15);
+    eth_btc->NoteFill(eth_buy);
+
+    const auto s0 = btc_usd->Finish(At(30), {eth_buy});
+    const auto s1 = eth_btc->Finish(At(30), {eth_buy});
+
+    // BTC is ETH/BTC's quote asset, so BTC/USD starts flat (0, NOT 5 BTC) and
+    // sees 0 unrealized gain and 0 holdings drift when ETH/BTC spends BTC!
+    ASSERT_EQ(s0.symbols.size(), 1u);
+    EXPECT_EQ(s0.symbols[0].start_held, D("0"));
+    EXPECT_EQ(s0.symbols[0].min_held, D("0"));
+    EXPECT_EQ(s0.symbols[0].max_held, D("0"));
+    EXPECT_EQ(s0.symbols[0].end_held, D("0"));
+    EXPECT_EQ(s0.realized, D("0"));
+    EXPECT_EQ(s0.unrealized, D("0"));
+    EXPECT_EQ(s0.net_pnl, D("0"));
+
+    EXPECT_EQ(s1.quote_asset, "BTC");
+    EXPECT_EQ(s1.symbols[0].end_held, D("10"));
+    EXPECT_EQ(s1.unrealized, D("0.1"));  // 10 * (0.06 - 0.05) BTC
+    EXPECT_EQ(s1.net_pnl, D("0.1"));
+    ASSERT_TRUE(s1.return_on_allocation.has_value());
+    EXPECT_EQ(*s1.return_on_allocation, D("0.05"));  // 0.1 / 2 BTC
+}
+
+TEST(BacktestSummaryTest,
+     NonUsdBareSymbolFeesAndDuplicateNormalizedAliasesStayConsistent) {
+    using backtest::SlotSummaryBuilder;
+
+    // 1. Bare equity symbol with default_quote_asset = "EUR" and EUR fees:
+    // SummaryBuilder and SlotSummaryBuilder agree on realized, unrealized, and
+    // fees without dropping the EUR fee as unpriced.
+    auto sb = SummaryBuilder::Create({"SAP"}, "EUR", {{"EUR", D("1000")}},
+                                     At(0), std::chrono::minutes(1));
+    auto slb = SlotSummaryBuilder::Create("sap_slot", "ma", {"SAP"}, "EUR",
+                                          D("1000"), {{"EUR", D("1000")}});
+    ASSERT_OK(sb);
+    ASSERT_OK(slb);
+
+    types::Fill buy;
+    buy.fill_id = "sap-1";
+    buy.symbol = "SAP";
+    buy.side = Side::kBuy;
+    buy.quantity = D("2");
+    buy.price = D("100");
+    buy.fee = D("1.5");
+    buy.fee_asset = "EUR";
+    buy.time = At(20);
+
+    const std::vector<types::Balance> b0 = {
+        {"EUR", D("1000"), D("1000"), D("0")}};
+    const std::vector<types::Balance> b1 = {
+        {"EUR", D("798.5"), D("798.5"), D("0")},
+        {"SAP", D("2"), D("2"), D("0")}};
+    sb->Observe(At(10), "SAP", D("100"), b0);
+    sb->NoteFill(buy);
+    sb->Observe(At(20), "SAP", D("110"), b1);
+
+    slb->Observe(At(10), "SAP", D("100"));
+    slb->NoteFill(buy);
+    slb->Observe(At(20), "SAP", D("110"));
+
+    const auto sum = sb->Finish(At(30), {buy});
+    ASSERT_OK(sum);
+    const auto slot_sum = slb->Finish(At(30), {buy});
+
+    EXPECT_EQ(sum->quote_asset, "EUR");
+    EXPECT_EQ(sum->fees, D("1.5"));
+    EXPECT_EQ(sum->realized, D("-1.5"));
+    EXPECT_EQ(sum->unrealized, D("20"));
+    EXPECT_EQ(slot_sum.fees, D("1.5"));
+    EXPECT_EQ(slot_sum.realized, D("-1.5"));
+    EXPECT_EQ(slot_sum.unrealized, D("20"));
+    EXPECT_EQ(slot_sum.net_pnl, D("18.5"));
+
+    // 2. SummaryBuilder::Create deduplicates raw vs normalized symbol aliases
+    // without duplicating SymbolSummary or overwriting starting cost basis.
+    auto dup = SummaryBuilder::Create(
+        {"btc-usd", "BTC/USD"}, "USD", {{"USD", D("1000")}, {"BTC", D("1")}},
+        At(0), std::chrono::minutes(1));
+    ASSERT_OK(dup);
+    dup->Observe(At(10), "BTC/USD", D("100"),
+                 {{"USD", D("1000"), D("1000"), D("0")},
+                  {"BTC", D("1"), D("1"), D("0")}});
+    types::Fill sell;
+    sell.fill_id = "btc-sell";
+    sell.symbol = "BTC/USD";
+    sell.side = Side::kSell;
+    sell.quantity = D("1");
+    sell.price = D("120");
+    sell.time = At(20);
+    dup->Observe(At(20), "BTC/USD", D("120"),
+                 {{"USD", D("1120"), D("1120"), D("0")},
+                  {"BTC", D("0"), D("0"), D("0")}});
+    const auto dup_sum = dup->Finish(At(30), {sell});
+    ASSERT_OK(dup_sum);
+    ASSERT_EQ(dup_sum->symbols.size(), 1u);
+    EXPECT_EQ(dup_sum->symbols[0].first_mark, D("100"));
+    EXPECT_EQ(dup_sum->symbols[0].last_mark, D("120"));
+    EXPECT_EQ(dup_sum->realized, D("20"));
+    EXPECT_EQ(dup_sum->unrealized, D("0"));
+}
+
 }  // namespace

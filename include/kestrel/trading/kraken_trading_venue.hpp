@@ -168,6 +168,7 @@ class KrakenTradingVenue : public TradingVenue {
     // OwnsClientOrderId() accepts both forms, so fill ownership still
     // recognizes an order sent before the switch.
     void SetRunId(std::int64_t run_id);
+    void SetSymbolRunId(const types::Symbol& symbol, std::int64_t run_id);
 
     // Sends AddOrder with validate=true: Kraken validates the order without
     // placing it.
@@ -194,6 +195,9 @@ class KrakenTradingVenue : public TradingVenue {
         types::Timestamp since) override;
     types::Result<std::vector<types::Fill>> GetFillsUntilStopped(
         types::Timestamp since, const std::stop_token& stop) override;
+    types::Result<std::vector<types::Fill>> GetFillsForSymbols(
+        std::span<const types::Symbol> symbols, types::Timestamp since,
+        const std::stop_token& stop = {}) override;
     types::Result<std::vector<types::Position>> GetPositions() override;
     types::Result<std::vector<types::Balance>> GetBalances() override;
     types::Result<std::unique_ptr<data::Subscription>> StreamExecutions(
@@ -246,7 +250,7 @@ class KrakenTradingVenue : public TradingVenue {
     std::string_view RunTag() const {
         return std::string_view(mClientTag).substr(0, 4);
     }
-    std::string NextClientOrderId();
+    std::string NextClientOrderId(const types::Symbol& norm_symbol = {});
     types::Result<types::OrderStatus> LookupClientOrder(
         const std::string& client_id,
         std::optional<types::Timestamp> not_before,
@@ -281,6 +285,10 @@ class KrakenTradingVenue : public TradingVenue {
     types::Result<std::optional<types::Fill>> ParseTrade(
         const std::string& trade_id, const nlohmann::json& trade,
         const types::Symbol& symbol, types::Timestamp time);
+    types::Result<std::vector<types::Fill>> FetchFills(
+        const std::set<types::Symbol>& symbol_set,
+        const std::map<std::string, types::Symbol>& native_symbols,
+        types::Timestamp since, const std::stop_token& stop);
 
     config::KrakenCredentials mCredentials;
     types::Result<std::string> mDecodedSecret;
@@ -302,6 +310,8 @@ class KrakenTradingVenue : public TradingVenue {
     std::atomic<bool> mRunIdOverflowed{false};
     std::atomic<bool> mWarnedRunIdFallback{false};
     std::atomic<std::uint64_t> mNextClientId{1};
+    mutable std::mutex mRunIdMutex;
+    std::map<types::Symbol, std::int64_t> mSymbolRunIds;
 
     std::mutex mRememberMutex;
     std::map<std::string, std::string> mClientIds;

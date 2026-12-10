@@ -69,8 +69,18 @@ class BookContext : public Context {
         bar.open = bar.high = bar.low = bar.close = D(close);
         bars[symbol] = {bar};
     }
+    // What the runner reports for the book's own buys; unset: like a context
+    // that tracks no orders.
+    types::Result<types::Decimal> OwnBuyReserve(
+        const std::string& quote_asset) override {
+        if (own_reserve) {
+            return *own_reserve;
+        }
+        return Context::OwnBuyReserve(quote_asset);
+    }
     kestrel::testing::RecordingVenue venue;
     std::map<types::Symbol, std::vector<types::Bar>> bars;
+    std::optional<types::Result<types::Decimal>> own_reserve;
 };
 
 types::Fill FillOf(const char* id, Side side, const char* quantity,
@@ -97,7 +107,7 @@ TEST(SpotBook, CountsFillsAndSellsWhatIsLeft) {
     book.OnFill(FillOf("o1", Side::kBuy, "2", "0.01", "A"));
     EXPECT_EQ(book.Held("A/USD"), D("1.99"));
     EXPECT_EQ(book.Sellable(context, "A/USD"), D("1.9"));
-    EXPECT_EQ(*book.Equity(context), D("119.9"));  // 100 + 1.99 x 10
+    EXPECT_EQ(*book.Equity(context), D("109.9"));  // 90 free + 1.99 x 10
     EXPECT_EQ(*book.FreeCash(context), D("90"));
     book.OnFill(FillOf("o2", Side::kSell, "1.6"));
     EXPECT_EQ(book.Held("A/USD"), D("0.39"));
@@ -280,6 +290,260 @@ TEST(SpotBook,
     // Late fill arriving after grace expiry still updates holdings cleanly!
     book.OnFill(FillOf("late-sell", Side::kSell, "2"));
     EXPECT_EQ(book.Held("A/USD"), D("0"));
+}
+
+TEST(SpotBook, RejectsNegativeAllocationAndExposesConfiguredBudget) {
+    EXPECT_THROW(SpotBook({"A/USD"}, Timeframe::kD1, {}, D("-0.01")),
+                 std::invalid_argument);
+    SpotBook uncapped({"A/USD"}, Timeframe::kD1);
+    EXPECT_EQ(uncapped.Allocation(), D("0"));
+    SpotBook budgeted({"A/USD"}, Timeframe::kD1, {}, D("500"));
+    EXPECT_EQ(budgeted.Allocation(), D("500"));
+}
+
+TEST(SpotBook, AllocationCapsFreeCashAndEquityAndClampsWhenHoldingsRise) {
+    BookContext context;
+    context.Price("A/USD", "10");
+    context.Price("B/USD", "20");
+    context.venue.balances = {{"USD", D("1000"), D("1000"), D("0")}};
+
+    SpotBook book({"A/USD", "B/USD"}, Timeframe::kD1, {}, D("400"));
+    EXPECT_EQ(*book.FreeCash(context), D("400"));
+    EXPECT_EQ(*book.Equity(context), D("400"));
+
+    // Bought 15 A/USD at 10 (H = 150); account still holds 850 USD total.
+    book.OnFill(FillOf("o1", Side::kBuy, "15"));
+    context.venue.balances = {{"USD", D("850"), D("850"), D("0")}};
+    EXPECT_EQ(*book.FreeCash(context), D("250"));  // 400 - 150
+    EXPECT_EQ(*book.Equity(context), D("400"));    // 150 + 250
+
+    // Holdings appreciate above allocation (15 x 30 = 450 > 400): FreeCash
+    // clamps to 0 and Equity equals H (450), without dipping into the 850 USD.
+    context.Price("A/USD", "30");
+    EXPECT_EQ(*book.FreeCash(context), D("0"));
+    EXPECT_EQ(*book.Equity(context), D("450"));
+
+    // Available quote cash below remaining budget (A_eff = 120 < 400 - 150).
+    context.Price("A/USD", "10");
+    context.venue.balances = {{"USD", D("850"), D("120"), D("730")}};
+    EXPECT_EQ(*book.FreeCash(context), D("120"));
+    EXPECT_EQ(*book.Equity(context), D("270"));  // 150 + 120
+
+    // Quote asset absent from balances -> A_eff = 0.
+    context.venue.balances = {{"EUR", D("500"), D("500"), D("0")}};
+    EXPECT_EQ(*book.FreeCash(context), D("0"));
+    EXPECT_EQ(*book.Equity(context), D("150"));
+
+    // Missing price for a held symbol fails closed for Equity and allocated
+    // FreeCash, while uncapped FreeCash still reports A_eff.
+    context.venue.balances = {{"USD", D("500"), D("500"), D("0")}};
+    context.bars.erase("A/USD");
+    EXPECT_FALSE(book.FreeCash(context).has_value());
+    EXPECT_FALSE(book.Equity(context).has_value());
+    SpotBook uncapped({"A/USD"}, Timeframe::kD1);
+    uncapped.OnFill(FillOf("u1", Side::kBuy, "1"));
+    EXPECT_EQ(*uncapped.FreeCash(context), D("500"));
+    EXPECT_FALSE(uncapped.Equity(context).has_value());
+
+    // GetBalances() failure fails closed everywhere.
+    context.venue.fail_balances = true;
+    EXPECT_FALSE(book.FreeCash(context).has_value());
+    EXPECT_FALSE(book.Equity(context).has_value());
+    EXPECT_FALSE(uncapped.FreeCash(context).has_value());
+}
+
+TEST(SpotBook, ExcludesSiblingLockedCashAndPreservesOwnOpenAndPendingBuys) {
+    BookContext context;
+    context.Price("A/USD", "10");
+    context.Price("B/USD", "20");
+    // Sibling slot locked 400 USD (total 1000, available 600); B_self == 0.
+    context.venue.balances = {{"USD", D("1000"), D("600"), D("400")}};
+
+    SpotBook uncapped({"A/USD", "B/USD"}, Timeframe::kD1);
+    uncapped.OnFill(FillOf("s0", Side::kBuy, "5"));  // H = 50
+    EXPECT_EQ(*uncapped.FreeCash(context), D("600"));
+    EXPECT_EQ(*uncapped.Equity(context), D("650"));  // excludes sibling 400
+
+    // Own open buy (mOrders): buy 15 A/USD at 10 -> B_self = 150.
+    SpotBook budgeted({"A/USD", "B/USD"}, Timeframe::kD1, {}, D("400"));
+    context.venue.balances = {{"USD", D("1000"), D("1000"), D("0")}};
+    const auto buy_id = budgeted.Place(context, "A/USD", Side::kBuy, D("15"));
+    ASSERT_TRUE(buy_id);
+    // Venue locks 150 for this order (available = 850).
+    context.venue.balances = {{"USD", D("1000"), D("850"), D("150")}};
+    EXPECT_EQ(*budgeted.FreeCash(context), D("250"));  // 400 - 150
+    EXPECT_EQ(*budgeted.Equity(context), D("400"));    // 0 + 150 + 250
+
+    const auto u_buy = uncapped.Place(context, "A/USD", Side::kBuy, D("15"));
+    ASSERT_TRUE(u_buy);
+    context.venue.balances = {{"USD", D("1000"), D("450"), D("550")}};
+    EXPECT_EQ(*uncapped.FreeCash(context), D("450"));
+    EXPECT_EQ(*uncapped.Equity(context), D("650"));  // 50 + 150 + 450
+
+    // Partial fill of 5 A/USD on budgeted: H = 50, B_self = 100, Equity = 400.
+    budgeted.OnFill(FillOf(buy_id->c_str(), Side::kBuy, "5"));
+    context.venue.balances = {{"USD", D("950"), D("850"), D("100")}};
+    EXPECT_EQ(*budgeted.FreeCash(context), D("250"));
+    EXPECT_EQ(*budgeted.Equity(context), D("400"));
+
+    // Remaining 10 fill: H = 150, B_self = 0.
+    budgeted.OnFill(FillOf(buy_id->c_str(), Side::kBuy, "10"));
+    context.venue.balances = {{"USD", D("850"), D("850"), D("0")}};
+    EXPECT_EQ(*budgeted.FreeCash(context), D("250"));
+    EXPECT_EQ(*budgeted.Equity(context), D("400"));
+
+    // Unanswered buy (mPending) of 10 B/USD at 20 -> B_self = 200.
+    context.venue.reject_category = types::ErrorCategory::kTimeout;
+    EXPECT_FALSE(budgeted.Place(context, "B/USD", Side::kBuy, D("10")));
+    context.venue.reject_category.reset();
+    EXPECT_EQ(*budgeted.FreeCash(context), D("50"));  // 400 - 150 - 200
+    EXPECT_EQ(*budgeted.Equity(context), D("400"));   // 150 + 200 + 50
+
+    // Fallback to placed_price when B/USD bars are absent, including after
+    // Reconcile adopts the pending order via TrackOrder into mOrders.
+    context.bars.erase("B/USD");
+    EXPECT_EQ(*budgeted.FreeCash(context), D("50"));
+    EXPECT_EQ(*budgeted.Equity(context), D("400"));
+
+    types::OrderStatus adopted;
+    adopted.order_id = "adopted-b1";
+    adopted.symbol = "B/USD";
+    adopted.side = Side::kBuy;
+    adopted.type = types::OrderType::kMarket;
+    adopted.quantity = D("10");
+    adopted.state = types::OrderState::kNew;
+    adopted.created_time = context.Now();
+    context.venue.order_states["adopted-b1"] = adopted;
+    EXPECT_TRUE(budgeted.Reconcile(context).empty());
+    EXPECT_FALSE(budgeted.HasPending("B/USD"));
+    EXPECT_TRUE(budgeted.OrdersOut());
+    EXPECT_EQ(*budgeted.FreeCash(context), D("50"));
+    EXPECT_EQ(*budgeted.Equity(context), D("400"));
+
+    // Also preserves placed_price when OnOrderUpdate adopts a PendingOrder.
+    SpotBook via_update({"B/USD"}, Timeframe::kD1, {}, D("300"));
+    context.Price("B/USD", "20");
+    context.venue.reject_category = types::ErrorCategory::kTimeout;
+    EXPECT_FALSE(via_update.Place(context, "B/USD", Side::kBuy, D("5")));
+    context.venue.reject_category.reset();
+    context.bars.erase("B/USD");
+    adopted.order_id = "adopted-b2";
+    adopted.quantity = D("5");
+    EXPECT_FALSE(via_update.OnOrderUpdate(adopted));
+    EXPECT_EQ(*via_update.FreeCash(context), D("200"));  // 300 - 5 x 20
+    EXPECT_EQ(*via_update.Equity(context), D("300"));
+
+    // Fail-closed when Place had no LastClose and LastClose is still absent.
+    SpotBook no_price({"B/USD"}, Timeframe::kD1, {}, D("300"));
+    ASSERT_TRUE(no_price.Place(context, "B/USD", Side::kBuy, D("5")));
+    EXPECT_FALSE(no_price.FreeCash(context).has_value());
+    EXPECT_FALSE(no_price.Equity(context).has_value());
+}
+
+// Under the runner, B_self is the runner's own reserve for the book's buys
+// (R_i(Q)), at the runner's price, not the book's last close: so a book alone
+// on the account values itself at H + total, as before allocations, however
+// the two prices differ while a market buy is open.
+TEST(SpotBook, TakesItsOpenBuyReserveFromTheRunnerWhenItHasOne) {
+    BookContext context;
+    context.Price("A/USD", "15");
+    context.venue.balances = {{"USD", D("1000"), D("1000"), D("0")}};
+    SpotBook book({"A/USD"}, Timeframe::kD1);
+    ASSERT_TRUE(book.Place(context, "A/USD", Side::kBuy, D("10")));
+
+    // The runner holds back 10 x 15.5 (the latest quote) and deducts it.
+    context.own_reserve = D("155");
+    context.venue.balances = {{"USD", D("1000"), D("845"), D("155")}};
+    EXPECT_EQ(*book.Equity(context), D("1000"));  // 0 + 155 + 845
+    EXPECT_EQ(*book.FreeCash(context), D("845"));
+
+    // Without it, the book's own figure at the last close drifts by 5.
+    context.own_reserve.reset();
+    EXPECT_EQ(*book.Equity(context), D("995"));  // 0 + 150 + 845
+
+    // A buy the runner cannot price yet: the book cannot size.
+    context.own_reserve = types::MakeError(types::ErrorCategory::kNotFound,
+                                           "an open USD buy has no price");
+    EXPECT_FALSE(book.Equity(context).has_value());
+}
+
+// A buy the venue reports filled before its fills arrive has left both the
+// runner's reserve and the cash, and is not in the holdings yet: the book
+// counts it itself at the last close until the fills come, so its equity
+// neither drops nor its budgeted free cash rises in between.
+TEST(SpotBook, CountsABuyFilledAheadOfItsFillsUnderTheRunner) {
+    BookContext context;
+    context.Price("A/USD", "15");
+    context.venue.balances = {{"USD", D("1000"), D("1000"), D("0")}};
+    context.venue.ack_state = types::OrderState::kFilled;
+    SpotBook book({"A/USD"}, Timeframe::kD1, {}, D("400"));
+    const auto id = book.Place(context, "A/USD", Side::kBuy, D("10"));
+    ASSERT_TRUE(id);
+
+    // Paid 150; the runner reserves nothing for an order already filled.
+    context.own_reserve = D("0");
+    context.venue.balances = {{"USD", D("850"), D("850"), D("0")}};
+    EXPECT_EQ(*book.Equity(context), D("400"));    // 0 + 150 + 250
+    EXPECT_EQ(*book.FreeCash(context), D("250"));  // 400 - 150
+
+    // Half its fills come: 5 held at 15, 5 still unseen.
+    types::Fill fill = FillOf(id->c_str(), Side::kBuy, "5");
+    fill.price = D("15");
+    book.OnFill(fill);
+    EXPECT_EQ(*book.Equity(context), D("400"));
+    EXPECT_EQ(*book.FreeCash(context), D("250"));
+
+    // The rest: all held, nothing unseen.
+    book.OnFill(fill);
+    EXPECT_EQ(*book.Equity(context), D("400"));
+    EXPECT_EQ(*book.FreeCash(context), D("250"));
+
+    // Active partial fill observed via Reconcile() (4 of 10 filled on the
+    // venue before OnFill arrives; runner reserves remaining 6 x 15 = 90).
+    context.venue.ack_state = types::OrderState::kNew;
+    context.venue.balances = {{"USD", D("1000"), D("1000"), D("0")}};
+    SpotBook recon_book({"A/USD"}, Timeframe::kD1, {}, D("400"));
+    const auto rid = recon_book.Place(context, "A/USD", Side::kBuy, D("10"));
+    ASSERT_TRUE(rid);
+    types::OrderStatus partial;
+    partial.order_id = *rid;
+    partial.symbol = "A/USD";
+    partial.side = Side::kBuy;
+    partial.type = types::OrderType::kMarket;
+    partial.state = types::OrderState::kPartiallyFilled;
+    partial.quantity = D("10");
+    partial.filled_quantity = D("4");
+    context.venue.order_states[*rid] = partial;
+    context.own_reserve = D("90");
+    context.venue.balances = {{"USD", D("940"), D("850"), D("90")}};
+    EXPECT_TRUE(recon_book.Reconcile(context).empty());
+    EXPECT_EQ(*recon_book.Equity(context), D("400"));
+    EXPECT_EQ(*recon_book.FreeCash(context), D("250"));
+
+    // Unanswered buy promoted while already kPartiallyFilled (both via
+    // Reconcile() and via OnOrderUpdate()) preserves the unseen 4 x 15 = 60.
+    for (bool via_reconcile : {true, false}) {
+        BookContext pctx;
+        pctx.Price("A/USD", "15");
+        pctx.venue.balances = {{"USD", D("1000"), D("1000"), D("0")}};
+        pctx.venue.reject_category = types::ErrorCategory::kTimeout;
+        SpotBook pbook({"A/USD"}, Timeframe::kD1, {}, D("400"));
+        EXPECT_FALSE(pbook.Place(pctx, "A/USD", Side::kBuy, D("10")));
+        pctx.venue.reject_category.reset();
+
+        types::OrderStatus prom = partial;
+        prom.order_id = "unans-1";
+        if (via_reconcile) {
+            pctx.venue.open_orders = {prom};
+            EXPECT_TRUE(pbook.Reconcile(pctx).empty());
+        } else {
+            EXPECT_FALSE(pbook.OnOrderUpdate(prom));
+        }
+        pctx.own_reserve = D("90");
+        pctx.venue.balances = {{"USD", D("940"), D("850"), D("90")}};
+        EXPECT_EQ(*pbook.Equity(pctx), D("400"));
+        EXPECT_EQ(*pbook.FreeCash(pctx), D("250"));
+    }
 }
 
 }  // namespace

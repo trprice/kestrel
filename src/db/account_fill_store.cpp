@@ -595,7 +595,7 @@ Result<FillSync> SyncAccountFills(
     FillSync sync;
     sync.since = *start;
     const types::Timestamp fetch_started = clock();
-    auto fills = venue.GetFillsUntilStopped(sync.since, stop);
+    auto fills = venue.GetFillsForSymbols(symbols, sync.since, stop);
     if (!fills) {
         return std::unexpected(fills.error());
     }

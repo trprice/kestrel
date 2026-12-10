@@ -36,16 +36,6 @@ Decimal HeldOf(const std::map<std::string, Decimal>& balances,
     return it == balances.end() ? Decimal() : it->second;
 }
 
-constexpr std::chrono::milliseconds MaxMarkoutHorizon() {
-    std::chrono::milliseconds out{0};
-    for (const auto h : SummaryBuilder::kMarkoutHorizons) {
-        if (h > out) {
-            out = h;
-        }
-    }
-    return out;
-}
-
 using MarkSeq = std::deque<std::pair<types::Timestamp, Decimal>>;
 
 // The last mark at or before `time` (strictly before, if `before`).
@@ -73,14 +63,239 @@ void RecordMarkout(Markout& m, types::Side side, const Decimal& price,
 
 }  // namespace
 
+namespace detail {
+
+void MarkoutTracker::Init(
+    std::size_t symbol_count,
+    std::span<const std::chrono::milliseconds> horizons) {
+    mHorizons.assign(horizons.begin(), horizons.end());
+    mMaxHorizon = std::chrono::milliseconds(0);
+    for (const auto h : mHorizons) {
+        if (h > mMaxHorizon) {
+            mMaxHorizon = h;
+        }
+    }
+    mMarkHistory.assign(symbol_count, {});
+    mMarkouts.assign(mHorizons.size() + 2, {});
+    mMarkouts.front().horizon = std::chrono::milliseconds(0);
+    for (std::size_t i = 0; i < mHorizons.size(); ++i) {
+        mMarkouts[i + 1].horizon = mHorizons[i];
+    }  // the last one's horizon stays none: the end
+    mLatestObservedTime.reset();
+    mPendingFills.clear();
+    mEndFills.clear();
+    mNotedFillIds.clear();
+    mNotedAnonymousFills.clear();
+}
+
+void MarkoutTracker::RecordMark(std::size_t symbol_index, types::Timestamp time,
+                                const Decimal& rounded_mark) {
+    mMarkHistory[symbol_index].emplace_back(time, rounded_mark);
+}
+
+void MarkoutTracker::OnObservedTime(types::Timestamp time) {
+    mLatestObservedTime =
+        mLatestObservedTime ? std::max(*mLatestObservedTime, time) : time;
+    Advance(*mLatestObservedTime, /*final_pass=*/false);
+    Prune(*mLatestObservedTime);
+}
+
+void MarkoutTracker::NoteFill(const types::Fill& fill,
+                              std::span<const SymbolSummary> symbols) {
+    const types::Symbol norm =
+        types::NormalizeSymbol(fill.symbol).value_or(fill.symbol);
+    if (std::ranges::find(symbols, norm, &SymbolSummary::symbol) ==
+        symbols.end()) {
+        return;
+    }
+    if (!fill.fill_id.empty()) {
+        if (!mNotedFillIds.insert(fill.fill_id).second) {
+            return;
+        }
+    } else {
+        ++mNotedAnonymousFills[AnonymousFillKey{
+            norm, fill.time, fill.side, fill.quantity, fill.price}];
+    }
+    types::Fill norm_fill = fill;
+    norm_fill.symbol = norm;
+    NoteFillImpl(norm_fill, symbols);
+    if (mLatestObservedTime) {
+        Advance(*mLatestObservedTime, /*final_pass=*/false);
+    }
+}
+
+std::size_t MarkoutTracker::RetainedMarks() const {
+    std::size_t total = 0;
+    for (const MarkHistory& history : mMarkHistory) {
+        total += history.size();
+    }
+    return total;
+}
+
+void MarkoutTracker::NoteFillImpl(const types::Fill& fill,
+                                  std::span<const SymbolSummary> symbols) {
+    const auto it =
+        std::ranges::find(symbols, fill.symbol, &SymbolSummary::symbol);
+    if (it == symbols.end()) {
+        return;
+    }
+    PendingFill pf;
+    pf.symbol_index = static_cast<std::size_t>(it - symbols.begin());
+    pf.side = fill.side;
+    pf.time = fill.time;
+    pf.price = fill.price;
+    pf.quantity = fill.quantity;
+    pf.notional = Round(fill.price * fill.quantity);
+    pf.done.assign(mHorizons.size(), false);
+    mPendingFills.push_back(std::move(pf));
+}
+
+void MarkoutTracker::Advance(types::Timestamp current_time, bool final_pass) {
+    for (auto it = mPendingFills.begin(); it != mPendingFills.end();) {
+        PendingFill& pf = *it;
+        const MarkHistory& history = mMarkHistory[pf.symbol_index];
+        if (!pf.pre_checked) {
+            if (!final_pass && current_time < pf.time) {
+                ++it;
+                continue;
+            }
+            // The mid the order was resting against: strictly before the fill's
+            // time, so the quote that filled it is not counted as before it.
+            const auto pre_mid = MarkAt(history, pf.time, /*before=*/true);
+            if (!pre_mid) {
+                it = mPendingFills.erase(it);
+                continue;
+            }
+            RecordMarkout(mMarkouts.front(), pf.side, pf.price, pf.quantity,
+                          pf.notional, *pre_mid);
+            mEndFills.push_back(EndFill{pf.symbol_index, pf.side, pf.price,
+                                        pf.quantity, pf.notional});
+            pf.pre_checked = true;
+        }
+        bool all_done = true;
+        for (std::size_t k = 0; k < mHorizons.size(); ++k) {
+            if (pf.done[k]) {
+                continue;
+            }
+            const types::Timestamp target = pf.time + mHorizons[k];
+            // Online, wait until `current_time` has moved strictly past
+            // `target` so later marks sharing `target`'s millisecond still win.
+            if (final_pass ? target <= current_time : current_time > target) {
+                if (const auto mid =
+                        MarkAt(history, target, /*before=*/false)) {
+                    RecordMarkout(mMarkouts[k + 1], pf.side, pf.price,
+                                  pf.quantity, pf.notional, *mid);
+                }
+                pf.done[k] = true;
+            } else {
+                all_done = false;
+            }
+        }
+        if (final_pass || all_done) {
+            it = mPendingFills.erase(it);
+        } else {
+            ++it;
+        }
+    }
+}
+
+void MarkoutTracker::Prune(types::Timestamp current_time) {
+    const types::Timestamp window_cutoff =
+        current_time > types::Timestamp::min() + mMaxHorizon
+            ? current_time - mMaxHorizon
+            : types::Timestamp::min();
+    for (std::size_t i = 0; i < mMarkHistory.size(); ++i) {
+        types::Timestamp cutoff = window_cutoff;
+        for (const PendingFill& pf : mPendingFills) {
+            if (pf.symbol_index != i) {
+                continue;
+            }
+            if (!pf.pre_checked) {
+                cutoff = pf.time > types::Timestamp::min()
+                             ? std::min(cutoff,
+                                        pf.time - std::chrono::milliseconds(1))
+                             : types::Timestamp::min();
+                continue;
+            }
+            for (std::size_t k = 0; k < mHorizons.size(); ++k) {
+                if (!pf.done[k]) {
+                    cutoff = std::min(cutoff, pf.time + mHorizons[k]);
+                    break;
+                }
+            }
+        }
+        // Keep at least the latest mark at or before `cutoff` so a symbol that
+        // was quiet for longer than the horizon still has its resting mark.
+        MarkHistory& history = mMarkHistory[i];
+        while (history.size() >= 2 && history[1].first <= cutoff) {
+            history.pop_front();
+        }
+    }
+}
+
+std::vector<Markout> MarkoutTracker::Finalize(
+    types::Timestamp end, std::span<const types::Fill> fills,
+    std::span<const SymbolSummary> symbols) {
+    auto remaining_anon = mNotedAnonymousFills;
+    for (const types::Fill& raw_fill : fills) {
+        const types::Symbol norm =
+            types::NormalizeSymbol(raw_fill.symbol).value_or(raw_fill.symbol);
+        if (std::ranges::find(symbols, norm, &SymbolSummary::symbol) ==
+            symbols.end()) {
+            continue;
+        }
+        if (!raw_fill.fill_id.empty()) {
+            if (!mNotedFillIds.insert(raw_fill.fill_id).second) {
+                continue;
+            }
+        } else {
+            const AnonymousFillKey key{norm, raw_fill.time, raw_fill.side,
+                                       raw_fill.quantity, raw_fill.price};
+            if (auto it = remaining_anon.find(key);
+                it != remaining_anon.end() && it->second > 0) {
+                --it->second;
+                continue;
+            }
+        }
+        types::Fill norm_fill = raw_fill;
+        norm_fill.symbol = norm;
+        NoteFillImpl(norm_fill, symbols);
+    }
+    Advance(end, /*final_pass=*/true);
+
+    Markout& end_markout = mMarkouts.back();
+    std::vector<std::optional<Decimal>> end_mids(mMarkHistory.size());
+    for (std::size_t i = 0; i < mMarkHistory.size(); ++i) {
+        end_mids[i] = MarkAt(mMarkHistory[i], end, /*before=*/false);
+    }
+    for (const EndFill& ef : mEndFills) {
+        if (const auto& mid = end_mids[ef.symbol_index]) {
+            RecordMarkout(end_markout, ef.side, ef.price, ef.quantity,
+                          ef.notional, *mid);
+        }
+    }
+    for (Markout& m : mMarkouts) {
+        m.bps = Fraction(m.pnl * Decimal::FromInt(10000), m.volume)
+                    .Rescale(2, Rounding::kNearest);
+    }
+    return mMarkouts;
+}
+
+}  // namespace detail
+
 types::Result<SummaryBuilder> SummaryBuilder::Create(
     const std::vector<types::Symbol>& symbols,
     const std::string& default_quote_asset,
     const std::map<std::string, Decimal>& start_balances,
     types::Timestamp start, std::chrono::milliseconds sample_interval) {
     SummaryBuilder builder;
-    for (const types::Symbol& symbol : symbols) {
-        auto parts = types::SplitSymbol(symbol);
+    std::set<types::Symbol> seen;
+    for (const types::Symbol& raw_symbol : symbols) {
+        auto norm = types::NormalizeSymbol(raw_symbol);
+        if (!norm) {
+            return std::unexpected(norm.error());
+        }
+        auto parts = types::SplitSymbol(*norm);
         if (!parts) {
             return std::unexpected(parts.error());
         }
@@ -93,8 +308,11 @@ types::Result<SummaryBuilder> SummaryBuilder::Create(
                                  builder.mSummary.quote_asset + " and " +
                                  quote + "), so their equity cannot be added");
         }
+        if (!seen.insert(*norm).second) {
+            continue;
+        }
         SymbolSummary s;
-        s.symbol = symbol;
+        s.symbol = *norm;
         s.base = parts->base;
         s.start_held = HeldOf(start_balances, s.base);
         s.min_held = s.max_held = s.end_held = s.start_held;
@@ -118,12 +336,7 @@ types::Result<SummaryBuilder> SummaryBuilder::Create(
     builder.mStartBalances = start_balances;
     builder.mBalances = start_balances;
     builder.mMarks.resize(builder.mSummary.symbols.size());
-    builder.mMarkHistory.resize(builder.mSummary.symbols.size());
-    builder.mMarkouts.resize(std::size(kMarkoutHorizons) + 2);
-    builder.mMarkouts.front().horizon = std::chrono::milliseconds(0);
-    for (std::size_t i = 0; i < std::size(kMarkoutHorizons); ++i) {
-        builder.mMarkouts[i + 1].horizon = kMarkoutHorizons[i];
-    }  // the last one's horizon stays none: the end
+    builder.mMarkouts.Init(builder.mSummary.symbols.size(), kMarkoutHorizons);
     builder.mStart = start;
     builder.mInterval = std::max(sample_interval, std::chrono::milliseconds(0));
     return builder;
@@ -200,7 +413,9 @@ void SummaryBuilder::Observe(
         }
     }
 
-    for (const auto& [symbol, mark] : marks) {
+    for (const auto& [raw_symbol, mark] : marks) {
+        const types::Symbol symbol =
+            types::NormalizeSymbol(raw_symbol).value_or(raw_symbol);
         for (std::size_t i = 0; i < mSummary.symbols.size(); ++i) {
             SymbolSummary& s = mSummary.symbols[i];
             if (s.symbol == symbol) {
@@ -209,15 +424,12 @@ void SummaryBuilder::Observe(
                     s.first_mark = rounded;
                 }
                 mMarks[i] = rounded;
-                mMarkHistory[i].emplace_back(time, rounded);
+                mMarkouts.RecordMark(i, time, rounded);
                 break;
             }
         }
     }
-    mLatestObservedTime =
-        mLatestObservedTime ? std::max(*mLatestObservedTime, time) : time;
-    AdvanceMarkouts(*mLatestObservedTime, /*final_pass=*/false);
-    PruneMarkHistory(*mLatestObservedTime);
+    mMarkouts.OnObservedTime(time);
 
     mBalances.clear();
     for (const types::Balance& balance : balances) {
@@ -274,166 +486,11 @@ void SummaryBuilder::Observe(
 }
 
 void SummaryBuilder::NoteFill(const types::Fill& fill) {
-    if (!fill.fill_id.empty()) {
-        if (!mNotedFillIds.insert(fill.fill_id).second) {
-            return;
-        }
-    } else {
-        ++mNotedAnonymousFills[AnonymousFillKey{
-            fill.symbol, fill.time, fill.side, fill.quantity, fill.price}];
-    }
-    NoteFillImpl(fill);
-    if (mLatestObservedTime) {
-        AdvanceMarkouts(*mLatestObservedTime, /*final_pass=*/false);
-    }
+    mMarkouts.NoteFill(fill, mSummary.symbols);
 }
 
 std::size_t SummaryBuilder::RetainedMarks() const {
-    std::size_t total = 0;
-    for (const MarkHistory& history : mMarkHistory) {
-        total += history.size();
-    }
-    return total;
-}
-
-void SummaryBuilder::NoteFillImpl(const types::Fill& fill) {
-    const auto it = std::ranges::find(mSummary.symbols, fill.symbol,
-                                      &SymbolSummary::symbol);
-    if (it == mSummary.symbols.end()) {
-        return;
-    }
-    PendingFill pf;
-    pf.symbol_index = static_cast<std::size_t>(it - mSummary.symbols.begin());
-    pf.side = fill.side;
-    pf.time = fill.time;
-    pf.price = fill.price;
-    pf.quantity = fill.quantity;
-    pf.notional = Round(fill.price * fill.quantity);
-    mPendingFills.push_back(pf);
-}
-
-void SummaryBuilder::AdvanceMarkouts(types::Timestamp current_time,
-                                     bool final_pass) {
-    for (auto it = mPendingFills.begin(); it != mPendingFills.end();) {
-        PendingFill& pf = *it;
-        const MarkHistory& history = mMarkHistory[pf.symbol_index];
-        if (!pf.pre_checked) {
-            if (!final_pass && current_time < pf.time) {
-                ++it;
-                continue;
-            }
-            // The mid the order was resting against: strictly before the fill's
-            // time, so the quote that filled it is not counted as before it.
-            const auto pre_mid = MarkAt(history, pf.time, /*before=*/true);
-            if (!pre_mid) {
-                it = mPendingFills.erase(it);
-                continue;
-            }
-            RecordMarkout(mMarkouts.front(), pf.side, pf.price, pf.quantity,
-                          pf.notional, *pre_mid);
-            mEndFills.push_back(EndFill{pf.symbol_index, pf.side, pf.price,
-                                        pf.quantity, pf.notional});
-            pf.pre_checked = true;
-        }
-        bool all_done = true;
-        for (std::size_t k = 0; k < std::size(kMarkoutHorizons); ++k) {
-            if (pf.done[k]) {
-                continue;
-            }
-            const types::Timestamp target = pf.time + kMarkoutHorizons[k];
-            // Online, wait until `current_time` has moved strictly past
-            // `target` so later marks sharing `target`'s millisecond still win.
-            if (final_pass ? target <= current_time : current_time > target) {
-                if (const auto mid =
-                        MarkAt(history, target, /*before=*/false)) {
-                    RecordMarkout(mMarkouts[k + 1], pf.side, pf.price,
-                                  pf.quantity, pf.notional, *mid);
-                }
-                pf.done[k] = true;
-            } else {
-                all_done = false;
-            }
-        }
-        if (final_pass || all_done) {
-            it = mPendingFills.erase(it);
-        } else {
-            ++it;
-        }
-    }
-}
-
-void SummaryBuilder::PruneMarkHistory(types::Timestamp current_time) {
-    constexpr auto kMaxHorizon = MaxMarkoutHorizon();
-    const types::Timestamp window_cutoff =
-        current_time > types::Timestamp::min() + kMaxHorizon
-            ? current_time - kMaxHorizon
-            : types::Timestamp::min();
-    for (std::size_t i = 0; i < mMarkHistory.size(); ++i) {
-        types::Timestamp cutoff = window_cutoff;
-        for (const PendingFill& pf : mPendingFills) {
-            if (pf.symbol_index != i) {
-                continue;
-            }
-            if (!pf.pre_checked) {
-                cutoff = pf.time > types::Timestamp::min()
-                             ? std::min(cutoff,
-                                        pf.time - std::chrono::milliseconds(1))
-                             : types::Timestamp::min();
-                continue;
-            }
-            for (std::size_t k = 0; k < std::size(kMarkoutHorizons); ++k) {
-                if (!pf.done[k]) {
-                    cutoff = std::min(cutoff, pf.time + kMarkoutHorizons[k]);
-                    break;
-                }
-            }
-        }
-        // Keep at least the latest mark at or before `cutoff` so a symbol that
-        // was quiet for longer than the horizon still has its resting mark.
-        MarkHistory& history = mMarkHistory[i];
-        while (history.size() >= 2 && history[1].first <= cutoff) {
-            history.pop_front();
-        }
-    }
-}
-
-std::vector<Markout> SummaryBuilder::FinalizeMarkouts(
-    types::Timestamp end, const std::vector<types::Fill>& fills) {
-    auto remaining_anon = mNotedAnonymousFills;
-    for (const types::Fill& fill : fills) {
-        if (!fill.fill_id.empty()) {
-            if (!mNotedFillIds.insert(fill.fill_id).second) {
-                continue;
-            }
-        } else {
-            const AnonymousFillKey key{fill.symbol, fill.time, fill.side,
-                                       fill.quantity, fill.price};
-            if (auto it = remaining_anon.find(key);
-                it != remaining_anon.end() && it->second > 0) {
-                --it->second;
-                continue;
-            }
-        }
-        NoteFillImpl(fill);
-    }
-    AdvanceMarkouts(end, /*final_pass=*/true);
-
-    Markout& end_markout = mMarkouts.back();
-    std::vector<std::optional<Decimal>> end_mids(mMarkHistory.size());
-    for (std::size_t i = 0; i < mMarkHistory.size(); ++i) {
-        end_mids[i] = MarkAt(mMarkHistory[i], end, /*before=*/false);
-    }
-    for (const EndFill& ef : mEndFills) {
-        if (const auto& mid = end_mids[ef.symbol_index]) {
-            RecordMarkout(end_markout, ef.side, ef.price, ef.quantity,
-                          ef.notional, *mid);
-        }
-    }
-    for (Markout& m : mMarkouts) {
-        m.bps = Fraction(m.pnl * Decimal::FromInt(10000), m.volume)
-                    .Rescale(2, Rounding::kNearest);
-    }
-    return mMarkouts;
+    return mMarkouts.RetainedMarks();
 }
 
 types::Result<BacktestSummary> SummaryBuilder::Finish(
@@ -467,7 +524,7 @@ types::Result<BacktestSummary> SummaryBuilder::Finish(
 
     // The starting holding is given its symbol's first mark as cost basis,
     // so selling it realizes the move since then rather than the whole sale.
-    trading::PnlTracker pnl(/*shorts=*/true);
+    trading::PnlTracker pnl(/*shorts=*/true, s.quote_asset);
     std::vector<types::Position> held;
     for (const SymbolSummary& symbol : s.symbols) {
         if (!symbol.start_held.IsZero()) {
@@ -476,7 +533,10 @@ types::Result<BacktestSummary> SummaryBuilder::Finish(
         }
     }
     pnl.Reset(held);
-    for (const types::Fill& fill : fills) {
+    for (const types::Fill& raw_fill : fills) {
+        types::Fill fill = raw_fill;
+        fill.symbol =
+            types::NormalizeSymbol(raw_fill.symbol).value_or(raw_fill.symbol);
         const auto it =
             std::ranges::find(s.symbols, fill.symbol, &SymbolSummary::symbol);
         const std::string base = it == s.symbols.end() ? "" : it->base;
@@ -498,9 +558,190 @@ types::Result<BacktestSummary> SummaryBuilder::Finish(
             }
         }
     }
-    s.markouts = FinalizeMarkouts(end, fills);
+    s.markouts = mMarkouts.Finalize(end, fills, s.symbols);
     s.realized = pnl.Realized();
     s.unrealized = s.end_equity - s.start_equity - s.realized;
+    return s;
+}
+
+types::Result<SlotSummaryBuilder> SlotSummaryBuilder::Create(
+    std::string label, std::string strategy,
+    const std::vector<types::Symbol>& symbols,
+    const std::string& default_quote_asset, const Decimal& allocation,
+    const std::map<std::string, Decimal>& start_balances,
+    const std::set<std::string>& session_quote_assets) {
+    if (allocation.IsNegative()) {
+        return MakeError(ErrorCategory::kInvalidArgument,
+                         "slot '" + label + "' allocation cannot be negative");
+    }
+    SlotSummaryBuilder builder;
+    builder.mDefaultQuoteAsset = default_quote_asset;
+    builder.mSummary.label = std::move(label);
+    builder.mSummary.strategy = std::move(strategy);
+    builder.mSummary.allocation = allocation;
+
+    std::set<types::Symbol> seen;
+    for (const types::Symbol& raw_symbol : symbols) {
+        auto norm = types::NormalizeSymbol(raw_symbol);
+        if (!norm) {
+            return std::unexpected(norm.error());
+        }
+        auto parts = types::SplitSymbol(*norm);
+        if (!parts) {
+            return std::unexpected(parts.error());
+        }
+        const std::string quote = parts->quote.value_or(default_quote_asset);
+        if (builder.mSummary.quote_asset.empty()) {
+            builder.mSummary.quote_asset = quote;
+        } else if (quote != builder.mSummary.quote_asset) {
+            return MakeError(ErrorCategory::kInvalidArgument,
+                             "slot '" + builder.mSummary.label +
+                                 "' symbols do not share a quote asset (" +
+                                 builder.mSummary.quote_asset + " and " +
+                                 quote + ")");
+        }
+        if (!seen.insert(*norm).second) {
+            continue;
+        }
+        SymbolSummary s;
+        s.symbol = *norm;
+        s.base = parts->base;
+        s.start_held = session_quote_assets.contains(s.base)
+                           ? Decimal()
+                           : HeldOf(start_balances, s.base);
+        s.min_held = s.max_held = s.end_held = s.start_held;
+        builder.mSummary.symbols.push_back(std::move(s));
+    }
+    if (builder.mSummary.symbols.empty()) {
+        return MakeError(ErrorCategory::kInvalidArgument,
+                         "a slot summary needs at least one symbol");
+    }
+    builder.mMarks.resize(builder.mSummary.symbols.size());
+    builder.mMarkouts.Init(builder.mSummary.symbols.size(),
+                           SummaryBuilder::kMarkoutHorizons);
+    return builder;
+}
+
+void SlotSummaryBuilder::Observe(types::Timestamp time,
+                                 const types::Symbol& symbol,
+                                 std::optional<Decimal> mark) {
+    if (mark) {
+        const std::pair<types::Symbol, Decimal> one{symbol, *mark};
+        Observe(time, std::span(&one, 1));
+        return;
+    }
+    Observe(time, std::span<const std::pair<types::Symbol, Decimal>>{});
+}
+
+void SlotSummaryBuilder::Observe(
+    types::Timestamp time,
+    std::span<const std::pair<types::Symbol, Decimal>> marks) {
+    for (const auto& [raw_symbol, mark] : marks) {
+        const types::Symbol symbol =
+            types::NormalizeSymbol(raw_symbol).value_or(raw_symbol);
+        for (std::size_t i = 0; i < mSummary.symbols.size(); ++i) {
+            SymbolSummary& s = mSummary.symbols[i];
+            if (s.symbol == symbol) {
+                const Decimal rounded = Round(mark);
+                if (!mMarks[i]) {
+                    s.first_mark = rounded;
+                }
+                mMarks[i] = rounded;
+                mMarkouts.RecordMark(i, time, rounded);
+                break;
+            }
+        }
+    }
+    mMarkouts.OnObservedTime(time);
+}
+
+void SlotSummaryBuilder::NoteFill(const types::Fill& fill) {
+    mMarkouts.NoteFill(fill, mSummary.symbols);
+}
+
+std::size_t SlotSummaryBuilder::RetainedMarks() const {
+    return mMarkouts.RetainedMarks();
+}
+
+SlotBacktestSummary SlotSummaryBuilder::Finish(
+    types::Timestamp end, const std::vector<types::Fill>& all_fills) {
+    SlotBacktestSummary& s = mSummary;
+    for (std::size_t i = 0; i < s.symbols.size(); ++i) {
+        s.symbols[i].last_mark = mMarks[i].value_or(s.symbols[i].first_mark);
+    }
+
+    std::vector<types::Fill> slot_fills;
+    for (const types::Fill& raw_fill : all_fills) {
+        const types::Symbol norm =
+            types::NormalizeSymbol(raw_fill.symbol).value_or(raw_fill.symbol);
+        if (std::ranges::find(s.symbols, norm, &SymbolSummary::symbol) ==
+            s.symbols.end()) {
+            continue;
+        }
+        types::Fill fill = raw_fill;
+        fill.symbol = norm;
+        slot_fills.push_back(std::move(fill));
+    }
+
+    trading::PnlTracker pnl(/*shorts=*/true, mDefaultQuoteAsset);
+    std::vector<types::Position> held;
+    for (const SymbolSummary& sym : s.symbols) {
+        if (!sym.start_held.IsZero()) {
+            held.push_back({sym.symbol, sym.start_held, sym.first_mark, {}});
+        }
+    }
+    pnl.Reset(held);
+
+    for (const types::Fill& fill : slot_fills) {
+        const auto it =
+            std::ranges::find(s.symbols, fill.symbol, &SymbolSummary::symbol);
+        const std::string base = it == s.symbols.end() ? "" : it->base;
+        ++s.fills;
+        ++(fill.side == types::Side::kBuy ? s.buys : s.sells);
+        ++(fill.liquidity == types::Liquidity::kMaker ? s.maker_fills
+                                                      : s.taker_fills);
+        s.volume += Round(fill.price * fill.quantity);
+        s.fees += FeeInQuote(fill, base);
+
+        const Decimal held_before = pnl.Held(fill.symbol);
+        const Decimal before = pnl.Realized(fill.symbol);
+        pnl.Apply(fill);
+        if (it != s.symbols.end()) {
+            const Decimal held_now = pnl.Held(fill.symbol);
+            it->min_held = std::min(it->min_held, held_now);
+            it->max_held = std::max(it->max_held, held_now);
+        }
+        if (fill.side == types::Side::kSell ? held_before.Sign() > 0
+                                            : held_before.IsNegative()) {
+            ++s.closing_fills;
+            if ((pnl.Realized(fill.symbol) - before).Sign() > 0) {
+                ++s.winning_fills;
+            }
+        }
+    }
+
+    for (SymbolSummary& sym : s.symbols) {
+        sym.end_held = pnl.Held(sym.symbol);
+    }
+    s.markouts = mMarkouts.Finalize(end, slot_fills, s.symbols);
+    s.realized = pnl.Realized();
+    Decimal unrealized;
+    for (const types::Position& pos : pnl.Positions()) {
+        if (pos.quantity.IsZero()) {
+            continue;
+        }
+        const auto it =
+            std::ranges::find(s.symbols, pos.symbol, &SymbolSummary::symbol);
+        if (it != s.symbols.end()) {
+            unrealized +=
+                Round(pos.quantity * (it->last_mark - pos.average_price));
+        }
+    }
+    s.unrealized = unrealized;
+    s.net_pnl = s.realized + s.unrealized;
+    if (s.allocation.Sign() > 0) {
+        s.return_on_allocation = Fraction(s.net_pnl, s.allocation);
+    }
     return s;
 }
 

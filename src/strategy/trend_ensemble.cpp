@@ -49,7 +49,7 @@ const TrendEnsembleParams& Checked(const TrendEnsembleParams& params) {
 TrendEnsemble::TrendEnsemble(TrendEnsembleParams params)
     : mParams(std::move(params)),
       mBook(Checked(mParams).symbols, mParams.timeframe,
-            mParams.default_quote_asset),
+            mParams.default_quote_asset, mParams.allocation),
       mGate(mParams.symbols.size()),
       mPeriodsPerYear(0) {
     const auto step = types::FixedDuration(mParams.timeframe);

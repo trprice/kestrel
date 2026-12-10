@@ -4,6 +4,7 @@
 #include <functional>
 #include <memory>
 #include <optional>
+#include <span>
 #include <stop_token>
 #include <string>
 #include <string_view>
@@ -144,6 +145,15 @@ class TradingVenue {
                                     "cancelled");
         }
         return GetFills(since);
+    }
+    // Like GetFillsUntilStopped, fetching for `symbols` even when the venue's
+    // regular GetFills is scoped to a narrower active trading set (or for the
+    // venue's own symbols when `symbols` is empty).
+    virtual types::Result<std::vector<types::Fill>> GetFillsForSymbols(
+        std::span<const types::Symbol> symbols, types::Timestamp since,
+        const std::stop_token& stop = {}) {
+        (void)symbols;
+        return GetFillsUntilStopped(since, stop);
     }
 
     virtual types::Result<std::vector<types::Position>> GetPositions() = 0;

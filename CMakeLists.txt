@@ -183,6 +183,8 @@ if(KESTREL_BUILD_APP)
   if(KESTREL_BUILD_TESTS)
     enable_testing()
     set(_good ${CMAKE_CURRENT_SOURCE_DIR}/tests/data/cli_backtest.toml)
+    set(_multi ${CMAKE_CURRENT_SOURCE_DIR}/tests/data/cli_multi_backtest.toml)
+    set(_multi_live ${CMAKE_CURRENT_SOURCE_DIR}/tests/data/cli_multi_live_no_risk.toml)
     set(_mm ${CMAKE_CURRENT_SOURCE_DIR}/config/binanceus-zec-marketmaker.example.toml)
     set(_live ${CMAKE_CURRENT_SOURCE_DIR}/tests/data/cli_live_no_risk.toml)
     set(_databento ${CMAKE_CURRENT_SOURCE_DIR}/tests/data/cli_databento.toml)
@@ -241,6 +243,17 @@ if(KESTREL_BUILD_APP)
       "backtest_sweep_before_strategy|${_good}|2|must be after its start|backtest,--sweep,fast_period=5%2C10,ma_crossover,--from,2026-02-01,--to,2026-01-01"
       "backtest_sweep_unknown_strategy|${_good}|1|unknown strategy|backtest,nope,--from,2026-01-01,--to,2026-02-01,--sweep,fast_period=5%2C10"
       "run_live_without_risk|${_live}|1|live mode needs a [risk]|run,ma_crossover"
+      "run_needs_strategy|${_good}|2|strategy name is required|run"
+      "run_multi_with_strategy|${_multi}|2|cannot be combined with [[strategies]]|run,ma_crossover"
+      "backtest_needs_strategy|${_good}|2|strategy name is required|backtest,--from,2026-01-01,--to,2026-02-01"
+      "backtest_sweep_needs_strategy|${_good}|2|strategy name is required|backtest,--from,2026-01-01,--to,2026-02-01,--sweep,fast_period=5%2C10"
+      "backtest_multi_with_strategy|${_multi}|2|cannot be combined with [[strategies]]|backtest,ma_crossover,--from,2026-01-01,--to,2026-02-01"
+      "backtest_multi_with_sweep|${_multi}|2|--sweep cannot be combined with [[strategies]]|backtest,--from,2026-01-01,--to,2026-02-01,--sweep,fast_period=5%2C10"
+      "backtest_multi_with_walk_forward|${_multi}|2|--walk-forward cannot be combined with [[strategies]]|backtest,--from,2026-01-01,--to,2026-02-01,--walk-forward,1d:1d"
+      "backtest_multi_with_random_entries|${_multi}|2|--random-entries cannot be combined with [[strategies]]|backtest,--from,2026-01-01,--to,2026-02-01,--random-entries,10"
+      "backtest_multi_equity_csv_unwritable|${_multi}|2|cannot write|backtest,--from,2026-01-01,--to,2026-02-01,--equity-csv,/nonexistent/equity.csv"
+      "backtest_multi_fill_timeframe_quotes|${_multi_live}|2|strategy that takes quotes|backtest,--from,2026-01-01,--to,2026-02-01,--fill-timeframe,1m"
+      "run_multi_live_without_risk|${_multi_live}|1|live mode needs a [risk]|run"
       "alert_no_discord|${_good}|1|no Discord webhook|alert"
       "alert_heartbeat_no_slug|${_good}|1|set heartbeat_slug|alert,--heartbeat"
       "report_no_database|${_good}|1|no [database]|report"
@@ -342,6 +355,11 @@ if(KESTREL_BUILD_TESTS)
   target_include_directories(kestrel_tests PRIVATE tests src)
   target_compile_definitions(kestrel_tests PRIVATE
     KESTREL_TEST_DATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/data")
+  if(TARGET kestrel_app)
+    add_dependencies(kestrel_tests kestrel_app)
+    set_source_files_properties(tests/backtest_test.cpp PROPERTIES
+      COMPILE_DEFINITIONS KESTREL_TEST_APP_BIN="$<TARGET_FILE:kestrel_app>")
+  endif()
   include(GoogleTest)
   string(CONCAT _kestrel_db_test_filter "MigrateTest.*:"
     "AccountFillStoreTest.*:BacktestDbTest.*:BarStoreTest.*:CompressedQuoteStoreTest.*:DatabentoDbTest.*:FixtureDataTest.*:MarketTradeStoreTest.*:QuoteStoreTest.*:StrategyStateStoreTest.*:TradeStoreTest.*")

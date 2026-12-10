@@ -113,6 +113,9 @@ class SchwabTradingVenue : public TradingVenue {
         types::Timestamp since) override;
     types::Result<std::vector<types::Fill>> GetFillsUntilStopped(
         types::Timestamp since, const std::stop_token& stop) override;
+    types::Result<std::vector<types::Fill>> GetFillsForSymbols(
+        std::span<const types::Symbol> symbols, types::Timestamp since,
+        const std::stop_token& stop = {}) override;
     types::Result<std::vector<types::Position>> GetPositions() override;
     types::Result<std::vector<types::Balance>> GetBalances() override;
     types::Result<std::unique_ptr<data::Subscription>> StreamExecutions(
@@ -151,6 +154,7 @@ class SchwabTradingVenue : public TradingVenue {
     struct StreamRegistry;
     class ExecutionSubscription;
     using ClientIdLookup = std::function<std::string(const std::string&)>;
+    using SymbolFilter = std::function<bool(const types::Symbol&)>;
 
     types::Result<ResolvedAccount> ResolveAccount(bool retry = true);
     types::Result<std::string> AccountHash();
@@ -186,19 +190,23 @@ class SchwabTradingVenue : public TradingVenue {
     // the TRADE transactions; nullopt if some may be missing (Schwab's cap,
     // or a trade without an order ID).
     types::Result<std::optional<std::vector<std::string>>> TradedOrderIds(
-        const std::string& hash, types::Timestamp since,
-        types::Timestamp now) const;
+        const std::string& hash, types::Timestamp since, types::Timestamp now,
+        const SymbolFilter& is_ours) const;
     // Fills from the orders entered since `since` and the older ones traded
     // since then; nullopt (for FillsFromOrders instead) when those are not
     // all known: the transactions or a lookup failed, or too many lookups.
     std::optional<types::Result<std::vector<types::Fill>>> FillsInWindow(
         const std::string& hash, types::Timestamp since, types::Timestamp now,
-        const std::stop_token& stop = {});
-    // Fills from a fetch starting at OrdersFrom, recorded as a scan.
+        const SymbolFilter& is_ours, const std::stop_token& stop = {});
+    // Fills from a fetch starting at OrdersFrom, recorded as a scan when
+    // `use_scans` is true.
     types::Result<std::vector<types::Fill>> FillsFromOrders(
         const std::string& hash, types::Timestamp since, types::Timestamp now,
+        const SymbolFilter& is_ours, bool use_scans,
         const std::stop_token& stop = {});
-    // `fills` on our symbols, oldest first.
+    // `fills` matching `is_ours`, oldest first.
+    static std::vector<types::Fill> FillsInOrder(std::vector<types::Fill> fills,
+                                                 const SymbolFilter& is_ours);
     std::vector<types::Fill> OurFillsInOrder(
         std::vector<types::Fill> fills) const;
     // The account's securitiesAccount object, with its positions.

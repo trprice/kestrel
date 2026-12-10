@@ -1,10 +1,34 @@
 #include "kestrel/backtest/backtest.hpp"
 
+#include <arpa/inet.h>
+#include <fcntl.h>
+#include <netinet/in.h>
+#include <poll.h>
+#include <spawn.h>
+#include <sys/socket.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
 #include <algorithm>
 #include <array>
+#include <atomic>
+#include <cerrno>
 #include <chrono>
+#include <csignal>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <iomanip>
+#include <map>
+#include <mutex>
+#include <sstream>
+#include <string>
+#include <thread>
 #include <tuple>
+#include <vector>
 
+#include "kestrel/config/configuration.hpp"
+#include "kestrel/factory.hpp"
 #include "kestrel/strategy/ma_crossover.hpp"
 #include "kestrel/types/market_hours.hpp"
 #include "test_helpers.hpp"
@@ -1878,6 +1902,1565 @@ TEST(ApplyFlagsTest, WithoutFlagsEveryBarStays) {
     auto bars = Series({"1", "2"});
     EXPECT_EQ(backtest::ApplyFlags(bars, {}), (backtest::FlagCounts{0u, 0u}));
     EXPECT_EQ(bars.size(), 2u);
+}
+
+class CustomSlotStrategy final : public strategy::Strategy {
+   public:
+    CustomSlotStrategy(std::string name, strategy::Requirements req)
+        : mName(std::move(name)), mNeeds(std::move(req)) {}
+
+    std::string_view Name() const override { return mName; }
+    strategy::Requirements Needs() const override { return mNeeds; }
+
+    void OnStart(strategy::Context& ctx) override {
+        if (on_start) {
+            on_start(ctx);
+        }
+    }
+    void OnBar(strategy::Context& ctx, const types::Symbol& sym,
+               types::Timeframe tf, const types::Bar& bar) override {
+        ++bars_seen;
+        if (on_bar) {
+            on_bar(ctx, sym, tf, bar);
+        }
+    }
+    void OnQuote(strategy::Context& ctx, const types::Quote& q) override {
+        ++quotes_seen;
+        if (on_quote) {
+            on_quote(ctx, q);
+        }
+    }
+    void OnFill(strategy::Context& ctx, const types::Fill& f) override {
+        ++fills_seen;
+        if (on_fill) {
+            on_fill(ctx, f);
+        }
+    }
+    void OnTimer(strategy::Context& ctx) override {
+        ++timers_seen;
+        if (on_timer) {
+            on_timer(ctx);
+        }
+    }
+    void OnStop(strategy::Context& ctx) override {
+        if (on_stop) {
+            on_stop(ctx);
+        }
+    }
+
+    std::function<void(strategy::Context&)> on_start;
+    std::function<void(strategy::Context&, const types::Symbol&,
+                       types::Timeframe, const types::Bar&)>
+        on_bar;
+    std::function<void(strategy::Context&, const types::Quote&)> on_quote;
+    std::function<void(strategy::Context&, const types::Fill&)> on_fill;
+    std::function<void(strategy::Context&)> on_timer;
+    std::function<void(strategy::Context&)> on_stop;
+    int bars_seen = 0;
+    int quotes_seen = 0;
+    int fills_seen = 0;
+    int timers_seen = 0;
+
+   private:
+    std::string mName;
+    strategy::Requirements mNeeds;
+};
+
+TEST(MultiSlotBacktestTest,
+     ValidatesSlotsDisjointSymbolsBasesFillOptionsAndAllocations) {
+    auto data = Data(kCloses);
+    data->SetSymbolInfo(
+        {"ETH/USD", D("0.01"), D("0.00000001"), D("0.0001"), {}});
+    data->SetSymbolInfo(
+        {"BTC/USDT", D("0.01"), D("0.00000001"), D("0.0001"), {}});
+    auto opts = Options();
+
+    strategy::Requirements req_btc;
+    req_btc.symbols = {"BTC/USD"};
+    req_btc.bar_timeframes = {Timeframe::kH1};
+
+    strategy::Requirements req_eth;
+    req_eth.symbols = {"ETH/USD"};
+    req_eth.bar_timeframes = {Timeframe::kH1};
+
+    // Empty slots rejected.
+    {
+        auto res = RunBacktest(data, std::vector<backtest::BacktestSlot>{},
+                               opts);
+        ASSERT_FALSE(res);
+        EXPECT_EQ(res.error().category, ErrorCategory::kInvalidArgument);
+    }
+    // Null strategy rejected.
+    {
+        std::vector<backtest::BacktestSlot> slots;
+        slots.push_back({"s0", "ma", nullptr, D("0"), {}});
+        auto res = RunBacktest(data, std::move(slots), opts);
+        ASSERT_FALSE(res);
+        EXPECT_EQ(res.error().category, ErrorCategory::kInvalidArgument);
+    }
+    // Negative allocation rejected.
+    {
+        std::vector<backtest::BacktestSlot> slots;
+        slots.push_back(
+            {"s0", "ma", std::make_unique<CustomSlotStrategy>("ma", req_btc),
+             D("-10"), {}});
+        auto res = RunBacktest(data, std::move(slots), opts);
+        ASSERT_FALSE(res);
+        EXPECT_EQ(res.error().category, ErrorCategory::kInvalidArgument);
+    }
+    // Duplicate resolved labels rejected.
+    {
+        std::vector<backtest::BacktestSlot> slots;
+        slots.push_back(
+            {"", "ma", std::make_unique<CustomSlotStrategy>("ma", req_btc),
+             D("0"), {}});
+        slots.push_back(
+            {"", "ma", std::make_unique<CustomSlotStrategy>("ma", req_eth),
+             D("0"), {}});
+        auto res = RunBacktest(data, std::move(slots), opts);
+        ASSERT_FALSE(res);
+        EXPECT_EQ(res.error().category, ErrorCategory::kInvalidArgument);
+    }
+    // Shared normalized symbol rejected.
+    {
+        strategy::Requirements req_btc_lower = req_btc;
+        req_btc_lower.symbols = {"btc-usd"};
+        std::vector<backtest::BacktestSlot> slots;
+        slots.push_back(
+            {"s0", "ma", std::make_unique<CustomSlotStrategy>("ma", req_btc),
+             D("0"), {}});
+        slots.push_back(
+            {"s1", "ma",
+             std::make_unique<CustomSlotStrategy>("ma", req_btc_lower),
+             D("0"), {}});
+        auto res = RunBacktest(data, std::move(slots), opts);
+        ASSERT_FALSE(res);
+        EXPECT_EQ(res.error().category, ErrorCategory::kInvalidArgument);
+    }
+    // Shared pair base asset (BTC/USD vs BTC/USDT) rejected.
+    {
+        strategy::Requirements req_btcusdt = req_btc;
+        req_btcusdt.symbols = {"BTC/USDT"};
+        std::vector<backtest::BacktestSlot> slots;
+        slots.push_back(
+            {"s0", "ma", std::make_unique<CustomSlotStrategy>("ma", req_btc),
+             D("0"), {}});
+        slots.push_back(
+            {"s1", "ma",
+             std::make_unique<CustomSlotStrategy>("ma", req_btcusdt),
+             D("0"), {}});
+        auto res = RunBacktest(data, std::move(slots), opts);
+        ASSERT_FALSE(res);
+        EXPECT_EQ(res.error().category, ErrorCategory::kInvalidArgument);
+    }
+    // One slot's quote is another's base (ETH/BTC beside BTC/USD) rejected.
+    {
+        strategy::Requirements req_ethbtc = req_btc;
+        req_ethbtc.symbols = {"ETH/BTC"};
+        std::vector<backtest::BacktestSlot> slots;
+        slots.push_back(
+            {"s0", "ma", std::make_unique<CustomSlotStrategy>("ma", req_btc),
+             D("0"), {}});
+        slots.push_back(
+            {"s1", "ma",
+             std::make_unique<CustomSlotStrategy>("ma", req_ethbtc),
+             D("0"), {}});
+        auto res = RunBacktest(data, std::move(slots), opts);
+        ASSERT_FALSE(res);
+        EXPECT_EQ(res.error().category, ErrorCategory::kInvalidArgument);
+        EXPECT_NE(res.error().message.find("quotes in BTC"), std::string::npos)
+            << res.error().message;
+    }
+    // CheckFillOptions validated per slot (quote slot + fill_timeframe fails).
+    {
+        strategy::Requirements req_q;
+        req_q.symbols = {"ETH/USD"};
+        req_q.quotes = true;
+        std::vector<backtest::BacktestSlot> slots;
+        slots.push_back(
+            {"s0", "ma", std::make_unique<CustomSlotStrategy>("ma", req_btc),
+             D("0"), {}});
+        slots.push_back(
+            {"s1", "mm", std::make_unique<CustomSlotStrategy>("mm", req_q),
+             D("0"), {}});
+        auto bad_opts = opts;
+        bad_opts.fill_timeframe = Timeframe::kM15;
+        auto res = RunBacktest(data, std::move(slots), bad_opts);
+        ASSERT_FALSE(res);
+        EXPECT_EQ(res.error().category, ErrorCategory::kInvalidArgument);
+    }
+}
+
+TEST(MultiSlotBacktestTest,
+     SharedQuoteAttributionAllocationsRiskOverridesAndSymbolLabels) {
+    auto data = std::make_shared<ReplayDataSource>();
+    data->SetSymbolInfo({"BTC/USD", D("0.01"), D("0.001"), D("0.001"), {}});
+    data->SetSymbolInfo({"ETH/USD", D("0.01"), D("0.001"), D("0.001"), {}});
+    data->AddBars("BTC/USD", Timeframe::kH1,
+                  Series({"100", "100", "120", "130"}));
+    data->AddBars("ETH/USD", Timeframe::kH1,
+                  Series({"50", "50", "40", "45"}));
+
+    strategy::Requirements req0;
+    req0.symbols = {"BTC/USD"};
+    req0.bar_timeframes = {Timeframe::kH1};
+    req0.warmup_bars = 1;
+
+    strategy::Requirements req1 = req0;
+    req1.symbols = {"ETH/USD"};
+
+    auto s0 = std::make_unique<CustomSlotStrategy>("custom_btc", req0);
+    s0->on_bar = [](strategy::Context& ctx, const types::Symbol&, Timeframe,
+                    const types::Bar& bar) {
+        if (bar.open_time == Hour(1)) {
+            types::OrderRequest buy;
+            buy.symbol = "BTC/USD";
+            buy.side = Side::kBuy;
+            buy.type = types::OrderType::kMarket;
+            buy.quantity = D("10");  // notional 1000 @ 100
+            EXPECT_TRUE(ctx.Venue().PlaceOrder(buy).has_value());
+        } else if (bar.open_time == Hour(2)) {
+            types::OrderRequest sell;
+            sell.symbol = "BTC/USD";
+            sell.side = Side::kSell;
+            sell.type = types::OrderType::kMarket;
+            sell.quantity = D("4");  // sell 4 @ 120 -> +80 realized
+            EXPECT_TRUE(ctx.Venue().PlaceOrder(sell).has_value());
+        }
+    };
+
+    int eth_risk_rejects = 0;
+    auto s1 = std::make_unique<CustomSlotStrategy>("custom_eth", req1);
+    s1->on_bar = [&](strategy::Context& ctx, const types::Symbol&, Timeframe,
+                     const types::Bar& bar) {
+        if (bar.open_time == Hour(1)) {
+            // Exceeds [risk.eth_slot] max_order_notional = 300 -> rejected!
+            types::OrderRequest big;
+            big.symbol = "ETH/USD";
+            big.side = Side::kBuy;
+            big.type = types::OrderType::kMarket;
+            big.quantity = D("10");  // 500 > 300
+            auto rej = ctx.Venue().PlaceOrder(big);
+            if (!rej && rej.error().category == ErrorCategory::kRejected) {
+                ++eth_risk_rejects;
+            }
+            // Within [risk.eth_slot] max_order_notional = 300 -> allowed!
+            types::OrderRequest ok_buy = big;
+            ok_buy.quantity = D("5");  // 250 <= 300
+            EXPECT_TRUE(ctx.Venue().PlaceOrder(ok_buy).has_value());
+        }
+    };
+
+    trading::RiskLimits eth_risk;
+    eth_risk.max_order_notional = D("300");
+
+    std::vector<backtest::BacktestSlot> slots;
+    slots.push_back(
+        {"btc_slot", "ma_crossover", std::move(s0), D("4000"), {}});
+    slots.push_back(
+        {"eth_slot", "mean_reversion", std::move(s1), D("0"), eth_risk});
+
+    BacktestOptions opts = Options();
+    opts.start = Hour(1);
+    opts.end = Hour(4);
+    opts.fill_at_close = true;
+    opts.paper.initial_balances = {{"USD", D("10000")}};
+
+    auto result = RunBacktest(data, std::move(slots), opts);
+    ASSERT_OK(result);
+    EXPECT_EQ(eth_risk_rejects, 1);
+    ASSERT_OK(result->summary);
+    ASSERT_EQ(result->slots.size(), 2u);
+
+    // Slot 0: bought 10 @ 100, sold 4 @ 120 (+80 realized), holds 6 @ 100
+    // marked at 130 (+180 unrealized) -> net_pnl = +260, RoA = 260 / 4000.
+    const auto& r0 = result->slots[0];
+    EXPECT_EQ(r0.label, "btc_slot");
+    EXPECT_EQ(r0.strategy, "ma_crossover");
+    EXPECT_EQ(r0.quote_asset, "USD");
+    EXPECT_EQ(r0.allocation, D("4000"));
+    EXPECT_EQ(r0.realized, D("80"));
+    EXPECT_EQ(r0.unrealized, D("180"));
+    EXPECT_EQ(r0.net_pnl, D("260"));
+    ASSERT_TRUE(r0.return_on_allocation.has_value());
+    EXPECT_EQ(*r0.return_on_allocation, D("0.065"));
+    EXPECT_EQ(r0.fills, 2u);
+    EXPECT_EQ(r0.closing_fills, 1u);
+    EXPECT_EQ(r0.winning_fills, 1u);
+
+    // Slot 1: bought 5 @ 50, holds 5 @ 50 marked at 45 -> unrealized = -25.
+    const auto& r1 = result->slots[1];
+    EXPECT_EQ(r1.label, "eth_slot");
+    EXPECT_EQ(r1.strategy, "mean_reversion");
+    EXPECT_EQ(r1.quote_asset, "USD");
+    EXPECT_EQ(r1.allocation, D("0"));
+    EXPECT_EQ(r1.realized, D("0"));
+    EXPECT_EQ(r1.unrealized, D("-25"));
+    EXPECT_EQ(r1.net_pnl, D("-25"));
+    EXPECT_FALSE(r1.return_on_allocation.has_value());
+
+    // Combined portfolio net P&L equals sum of slot net_pnls (260 - 25 = 235).
+    EXPECT_EQ(result->summary->start_equity, D("10000"));
+    EXPECT_EQ(result->summary->end_equity, D("10235"));
+    EXPECT_EQ(result->summary->end_equity - result->summary->start_equity,
+              r0.net_pnl + r1.net_pnl);
+
+    EXPECT_EQ(result->symbol_labels.at("BTC/USD"), "btc_slot");
+    EXPECT_EQ(result->symbol_labels.at("ETH/USD"), "eth_slot");
+}
+
+// Strategy bars of different slots closing at the same time reach the slots
+// in declaration order, even when a later slot's timeframe is finer.
+TEST(MultiSlotBacktestTest, SimultaneousBarsReachSlotsInDeclarationOrder) {
+    auto data = std::make_shared<ReplayDataSource>();
+    data->SetSymbolInfo({"ETH/USD", D("0.01"), D("0.001"), D("0.001"), {}});
+    data->SetSymbolInfo({"BTC/USD", D("0.01"), D("0.001"), D("0.001"), {}});
+    data->AddBars("ETH/USD", Timeframe::kH4,
+                  {BarAt(0, "20"), BarAt(4, "20")});
+    data->AddBars("BTC/USD", Timeframe::kH1,
+                  Series({"10", "10", "10", "10", "10", "10", "10", "10"}));
+
+    strategy::Requirements coarse_needs;
+    coarse_needs.symbols = {"ETH/USD"};
+    coarse_needs.bar_timeframes = {Timeframe::kH4};
+    coarse_needs.warmup_bars = 1;
+    strategy::Requirements fine_needs;
+    fine_needs.symbols = {"BTC/USD"};
+    fine_needs.bar_timeframes = {Timeframe::kH1};
+    fine_needs.warmup_bars = 1;
+
+    std::vector<std::pair<std::string, types::Timestamp>> seen;
+    auto coarse = std::make_unique<CustomSlotStrategy>("coarse", coarse_needs);
+    coarse->on_bar = [&seen](strategy::Context& ctx, const types::Symbol&,
+                             Timeframe, const types::Bar&) {
+        seen.emplace_back("coarse", ctx.Now());
+    };
+    auto fine = std::make_unique<CustomSlotStrategy>("fine", fine_needs);
+    fine->on_bar = [&seen](strategy::Context& ctx, const types::Symbol&,
+                           Timeframe, const types::Bar&) {
+        seen.emplace_back("fine", ctx.Now());
+    };
+
+    std::vector<backtest::BacktestSlot> slots;
+    slots.push_back({"coarse", "ma", std::move(coarse), D("0"), {}});
+    slots.push_back({"fine", "ma", std::move(fine), D("0"), {}});
+    BacktestOptions opts = Options();  // Hour(4) to Hour(8)
+    ASSERT_OK(RunBacktest(data, std::move(slots), opts));
+
+    // At Hour(8) the 4h bar and the last 1h bar close together.
+    std::vector<std::string> at_close;
+    for (const auto& [who, when] : seen) {
+        if (when == Hour(8)) {
+            at_close.push_back(who);
+        }
+    }
+    EXPECT_EQ(at_close, (std::vector<std::string>{"coarse", "fine"}));
+}
+
+TEST(MultiSlotBacktestTest,
+     MultiQuoteSessionProducesSlotSummariesWhenCombinedSummaryFails) {
+    auto data = std::make_shared<ReplayDataSource>();
+    data->SetSymbolInfo({"SOL/USD", D("0.01"), D("0.001"), D("0.001"), {}});
+    data->SetSymbolInfo({"ETH/BTC", D("0.0001"), D("0.001"), D("0.001"), {}});
+    data->AddBars("SOL/USD", Timeframe::kH1,
+                  Series({"50000", "50000", "60000"}));
+    data->AddBars("ETH/BTC", Timeframe::kH1,
+                  Series({"0.05", "0.05", "0.06"}));
+
+    strategy::Requirements req_btc;
+    req_btc.symbols = {"SOL/USD"};
+    req_btc.bar_timeframes = {Timeframe::kH1};
+    req_btc.warmup_bars = 1;
+
+    strategy::Requirements req_eth = req_btc;
+    req_eth.symbols = {"ETH/BTC"};
+
+    auto s0 = std::make_unique<CustomSlotStrategy>("btc_s", req_btc);
+    s0->on_bar = [](strategy::Context& ctx, const types::Symbol&, Timeframe,
+                    const types::Bar& bar) {
+        if (bar.open_time == Hour(1)) {
+            types::OrderRequest buy;
+            buy.symbol = "SOL/USD";
+            buy.side = Side::kBuy;
+            buy.type = types::OrderType::kMarket;
+            buy.quantity = D("0.1");  // costs 5000 USD
+            EXPECT_TRUE(ctx.Venue().PlaceOrder(buy).has_value());
+        }
+    };
+    auto s1 = std::make_unique<CustomSlotStrategy>("eth_s", req_eth);
+    s1->on_bar = [](strategy::Context& ctx, const types::Symbol&, Timeframe,
+                    const types::Bar& bar) {
+        if (bar.open_time == Hour(1)) {
+            types::OrderRequest buy;
+            buy.symbol = "ETH/BTC";
+            buy.side = Side::kBuy;
+            buy.type = types::OrderType::kMarket;
+            buy.quantity = D("20");  // spends 1.0 BTC from 5 BTC bankroll!
+            EXPECT_TRUE(ctx.Venue().PlaceOrder(buy).has_value());
+        }
+    };
+
+    std::vector<backtest::BacktestSlot> slots;
+    slots.push_back({"sol_usd", "ma", std::move(s0), D("10000"), {}});
+    slots.push_back({"eth_btc", "ma", std::move(s1), D("5"), {}});
+
+    BacktestOptions opts = Options();
+    opts.start = Hour(1);
+    opts.end = Hour(3);
+    opts.fill_at_close = true;
+    opts.paper.initial_balances = {{"USD", D("10000")}, {"BTC", D("5")}};
+
+    auto result = RunBacktest(data, std::move(slots), opts);
+    ASSERT_OK(result);
+    ASSERT_FALSE(result->summary.has_value());
+    EXPECT_EQ(result->summary.error().category,
+              ErrorCategory::kInvalidArgument);
+
+    ASSERT_EQ(result->slots.size(), 2u);
+    const auto& s_btc = result->slots[0];
+    EXPECT_EQ(s_btc.quote_asset, "USD");
+    ASSERT_EQ(s_btc.symbols.size(), 1u);
+    EXPECT_EQ(s_btc.symbols[0].start_held, D("0"));
+    EXPECT_EQ(s_btc.symbols[0].min_held, D("0"));
+    EXPECT_EQ(s_btc.symbols[0].max_held, D("0.1"));
+    EXPECT_EQ(s_btc.symbols[0].end_held, D("0.1"));
+    EXPECT_EQ(s_btc.unrealized, D("1000"));  // 0.1 * (60000 - 50000) USD
+    EXPECT_EQ(s_btc.net_pnl, D("1000"));
+
+    const auto& s_eth = result->slots[1];
+    EXPECT_EQ(s_eth.quote_asset, "BTC");
+    EXPECT_EQ(s_eth.symbols[0].end_held, D("20"));
+    EXPECT_EQ(s_eth.unrealized, D("0.2"));  // 20 * (0.06 - 0.05) BTC
+    EXPECT_EQ(s_eth.net_pnl, D("0.2"));
+}
+
+TEST(MultiSlotBacktestTest,
+     MixedQuoteSlotAndBarSlotReplayAndPerSlotLoadReplayData) {
+    // 1. Per-slot LoadReplayData loads each symbol's own timeframes, warmup,
+    // fill_timeframe, and quote requirement independently.
+    {
+        class CountingSource final : public ReplayDataSource {
+           public:
+            mutable std::vector<
+                std::tuple<types::Symbol, Timeframe, types::Timestamp>>
+                bar_queries;
+            types::Result<std::vector<types::Bar>> GetBars(
+                const types::Symbol& symbol, Timeframe timeframe,
+                types::Timestamp start, types::Timestamp end) override {
+                bar_queries.emplace_back(symbol, timeframe, start);
+                return ReplayDataSource::GetBars(symbol, timeframe, start, end);
+            }
+        };
+
+        CountingSource src;
+        src.SetSymbolInfo(
+            {"BTC/USD", D("0.01"), D("0.001"), D("0.001"), {}});
+        src.SetSymbolInfo(
+            {"ETH/USD", D("0.01"), D("0.001"), D("0.001"), {}});
+        src.AddBars("BTC/USD", Timeframe::kH1,
+                    Series({"10", "10", "10", "10", "10", "10"}));
+        src.AddBars("ETH/USD", Timeframe::kH4,
+                    {BarAt(0, "20"), BarAt(4, "20")});
+
+        strategy::Requirements n0;
+        n0.symbols = {"BTC/USD"};
+        n0.bar_timeframes = {Timeframe::kH1};
+        n0.warmup_bars = 3;
+
+        strategy::Requirements n1;
+        n1.symbols = {"ETH/USD"};
+        n1.bar_timeframes = {Timeframe::kH4};
+        n1.warmup_bars = 1;
+
+        const strategy::Requirements all_needs[] = {n0, n1};
+        auto loaded = backtest::LoadReplayData(
+            src, all_needs, Hour(4), Hour(6), {}, Timeframe::kM15);
+        ASSERT_OK(loaded);
+
+        // BTC/USD queried for 1h (warmup 3 -> start Hour(0)) and 15m (warmup 0
+        // -> start Hour(4) - 15m), never 4h; ETH/USD queried for 4h and 15m,
+        // never 1h!
+        ASSERT_EQ(src.bar_queries.size(), 4u);
+        EXPECT_EQ(std::get<0>(src.bar_queries[0]), "BTC/USD");
+        EXPECT_EQ(std::get<1>(src.bar_queries[0]), Timeframe::kH1);
+        EXPECT_EQ(std::get<2>(src.bar_queries[0]), Hour(0));
+        EXPECT_EQ(std::get<0>(src.bar_queries[1]), "BTC/USD");
+        EXPECT_EQ(std::get<1>(src.bar_queries[1]), Timeframe::kM15);
+        EXPECT_EQ(std::get<0>(src.bar_queries[2]), "ETH/USD");
+        EXPECT_EQ(std::get<1>(src.bar_queries[2]), Timeframe::kH4);
+        EXPECT_EQ(std::get<0>(src.bar_queries[3]), "ETH/USD");
+        EXPECT_EQ(std::get<1>(src.bar_queries[3]), Timeframe::kM15);
+    }
+
+    // 2. Mixed quote slot (ZEC/USD) + bar-only slot (BTC/USD) in one backtest.
+    auto data = std::make_shared<ReplayDataSource>();
+    data->SetSymbolInfo({"ZEC/USD", D("0.01"), D("0.001"), D("0.001"), {}});
+    data->SetSymbolInfo({"BTC/USD", D("0.01"), D("0.001"), D("0.001"), {}});
+
+    types::Quote q1;
+    q1.symbol = "ZEC/USD";
+    q1.venue = "replay";
+    q1.seq = 1;
+    q1.received_time = Hour(1) + std::chrono::minutes(10);
+    q1.bid = D("99");
+    q1.ask = D("100");
+    types::Quote q2 = q1;
+    q2.seq = 2;
+    q2.received_time = Hour(1) + std::chrono::minutes(40);
+    q2.bid = D("119");
+    q2.ask = D("121");  // mid = 120
+    // Mid-bar quote at Hour(2)+10m arrives AFTER BTC/USD's deferred market buy
+    // filled at Hour(2)'s open (550, above Hour(1)'s close 500) and BEFORE
+    // Hour(2)'s BTC/USD bar closes at Hour(3): observe() must flush fed[btc]
+    // (550) so BTC is not valued at the stale 500 close (0 phantom drawdown!).
+    types::Quote q3 = q2;
+    q3.seq = 3;
+    q3.received_time = Hour(2) + std::chrono::minutes(10);
+    data->AddQuotes("ZEC/USD", {q1, q2, q3});
+
+    // Even if BTC/USD has stray quotes in ReplayDataSource, its bar-only slot
+    // must ignore them and walk BTC/USD's 1h bars! Also include a duplicate
+    // raw/normalized alias ("btc-usd") in req_btc.symbols to verify dedup.
+    data->SetSymbolInfo({"btc-usd", D("0.01"), D("0.001"), D("0.001"), {}});
+    types::Quote stray_btc = q1;
+    stray_btc.symbol = "BTC/USD";
+    stray_btc.bid = D("999999");
+    stray_btc.ask = D("999999");
+    data->AddQuotes("BTC/USD", {stray_btc});
+    data->AddBars("BTC/USD", Timeframe::kH1,
+                  Series({"500", "500", "550"}));
+
+    strategy::Requirements req_zec;
+    req_zec.symbols = {"ZEC/USD"};
+    req_zec.quotes = true;
+
+    strategy::Requirements req_btc;
+    req_btc.symbols = {"BTC/USD", "btc-usd"};
+    req_btc.bar_timeframes = {Timeframe::kH1};
+    req_btc.warmup_bars = 1;
+
+    auto s_zec = std::make_unique<CustomSlotStrategy>("mm", req_zec);
+    auto* zec_ptr = s_zec.get();
+    s_zec->on_quote = [](strategy::Context& ctx, const types::Quote& q) {
+        if (q.seq == 1) {
+            types::OrderRequest buy;
+            buy.symbol = "ZEC/USD";
+            buy.side = Side::kBuy;
+            buy.type = types::OrderType::kMarket;
+            buy.quantity = D("2");  // fills at ask = 100
+            EXPECT_TRUE(ctx.Venue().PlaceOrder(buy).has_value());
+        }
+    };
+
+    auto s_btc = std::make_unique<CustomSlotStrategy>("bar_s", req_btc);
+    auto* btc_ptr = s_btc.get();
+    s_btc->on_bar = [](strategy::Context& ctx, const types::Symbol&, Timeframe,
+                       const types::Bar& bar) {
+        if (bar.open_time == Hour(1)) {
+            types::OrderRequest buy;
+            buy.symbol = "BTC/USD";
+            buy.side = Side::kBuy;
+            buy.type = types::OrderType::kMarket;
+            buy.quantity = D("1");  // fills at Hour(2) open = 550
+            EXPECT_TRUE(ctx.Venue().PlaceOrder(buy).has_value());
+        }
+    };
+
+    std::vector<backtest::BacktestSlot> slots;
+    slots.push_back({"zec_q", "market_maker", std::move(s_zec), D("1000"), {}});
+    slots.push_back({"btc_b", "ma_crossover", std::move(s_btc), D("2000"), {}});
+
+    BacktestOptions opts = Options();
+    opts.start = Hour(1);
+    opts.end = Hour(3);
+    opts.paper.initial_balances = {{"USD", D("10000")}};
+
+    auto result = RunBacktest(data, std::move(slots), opts);
+    ASSERT_OK(result);
+    EXPECT_EQ(result->quotes_replayed, 3u);
+    EXPECT_EQ(result->bars_replayed, 2u);
+    EXPECT_EQ(zec_ptr->quotes_seen, 3);
+    EXPECT_EQ(btc_ptr->quotes_seen, 0);
+    EXPECT_EQ(btc_ptr->bars_seen, 2);
+    ASSERT_OK(result->summary);
+    ASSERT_EQ(result->summary->symbols.size(), 2u);
+    // BTC bought 1 @ 550 at Hour(2) open is valued immediately at 550 on q3
+    // (Hour(2)+10m) rather than the stale 500 close -> zero phantom drawdown!
+    EXPECT_EQ(result->summary->max_drawdown, D("0"));
+    ASSERT_EQ(result->slots.size(), 2u);
+    EXPECT_EQ(result->slots[0].net_pnl, D("40"));
+    EXPECT_EQ(result->slots[1].net_pnl, D("0"));
+}
+
+TEST(MultiSlotBacktestTest,
+     OnStartFailFastAndRuntimeHookExceptionsFailWithInternalError) {
+    auto data = std::make_shared<ReplayDataSource>();
+    data->SetSymbolInfo({"BTC/USD", D("0.01"), D("0.001"), D("0.001"), {}});
+    data->SetSymbolInfo({"ETH/USD", D("0.01"), D("0.001"), D("0.001"), {}});
+    data->AddBars("BTC/USD", Timeframe::kH1, Series({"100", "100", "110"}));
+    data->AddBars("ETH/USD", Timeframe::kH1, Series({"50", "50", "60"}));
+
+    strategy::Requirements req0;
+    req0.symbols = {"BTC/USD"};
+    req0.bar_timeframes = {Timeframe::kH1};
+    req0.warmup_bars = 1;
+    strategy::Requirements req1 = req0;
+    req1.symbols = {"ETH/USD"};
+
+    BacktestOptions opts = Options();
+    opts.start = Hour(1);
+    opts.end = Hour(3);
+    opts.paper.initial_balances = {{"USD", D("10000")}};
+
+    // 1. OnStart exception fails RunBacktest with kInternal.
+    {
+        auto s0 = std::make_unique<CustomSlotStrategy>("s0", req0);
+        auto s1 = std::make_unique<CustomSlotStrategy>("s1", req1);
+        s1->on_start = [](strategy::Context&) {
+            throw std::runtime_error("on_start boom");
+        };
+        std::vector<backtest::BacktestSlot> slots;
+        slots.push_back({"btc", "s0", std::move(s0), D("0"), {}});
+        slots.push_back({"eth", "s1", std::move(s1), D("0"), {}});
+        auto res = RunBacktest(data, std::move(slots), opts);
+        ASSERT_FALSE(res);
+        EXPECT_EQ(res.error().category, ErrorCategory::kInternal);
+    }
+
+    // 2. Multi-slot runtime OnBar exception fails RunBacktest immediately with
+    // kInternal rather than disabling the slot and returning partial numbers.
+    {
+        auto s0 = std::make_unique<CustomSlotStrategy>("s0", req0);
+        auto s1 = std::make_unique<CustomSlotStrategy>("s1", req1);
+        auto* s1_ptr = s1.get();
+        s0->on_bar = [](strategy::Context&, const types::Symbol&, Timeframe,
+                        const types::Bar&) {
+            throw std::runtime_error("runtime on_bar boom");
+        };
+        std::vector<backtest::BacktestSlot> slots;
+        slots.push_back({"btc", "s0", std::move(s0), D("0"), {}});
+        slots.push_back({"eth", "s1", std::move(s1), D("0"), {}});
+        auto res = RunBacktest(data, std::move(slots), opts);
+        ASSERT_FALSE(res);
+        EXPECT_EQ(res.error().category, ErrorCategory::kInternal);
+        EXPECT_EQ(s1_ptr->bars_seen, 0);
+    }
+
+    // 3. Single-strategy RunBacktest runtime OnFill exception also fails
+    // immediately with kInternal.
+    {
+        auto s0 = std::make_unique<CustomSlotStrategy>("s0", req0);
+        s0->on_bar = [](strategy::Context& ctx, const types::Symbol&, Timeframe,
+                        const types::Bar& bar) {
+            if (bar.open_time == Hour(1)) {
+                types::OrderRequest buy;
+                buy.symbol = "BTC/USD";
+                buy.side = Side::kBuy;
+                buy.type = types::OrderType::kMarket;
+                buy.quantity = D("1");
+                EXPECT_TRUE(ctx.Venue().PlaceOrder(buy).has_value());
+            }
+        };
+        s0->on_fill = [](strategy::Context&, const types::Fill&) {
+            throw std::runtime_error("on_fill boom");
+        };
+        auto res = RunBacktest(data, std::move(s0), opts);
+        ASSERT_FALSE(res);
+        EXPECT_EQ(res.error().category, ErrorCategory::kInternal);
+    }
+
+    // 4. Multi-slot OnTimer exception inside run_sessions fails immediately
+    // with kInternal.
+    {
+        strategy::Requirements req_timer = req0;
+        req_timer.timer_interval = std::chrono::minutes(10);
+        auto s0 = std::make_unique<CustomSlotStrategy>("s0", req_timer);
+        auto s1 = std::make_unique<CustomSlotStrategy>("s1", req1);
+        s0->on_timer = [](strategy::Context&) {
+            throw std::runtime_error("on_timer boom");
+        };
+        std::vector<backtest::BacktestSlot> slots;
+        slots.push_back({"btc", "s0", std::move(s0), D("0"), {}});
+        slots.push_back({"eth", "s1", std::move(s1), D("0"), {}});
+        auto res = RunBacktest(data, std::move(slots), opts);
+        ASSERT_FALSE(res);
+        EXPECT_EQ(res.error().category, ErrorCategory::kInternal);
+    }
+
+    // 5. OnStop exception in Runner::End() fails RunBacktest with kInternal.
+    {
+        auto s0 = std::make_unique<CustomSlotStrategy>("s0", req0);
+        auto s1 = std::make_unique<CustomSlotStrategy>("s1", req1);
+        s1->on_stop = [](strategy::Context&) {
+            throw std::runtime_error("on_stop boom");
+        };
+        std::vector<backtest::BacktestSlot> slots;
+        slots.push_back({"btc", "s0", std::move(s0), D("0"), {}});
+        slots.push_back({"eth", "s1", std::move(s1), D("0"), {}});
+        auto res = RunBacktest(data, std::move(slots), opts);
+        ASSERT_FALSE(res);
+        EXPECT_EQ(res.error().category, ErrorCategory::kInternal);
+
+        auto single = std::make_unique<CustomSlotStrategy>("s0", req0);
+        single->on_stop = [](strategy::Context&) {
+            throw std::runtime_error("single on_stop boom");
+        };
+        auto sres = RunBacktest(data, std::move(single), opts);
+        ASSERT_FALSE(sres);
+        EXPECT_EQ(sres.error().category, ErrorCategory::kInternal);
+    }
+}
+
+namespace {
+
+config::LoadOptions NoBtEnv(std::map<std::string, std::string> env = {}) {
+    config::LoadOptions o;
+    o.getenv = [env](const std::string& k) -> std::optional<std::string> {
+        if (const auto it = env.find(k); it != env.end()) {
+            return it->second;
+        }
+        return std::nullopt;
+    };
+    return o;
+}
+
+types::Bar MakeOhlcBar(types::Timestamp open_time, const std::string& o,
+                       const std::string& h, const std::string& l,
+                       const std::string& c) {
+    types::Bar b;
+    b.open_time = open_time;
+    b.open = D(o.c_str());
+    b.high = D(h.c_str());
+    b.low = D(l.c_str());
+    b.close = D(c.c_str());
+    b.volume = D("250");
+    return b;
+}
+
+std::string QueryParam(std::string_view query, std::string_view key) {
+    std::size_t pos = 0;
+    while (pos < query.size()) {
+        const auto amp = query.find('&', pos);
+        const std::size_t len =
+            amp == std::string_view::npos ? query.size() - pos : amp - pos;
+        const auto part = query.substr(pos, len);
+        if (const auto eq = part.find('='); eq != std::string_view::npos &&
+                                            part.substr(0, eq) == key) {
+            return std::string(part.substr(eq + 1));
+        }
+        if (amp == std::string_view::npos) {
+            break;
+        }
+        pos = amp + 1;
+    }
+    return {};
+}
+
+class MockBinanceLoopbackServer {
+   public:
+    struct KlineRow {
+        std::int64_t open_ms = 0;
+        std::string json_row;
+    };
+
+    MockBinanceLoopbackServer()
+        : mListen(::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0)) {
+        if (mListen < 0) {
+            return;
+        }
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        addr.sin_port = 0;
+        socklen_t len = sizeof addr;
+        if (::bind(mListen, reinterpret_cast<sockaddr*>(&addr), sizeof addr) !=
+                0 ||
+            ::listen(mListen, 16) != 0 ||
+            ::getsockname(mListen, reinterpret_cast<sockaddr*>(&addr), &len) !=
+                0) {
+            ::close(mListen);
+            mListen = -1;
+            return;
+        }
+        mPort = ntohs(addr.sin_port);
+        BuildDataset();
+        mThread = std::thread([this] { Loop(); });
+    }
+
+    ~MockBinanceLoopbackServer() {
+        mStopping.store(true);
+        if (mListen >= 0) {
+            ::shutdown(mListen, SHUT_RDWR);
+        }
+        if (mThread.joinable()) {
+            mThread.join();
+        }
+        if (mListen >= 0) {
+            ::close(mListen);
+        }
+    }
+
+    bool Listening() const { return mListen >= 0 && mPort != 0; }
+
+    std::string BaseUrl() const {
+        return "http://127.0.0.1:" + std::to_string(mPort);
+    }
+
+    std::string WsBaseUrl() const {
+        return "ws://127.0.0.1:" + std::to_string(mPort);
+    }
+
+   private:
+    static std::string FormatFixed(double x, int decimals) {
+        std::ostringstream oss;
+        oss << std::fixed << std::setprecision(decimals) << x;
+        return oss.str();
+    }
+
+    void BuildDataset() {
+        static constexpr std::int64_t kT0Ms = 1'767'225'600LL * 1000LL;
+        static constexpr std::int64_t kHourMs = 3'600LL * 1000LL;
+        static constexpr int kPattern[96] = {
+            100, 101, 100, 101, 100, 101, 100, 101, 100, 101, 100, 101,
+            100, 101, 100, 101, 100, 101, 100, 101, 100, 101, 100, 101,
+            100, 101, 100, 101, 100, 101, 100, 101, 100, 101, 100, 101,
+            100, 101, 100, 101, 100, 101, 100, 101, 100, 101, 100, 101,
+            100, 94,  86,  78,  80,  96,  110, 114, 112, 110, 111, 110,
+            109, 103, 95,  84,  85,  100, 115, 118, 116, 115, 114, 115,
+            115, 114, 115, 114, 115, 114, 115, 114, 115, 114, 115, 114,
+            115, 114, 115, 114, 115, 114, 115, 114, 115, 114, 115, 115,
+        };
+
+        const auto make_mr = [&](double scale) {
+            std::vector<KlineRow> rows;
+            rows.reserve(96);
+            const int dec = scale < 1.0 ? 4 : 2;
+            for (int i = 0; i < 96; ++i) {
+                const std::int64_t open_ms = kT0Ms + i * kHourMs;
+                const std::int64_t close_ms = open_ms + kHourMs - 1;
+                const double p = kPattern[i] * scale;
+                std::ostringstream row;
+                row << '[' << open_ms << ",\"" << FormatFixed(p, dec) << "\",\""
+                    << FormatFixed(p * 1.01, dec) << "\",\""
+                    << FormatFixed(p * 0.99, dec) << "\",\""
+                    << FormatFixed(p, dec) << "\",\"250.0\"," << close_ms
+                    << ",\"0\",100,\"0\",\"0\",\"0\"]";
+                rows.push_back(KlineRow{open_ms, row.str()});
+            }
+            return rows;
+        };
+
+        const auto make_trend = [&](double base) {
+            std::vector<KlineRow> rows;
+            rows.reserve(96);
+            for (int i = 0; i < 96; ++i) {
+                const std::int64_t open_ms = kT0Ms + i * kHourMs;
+                const std::int64_t close_ms = open_ms + kHourMs - 1;
+                const double p = base + i * (base * 0.015);
+                std::ostringstream row;
+                row << '[' << open_ms << ",\"" << FormatFixed(p, 2) << "\",\""
+                    << FormatFixed(p * 1.01, 2) << "\",\""
+                    << FormatFixed(p * 0.99, 2) << "\",\"" << FormatFixed(p, 2)
+                    << "\",\"500.0\"," << close_ms
+                    << ",\"0\",100,\"0\",\"0\",\"0\"]";
+                rows.push_back(KlineRow{open_ms, row.str()});
+            }
+            return rows;
+        };
+
+        mKlines["BTCUSD"] = make_mr(100.0);
+        mKlines["ETHUSD"] = make_mr(20.0);
+        mKlines["SOLUSD"] = make_trend(40.0);
+        mKlines["ADAUSD"] = make_trend(10.0);
+        mKlines["ETHBTC"] = make_mr(0.05);
+        mKlines["XRPUSD"] = make_mr(100.0);
+
+        mFilters["BTCUSD"] = {"0.01", "0.001", "0.001", "1"};
+        mFilters["ETHUSD"] = {"0.01", "0.001", "0.001", "1"};
+        mFilters["SOLUSD"] = {"0.01", "0.01", "0.01", "1"};
+        mFilters["ADAUSD"] = {"0.01", "0.01", "0.01", "1"};
+        mFilters["ETHBTC"] = {"0.0001", "0.01", "0.01", "0.001"};
+        mFilters["XRPUSD"] = {"0.01", "0.001", "0.001", "1"};
+    }
+
+    std::pair<int, std::string> Route(std::string_view target) const {
+        const auto qpos = target.find('?');
+        const auto path = qpos == std::string_view::npos
+                              ? target
+                              : target.substr(0, qpos);
+        const auto qs = qpos == std::string_view::npos
+                            ? std::string_view{}
+                            : target.substr(qpos + 1);
+        if (path == "/api/v3/exchangeInfo") {
+            const std::string sym = QueryParam(qs, "symbol");
+            const auto it = mFilters.find(sym);
+            if (it == mFilters.end()) {
+                return {404, R"({"code":-1121,"msg":"Invalid symbol."})"};
+            }
+            const auto& [tick, step, min_qty, min_notional] = it->second;
+            std::ostringstream body;
+            body << R"({"symbols":[{"symbol":")" << sym
+                 << R"(","status":"TRADING","filters":[)"
+                 << R"({"filterType":"PRICE_FILTER","tickSize":")" << tick
+                 << R"("},{"filterType":"LOT_SIZE","stepSize":")" << step
+                 << R"(","minQty":")" << min_qty
+                 << R"("},{"filterType":"NOTIONAL","minNotional":")"
+                 << min_notional << R"("}]}]})";
+            return {200, body.str()};
+        }
+        if (path == "/api/v3/klines") {
+            const std::string sym = QueryParam(qs, "symbol");
+            const std::string s_str = QueryParam(qs, "startTime");
+            const std::string e_str = QueryParam(qs, "endTime");
+            const std::string l_str = QueryParam(qs, "limit");
+            const std::int64_t start_ms =
+                s_str.empty() ? 0 : std::strtoll(s_str.c_str(), nullptr, 10);
+            const std::int64_t end_ms =
+                e_str.empty() ? 1'000'000'000'000'000'000LL
+                              : std::strtoll(e_str.c_str(), nullptr, 10);
+            const std::size_t limit =
+                l_str.empty()
+                    ? 1000u
+                    : static_cast<std::size_t>(
+                          std::strtoull(l_str.c_str(), nullptr, 10));
+            std::ostringstream out;
+            out << '[';
+            if (const auto it = mKlines.find(sym); it != mKlines.end()) {
+                std::size_t emitted = 0;
+                for (const auto& row : it->second) {
+                    if (row.open_ms >= start_ms && row.open_ms <= end_ms) {
+                        if (emitted > 0) {
+                            out << ',';
+                        }
+                        out << row.json_row;
+                        if (++emitted >= limit) {
+                            break;
+                        }
+                    }
+                }
+            }
+            out << ']';
+            return {200, out.str()};
+        }
+        return {404, R"({"msg":"not found"})"};
+    }
+
+    void Loop() {
+        while (!mStopping.load()) {
+            const int fd =
+                ::accept4(mListen, nullptr, nullptr, SOCK_CLOEXEC);
+            if (fd < 0) {
+                if (mStopping.load()) {
+                    return;
+                }
+                continue;
+            }
+            timeval io_tv{};
+            io_tv.tv_sec = 2;
+            (void)::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &io_tv,
+                               sizeof io_tv);
+            (void)::setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &io_tv,
+                               sizeof io_tv);
+            std::string req;
+            char buf[4096];
+            while (req.find("\r\n\r\n") == std::string::npos) {
+                const ssize_t n = ::recv(fd, buf, sizeof buf, 0);
+                if (n < 0 && errno == EINTR) {
+                    continue;
+                }
+                if (n <= 0) {
+                    break;
+                }
+                req.append(buf, static_cast<std::size_t>(n));
+            }
+            std::string_view target = "/";
+            if (const auto sp1 = req.find(' '); sp1 != std::string::npos) {
+                if (const auto sp2 = req.find(' ', sp1 + 1);
+                    sp2 != std::string::npos) {
+                    target =
+                        std::string_view(req).substr(sp1 + 1, sp2 - sp1 - 1);
+                }
+            }
+            const auto [status, body] = Route(target);
+            const std::string reply =
+                "HTTP/1.1 " + std::to_string(status) +
+                (status == 200 ? " OK\r\n" : " Not Found\r\n") +
+                "Content-Type: application/json\r\nContent-Length: " +
+                std::to_string(body.size()) +
+                "\r\nConnection: close\r\n\r\n" + body;
+            std::size_t sent = 0;
+            while (sent < reply.size()) {
+                const ssize_t n = ::send(fd, reply.data() + sent,
+                                         reply.size() - sent, MSG_NOSIGNAL);
+                if (n < 0 && errno == EINTR) {
+                    continue;
+                }
+                if (n <= 0) {
+                    break;
+                }
+                sent += static_cast<std::size_t>(n);
+            }
+            ::shutdown(fd, SHUT_WR);
+            ::close(fd);
+        }
+    }
+
+    int mListen = -1;
+    std::uint16_t mPort = 0;
+    std::atomic<bool> mStopping{false};
+    std::map<std::string, std::vector<KlineRow>> mKlines;
+    std::map<std::string, std::array<std::string, 4>> mFilters;
+    std::thread mThread;
+};
+
+struct AppRunResult {
+    int exit_code = -1;
+    std::string output;
+    bool timed_out = false;
+};
+
+AppRunResult RunCliSubprocess(
+    const std::filesystem::path& app, std::span<const std::string> args,
+    const std::map<std::string, std::string>& extra_env = {},
+    std::chrono::milliseconds timeout = std::chrono::seconds(10)) {
+    int pipefd[2]{-1, -1};
+    if (::pipe2(pipefd, O_CLOEXEC) != 0) {
+        return {-1, "pipe failed", false};
+    }
+    const int cur_flags = ::fcntl(pipefd[0], F_GETFL, 0);
+    if (cur_flags >= 0) {
+        (void)::fcntl(pipefd[0], F_SETFL, cur_flags | O_NONBLOCK);
+    }
+
+    posix_spawn_file_actions_t actions;
+    posix_spawn_file_actions_init(&actions);
+    posix_spawn_file_actions_addclose(&actions, pipefd[0]);
+    posix_spawn_file_actions_adddup2(&actions, pipefd[1], STDOUT_FILENO);
+    posix_spawn_file_actions_adddup2(&actions, pipefd[1], STDERR_FILENO);
+    posix_spawn_file_actions_addclose(&actions, pipefd[1]);
+
+    posix_spawnattr_t attr;
+    posix_spawnattr_init(&attr);
+    posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETPGROUP);
+    posix_spawnattr_setpgroup(&attr, 0);
+
+    std::vector<std::string> argv_storage;
+    argv_storage.reserve(1 + args.size());
+    argv_storage.push_back(app.string());
+    for (const auto& a : args) {
+        argv_storage.push_back(a);
+    }
+    std::vector<char*> argv;
+    argv.reserve(argv_storage.size() + 1);
+    for (auto& s : argv_storage) {
+        argv.push_back(s.data());
+    }
+    argv.push_back(nullptr);
+
+    std::vector<std::string> env_storage;
+    for (char** e = ::environ; e && *e; ++e) {
+        const std::string_view entry(*e);
+        if (entry.starts_with("KESTREL_")) {
+            continue;
+        }
+        env_storage.emplace_back(entry);
+    }
+    for (const auto& [k, v] : extra_env) {
+        env_storage.push_back(k + "=" + v);
+    }
+    std::vector<char*> envp;
+    envp.reserve(env_storage.size() + 1);
+    for (auto& s : env_storage) {
+        envp.push_back(s.data());
+    }
+    envp.push_back(nullptr);
+
+    pid_t pid = 0;
+    const int rc = ::posix_spawn(&pid, app.c_str(), &actions, &attr,
+                                 argv.data(), envp.data());
+    posix_spawnattr_destroy(&attr);
+    posix_spawn_file_actions_destroy(&actions);
+    ::close(pipefd[1]);
+    if (rc != 0) {
+        ::close(pipefd[0]);
+        return {-1, "posix_spawn failed", false};
+    }
+
+    std::string out;
+    bool pipe_open = true;
+    const auto drain_pipe = [&] {
+        char buf[4096];
+        while (pipe_open) {
+            const ssize_t n = ::read(pipefd[0], buf, sizeof buf);
+            if (n > 0) {
+                out.append(buf, static_cast<std::size_t>(n));
+            } else if (n == 0) {
+                pipe_open = false;
+            } else if (errno == EINTR) {
+                continue;
+            } else {
+                break;
+            }
+        }
+    };
+
+    const auto deadline = std::chrono::steady_clock::now() + timeout;
+    int status = 0;
+    bool reaped = false;
+    while (std::chrono::steady_clock::now() < deadline) {
+        if (pipe_open) {
+            const auto rem =
+                std::chrono::duration_cast<std::chrono::milliseconds>(
+                    deadline - std::chrono::steady_clock::now());
+            const int wait_ms =
+                static_cast<int>(std::clamp<std::int64_t>(rem.count(), 1, 25));
+            pollfd pfd{pipefd[0], POLLIN, 0};
+            (void)::poll(&pfd, 1, wait_ms);
+            drain_pipe();
+        }
+        pid_t w = 0;
+        do {
+            w = ::waitpid(pid, &status, WNOHANG);
+        } while (w < 0 && errno == EINTR);
+        if (w == pid) {
+            reaped = true;
+            break;
+        }
+        if (!pipe_open) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
+    }
+
+    bool timed_out = false;
+    if (!reaped) {
+        timed_out = true;
+        if (::kill(-pid, SIGKILL) != 0) {
+            (void)::kill(pid, SIGKILL);
+        }
+        while (::waitpid(pid, &status, 0) < 0 && errno == EINTR) {
+        }
+    }
+    drain_pipe();
+    ::close(pipefd[0]);
+    return {(!timed_out && WIFEXITED(status)) ? WEXITSTATUS(status) : -1,
+            std::move(out), timed_out};
+}
+
+}  // namespace
+
+TEST(MultiSlotBacktestTest,
+     ConfiguredSessionRunsRealMeanReversionAndAllocatedTrendEnsemble) {
+    const auto build_mr_bars = [](int base_px) {
+        static constexpr int kPrices[24] = {
+            100, 101, 100, 101, 100, 101, 95,  88,  80,  82,  95,  108,
+            112, 110, 109, 110, 104, 96,  86,  88,  102, 114, 115, 115};
+        std::vector<types::Bar> bars;
+        bars.reserve(24);
+        for (int i = 0; i < 24; ++i) {
+            const int p = (kPrices[i] * base_px) / 100;
+            const std::string ps = std::to_string(p);
+            bars.push_back(MakeOhlcBar(Hour(i + 1), ps, std::to_string(p + 2),
+                                       std::to_string(std::max(1, p - 2)), ps));
+        }
+        return bars;
+    };
+
+    const auto build_trend_bars = [](int start_px) {
+        std::vector<types::Bar> bars;
+        bars.reserve(24);
+        for (int i = 0; i < 24; ++i) {
+            const int p = start_px + i * 3;
+            const std::string ps = std::to_string(p);
+            bars.push_back(MakeOhlcBar(Hour(i + 1), ps, std::to_string(p + 2),
+                                       std::to_string(std::max(1, p - 1)), ps));
+        }
+        return bars;
+    };
+
+    const auto run_configured_backtest =
+        [](const config::Configuration& cfg,
+           const std::shared_ptr<ReplayDataSource>& replay,
+           const BacktestOptions& opts) {
+            auto session =
+                BuildConfiguredSession(cfg, /*use_paper_quote_asset=*/true);
+            EXPECT_TRUE(session.has_value());
+            std::vector<backtest::BacktestSlot> slots;
+            if (session) {
+                for (auto& s : session->slots) {
+                    slots.push_back(backtest::BacktestSlot{
+                        std::move(s.label), std::move(s.strategy_name),
+                        std::move(s.strategy), s.allocation,
+                        std::move(s.risk_overrides)});
+                }
+            }
+            BacktestOptions full = opts;
+            if (session) {
+                full.risk = session->risk;
+            }
+            return RunBacktest(replay, std::move(slots), full);
+        };
+
+    // 1. Shared USD quote across 3 real strategies (`mean_reversion` x2 +
+    // allocated `trend_ensemble`).
+    auto usd_cfg = config::BinanceUSConfiguration::Parse(
+        R"(
+[general]
+provider = "binanceus"
+mode = "paper"
+
+[paper]
+initial_balances = { USD = "15000" }
+maker_fee_bps = 10
+taker_fee_bps = 10
+slippage_bps = 0
+
+[[strategies]]
+label = "btc_mr"
+strategy = "mean_reversion"
+symbol = "BTC/USD"
+timeframe = "1h"
+rsi_period = 3
+oversold = 35
+overbought = 65
+quantity = "5"
+
+[[strategies]]
+label = "eth_mr"
+strategy = "mean_reversion"
+symbol = "ETH/USD"
+timeframe = "1h"
+rsi_period = 3
+oversold = 35
+overbought = 65
+quantity = "8"
+
+[[strategies]]
+strategy = "trend_ensemble"
+symbols = ["SOL/USD", "ADA/USD"]
+timeframe = "1h"
+lookbacks = [3]
+vol_bars = 3
+target_vol = "5.0"
+allocation = "4000"
+invest_fraction = "0.90"
+)",
+        NoBtEnv());
+    ASSERT_OK(usd_cfg);
+
+    auto replay = std::make_shared<ReplayDataSource>();
+    for (const char* s : {"BTC/USD", "ETH/USD", "SOL/USD", "ADA/USD"}) {
+        replay->SetSymbolInfo({s, D("0.01"), D("0.001"), D("0.001"), D("1")});
+    }
+    replay->AddBars("BTC/USD", Timeframe::kH1, build_mr_bars(100));
+    replay->AddBars("ETH/USD", Timeframe::kH1, build_mr_bars(200));
+    replay->AddBars("SOL/USD", Timeframe::kH1, build_trend_bars(50));
+    replay->AddBars("ADA/USD", Timeframe::kH1, build_trend_bars(30));
+
+    BacktestOptions opts;
+    opts.paper = usd_cfg->GetPaperOptions();
+    opts.start = Hour(10);
+    opts.end = Hour(25);
+    auto usd_res = run_configured_backtest(*usd_cfg, replay, opts);
+    ASSERT_OK(usd_res);
+    ASSERT_OK(usd_res->summary);
+    ASSERT_EQ(usd_res->slots.size(), 3u);
+    std::size_t sum_fills = 0;
+    for (std::size_t i = 0; i < usd_res->slots.size(); ++i) {
+        const auto& sl = usd_res->slots[i];
+        EXPECT_EQ(sl.quote_asset, "USD");
+        EXPECT_GT(sl.fills, 0u) << sl.label;
+        EXPECT_EQ(sl.net_pnl, sl.realized + sl.unrealized);
+        sum_fills += sl.fills;
+    }
+    EXPECT_EQ(sum_fills, usd_res->fills.size());
+    EXPECT_EQ(usd_res->summary->fills, usd_res->fills.size());
+    EXPECT_FALSE(usd_res->slots[0].return_on_allocation.has_value());
+    EXPECT_FALSE(usd_res->slots[1].return_on_allocation.has_value());
+    EXPECT_TRUE(usd_res->slots[2].return_on_allocation.has_value());
+
+    // 2. Mixed-quote configured session (XRP/USD in USD + ETH/BTC in BTC).
+    auto mixed_cfg = config::BinanceUSConfiguration::Parse(
+        R"(
+[general]
+provider = "binanceus"
+mode = "paper"
+
+[paper]
+initial_balances = { USD = "10000", BTC = "50" }
+
+[[strategies]]
+label = "usd_slot"
+strategy = "mean_reversion"
+symbol = "XRP/USD"
+timeframe = "1h"
+rsi_period = 3
+oversold = 35
+overbought = 65
+quantity = "2"
+
+[[strategies]]
+label = "btc_slot"
+strategy = "mean_reversion"
+symbol = "ETH/BTC"
+timeframe = "1h"
+rsi_period = 3
+oversold = 35
+overbought = 65
+quantity = "1"
+)",
+        NoBtEnv());
+    ASSERT_OK(mixed_cfg);
+
+    auto mixed_replay = std::make_shared<ReplayDataSource>();
+    mixed_replay->SetSymbolInfo(
+        {"XRP/USD", D("0.01"), D("0.001"), D("0.001"), D("1")});
+    mixed_replay->SetSymbolInfo(
+        {"ETH/BTC", D("0.0001"), D("0.001"), D("0.001"), D("0.001")});
+    mixed_replay->AddBars("XRP/USD", Timeframe::kH1, build_mr_bars(100));
+    mixed_replay->AddBars("ETH/BTC", Timeframe::kH1, build_mr_bars(10));
+
+    BacktestOptions mixed_opts;
+    mixed_opts.paper = mixed_cfg->GetPaperOptions();
+    mixed_opts.start = Hour(10);
+    mixed_opts.end = Hour(25);
+    auto mixed_res =
+        run_configured_backtest(*mixed_cfg, mixed_replay, mixed_opts);
+    ASSERT_OK(mixed_res);
+    EXPECT_FALSE(mixed_res->summary.has_value());
+    ASSERT_EQ(mixed_res->slots.size(), 2u);
+    EXPECT_EQ(mixed_res->slots[0].quote_asset, "USD");
+    EXPECT_EQ(mixed_res->slots[1].quote_asset, "BTC");
+    EXPECT_GT(mixed_res->slots[0].fills, 0u);
+    EXPECT_GT(mixed_res->slots[1].fills, 0u);
+}
+
+TEST(MultiSlotBacktestTest,
+     CliFormatsSlotSummariesFillTagsEquityCsvAndLiveRunLocks) {
+#ifdef KESTREL_TEST_APP_BIN
+    const std::filesystem::path app(KESTREL_TEST_APP_BIN);
+    ASSERT_TRUE(std::filesystem::exists(app))
+        << "kestrel_app missing at " << app;
+
+    struct TempDir {
+        std::filesystem::path path;
+        explicit TempDir(std::filesystem::path p) : path(std::move(p)) {
+            std::filesystem::remove_all(path);
+            std::filesystem::create_directories(path);
+        }
+        ~TempDir() {
+            std::error_code err;
+            std::filesystem::remove_all(path, err);
+        }
+    } dir(std::filesystem::temp_directory_path() /
+          ("kestrel-msr-cli-" + std::to_string(::getpid())));
+
+    MockBinanceLoopbackServer server;
+    ASSERT_TRUE(server.Listening());
+    const std::string base_url = server.BaseUrl();
+    const std::string ws_base_url = server.WsBaseUrl();
+
+    // 1. Shared-quote multi-slot `kestrel_app backtest` + `--equity-csv`.
+    const auto multi_cfg_path = dir.path / "multi_bt.toml";
+    {
+        std::ofstream(multi_cfg_path)
+            << "[general]\nprovider = \"binanceus\"\nmode = \"paper\"\n"
+            << "[binanceus]\nrest_url = \"" << base_url << "\"\n"
+            << "ws_url = \"" << ws_base_url << "/ws\"\n"
+            << "ws_api_url = \"" << ws_base_url << "/ws-api\"\n"
+            << "[paper]\ninitial_balances = { USD = \"20000\" }\n"
+            << "maker_fee_bps = 10\ntaker_fee_bps = 10\nslippage_bps = 0\n"
+            << "[risk]\nmax_total_notional = \"25000\"\n"
+            << "max_order_notional = \"3000\"\n"
+            << "[risk.btc_mr]\nmax_order_notional = \"8000\"\n"
+            << "[[strategies]]\nlabel = \"btc_mr\"\n"
+            << "strategy = \"mean_reversion\"\nsymbol = \"BTC/USD\"\n"
+            << "timeframe = \"1h\"\nrsi_period = 3\noversold = 35\n"
+            << "overbought = 65\nquantity = \"0.5\"\n"
+            << "[[strategies]]\nlabel = \"eth_mr\"\n"
+            << "strategy = \"mean_reversion\"\nsymbol = \"ETH/USD\"\n"
+            << "timeframe = \"1h\"\nrsi_period = 3\noversold = 35\n"
+            << "overbought = 65\nquantity = \"1.0\"\n"
+            << "[[strategies]]\nstrategy = \"trend_ensemble\"\n"
+            << "symbols = [\"SOL/USD\", \"ADA/USD\"]\ntimeframe = \"1h\"\n"
+            << "lookbacks = [3]\nvol_bars = 3\ntarget_vol = \"5.0\"\n"
+            << "allocation = \"4000\"\ninvest_fraction = \"0.90\"\n";
+    }
+    const auto csv_path = dir.path / "multi_equity.csv";
+    const auto r_bt = RunCliSubprocess(
+        app, std::vector<std::string>{
+                 "--config", multi_cfg_path.string(), "backtest", "--from",
+                 "2026-01-03T00:00:00Z", "--to", "2026-01-05T00:00:00Z",
+                 "--equity-csv", csv_path.string()});
+    ASSERT_FALSE(r_bt.timed_out) << r_bt.output;
+    ASSERT_EQ(r_bt.exit_code, 0) << r_bt.output;
+
+    EXPECT_NE(r_bt.output.find(" [btc_mr] BTC/USD "), std::string::npos)
+        << r_bt.output;
+    EXPECT_NE(r_bt.output.find(" [eth_mr] ETH/USD "), std::string::npos)
+        << r_bt.output;
+    EXPECT_TRUE(r_bt.output.find(" [trend_ensemble] SOL/USD ") !=
+                    std::string::npos ||
+                r_bt.output.find(" [trend_ensemble] ADA/USD ") !=
+                    std::string::npos)
+        << r_bt.output;
+
+    const auto pos_sum = r_bt.output.find("summary (USD)");
+    const auto pos_s0 =
+        r_bt.output.find("slot btc_mr (mean_reversion, USD)", pos_sum);
+    const auto pos_s1 =
+        r_bt.output.find("slot eth_mr (mean_reversion, USD)", pos_s0);
+    const auto pos_s2 = r_bt.output.find(
+        "slot trend_ensemble (trend_ensemble, USD, allocation 4000)", pos_s1);
+    ASSERT_NE(pos_sum, std::string::npos) << r_bt.output;
+    ASSERT_NE(pos_s0, std::string::npos) << r_bt.output;
+    ASSERT_NE(pos_s1, std::string::npos) << r_bt.output;
+    ASSERT_NE(pos_s2, std::string::npos) << r_bt.output;
+    EXPECT_NE(r_bt.output.find("on allocation)", pos_s2), std::string::npos)
+        << r_bt.output;
+
+    ASSERT_TRUE(std::filesystem::exists(csv_path));
+    {
+        std::ifstream cf(csv_path);
+        std::vector<std::string> lines;
+        for (std::string ln; std::getline(cf, ln);) {
+            if (!ln.empty()) {
+                lines.push_back(ln);
+            }
+        }
+        ASSERT_GE(lines.size(), 3u);
+        EXPECT_TRUE(lines[0].starts_with("time,equity,hold_equity"))
+            << lines[0];
+        for (const char* col :
+             {"mark BTC/USD,held BTC", "mark ETH/USD,held ETH",
+              "mark SOL/USD,held SOL", "mark ADA/USD,held ADA"}) {
+            EXPECT_NE(lines[0].find(col), std::string::npos) << lines[0];
+        }
+    }
+
+    // 2. Mixed-quote multi-slot `kestrel_app backtest` (USD + BTC): combined
+    // summary unavailable, per-slot single-quote summaries still printed.
+    const auto mixed_cfg_path = dir.path / "mixed_bt.toml";
+    {
+        std::ofstream(mixed_cfg_path)
+            << "[general]\nprovider = \"binanceus\"\nmode = \"paper\"\n"
+            << "[binanceus]\nrest_url = \"" << base_url << "\"\n"
+            << "ws_url = \"" << ws_base_url << "/ws\"\n"
+            << "ws_api_url = \"" << ws_base_url << "/ws-api\"\n"
+            << "[paper]\ninitial_balances = { USD = \"15000\", BTC = \"5\" }\n"
+            << "slippage_bps = 0\n"
+            << "[[strategies]]\nlabel = \"usd_mr\"\n"
+            << "strategy = \"mean_reversion\"\nsymbol = \"XRP/USD\"\n"
+            << "timeframe = \"1h\"\nrsi_period = 3\noversold = 35\n"
+            << "overbought = 65\nquantity = \"0.5\"\n"
+            << "[[strategies]]\nlabel = \"btc_mr_pair\"\n"
+            << "strategy = \"mean_reversion\"\nsymbol = \"ETH/BTC\"\n"
+            << "timeframe = \"1h\"\nrsi_period = 3\noversold = 35\n"
+            << "overbought = 65\nquantity = \"1.0\"\n";
+    }
+    const auto r_mixed = RunCliSubprocess(
+        app, std::vector<std::string>{
+                 "--config", mixed_cfg_path.string(), "backtest", "--from",
+                 "2026-01-03T00:00:00Z", "--to", "2026-01-05T00:00:00Z"});
+    ASSERT_FALSE(r_mixed.timed_out) << r_mixed.output;
+    ASSERT_EQ(r_mixed.exit_code, 0) << r_mixed.output;
+    const auto pos_unavail = r_mixed.output.find("summary: unavailable:");
+    const auto pos_usd =
+        r_mixed.output.find("slot usd_mr (mean_reversion, USD)", pos_unavail);
+    const auto pos_btc = r_mixed.output.find(
+        "slot btc_mr_pair (mean_reversion, BTC)", pos_usd);
+    ASSERT_NE(pos_unavail, std::string::npos) << r_mixed.output;
+    ASSERT_NE(pos_usd, std::string::npos) << r_mixed.output;
+    ASSERT_NE(pos_btc, std::string::npos) << r_mixed.output;
+
+    // 3. Multi-slot `kestrel_app run` LiveRunLock parity via
+    // KESTREL_RUN_LOCK_DIR: locks active union U = {BTC/USD, ETH/USD} and its
+    // pair bases, while untraded DOGE/USD in `[general] symbols \ U` does not
+    // conflict. All REST and WebSocket URLs point at loopback so the child can
+    // never touch the public internet, and RunCliSubprocess enforces a hard
+    // 10s SIGKILL deadline.
+    const auto lock_dir = dir.path / "locks";
+    const std::string live_lock_toml =
+        "[general]\nprovider = \"binanceus\"\nmode = \"live\"\n"
+        "symbols = [\"BTC/USD\", \"ETH/USD\", \"DOGE/USD\"]\n"
+        "[binanceus]\nrest_url = \"" +
+        base_url + "\"\nws_url = \"" + ws_base_url +
+        "/ws\"\nws_api_url = \"" + ws_base_url +
+        "/ws-api\"\n"
+        "[risk]\nmax_order_notional = \"1000\"\n"
+        "[[strategies]]\nlabel = \"btc_mr\"\nstrategy = \"mean_reversion\"\n"
+        "symbol = \"BTC/USD\"\ntimeframe = \"1h\"\nquantity = \"0.1\"\n"
+        "[[strategies]]\nlabel = \"eth_mr\"\nstrategy = \"mean_reversion\"\n"
+        "symbol = \"ETH/USD\"\ntimeframe = \"1h\"\nquantity = \"0.1\"\n";
+    const auto live_cfg_path = dir.path / "live_lock.toml";
+    {
+        std::ofstream(live_cfg_path) << live_lock_toml;
+    }
+    const std::map<std::string, std::string> live_env{
+        {"KESTREL_BINANCEUS_API_KEY", "lock-test-key"},
+        {"KESTREL_BINANCEUS_API_SECRET", "lock-test-secret"},
+        {"KESTREL_RUN_LOCK_DIR", lock_dir.string()}};
+    auto parsed_live = config::BinanceUSConfiguration::Parse(
+        live_lock_toml, NoBtEnv(live_env));
+    ASSERT_OK(parsed_live);
+
+    // 3a. Active symbol BTC/USD in U locked -> run refuses with lock conflict.
+    {
+        auto held = AcquireLiveRunLock("external_probe", *parsed_live,
+                                       std::vector<types::Symbol>{"BTC/USD"},
+                                       lock_dir);
+        ASSERT_OK(held);
+        const auto r_sym = RunCliSubprocess(
+            app, std::vector<std::string>{"--config", live_cfg_path.string(),
+                                          "run"},
+            live_env);
+        ASSERT_FALSE(r_sym.timed_out) << r_sym.output;
+        EXPECT_EQ(r_sym.exit_code, 1) << r_sym.output;
+        EXPECT_NE(r_sym.output.find("another live run is already active"),
+                  std::string::npos)
+            << r_sym.output;
+    }
+
+    // 3b. Active pair base BTC (via BTC/USDT) locked -> run refuses with lock
+    // conflict.
+    {
+        auto held = AcquireLiveRunLock("external_probe", *parsed_live,
+                                       std::vector<types::Symbol>{"BTC/USDT"},
+                                       lock_dir);
+        ASSERT_OK(held);
+        const auto r_base = RunCliSubprocess(
+            app, std::vector<std::string>{"--config", live_cfg_path.string(),
+                                          "run"},
+            live_env);
+        ASSERT_FALSE(r_base.timed_out) << r_base.output;
+        EXPECT_EQ(r_base.exit_code, 1) << r_base.output;
+        EXPECT_NE(r_base.output.find("another live run is already active"),
+                  std::string::npos)
+            << r_base.output;
+    }
+
+    // 3c. Untraded DOGE/USD in `[general] symbols \ U` locked -> passes
+    // AcquireLiveRunLock without conflict (then stops cleanly at missing
+    // live strategy-state database).
+    {
+        auto held = AcquireLiveRunLock("external_probe", *parsed_live,
+                                       std::vector<types::Symbol>{"DOGE/USD"},
+                                       lock_dir);
+        ASSERT_OK(held);
+        const auto r_doge = RunCliSubprocess(
+            app, std::vector<std::string>{"--config", live_cfg_path.string(),
+                                          "run"},
+            live_env);
+        ASSERT_FALSE(r_doge.timed_out) << r_doge.output;
+        EXPECT_EQ(r_doge.exit_code, 1) << r_doge.output;
+        EXPECT_EQ(r_doge.output.find("another live run is already active"),
+                  std::string::npos)
+            << r_doge.output;
+        EXPECT_NE(r_doge.output.find("strategy state"), std::string::npos)
+            << r_doge.output;
+    }
+#else
+    GTEST_SKIP() << "built with KESTREL_BUILD_APP=OFF";
+#endif
 }
 
 }  // namespace

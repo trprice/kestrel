@@ -85,6 +85,7 @@ class BinanceUSTradingVenue : public TradingVenue {
     // process tag ("kst-<run_id>-<tag4>-<seq>") instead of the 8-char random
     // tag. Ignored if `run_id <= 0`.
     void SetRunId(std::int64_t run_id);
+    void SetSymbolRunId(const types::Symbol& symbol, std::int64_t run_id);
 
     // Builds and checks `request` exactly as PlaceOrder would and sends it to
     // the test endpoint: nothing is placed. Succeeds if Binance accepts it.
@@ -113,6 +114,9 @@ class BinanceUSTradingVenue : public TradingVenue {
         types::Timestamp since) override;
     types::Result<std::vector<types::Fill>> GetFillsUntilStopped(
         types::Timestamp since, const std::stop_token& stop) override;
+    types::Result<std::vector<types::Fill>> GetFillsForSymbols(
+        std::span<const types::Symbol> symbols, types::Timestamp since,
+        const std::stop_token& stop = {}) override;
     types::Result<std::vector<types::Position>> GetPositions() override;
     types::Result<std::vector<types::Balance>> GetBalances() override;
     types::Result<std::unique_ptr<data::Subscription>> StreamExecutions(
@@ -142,7 +146,7 @@ class BinanceUSTradingVenue : public TradingVenue {
     std::string_view RunTag() const {
         return std::string_view(mClientTag).substr(0, 4);
     }
-    std::string NextClientOrderId();
+    std::string NextClientOrderId(const types::Symbol& norm_symbol = {});
     // GET /api/v3/order by client order ID; kNotFound if Binance has none or
     // the order predates `placed_local` adjusted by `mApi.ClockOffsetMs()`
     // minus clock-skew slack.
@@ -158,6 +162,9 @@ class BinanceUSTradingVenue : public TradingVenue {
     // What became of an order a cancel could not settle.
     types::Result<CancelOutcome> CancelOutcomeOf(
         const types::Symbol& symbol, const std::string& order_id);
+    types::Result<std::vector<types::Fill>> FetchFills(
+        std::span<const types::Symbol> symbols, types::Timestamp since,
+        const std::stop_token& stop);
 
     struct ExecutionStreamCore;
     class ExecutionSubscription;
@@ -184,6 +191,8 @@ class BinanceUSTradingVenue : public TradingVenue {
     std::atomic<bool> mRunIdOverflowed{false};
     std::atomic<bool> mWarnedRunIdFallback{false};
     std::atomic<std::uint64_t> mNextClientId{1};
+    mutable std::mutex mRunIdMutex;
+    std::map<types::Symbol, std::int64_t> mSymbolRunIds;
 
     std::mutex mMutex;
     std::map<std::string, types::Symbol> mOrderSymbols;

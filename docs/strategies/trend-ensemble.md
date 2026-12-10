@@ -58,8 +58,9 @@ coin lists are chosen with hindsight.
 
 ## How Kestrel runs it
 
-The universe is every symbol in `[general] symbols`: one or more, none
-listed twice, no two of one coin (`SPY` beside `SPY/USD` would share one
+The universe is every symbol in `[general] symbols` (in a
+[`[[strategies]]`](../configuration.md#strategies-several-strategies-in-one-process)
+entry, its own `symbols`): one or more, none listed twice, no two of one coin (`SPY` beside `SPY/USD` would share one
 balance), all with one quote asset (the cash). Stocks have none (`SPY`):
 they are in `[paper] default_quote_asset` in paper mode, USD live; set
 `days_per_year = 252` for them.
@@ -71,7 +72,7 @@ flat on a close at or below its trailing stop. The new-high check comes
 first, so a close that is both a new high and at the stop stays long.
 
 **Sizing.** A symbol's target, as a fraction of equity (cash plus holdings at
-the last close), is
+the last close; with `allocation`, see below), is
 
     (models long / models) x min(target_vol / volatility, max_weight)
         x invest_fraction / symbols
@@ -170,6 +171,7 @@ The defaults are the paper's, except where spot trading rules them out.
 | `rebalance_threshold` | resize a holding whose signal has not changed only when it is more than this fraction of its target away from it (default 0.2; 0 resizes at every rebalance) |
 | `invest_fraction` | share of equity the symbols split equally; the rest covers fees and the move to the fill (default 0.95; above 0, at most 1) |
 | `adopt_holdings` | count the coins of the universe the account holds at startup as held (default `false`); for an account of its own |
+| `allocation` | the most of the quote asset it may put in, for a share of an account (default 0: the whole balance; not negative): its equity is then what it holds, what it has on order to buy, and as cash what is left of `allocation`, no more than the account's free cash. Required above 0 when another `[[strategies]]` slot shares the quote asset |
 
 At the default `target_vol` the strategy holds little: a coin at 70%
 volatility with every model long holds about a third of its share, so even

@@ -1188,7 +1188,7 @@ void PaperTradingVenue::CheckMarginCall(const types::Symbol& symbol,
     forced.quote_asset = pos.quote_asset;
     forced.cover = true;
     forced.notional_filled = notional;
-    forced.status.order_id = NextOrderId();
+    forced.status.order_id = NextOrderId(pos.symbol);
     forced.status.symbol = pos.symbol;
     forced.status.side = Side::kBuy;
     forced.status.type = OrderType::kMarket;
@@ -1657,11 +1657,37 @@ void PaperTradingVenue::SetRunId(std::int64_t run_id) {
     mRunId = run_id > 0 ? run_id : 0;
 }
 
-std::string PaperTradingVenue::NextOrderId() {
+void PaperTradingVenue::SetSymbolRunId(const types::Symbol& symbol,
+                                       std::int64_t run_id) {
+    if (symbol.empty()) {
+        return;
+    }
+    const types::Symbol norm = types::NormalizeSymbol(symbol).value_or(symbol);
+    std::lock_guard lock(mMutex);
+    if (run_id > 0) {
+        mSymbolRunIds[norm] = run_id;
+    } else {
+        mSymbolRunIds.erase(norm);
+    }
+}
+
+std::int64_t PaperTradingVenue::RunIdForLocked(
+    const types::Symbol& symbol) const {
+    if (!symbol.empty()) {
+        const auto it = mSymbolRunIds.find(symbol);
+        if (it != mSymbolRunIds.end() && it->second > 0) {
+            return it->second;
+        }
+    }
+    return mRunId;
+}
+
+std::string PaperTradingVenue::NextOrderId(const types::Symbol& symbol) {
     char id[64];
-    if (mRunId > 0) {
+    const std::int64_t run_id = RunIdForLocked(symbol);
+    if (run_id > 0) {
         std::snprintf(id, sizeof id, "PAPER-%lld-O%06llu",
-                      static_cast<long long>(mRunId),
+                      static_cast<long long>(run_id),
                       static_cast<unsigned long long>(mNextOrder++));
     } else {
         std::snprintf(id, sizeof id, "PAPER-O%06llu",
@@ -1670,11 +1696,12 @@ std::string PaperTradingVenue::NextOrderId() {
     return id;
 }
 
-std::string PaperTradingVenue::NextOcoId() {
+std::string PaperTradingVenue::NextOcoId(const types::Symbol& symbol) {
     char id[64];
-    if (mRunId > 0) {
+    const std::int64_t run_id = RunIdForLocked(symbol);
+    if (run_id > 0) {
         std::snprintf(id, sizeof id, "PAPER-%lld-OCO%06llu",
-                      static_cast<long long>(mRunId),
+                      static_cast<long long>(run_id),
                       static_cast<unsigned long long>(mNextOco++));
     } else {
         std::snprintf(id, sizeof id, "PAPER-OCO%06llu",
@@ -1759,7 +1786,7 @@ Result<types::OrderAcknowledgement> PaperTradingVenue::PlaceOrder(
         !funds) {
         return std::unexpected(funds.error());
     }
-    order.status.order_id = NextOrderId();
+    order.status.order_id = NextOrderId(order.status.symbol);
 
     // Fill-or-kill: all or nothing, decided before anything is booked (or,
     // delayed, when it arrives).
@@ -1856,9 +1883,9 @@ Result<types::OcoAcknowledgement> PaperTradingVenue::PlaceOco(
         !funds) {
         return std::unexpected(funds.error());
     }
-    limit->status.order_id = NextOrderId();
-    stop->status.order_id = NextOrderId();
-    limit->status.oco_id = NextOcoId();
+    limit->status.order_id = NextOrderId(limit->status.symbol);
+    stop->status.order_id = NextOrderId(stop->status.symbol);
+    limit->status.oco_id = NextOcoId(limit->status.symbol);
     stop->status.oco_id = limit->status.oco_id;
     limit->linked = stop->status.order_id;
     stop->linked = limit->status.order_id;

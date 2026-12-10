@@ -43,6 +43,14 @@ struct LoadOptions {
 // parses and validates them.
 using StrategyParams = std::map<std::string, std::string>;
 
+// One [[strategies]] slot: its strategy registry name, unique slot label
+// (defaulting to `strategy` when omitted), and stringified parameters.
+struct StrategySpec {
+    std::string strategy;
+    std::string label;
+    StrategyParams params;
+};
+
 // The [recording] table: whether `run` stores its fills and P&L in the
 // database (see db::TradeStore). Needs a [database].
 struct RecordingOptions {
@@ -111,9 +119,11 @@ struct CommonSettings {
     trading::PaperOptions paper;
     std::optional<db::ConnectionOptions> database;  // absent: no [database]
     std::optional<trading::RiskLimits> risk;        // absent: no [risk]
-    // [risk.<strategy>]: limits that replace the [risk] ones key by key.
+    // [risk.<name>]: per-strategy (or per-slot label) limits that replace the
+    // [risk] ones key by key.
     std::map<std::string, trading::RiskLimits> strategy_risk;
-    StrategyParams strategy;  // empty: no [strategy]
+    StrategyParams strategy;               // empty: no [strategy]
+    std::vector<StrategySpec> strategies;  // empty: no [[strategies]]
     RecordingOptions recording;
     HttpOptions http;
     AlertSettings alerts;
@@ -202,18 +212,23 @@ class Configuration {
     const std::optional<trading::RiskLimits>& GetRiskLimits() const {
         return mCommon.risk;
     }
-    // [risk.<strategy>] tables by strategy name.
+    // [risk.<name>] tables by strategy name (or slot label in [[strategies]]
+    // mode).
     const std::map<std::string, trading::RiskLimits>& GetRiskOverrides() const {
         return mCommon.strategy_risk;
     }
-    // The limits for one strategy: [risk] with that strategy's overrides laid
-    // over it. Absent when neither sets a limit.
+    // The limits for one strategy or slot label: [risk] with its overrides
+    // laid over it. Absent when neither sets a limit.
     std::optional<trading::RiskLimits> GetRiskLimits(
         const std::string& strategy) const;
     const trading::PaperOptions& GetPaperOptions() const {
         return mCommon.paper;
     }
     const StrategyParams& GetStrategyParams() const { return mCommon.strategy; }
+    const std::vector<StrategySpec>& GetStrategies() const {
+        return mCommon.strategies;
+    }
+    bool HasMultiStrategies() const { return !mCommon.strategies.empty(); }
     const RecordingOptions& GetRecording() const { return mCommon.recording; }
     const HttpOptions& GetHttp() const { return mCommon.http; }
     const AlertSettings& GetAlerts() const { return mCommon.alerts; }

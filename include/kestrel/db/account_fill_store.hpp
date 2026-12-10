@@ -233,13 +233,14 @@ types::Result<types::Timestamp> SyncStart(
     const std::vector<types::Symbol>& symbols, types::Timestamp first_since,
     const std::stop_token& stop = {});
 
-// Brings `store` up to date with `venue`'s fills for `symbols`: GetFills from
-// SyncStart, saved under venue.Name(), then MarkSynced through the time the
-// fetch started (by `clock`). Run it again to top up; every run is
-// incremental. If `stop` is requested, remaining pages and batches are cut
-// off without calling MarkSynced. A caller that fetches the fills anyway can
-// fetch from SyncStart (or earlier) itself, Save them and MarkSynced, instead
-// of fetching twice.
+// Brings `store` up to date with `venue`'s fills for `symbols`
+// (GetFillsForSymbols from SyncStart, so extra `[general] symbols` beyond a
+// multi-slot venue's active set are fetched too), saved under venue.Name(),
+// then MarkSynced through the time the fetch started (by `clock`). Run it
+// again to top up; every run is incremental. If `stop` is requested, remaining
+// pages and batches are cut off without calling MarkSynced. A caller that
+// fetches the fills anyway can fetch from SyncStart (or earlier) itself, Save
+// them and MarkSynced, instead of fetching twice.
 types::Result<FillSync> SyncAccountFills(
     trading::TradingVenue& venue, AccountFillStore& store,
     const std::vector<types::Symbol>& symbols, types::Timestamp first_since,

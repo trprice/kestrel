@@ -1,10 +1,15 @@
 #include "kestrel/strategy/runner.hpp"
 
 #include <algorithm>
+#include <random>
 
 #include "kestrel/data/recent_bars.hpp"
 #include "kestrel/strategy/orders.hpp"
 #include "kestrel/strategy/run_recorder.hpp"
+#include "kestrel/strategy/state_store.hpp"
+#include "kestrel/trading/binanceus_trading_venue.hpp"
+#include "kestrel/trading/client_order_id.hpp"
+#include "kestrel/trading/kraken_trading_venue.hpp"
 #include "kestrel/trading/order_latency.hpp"
 #include "kestrel/trading/order_recovery.hpp"
 #include "kestrel/trading/paper_trading_venue.hpp"
@@ -220,6 +225,11 @@ class TimedVenue final : public trading::TradingVenue {
         types::Timestamp since, const std::stop_token& stop) override {
         return mVenue->GetFillsUntilStopped(since, stop);
     }
+    types::Result<std::vector<types::Fill>> GetFillsForSymbols(
+        std::span<const types::Symbol> symbols, types::Timestamp since,
+        const std::stop_token& stop = {}) override {
+        return mVenue->GetFillsForSymbols(symbols, since, stop);
+    }
     types::Result<std::vector<types::Position>> GetPositions() override {
         return mVenue->GetPositions();
     }
@@ -294,6 +304,36 @@ class TimedVenue final : public trading::TradingVenue {
     const bool mWrapsRiskGate;
 };
 
+std::string RandomTag4() {
+    static constexpr char kAlphabet[] = "abcdefghijklmnopqrstuvwxyz0123456789";
+    std::random_device device;
+    std::uniform_int_distribution<int> pick(0, sizeof kAlphabet - 2);
+    std::string tag;
+    tag.reserve(4);
+    for (int i = 0; i < 4; ++i) {
+        tag += kAlphabet[pick(device)];
+    }
+    return tag;
+}
+
+bool HasAnyRiskOverride(const trading::RiskLimits& limits) {
+    return limits.max_order_notional.has_value() ||
+           limits.max_position_notional.has_value() ||
+           limits.max_total_notional.has_value() ||
+           limits.max_symbol_share.has_value() ||
+           limits.max_open_orders.has_value() ||
+           limits.max_orders_per_minute.has_value() ||
+           limits.max_daily_loss.has_value() ||
+           limits.max_orders_per_day.has_value() ||
+           limits.max_consecutive_losses.has_value() ||
+           limits.max_drawdown.has_value() ||
+           limits.max_drawdown_close.has_value() ||
+           limits.max_loss_per_position.has_value() ||
+           !limits.allowed_symbols.empty() ||
+           limits.max_price_age.has_value() ||
+           limits.max_quote_age.has_value();
+}
+
 }  // namespace
 
 // Passes everything to the venue it wraps and remembers the orders that were
@@ -316,6 +356,10 @@ class OrderTracker : public trading::TradingVenue {
         std::optional<Decimal> limit_price;
         std::optional<Decimal> stop_price;
         std::optional<Decimal> average_fill_price;
+        std::optional<Decimal> reference_price;
+        std::optional<Decimal> oco_reserve_price;
+        std::uint64_t oco_group = 0;
+        std::uint64_t placement_seq = 0;
         types::Timestamp created_time;
     };
     struct Seen {
@@ -328,6 +372,8 @@ class OrderTracker : public trading::TradingVenue {
         std::uint64_t synthetic_id = 0;
         bool from_overdue_fill = false;
         OrderMeta meta;
+        bool venue_closed = false;
+        Decimal venue_filled{};
     };
     struct MissingOrder {
         std::size_t polls = 0;
@@ -411,6 +457,8 @@ class OrderTracker : public trading::TradingVenue {
     };
 
     using OrderCallback = std::function<void(const types::RecordedOrder&)>;
+    using PriceLookup =
+        std::function<std::optional<Decimal>(const types::Symbol&)>;
     using ReleaseHoldCallback =
         std::function<void(const types::Symbol&, std::uint64_t)>;
 
@@ -451,6 +499,373 @@ class OrderTracker : public trading::TradingVenue {
         mBeforeOrder = std::move(callback);
     }
 
+    static std::string NormSymbol(std::string_view symbol) {
+        if (symbol.empty()) {
+            return {};
+        }
+        const std::string raw(symbol);
+        return types::NormalizeSymbol(raw).value_or(raw);
+    }
+    static std::string OrderKey(std::string_view symbol,
+                                const std::string& order_id) {
+        return NormSymbol(symbol) + '\n' + order_id;
+    }
+    template <typename Map>
+    static auto FindOrder(Map& map, std::string_view symbol,
+                          const std::string& order_id) {
+        auto it = map.find(OrderKey(symbol, order_id));
+        if (it != map.end()) {
+            return it;
+        }
+        if (!symbol.empty()) {
+            return map.find(OrderKey({}, order_id));
+        }
+        const std::string suffix = '\n' + order_id;
+        for (auto m = map.begin(); m != map.end(); ++m) {
+            if (m->first.ends_with(suffix)) {
+                return m;
+            }
+        }
+        return map.end();
+    }
+
+    bool AllowsShort() const { return mAllowShort; }
+
+    void SetDefaultQuoteAsset(std::string quote_asset) {
+        std::lock_guard lock(mMutex);
+        mDefaultQuoteAsset = std::move(quote_asset);
+    }
+
+    void SetPriceLookup(PriceLookup lookup) {
+        std::lock_guard lock(mMutex);
+        mPriceLookup = std::move(lookup);
+    }
+
+    void SetStartingPositions(const std::vector<types::Position>& positions) {
+        std::lock_guard lock(mMutex);
+        mStartingHeld.clear();
+        for (const auto& pos : positions) {
+            mStartingHeld[NormSymbol(pos.symbol)] += pos.quantity;
+        }
+    }
+
+    void AddOwnedClientIdPrefix(std::string prefix) {
+        if (prefix.empty()) {
+            return;
+        }
+        std::lock_guard lock(mMutex);
+        mOwnedPrefixes.insert(std::move(prefix));
+    }
+
+    std::optional<types::Symbol> SymbolForOrder(
+        const std::string& order_id) const {
+        if (order_id.empty()) {
+            return std::nullopt;
+        }
+        std::lock_guard lock(mMutex);
+        if (const auto it = FindOrder(mActive, {}, order_id);
+            it != mActive.end() && !it->second.symbol.empty()) {
+            return it->second.symbol;
+        }
+        if (const auto it = FindOrder(mKnown, {}, order_id);
+            it != mKnown.end() && !it->second.symbol.empty()) {
+            return it->second.symbol;
+        }
+        if (const auto it = FindOrder(mAwaitingFill, {}, order_id);
+            it != mAwaitingFill.end() && !it->second.symbol.empty()) {
+            return it->second.symbol;
+        }
+        return std::nullopt;
+    }
+
+    // Quote cash held back for open and unanswered buys, by quote asset.
+    // `unpriced` names a quote asset with a buy no price is known for (a
+    // market buy before any quote, bar or fill): its size in cash is unknown,
+    // so the overlay treats all of that asset as spoken for until it resolves
+    // rather than letting another slot spend it.
+    struct QuoteReservations {
+        std::map<std::string, Decimal> amounts;
+        std::set<std::string> unpriced;
+    };
+
+    // With `only`, just the buys on those (normalized) symbols: one slot's
+    // own reserve, R_i(Q).
+    QuoteReservations ReservedQuoteCash(
+        const std::set<types::Symbol>* only = nullptr) const {
+        struct LogicalBuy {
+            types::Symbol symbol;
+            bool is_market = false;
+            Decimal remaining_qty;
+            std::optional<Decimal> fixed_price;
+            std::optional<Decimal> fallback_ref;
+            std::uint64_t seq = 0;
+        };
+        struct OcoGroupAcc {
+            types::Symbol symbol;
+            Decimal max_qty;
+            Decimal sum_filled;
+            std::optional<Decimal> max_price;
+            std::uint64_t min_seq = 0;
+        };
+
+        std::vector<LogicalBuy> buys;
+        std::string default_quote;
+        PriceLookup price_lookup;
+        {
+            std::lock_guard lock(mMutex);
+            default_quote = mDefaultQuoteAsset;
+            price_lookup = mPriceLookup;
+
+            std::map<std::string, std::size_t> oco_index;
+            std::vector<OcoGroupAcc> oco_groups;
+            std::vector<std::pair<bool, std::size_t>> sequence;
+
+            const auto add_max_opt = [](std::optional<Decimal>& acc,
+                                        const std::optional<Decimal>& cand) {
+                if (cand && cand->Sign() > 0) {
+                    acc = acc ? std::max(*acc, *cand) : *cand;
+                }
+            };
+
+            const auto collect_meta = [&](const OrderMeta& meta,
+                                          const Decimal& leg_filled) {
+                if (meta.side != types::Side::kBuy ||
+                    meta.quantity.Sign() <= 0) {
+                    return;
+                }
+                std::string oco_key;
+                if (meta.oco_group != 0) {
+                    oco_key = "g:" + std::to_string(meta.oco_group);
+                } else if (!meta.oco_id.empty()) {
+                    oco_key = "id:" + meta.symbol + '\n' + meta.oco_id;
+                }
+                if (!oco_key.empty()) {
+                    auto [it, inserted] =
+                        oco_index.try_emplace(oco_key, oco_groups.size());
+                    if (inserted) {
+                        oco_groups.push_back(OcoGroupAcc{
+                            meta.symbol, Decimal(), Decimal(), std::nullopt,
+                            meta.placement_seq});
+                        sequence.emplace_back(true, it->second);
+                    }
+                    OcoGroupAcc& g = oco_groups[it->second];
+                    if (g.symbol.empty()) {
+                        g.symbol = meta.symbol;
+                    }
+                    if (g.min_seq == 0 ||
+                        (meta.placement_seq != 0 &&
+                         meta.placement_seq < g.min_seq)) {
+                        g.min_seq = meta.placement_seq;
+                    }
+                    g.max_qty = std::max(g.max_qty, meta.quantity);
+                    g.sum_filled += std::max(Decimal(), leg_filled);
+                    add_max_opt(g.max_price, meta.oco_reserve_price);
+                    add_max_opt(g.max_price, meta.limit_price);
+                    add_max_opt(g.max_price, meta.stop_price);
+                    return;
+                }
+                const Decimal rem =
+                    std::max(Decimal(), meta.quantity - leg_filled);
+                if (rem.Sign() <= 0) {
+                    return;
+                }
+                LogicalBuy lb;
+                lb.symbol = meta.symbol;
+                lb.remaining_qty = rem;
+                lb.seq = meta.placement_seq;
+                if (meta.type == types::OrderType::kLimit) {
+                    lb.fixed_price = meta.limit_price;
+                } else if (meta.type == types::OrderType::kStop) {
+                    lb.fixed_price = meta.stop_price;
+                } else if (meta.type == types::OrderType::kMarket) {
+                    lb.is_market = true;
+                    lb.fallback_ref = meta.reference_price
+                                          ? meta.reference_price
+                                          : meta.average_fill_price;
+                } else {
+                    lb.fixed_price = meta.limit_price ? meta.limit_price
+                                                      : meta.stop_price;
+                }
+                sequence.emplace_back(false, buys.size());
+                buys.push_back(std::move(lb));
+            };
+
+            for (const auto& [key, seen] : mActive) {
+                (void)key;
+                if (seen.synthetic_id != 0 || seen.venue_closed ||
+                    !types::IsActive(seen.state)) {
+                    continue;
+                }
+                const Decimal filled = std::max(
+                    {seen.filled, seen.venue_filled,
+                     DeliveredFilledLocked(seen.symbol, seen.order_id)});
+                if (only && !only->contains(NormSymbol(seen.meta.symbol))) {
+                    continue;
+                }
+                collect_meta(seen.meta, filled);
+            }
+            for (const auto& [id, entry] : mUnanswered) {
+                (void)id;
+                if (entry.synthetic_id != 0) {
+                    continue;
+                }
+                for (const auto& leg : entry.legs) {
+                    if (leg.resolved ||
+                        (only &&
+                         !only->contains(NormSymbol(leg.meta.symbol)))) {
+                        continue;
+                    }
+                    const Decimal filled =
+                        leg.meta.order_id.empty()
+                            ? Decimal()
+                            : DeliveredFilledLocked(leg.meta.symbol,
+                                                    leg.meta.order_id);
+                    collect_meta(leg.meta, filled);
+                }
+            }
+
+            std::vector<LogicalBuy> ordered;
+            ordered.reserve(sequence.size());
+            for (const auto& [is_oco, idx] : sequence) {
+                if (is_oco) {
+                    const OcoGroupAcc& g = oco_groups[idx];
+                    const Decimal rem =
+                        std::max(Decimal(), g.max_qty - g.sum_filled);
+                    if (rem.Sign() > 0) {
+                        ordered.push_back(LogicalBuy{g.symbol, false, rem,
+                                                     g.max_price, std::nullopt,
+                                                     g.min_seq});
+                    }
+                } else {
+                    ordered.push_back(std::move(buys[idx]));
+                }
+            }
+
+            if (mAllowShort && !ordered.empty()) {
+                std::ranges::stable_sort(ordered, {}, &LogicalBuy::seq);
+                std::map<types::Symbol, Decimal> short_room;
+                for (const auto& item : ordered) {
+                    if (short_room.contains(item.symbol)) {
+                        continue;
+                    }
+                    Decimal net;
+                    if (const auto s = mStartingHeld.find(item.symbol);
+                        s != mStartingHeld.end()) {
+                        net += s->second;
+                    }
+                    if (const auto d = mDeliveredHeld.find(item.symbol);
+                        d != mDeliveredHeld.end()) {
+                        net += d->second;
+                    }
+                    short_room[item.symbol] =
+                        net.Sign() < 0 ? -net : Decimal();
+                }
+                buys.clear();
+                for (auto& item : ordered) {
+                    Decimal& room = short_room[item.symbol];
+                    if (room.Sign() > 0) {
+                        const Decimal covered =
+                            std::min(item.remaining_qty, room);
+                        item.remaining_qty -= covered;
+                        room -= covered;
+                    }
+                    if (item.remaining_qty.Sign() > 0) {
+                        buys.push_back(std::move(item));
+                    }
+                }
+            } else {
+                buys = std::move(ordered);
+            }
+        }
+
+        QuoteReservations reserved;
+        if (buys.empty()) {
+            return reserved;
+        }
+        std::map<types::Symbol, std::optional<Decimal>> looked_up;
+        for (const auto& buy : buys) {
+            std::optional<Decimal> price;
+            if (buy.is_market) {
+                auto [it, inserted] = looked_up.try_emplace(buy.symbol);
+                if (inserted && price_lookup) {
+                    it->second = price_lookup(buy.symbol);
+                }
+                price = (it->second && it->second->Sign() > 0)
+                            ? it->second
+                            : buy.fallback_ref;
+            } else {
+                price = buy.fixed_price;
+            }
+            const std::string quote = QuoteAsset(buy.symbol, default_quote);
+            if (quote.empty()) {
+                continue;
+            }
+            if (!price || price->Sign() <= 0) {
+                reserved.unpriced.insert(quote);
+                continue;
+            }
+            reserved.amounts[quote] += buy.remaining_qty * (*price);
+        }
+        return reserved;
+    }
+
+    types::Result<std::vector<types::Balance>> GetEffectiveBalances() {
+        // Reserves first: a buy that fills between the two reads is then
+        // both still reserved and already paid for (free cash under-counted
+        // until the next read), never neither (over-counted).
+        const auto reserved = ReservedQuoteCash();
+        auto balances = mVenue->GetBalances();
+        if (!balances) {
+            return balances;
+        }
+        if (reserved.amounts.empty() && reserved.unpriced.empty()) {
+            return balances;
+        }
+        for (auto& bal : *balances) {
+            if (reserved.unpriced.contains(bal.asset)) {
+                bal.available = Decimal();
+                bal.locked = std::max(bal.locked, bal.total);
+                continue;
+            }
+            const auto it = reserved.amounts.find(bal.asset);
+            if (it == reserved.amounts.end() || it->second.Sign() <= 0) {
+                continue;
+            }
+            const Decimal uncapped =
+                std::max(Decimal(), bal.total - it->second);
+            const Decimal a_eff = std::min(bal.available, uncapped);
+            bal.available = a_eff;
+            bal.locked =
+                std::max(bal.locked, std::max(Decimal(), bal.total - a_eff));
+        }
+        return balances;
+    }
+
+    // The symbol of an order this tracker knows (active or awaiting an
+    // answer), by venue order ID.
+    std::optional<types::Symbol> KnownSymbolOf(
+        const std::string& order_id) const {
+        if (order_id.empty()) {
+            return std::nullopt;
+        }
+        std::lock_guard lock(mMutex);
+        for (const auto& [key, seen] : mActive) {
+            (void)key;
+            if (seen.order_id == order_id) {
+                return seen.symbol;
+            }
+        }
+        for (const auto& [id, entry] : mUnanswered) {
+            (void)id;
+            for (const auto& leg : entry.legs) {
+                if (leg.meta.order_id == order_id) {
+                    return leg.meta.symbol;
+                }
+            }
+        }
+        return std::nullopt;
+    }
+
     bool IsEntryHeld(const types::Symbol& symbol) const {
         const types::Symbol norm = NormSymbol(symbol);
         std::lock_guard lock(mMutex);
@@ -469,6 +884,9 @@ class OrderTracker : public trading::TradingVenue {
             !allowed) {
             return std::unexpected(allowed.error());
         }
+        const std::optional<Decimal> ref_price =
+            request.side == types::Side::kBuy ? LookupPrice(norm)
+                                              : std::nullopt;
         if (!request.client_order_id.empty()) {
             mOrders->RememberClientId(request.client_order_id);
         }
@@ -485,7 +903,8 @@ class OrderTracker : public trading::TradingVenue {
                               trading::BuildPendingPlacement(norm_req,
                                                              mClock()));
                 if (pending) {
-                    RecordUnanswered(std::move(*pending), ack.error(), false);
+                    RecordUnanswered(std::move(*pending), ack.error(), false,
+                                     ref_price, std::nullopt);
                 }
             }
             return ack;
@@ -510,10 +929,12 @@ class OrderTracker : public trading::TradingVenue {
         meta.quantity = request.quantity;
         meta.limit_price = request.limit_price;
         meta.stop_price = request.stop_price;
+        meta.reference_price = ref_price;
         meta.created_time = placed_at;
         OrderCallback on_order;
         {
             std::lock_guard lock(mMutex);
+            meta.placement_seq = ++mNextPlacementSeq;
             RememberKnownLocked(key, norm, request.quantity, local_now);
             if (types::IsActive(ack->state)) {
                 mActive[key] =
@@ -540,7 +961,9 @@ class OrderTracker : public trading::TradingVenue {
             types::RecordedOrder recorded;
             recorded.venue = std::string(mVenue->Name());
             recorded.order_id = ack->order_id;
-            recorded.client_order_id = ack->client_order_id;
+            recorded.client_order_id = !ack->client_order_id.empty()
+                                           ? ack->client_order_id
+                                           : request.client_order_id;
             recorded.symbol = norm;
             recorded.side = request.side;
             recorded.type = request.type;
@@ -559,6 +982,11 @@ class OrderTracker : public trading::TradingVenue {
             !allowed) {
             return std::unexpected(allowed.error());
         }
+        const std::optional<Decimal> oco_reserve =
+            request.side == types::Side::kBuy
+                ? std::optional<Decimal>(
+                      std::max(request.limit_price, request.stop_price))
+                : std::nullopt;
         auto ack = mVenue->PlaceOco(request);
         if (!ack) {
             if (!trading::IsAckMismatch(ack.error()) &&
@@ -572,7 +1000,8 @@ class OrderTracker : public trading::TradingVenue {
                               trading::BuildPendingOcoPlacement(norm_req,
                                                                 mClock()));
                 if (pending) {
-                    RecordUnanswered(std::move(*pending), ack.error(), true);
+                    RecordUnanswered(std::move(*pending), ack.error(), true,
+                                     std::nullopt, oco_reserve);
                 }
             }
             return ack;
@@ -590,6 +1019,8 @@ class OrderTracker : public trading::TradingVenue {
         OrderCallback on_order;
         {
             std::lock_guard lock(mMutex);
+            const std::uint64_t oco_group = ++mNextOcoGroup;
+            const std::uint64_t placement_seq = ++mNextPlacementSeq;
             for (const auto& [leg, type] : legs) {
                 if (leg->order_id.empty()) {
                     continue;
@@ -609,6 +1040,9 @@ class OrderTracker : public trading::TradingVenue {
                 } else {
                     meta.stop_price = request.stop_price;
                 }
+                meta.oco_reserve_price = oco_reserve;
+                meta.oco_group = oco_group;
+                meta.placement_seq = placement_seq;
                 meta.created_time =
                     leg->time != types::Timestamp{} ? leg->time : now;
                 if (types::IsActive(leg->state)) {
@@ -656,10 +1090,27 @@ class OrderTracker : public trading::TradingVenue {
     }
     types::Result<trading::CancelOutcome> CancelOrder(
         const std::string& order_id) override {
-        return mVenue->CancelOrder(order_id);
+        auto res = mVenue->CancelOrder(order_id);
+        if (res && (*res == trading::CancelOutcome::kCancelled ||
+                    *res == trading::CancelOutcome::kAlreadyClosed ||
+                    *res == trading::CancelOutcome::kAlreadyFilled)) {
+            std::lock_guard lock(mMutex);
+            MarkVenueClosedLocked(order_id);
+        }
+        return res;
     }
     types::Result<std::vector<std::string>> CancelAll() override {
-        return mVenue->CancelAll();
+        auto res = mVenue->CancelAll();
+        if (res) {
+            std::lock_guard lock(mMutex);
+            // Only what the venue says it cancelled: an order it skipped or
+            // failed to cancel still rests and keeps its reserve until an
+            // update or poll closes it.
+            for (const auto& id : *res) {
+                MarkVenueClosedLocked(id);
+            }
+        }
+        return res;
     }
     types::Result<std::vector<types::OrderStatus>> GetOpenOrders() override {
         return mVenue->GetOpenOrders();
@@ -680,6 +1131,11 @@ class OrderTracker : public trading::TradingVenue {
         types::Timestamp since, const std::stop_token& stop) override {
         return mVenue->GetFillsUntilStopped(since, stop);
     }
+    types::Result<std::vector<types::Fill>> GetFillsForSymbols(
+        std::span<const types::Symbol> symbols, types::Timestamp since,
+        const std::stop_token& stop = {}) override {
+        return mVenue->GetFillsForSymbols(symbols, since, stop);
+    }
     types::Result<std::vector<types::Position>> GetPositions() override {
         return mVenue->GetPositions();
     }
@@ -697,7 +1153,17 @@ class OrderTracker : public trading::TradingVenue {
         return mVenue->ClientOrderIdPrefix();
     }
     bool OwnsClientOrderId(std::string_view client_order_id) const override {
-        return mVenue->OwnsClientOrderId(client_order_id);
+        if (mVenue->OwnsClientOrderId(client_order_id)) {
+            return true;
+        }
+        if (client_order_id.empty()) {
+            return false;
+        }
+        std::lock_guard lock(mMutex);
+        return std::ranges::any_of(
+            mOwnedPrefixes, [client_order_id](const std::string& prefix) {
+                return client_order_id.starts_with(prefix);
+            });
     }
     bool ReportsPendingPlacements() const override { return true; }
     std::optional<trading::PendingPlacement> LastPendingPlacement()
@@ -897,36 +1363,6 @@ class OrderTracker : public trading::TradingVenue {
         return mVenue->ClosingPosition(symbol);
     }
 
-    static std::string NormSymbol(std::string_view symbol) {
-        if (symbol.empty()) {
-            return {};
-        }
-        const std::string raw(symbol);
-        return types::NormalizeSymbol(raw).value_or(raw);
-    }
-    static std::string OrderKey(std::string_view symbol,
-                                const std::string& order_id) {
-        return NormSymbol(symbol) + '\n' + order_id;
-    }
-    template <typename Map>
-    static auto FindOrder(Map& map, std::string_view symbol,
-                          const std::string& order_id) {
-        auto it = map.find(OrderKey(symbol, order_id));
-        if (it != map.end()) {
-            return it;
-        }
-        if (!symbol.empty()) {
-            return map.find(OrderKey({}, order_id));
-        }
-        const std::string suffix = '\n' + order_id;
-        for (auto m = map.begin(); m != map.end(); ++m) {
-            if (m->first.ends_with(suffix)) {
-                return m;
-            }
-        }
-        return map.end();
-    }
-
     // Enqueues a real polled `status` when it is ahead of what was last seen
     // for an active tracked order; updates `Seen` on delivery in TakePolled.
     bool QueuePolled(const types::OrderStatus& status, PollGuard& guard) {
@@ -1067,9 +1503,17 @@ class OrderTracker : public trading::TradingVenue {
                 const bool added_awaiting =
                     !had_awaiting && mAwaitingFill.contains(key);
                 mActive[key] =
-                    Seen{status.order_id, norm, types::OrderState::kNew,
-                         Decimal(),       true, 0,
-                         0,               false, leg.meta};
+                    Seen{status.order_id,
+                         norm,
+                         types::OrderState::kNew,
+                         Decimal(),
+                         true,
+                         0,
+                         0,
+                         false,
+                         leg.meta,
+                         !types::IsActive(status.state),
+                         status.filled_quantity};
                 mQueuedPolled[key].push_back(0);
                 RollbackEntry rb;
                 rb.key = key;
@@ -1307,6 +1751,9 @@ class OrderTracker : public trading::TradingVenue {
                             it->second.meta.symbol = sym;
                             it->second.state = status.state;
                             it->second.filled = status.filled_quantity;
+                            it->second.venue_filled =
+                                std::max(it->second.venue_filled,
+                                         status.filled_quantity);
                             it->second.pending_initial = false;
                         } else {
                             ReleaseCloseHoldsToVecLocked(it->first, releases);
@@ -1418,6 +1865,9 @@ class OrderTracker : public trading::TradingVenue {
                             it->second.meta.symbol = sym;
                             it->second.state = status.state;
                             it->second.filled = status.filled_quantity;
+                            it->second.venue_filled =
+                                std::max(it->second.venue_filled,
+                                         status.filled_quantity);
                             it->second.pending_initial = false;
                         } else {
                             ReleaseCloseHoldsToVecLocked(it->first, releases);
@@ -1440,6 +1890,11 @@ class OrderTracker : public trading::TradingVenue {
             return;
         }
         const types::Symbol norm = NormSymbol(status.symbol);
+        const std::optional<Decimal> ref_price =
+            (types::IsActive(status.state) &&
+             status.side == types::Side::kBuy)
+                ? LookupPrice(norm)
+                : std::nullopt;
         mOrders->RememberOrder(status.order_id, norm);
         if (!status.client_order_id.empty()) {
             mOrders->RememberClientId(status.client_order_id);
@@ -1465,6 +1920,8 @@ class OrderTracker : public trading::TradingVenue {
             meta.limit_price = status.limit_price;
             meta.stop_price = status.stop_price;
             meta.average_fill_price = status.average_fill_price;
+            meta.reference_price = ref_price;
+            meta.placement_seq = ++mNextPlacementSeq;
             meta.created_time = created_at;
             mActive.try_emplace(key, Seen{status.order_id, norm, status.state,
                                           status.filled_quantity, false, 0,
@@ -1663,6 +2120,7 @@ class OrderTracker : public trading::TradingVenue {
                     meta.quantity = claimed->request.quantity;
                     meta.limit_price = claimed->request.limit_price;
                     meta.stop_price = claimed->request.stop_price;
+                    meta.placement_seq = ++mNextPlacementSeq;
                     meta.created_time = claimed->placed_at;
 
                     const Decimal after_fill = fill.quantity;
@@ -1675,10 +2133,17 @@ class OrderTracker : public trading::TradingVenue {
                             u_it->second.pending.symbol;
                         const std::uint64_t pid = claimed->placement_id;
                         if (claimed->leg_index < u_it->second.legs.size()) {
-                            u_it->second.legs[claimed->leg_index].resolved =
-                                true;
-                            u_it->second.legs[claimed->leg_index]
-                                .meta.order_id = fill.order_id;
+                            auto& u_leg =
+                                u_it->second.legs[claimed->leg_index];
+                            u_leg.resolved = true;
+                            u_leg.meta.order_id = fill.order_id;
+                            meta.reference_price = u_leg.meta.reference_price;
+                            meta.oco_reserve_price =
+                                u_leg.meta.oco_reserve_price;
+                            meta.oco_group = u_leg.meta.oco_group;
+                            if (u_leg.meta.placement_seq != 0) {
+                                meta.placement_seq = u_leg.meta.placement_seq;
+                            }
                         }
                         const bool all_resolved = std::ranges::all_of(
                             u_it->second.legs,
@@ -1756,6 +2221,15 @@ class OrderTracker : public trading::TradingVenue {
     }
 
    private:
+    std::optional<Decimal> LookupPrice(const types::Symbol& norm) const {
+        PriceLookup fn;
+        {
+            std::lock_guard lock(mMutex);
+            fn = mPriceLookup;
+        }
+        return fn ? fn(norm) : std::nullopt;
+    }
+
     void BeforeOrder() {
         std::function<void()> before;
         {
@@ -2012,7 +2486,9 @@ class OrderTracker : public trading::TradingVenue {
     }
 
     void RecordUnanswered(trading::PendingPlacement pending,
-                          const types::Error& err, bool is_oco) {
+                          const types::Error& err, bool is_oco,
+                          const std::optional<Decimal>& ref_price,
+                          const std::optional<Decimal>& oco_reserve) {
         const types::Symbol norm = NormSymbol(pending.symbol);
         pending.symbol = norm;
         if (pending.placed_at == types::Timestamp{}) {
@@ -2034,6 +2510,8 @@ class OrderTracker : public trading::TradingVenue {
             meta.quantity = leg.request.quantity;
             meta.limit_price = leg.request.limit_price;
             meta.stop_price = leg.request.stop_price;
+            meta.reference_price = ref_price;
+            meta.oco_reserve_price = oco_reserve;
             meta.created_time = pending.placed_at;
             entry.legs.push_back(UnansweredLeg{std::move(meta), false});
         }
@@ -2046,6 +2524,16 @@ class OrderTracker : public trading::TradingVenue {
         }
         {
             std::lock_guard lock(mMutex);
+            const std::uint64_t placement_seq = ++mNextPlacementSeq;
+            for (auto& leg : entry.legs) {
+                leg.meta.placement_seq = placement_seq;
+            }
+            if (is_oco && !entry.legs.empty()) {
+                const std::uint64_t oco_group = ++mNextOcoGroup;
+                for (auto& leg : entry.legs) {
+                    leg.meta.oco_group = oco_group;
+                }
+            }
             mHeldEntries[norm].insert(id);
             mUnanswered[id] = std::move(entry);
             log_copy = mLog;
@@ -2063,6 +2551,38 @@ class OrderTracker : public trading::TradingVenue {
                 "entries on {} while checking the venue",
                 types::ToString(side), qty.ToString(), norm, err.ToString(),
                 norm);
+        }
+    }
+
+    void MarkVenueClosedLocked(const std::string& order_id) {
+        if (order_id.empty()) {
+            return;
+        }
+        std::set<std::uint64_t> oco_groups;
+        std::set<std::pair<types::Symbol, std::string>> oco_ids;
+        for (auto& [key, seen] : mActive) {
+            (void)key;
+            if (seen.order_id == order_id) {
+                seen.venue_closed = true;
+                if (seen.meta.oco_group != 0) {
+                    oco_groups.insert(seen.meta.oco_group);
+                }
+                if (!seen.meta.oco_id.empty()) {
+                    oco_ids.emplace(seen.symbol, seen.meta.oco_id);
+                }
+            }
+        }
+        if (oco_groups.empty() && oco_ids.empty()) {
+            return;
+        }
+        for (auto& [key, seen] : mActive) {
+            (void)key;
+            if ((seen.meta.oco_group != 0 &&
+                 oco_groups.contains(seen.meta.oco_group)) ||
+                (!seen.meta.oco_id.empty() &&
+                 oco_ids.contains({seen.symbol, seen.meta.oco_id}))) {
+                seen.venue_closed = true;
+            }
         }
     }
 
@@ -2292,11 +2812,380 @@ class OrderTracker : public trading::TradingVenue {
              std::vector<std::pair<types::Symbol, std::uint64_t>>>
         mHoldReleaseOnClose;
     std::map<types::Symbol, Decimal> mDeliveredHeld;
+    std::map<types::Symbol, Decimal> mStartingHeld;
+    std::string mDefaultQuoteAsset = "USD";
+    PriceLookup mPriceLookup;
+    std::uint64_t mNextOcoGroup = 0;
+    std::uint64_t mNextPlacementSeq = 0;
+    std::set<std::string> mOwnedPrefixes;
     std::map<std::string, KnownOrder> mKnown;
     std::deque<std::string> mKnownOrder;
     std::map<std::string, AwaitingFill> mAwaitingFill;
     std::map<std::string, RecentFills> mRecentFillOrders;
     std::deque<std::string> mRecentFillOrderQueue;
+};
+
+class Runner::ScopedVenue final : public trading::TradingVenue {
+   public:
+    ScopedVenue(std::shared_ptr<OrderTracker> tracker, std::string label,
+                bool multi_slot, bool venue_stamps_run_id,
+                std::optional<std::int64_t> run_id, std::string tag4,
+                std::shared_ptr<std::atomic<std::uint64_t>> next_seq)
+        : mTracker(std::move(tracker)),
+          mLabel(std::move(label)),
+          mMultiSlot(multi_slot),
+          mVenueStampsRunId(venue_stamps_run_id),
+          mRunId(run_id),
+          mTag4(std::move(tag4)),
+          mNextSeq(std::move(next_seq)) {}
+
+    void SetNormSymbols(std::set<types::Symbol> norm_symbols) {
+        std::lock_guard lock(mSymbolsMutex);
+        mNormSymbols = std::move(norm_symbols);
+    }
+
+    // Refuses every new order from here on (cancels still go through): the
+    // slot's strategy threw, so its state can no longer be trusted. Works with
+    // or without a risk gate.
+    void Halt(std::string reason) {
+        std::lock_guard lock(mSymbolsMutex);
+        if (!mHaltReason) {
+            mHaltReason = std::move(reason);
+        }
+    }
+
+    std::string_view Name() const override { return mTracker->Name(); }
+
+    types::Result<types::OrderAcknowledgement> PlaceOrder(
+        const types::OrderRequest& request) override {
+        if (auto ok = CheckPlacement(request.symbol); !ok) {
+            return std::unexpected(ok.error());
+        }
+        // Multi-slot only: each slot's own run_id on venues that do not stamp
+        // it themselves. A single strategy's IDs are left as they were.
+        if (mMultiSlot && request.client_order_id.empty() && mRunId &&
+            *mRunId > 0 && mNextSeq && !mVenueStampsRunId) {
+            types::OrderRequest stamped = request;
+            const std::uint64_t seq =
+                mNextSeq->fetch_add(1, std::memory_order_relaxed);
+            stamped.client_order_id =
+                trading::FormatRunClientOrderIdPrefix(*mRunId, mTag4) +
+                std::to_string(seq);
+            return mTracker->PlaceOrder(stamped);
+        }
+        return mTracker->PlaceOrder(request);
+    }
+
+    types::Result<types::OcoAcknowledgement> PlaceOco(
+        const types::OcoRequest& request) override {
+        if (auto ok = CheckPlacement(request.symbol); !ok) {
+            return std::unexpected(ok.error());
+        }
+        return mTracker->PlaceOco(request);
+    }
+
+    // In a multi-slot session a slot cannot cancel an order the runner knows
+    // to be on another slot's symbol. An order the runner does not know goes
+    // through: the venue answers for it.
+    types::Result<trading::CancelOutcome> CancelOrder(
+        const std::string& order_id) override {
+        if (mMultiSlot) {
+            if (const auto symbol = mTracker->KnownSymbolOf(order_id);
+                symbol && !OwnsSymbol(*symbol)) {
+                return NotThisSlots(order_id);
+            }
+        }
+        return mTracker->CancelOrder(order_id);
+    }
+
+    types::Result<std::vector<std::string>> CancelAll() override {
+        if (!mMultiSlot) {
+            return mTracker->CancelAll();
+        }
+        auto open = mTracker->GetOpenOrders();
+        if (!open) {
+            return std::unexpected(open.error());
+        }
+        std::vector<std::string> cancelled;
+        std::optional<types::Error> first_error;
+        for (const auto& order : *open) {
+            if (!OwnsSymbol(order.symbol)) {
+                continue;
+            }
+            auto res = mTracker->CancelOrder(order.order_id);
+            if (!res) {
+                if (res.error().category == ErrorCategory::kNotFound) {
+                    continue;
+                }
+                if (!first_error) {
+                    first_error = res.error();
+                }
+                continue;
+            }
+            if (*res == trading::CancelOutcome::kCancelled) {
+                cancelled.push_back(order.order_id);
+            }
+        }
+        if (first_error) {
+            return std::unexpected(std::move(*first_error));
+        }
+        return cancelled;
+    }
+
+    types::Result<std::vector<types::OrderStatus>> GetOpenOrders() override {
+        auto open = mTracker->GetOpenOrders();
+        if (!open || !mMultiSlot) {
+            return open;
+        }
+        std::erase_if(*open, [this](const types::OrderStatus& order) {
+            return !OwnsSymbol(order.symbol);
+        });
+        return open;
+    }
+
+    // Reads, in a multi-slot session, see only this slot's symbols: another
+    // slot's order is kNotFound, and its fills and positions are left out.
+    types::Result<types::OrderStatus> GetOrder(
+        const std::string& order_id) override {
+        auto order = mTracker->GetOrder(order_id);
+        if (order && mMultiSlot && !OwnsSymbol(order->symbol)) {
+            return NotThisSlots(order_id);
+        }
+        return order;
+    }
+
+    types::Result<types::OrderStatus> GetOrder(
+        std::string_view symbol, std::string_view order_id) override {
+        if (mMultiSlot && !OwnsSymbol(symbol)) {
+            return NotThisSlots(std::string(order_id));
+        }
+        return mTracker->GetOrder(symbol, order_id);
+    }
+
+    types::Result<std::vector<types::Fill>> GetFills(
+        types::Timestamp since) override {
+        return OwnFills(mTracker->GetFills(since));
+    }
+
+    types::Result<std::vector<types::Fill>> GetFillsUntilStopped(
+        types::Timestamp since, const std::stop_token& stop) override {
+        return OwnFills(mTracker->GetFillsUntilStopped(since, stop));
+    }
+
+    types::Result<std::vector<types::Fill>> GetFillsForSymbols(
+        std::span<const types::Symbol> symbols, types::Timestamp since,
+        const std::stop_token& stop = {}) override {
+        return OwnFills(mTracker->GetFillsForSymbols(symbols, since, stop));
+    }
+
+    types::Result<std::vector<types::Position>> GetPositions() override {
+        auto positions = mTracker->GetPositions();
+        if (positions && mMultiSlot) {
+            std::erase_if(*positions, [this](const types::Position& p) {
+                return !OwnsSymbol(p.symbol);
+            });
+        }
+        return positions;
+    }
+
+    types::Result<std::vector<types::Balance>> GetBalances() override {
+        return mTracker->GetEffectiveBalances();
+    }
+
+    // Liveness and catch-up updates name no symbol and always pass.
+    types::Result<std::unique_ptr<data::Subscription>> StreamExecutions(
+        trading::ExecutionCallback callback) override {
+        if (!mMultiSlot) {
+            return mTracker->StreamExecutions(std::move(callback));
+        }
+        return mTracker->StreamExecutions(
+            [this, callback = std::move(callback)](
+                const trading::ExecutionUpdate& update) {
+                if ((update.fill && !OwnsSymbol(update.fill->symbol)) ||
+                    (update.order && !OwnsSymbol(update.order->symbol))) {
+                    return;
+                }
+                callback(update);
+            });
+    }
+
+    bool HasSharedAccountFills() const override {
+        return mTracker->HasSharedAccountFills();
+    }
+
+    std::string ClientOrderIdPrefix() const override {
+        if (mMultiSlot && mRunId && *mRunId > 0 && !mVenueStampsRunId) {
+            return trading::FormatRunClientOrderIdPrefix(*mRunId, mTag4);
+        }
+        return mTracker->ClientOrderIdPrefix();
+    }
+
+    bool OwnsClientOrderId(std::string_view client_order_id) const override {
+        return mTracker->OwnsClientOrderId(client_order_id);
+    }
+
+    bool ReportsPendingPlacements() const override {
+        return mTracker->ReportsPendingPlacements();
+    }
+
+    std::optional<trading::PendingPlacement> LastPendingPlacement()
+        const override {
+        return mTracker->LastPendingPlacement();
+    }
+
+    types::Result<trading::PendingLookupResult> LookupPendingPlacement(
+        const trading::PendingPlacement& pending) override {
+        return mTracker->LookupPendingPlacement(pending);
+    }
+
+    void ClaimPendingOrder(const std::string& order_id,
+                           const std::string& client_order_id = {},
+                           const std::string& oco_id = {}) override {
+        mTracker->ClaimPendingOrder(order_id, client_order_id, oco_id);
+    }
+
+    bool ClosingPosition(const types::Symbol& symbol) const override {
+        return mTracker->ClosingPosition(symbol);
+    }
+
+   private:
+    bool OwnsSymbol(std::string_view symbol) const {
+        if (symbol.empty()) {
+            return false;
+        }
+        const types::Symbol norm = OrderTracker::NormSymbol(symbol);
+        std::lock_guard lock(mSymbolsMutex);
+        return mNormSymbols.contains(norm);
+    }
+
+    // A halted slot places nothing; in a multi-slot session a slot places
+    // only on its own symbols, whatever the risk gate allows.
+    types::Result<void> CheckPlacement(std::string_view symbol) const {
+        {
+            std::lock_guard lock(mSymbolsMutex);
+            if (mHaltReason) {
+                return MakeError(ErrorCategory::kRejected,
+                                 "slot '" + mLabel +
+                                     "' is halted: " + *mHaltReason);
+            }
+        }
+        if (mMultiSlot && !OwnsSymbol(symbol)) {
+            return MakeError(ErrorCategory::kRejected,
+                             "slot '" + mLabel + "' does not trade " +
+                                 std::string(symbol));
+        }
+        return {};
+    }
+
+    std::unexpected<types::Error> NotThisSlots(
+        const std::string& order_id) const {
+        return std::unexpected(
+            MakeError(ErrorCategory::kNotFound,
+                      "order " + order_id + " is not slot '" + mLabel + "''s")
+                .error());
+    }
+
+    types::Result<std::vector<types::Fill>> OwnFills(
+        types::Result<std::vector<types::Fill>> fills) const {
+        if (fills && mMultiSlot) {
+            std::erase_if(*fills, [this](const types::Fill& f) {
+                return !OwnsSymbol(f.symbol);
+            });
+        }
+        return fills;
+    }
+
+    const std::shared_ptr<OrderTracker> mTracker;
+    const std::string mLabel;
+    const bool mMultiSlot;
+    const bool mVenueStampsRunId;
+    const std::optional<std::int64_t> mRunId;
+    const std::string mTag4;
+    const std::shared_ptr<std::atomic<std::uint64_t>> mNextSeq;
+    mutable std::mutex mSymbolsMutex;
+    std::set<types::Symbol> mNormSymbols;
+    std::optional<std::string> mHaltReason;  // under mSymbolsMutex
+};
+
+class Runner::SlotContext final : public Context {
+   public:
+    SlotContext(Runner& runner, StrategySlot& slot)
+        : mRunner(runner), mSlot(slot) {}
+
+    types::Timestamp Now() const override { return mRunner.Now(); }
+    trading::TradingVenue& Venue() override { return *mSlot.venue; }
+    types::Result<types::SymbolInfo> SymbolInfo(
+        const types::Symbol& symbol) override {
+        return mRunner.SymbolInfo(symbol);
+    }
+    std::span<const types::Bar> Bars(
+        const types::Symbol& symbol,
+        types::Timeframe timeframe) const override {
+        const auto all = mRunner.Bars(symbol, timeframe);
+        const std::size_t cap =
+            std::max<std::size_t>(mSlot.needs.warmup_bars, 1);
+        return all.size() <= cap ? all : all.subspan(all.size() - cap);
+    }
+    bool MarketOpen() const override { return mRunner.MarketOpen(); }
+    StateStore* State() override { return mSlot.state.get(); }
+    std::optional<types::MarketHours::Session> CurrentOrNextSession()
+        const override {
+        return mRunner.CurrentOrNextSession();
+    }
+    void TrackOrder(const types::OrderStatus& order) override {
+        mRunner.TrackOrder(order);
+    }
+    const LogContext& Log() const override { return mSlot.log; }
+    // R_i(Q): the overlay's reserve for this slot's symbols alone.
+    types::Result<types::Decimal> OwnBuyReserve(
+        const std::string& quote_asset) override {
+        const auto reserved =
+            mRunner.mTracker->ReservedQuoteCash(&mSlot.norm_symbols);
+        if (reserved.unpriced.contains(quote_asset)) {
+            return MakeError(ErrorCategory::kNotFound,
+                             "an open " + quote_asset + " buy has no price");
+        }
+        const auto it = reserved.amounts.find(quote_asset);
+        return it == reserved.amounts.end() ? Decimal() : it->second;
+    }
+
+   private:
+    Runner& mRunner;
+    StrategySlot& mSlot;
+};
+
+struct Runner::RecorderRouter {
+    struct Target {
+        std::weak_ptr<RunRecorder> recorder;
+        std::optional<std::int64_t> run_id;
+    };
+
+    std::mutex mutex;
+    std::map<types::Symbol, Target> by_symbol;
+    Target fallback;
+
+    void Route(const types::RecordedOrder& order) {
+        std::shared_ptr<RunRecorder> rec;
+        std::optional<std::int64_t> run_id;
+        {
+            std::lock_guard lock(mutex);
+            const types::Symbol norm = OrderTracker::NormSymbol(order.symbol);
+            if (const auto it = by_symbol.find(norm); it != by_symbol.end()) {
+                rec = it->second.recorder.lock();
+                run_id = it->second.run_id;
+            } else {
+                rec = fallback.recorder.lock();
+                run_id = fallback.run_id;
+            }
+        }
+        if (rec) {
+            types::RecordedOrder copy = order;
+            if (!copy.run_id && run_id) {
+                copy.run_id = run_id;
+            }
+            rec->NoteOrder(copy);
+        }
+    }
 };
 
 Runner::Runner(std::shared_ptr<data::DataSource> data_source,
@@ -2305,37 +3194,137 @@ Runner::Runner(std::shared_ptr<data::DataSource> data_source,
                std::function<types::Timestamp()> clock)
     : mData(std::move(data_source)),
       mHours(mData->Hours()),
-      mVenue(std::move(venue)),
-      mStrategy(std::move(strategy)),
+      mClientTag4(RandomTag4()),
+      mNextClientSeq(std::make_shared<std::atomic<std::uint64_t>>(1)),
       mOptions(std::move(options)),
       mOnLoopTurn(mOptions.on_loop_turn),
       mMaxIdleSleep(mOptions.max_idle_sleep),
       mClock(std::move(clock)),
-      mLog(mOptions.log.Strategy().empty()
-               ? mOptions.log.WithStrategy(mStrategy->Name())
+      mLog(mOptions.log.Strategy().empty() && strategy
+               ? mOptions.log.WithStrategy(strategy->Name())
                : mOptions.log) {
+    StrategySlot slot;
+    slot.label = strategy ? std::string(strategy->Name()) : std::string();
+    slot.strategy = std::move(strategy);
+    slot.trade_log = mOptions.trade_log;
+    slot.log = mLog;
+    mSlots.push_back(std::move(slot));
+    InitVenuesAndSlots(std::move(venue));
+}
+
+Runner::Runner(std::shared_ptr<data::DataSource> data_source,
+               std::shared_ptr<trading::TradingVenue> venue,
+               std::vector<RunnerSlot> slots, RunnerOptions options,
+               std::function<types::Timestamp()> clock)
+    : mData(std::move(data_source)),
+      mHours(mData->Hours()),
+      mMultiSlot(true),
+      mClientTag4(RandomTag4()),
+      mNextClientSeq(std::make_shared<std::atomic<std::uint64_t>>(1)),
+      mOptions(std::move(options)),
+      mOnLoopTurn(mOptions.on_loop_turn),
+      mMaxIdleSleep(mOptions.max_idle_sleep),
+      mClock(std::move(clock)),
+      mLog(mOptions.log) {
+    mSlots.reserve(slots.size());
+    for (auto& in : slots) {
+        StrategySlot slot;
+        slot.label = !in.label.empty()
+                         ? std::move(in.label)
+                         : (in.strategy ? std::string(in.strategy->Name())
+                                        : std::string());
+        slot.strategy = std::move(in.strategy);
+        slot.risk_overrides = std::move(in.risk_overrides);
+        slot.trade_log = std::move(in.trade_log);
+        slot.log = slot.label.empty() ? mOptions.log
+                                      : mOptions.log.WithStrategy(slot.label);
+        mSlots.push_back(std::move(slot));
+    }
+    if (mLog.Strategy().empty()) {
+        if (mSlots.size() == 1 && !mSlots[0].label.empty()) {
+            mLog = mLog.WithStrategy(mSlots[0].label);
+        } else {
+            mLog = mLog.WithStrategy("runner");
+        }
+    }
+    if (mSlots.size() == 1 && !mSlots[0].trade_log && mOptions.trade_log) {
+        mSlots[0].trade_log = mOptions.trade_log;
+    }
+    InitVenuesAndSlots(std::move(venue));
+}
+
+void Runner::InitVenuesAndSlots(
+    std::shared_ptr<trading::TradingVenue> raw_venue) {
+    mRawVenue = raw_venue;
+    mVenue = std::move(raw_venue);
     mPaper = std::dynamic_pointer_cast<trading::PaperTradingVenue>(mVenue);
     const bool is_paper = mPaper != nullptr || mVenue->Name() == "paper";
     if (!is_paper) {
         mOrderLatency = std::make_shared<trading::OrderLatencyStats>();
         mLiveSkewSampling = std::make_shared<std::atomic<bool>>(false);
     }
+
+    if (!mOptions.default_quote_asset.empty()) {
+        mDefaultQuoteAsset = mOptions.default_quote_asset;
+    } else if (mOptions.risk && !mOptions.risk->default_quote_asset.empty()) {
+        mDefaultQuoteAsset = mOptions.risk->default_quote_asset;
+    } else if (mPaper && !mPaper->DefaultQuoteAsset().empty()) {
+        mDefaultQuoteAsset = mPaper->DefaultQuoteAsset();
+    } else {
+        mDefaultQuoteAsset = "USD";
+    }
+
+    const bool any_slot_risk =
+        std::ranges::any_of(mSlots, [](const StrategySlot& s) {
+            return HasAnyRiskOverride(s.risk_overrides);
+        });
+    const bool any_trade_log =
+        std::ranges::any_of(mSlots, [](const StrategySlot& s) {
+            return s.trade_log != nullptr;
+        });
+    const bool build_gate = mOptions.risk.has_value() || any_slot_risk;
+
     const auto fee_prices =
-        (mOptions.risk || mOptions.trade_log)
+        (build_gate || any_trade_log)
             ? std::make_shared<FeePriceCache>(mData, mClock)
             : nullptr;
     const auto fee_notices =
-        (mOptions.risk || mOptions.trade_log)
+        (build_gate || any_trade_log)
             ? std::make_shared<trading::PnlTracker::UnpricedFeeNotices>()
             : nullptr;
-    if (mOptions.risk) {
+
+    if (build_gate) {
         if (mOrderLatency) {
             mVenue = std::make_shared<TimedVenue>(
                 mVenue, mOrderLatency, mLiveSkewSampling, mOptions.steady_clock,
                 mClock, /*wraps_risk_gate=*/false);
         }
-        mGate = std::make_shared<trading::RiskGatedVenue>(
-            mVenue, *mOptions.risk, mClock, mHours);
+        trading::RiskLimits base_risk =
+            mOptions.risk.value_or(trading::RiskLimits{});
+        if (!mOptions.risk) {
+            base_risk.default_quote_asset = mDefaultQuoteAsset;
+            if (mPaper && mPaper->AllowsShort()) {
+                base_risk.shorts = true;
+            }
+        }
+        if (mMultiSlot || any_slot_risk) {
+            std::vector<trading::SlotRiskConfig> slot_configs;
+            slot_configs.reserve(mSlots.size());
+            for (auto& slot : mSlots) {
+                std::vector<types::Symbol> syms;
+                if (slot.strategy) {
+                    syms = slot.strategy->Needs().symbols;
+                }
+                slot_configs.push_back(trading::SlotRiskConfig{
+                    slot.label, std::move(syms), slot.risk_overrides});
+            }
+            mGate = std::make_shared<trading::RiskGatedVenue>(
+                mVenue, std::move(base_risk), std::move(slot_configs), mClock,
+                mHours);
+        } else {
+            mGate = std::make_shared<trading::RiskGatedVenue>(
+                mVenue, std::move(base_risk), mClock, mHours);
+        }
         mGate->SetSymbolInfo([data = mData](const types::Symbol& symbol) {
             return data->GetSymbolInfo(symbol);
         });
@@ -2362,6 +3351,10 @@ Runner::Runner(std::shared_ptr<data::DataSource> data_source,
                              (mPaper && mPaper->AllowsShort());
     mTracker = std::make_shared<OrderTracker>(
         mVenue, mGate ? mGate->Orders() : nullptr, mClock, allow_short, mLog);
+    mTracker->SetDefaultQuoteAsset(mDefaultQuoteAsset);
+    mTracker->SetPriceLookup([this](const types::Symbol& symbol) {
+        return CurrentPriceFor(symbol);
+    });
     if (mGate) {
         const std::weak_ptr<trading::RiskGatedVenue> weak_gate = mGate;
         mTracker->SetReleaseHoldCallback(
@@ -2372,33 +3365,60 @@ Runner::Runner(std::shared_ptr<data::DataSource> data_source,
             });
     }
     mVenue = mTracker;
-    if (mOptions.trade_log) {
-        mRecorder = std::make_shared<RunRecorder>(mOptions.trade_log,
-                                                  mOptions.pnl_interval, mLog);
-        if (mOptions.risk) {
-            mRecorder->SetDefaultQuoteAsset(mOptions.risk->default_quote_asset);
+
+    const bool venue_stamps_run_id =
+        dynamic_cast<trading::BinanceUSTradingVenue*>(mRawVenue.get()) !=
+            nullptr ||
+        dynamic_cast<trading::KrakenTradingVenue*>(mRawVenue.get()) != nullptr;
+
+    if (any_trade_log) {
+        mRecorderRouter = std::make_shared<RecorderRouter>();
+    }
+    for (auto& slot : mSlots) {
+        if (slot.trade_log) {
+            slot.run_id = slot.trade_log->RunId();
+            if (slot.run_id && *slot.run_id > 0) {
+                mTracker->AddOwnedClientIdPrefix(
+                    trading::FormatRunClientOrderIdPrefix(*slot.run_id,
+                                                          mClientTag4));
+            }
+            slot.recorder = std::make_shared<RunRecorder>(
+                slot.trade_log, mOptions.pnl_interval, slot.log);
+            slot.recorder->SetDefaultQuoteAsset(mDefaultQuoteAsset);
+            slot.recorder->SetPriceLookup(
+                [fee_prices](const types::Symbol& symbol) {
+                    return fee_prices->Lookup(symbol);
+                },
+                fee_notices);
+            if (!mRecorder) {
+                mRecorder = slot.recorder;
+                mRecorder->RecordLatency(mOptions.latency_interval,
+                                         mOptions.latency_source);
+                if (mOrderLatency || mOptions.order_latency_source) {
+                    const auto stats = mOrderLatency;
+                    mRecorder->RecordOrderLatency(
+                        mOptions.latency_interval,
+                        mOptions.order_latency_source
+                            ? mOptions.order_latency_source
+                            : [stats] { return stats->TakeWindow(); });
+                }
+                mRecorder->SyncAccountFills(mOptions.account_sync_interval,
+                                            mOptions.account_sync);
+            }
+            if (!mMultiSlot && mRecorderRouter) {
+                mRecorderRouter->fallback = {slot.recorder, slot.run_id};
+            }
         }
-        mRecorder->SetPriceLookup(
-            [fee_prices](const types::Symbol& symbol) {
-                return fee_prices->Lookup(symbol);
-            },
-            fee_notices);
-        mRecorder->RecordLatency(mOptions.latency_interval,
-                                 mOptions.latency_source);
-        if (mOrderLatency || mOptions.order_latency_source) {
-            const auto stats = mOrderLatency;
-            mRecorder->RecordOrderLatency(
-                mOptions.latency_interval,
-                mOptions.order_latency_source
-                    ? mOptions.order_latency_source
-                    : [stats] { return stats->TakeWindow(); });
-        }
-        mRecorder->SyncAccountFills(mOptions.account_sync_interval,
-                                    mOptions.account_sync);
-        const std::weak_ptr<RunRecorder> weak_recorder = mRecorder;
-        auto note_order = [weak_recorder](const types::RecordedOrder& order) {
-            if (auto recorder = weak_recorder.lock()) {
-                recorder->NoteOrder(order);
+        slot.venue = std::make_shared<ScopedVenue>(
+            mTracker, slot.label, mMultiSlot, venue_stamps_run_id,
+            slot.run_id, mClientTag4, mNextClientSeq);
+        slot.context = std::make_unique<SlotContext>(*this, slot);
+    }
+    if (mRecorderRouter) {
+        const std::weak_ptr<RecorderRouter> weak_router = mRecorderRouter;
+        auto note_order = [weak_router](const types::RecordedOrder& order) {
+            if (auto router = weak_router.lock()) {
+                router->Route(order);
             }
         };
         mTracker->SetOrderCallback(note_order);
@@ -2408,7 +3428,153 @@ Runner::Runner(std::shared_ptr<data::DataSource> data_source,
     }
 }
 
-Runner::~Runner() { StopPoller(); }
+Runner::~Runner() {
+    StopPoller();
+    if (mTracker) {
+        mTracker->SetPriceLookup(nullptr);
+        mTracker->SetBeforeOrderCallback(nullptr);
+    }
+}
+
+Runner::StrategySlot* Runner::FindSlot(std::string_view symbol) {
+    if (!symbol.empty()) {
+        const types::Symbol norm = OrderTracker::NormSymbol(symbol);
+        if (const auto it = mSymbolToSlot.find(norm);
+            it != mSymbolToSlot.end()) {
+            return &mSlots[it->second];
+        }
+    }
+    if (!mMultiSlot && mSlots.size() == 1) {
+        return &mSlots[0];
+    }
+    return nullptr;
+}
+
+const Runner::StrategySlot* Runner::FindSlot(std::string_view symbol) const {
+    if (!symbol.empty()) {
+        const types::Symbol norm = OrderTracker::NormSymbol(symbol);
+        if (const auto it = mSymbolToSlot.find(norm);
+            it != mSymbolToSlot.end()) {
+            return &mSlots[it->second];
+        }
+    }
+    if (!mMultiSlot && mSlots.size() == 1) {
+        return &mSlots[0];
+    }
+    return nullptr;
+}
+
+Runner::StrategySlot* Runner::FindSlotForOrder(std::string_view symbol,
+                                               const std::string& order_id) {
+    if (!symbol.empty()) {
+        if (auto* slot = FindSlot(symbol)) {
+            return slot;
+        }
+    }
+    if (const auto looked = mTracker->SymbolForOrder(order_id)) {
+        if (auto* slot = FindSlot(*looked)) {
+            return slot;
+        }
+    }
+    if (!mMultiSlot && mSlots.size() == 1) {
+        return &mSlots[0];
+    }
+    return nullptr;
+}
+
+bool Runner::AnyMayAdopt() const {
+    return std::ranges::any_of(mSlots, [](const StrategySlot& s) {
+        return s.strategy && s.strategy->MayAdopt();
+    });
+}
+
+bool Runner::AnyRecorder() const {
+    return std::ranges::any_of(mSlots, [](const StrategySlot& s) {
+        return s.recorder != nullptr;
+    });
+}
+
+void Runner::FlushRecorders() {
+    for (auto& slot : mSlots) {
+        if (slot.recorder) {
+            slot.recorder->Flush();
+        }
+    }
+}
+
+std::optional<types::Timestamp> Runner::NextTimer() const {
+    std::optional<types::Timestamp> earliest;
+    for (const auto& slot : mSlots) {
+        if (slot.faulted || !slot.next_timer) {
+            continue;
+        }
+        earliest = earliest ? std::min(*earliest, *slot.next_timer)
+                            : *slot.next_timer;
+    }
+    return earliest;
+}
+
+void Runner::RunHook(StrategySlot& slot, const char* hook,
+                     const std::function<void()>& call) {
+    if (slot.faulted || (mOptions.fail_on_hook_exception && mHookError)) {
+        return;
+    }
+    try {
+        call();
+    } catch (const std::exception& e) {
+        slot.log.Error("{} threw: {}", hook, e.what());
+        if (mOptions.fail_on_hook_exception) {
+            if (!mHookError) {
+                mHookError = MakeError(
+                                 ErrorCategory::kInternal,
+                                 "slot '" + slot.label + "' " + hook +
+                                     " threw: " + e.what())
+                                 .error();
+            }
+        } else {
+            FaultSlot(slot, hook, e.what());
+        }
+    } catch (...) {
+        slot.log.Error("{} threw a non-standard exception", hook);
+        if (mOptions.fail_on_hook_exception) {
+            if (!mHookError) {
+                mHookError = MakeError(ErrorCategory::kInternal,
+                                       "slot '" + slot.label + "' " + hook +
+                                           " threw a non-standard exception")
+                                 .error();
+            }
+        } else {
+            FaultSlot(slot, hook, "non-standard exception");
+        }
+    }
+}
+
+void Runner::FaultSlot(StrategySlot& slot, const char* hook,
+                       const std::string& detail) {
+    slot.faulted = true;
+    slot.next_timer.reset();
+    const std::string reason =
+        "slot '" + slot.label + "' " + hook + " threw: " + detail;
+    // The slot's own venue refuses new orders whether or not a risk gate is
+    // configured; the gate's halt also stops them at the account level.
+    if (slot.venue) {
+        slot.venue->Halt(reason);
+    }
+    if (mGate) {
+        for (const auto& sym : slot.symbols) {
+            mGate->HaltSymbol(sym, reason);
+        }
+    }
+    try {
+        CancelEntriesForSymbols(slot.symbols, slot.log,
+                                /*record_stop_dust=*/false);
+    } catch (const std::exception& e) {
+        slot.log.Error("entry cancel on faulted slot threw: {}", e.what());
+    } catch (...) {
+        slot.log.Error(
+            "entry cancel on faulted slot threw a non-standard exception");
+    }
+}
 
 void Runner::TrackOrder(const types::OrderStatus& order) {
     // An order the strategy takes over in OnStart that this run did not
@@ -2596,6 +3762,13 @@ std::span<const types::Bar> Runner::Bars(const types::Symbol& symbol,
                                          types::Timeframe timeframe) const {
     auto it = mBars.find({symbol, timeframe});
     if (it == mBars.end()) {
+        const types::Symbol norm =
+            types::NormalizeSymbol(symbol).value_or(symbol);
+        if (norm != symbol) {
+            it = mBars.find({norm, timeframe});
+        }
+    }
+    if (it == mBars.end()) {
         return {};
     }
     return it->second;
@@ -2612,35 +3785,213 @@ void Runner::Guarded(const char* hook, const std::function<void()>& call) {
 }
 
 types::Result<void> Runner::Begin() {
-    const Requirements requirements = mStrategy->Needs();
-    mSymbols = requirements.symbols;
-    if (mSymbols.size() == 1 && !mLog.Has("symbol")) {
-        mLog = mLog.With("symbol", mSymbols.front());
+    mHookError.reset();
+    if (mSlots.empty()) {
+        return MakeError(ErrorCategory::kInvalidArgument,
+                         "runner requires at least one strategy slot");
     }
-    mTracker->SetLog(mLog);
-    if (mRecorder) {
-        mRecorder->SetLog(mLog);
-    }
-    if (requirements.state) {
-        mState = mOptions.state_store;
-    }
-    mStrategyQuotes = requirements.quotes;
-    if (requirements.quotes) {
-        for (const auto& symbol : requirements.symbols) {
-            mLastQuote[symbol] = mClock();
+
+    mSymbols.clear();
+    mSymbolToSlot.clear();
+    mBars.clear();
+    mSeriesWindow.clear();
+    mLateBars.clear();
+    mLastQuote.clear();
+    mStaleQuotes.clear();
+    mGateStale.clear();
+    mState.reset();
+    mStrategyQuotes = false;
+    mWindowSize = 1;
+
+    std::set<std::string> seen_labels;
+    std::set<types::Symbol> seen_run_symbols;
+    std::map<std::string, std::size_t> base_owners;
+    std::vector<types::Timeframe> timeframes;
+    std::map<types::Timeframe, std::vector<types::Symbol>> tf_symbols;
+
+    for (std::size_t i = 0; i < mSlots.size(); ++i) {
+        StrategySlot& slot = mSlots[i];
+        slot.faulted = false;
+        slot.gate_adopted = false;
+        slot.next_timer.reset();
+        if (!slot.strategy) {
+            return MakeError(ErrorCategory::kInvalidArgument,
+                             "strategy slot '" + slot.label +
+                                 "' has a null strategy");
+        }
+        if (slot.label.empty()) {
+            slot.label = std::string(slot.strategy->Name());
+        }
+        if (mMultiSlot) {
+            if (slot.label.empty()) {
+                return MakeError(ErrorCategory::kInvalidArgument,
+                                 "strategy slot has an empty label");
+            }
+            if (!seen_labels.insert(slot.label).second) {
+                return MakeError(ErrorCategory::kInvalidArgument,
+                                 "duplicate strategy slot label '" +
+                                     slot.label + "'");
+            }
+        }
+        slot.needs = slot.strategy->Needs();
+        slot.symbols = slot.needs.symbols;
+        slot.norm_symbols.clear();
+
+        if (slot.symbols.empty()) {
+            return MakeError(ErrorCategory::kInvalidArgument,
+                             "strategy " + slot.label + " needs no symbols");
+        }
+        if (!slot.needs.quotes && slot.needs.bar_timeframes.empty()) {
+            return MakeError(
+                ErrorCategory::kInvalidArgument,
+                "strategy " + slot.label +
+                    " subscribes to neither quotes nor bars");
+        }
+
+        for (const auto& raw_sym : slot.symbols) {
+            const types::Symbol norm =
+                types::NormalizeSymbol(raw_sym).value_or(raw_sym);
+            slot.norm_symbols.insert(norm);
+            if (const auto [it, inserted] = mSymbolToSlot.try_emplace(norm, i);
+                !inserted && it->second != i) {
+                return MakeError(
+                    ErrorCategory::kInvalidArgument,
+                    "symbol " + norm + " is shared by strategy slots '" +
+                        mSlots[it->second].label + "' and '" + slot.label +
+                        "'");
+            }
+            if (const auto parts = types::SplitSymbol(norm)) {
+                if (const auto [bit, binserted] =
+                        base_owners.try_emplace(parts->base, i);
+                    !binserted && bit->second != i) {
+                    return MakeError(
+                        ErrorCategory::kInvalidArgument,
+                        "base asset " + parts->base +
+                            " is shared by strategy slots '" +
+                            mSlots[bit->second].label + "' and '" +
+                            slot.label + "'");
+                }
+            }
+            if (seen_run_symbols.insert(norm).second) {
+                mSymbols.push_back(raw_sym);
+            }
         }
     }
-    if (requirements.symbols.empty()) {
-        return MakeError(
-            ErrorCategory::kInvalidArgument,
-            "strategy " + std::string(mStrategy->Name()) + " needs no symbols");
+    // One slot's quote asset may not be another's base (ETH/BTC beside
+    // BTC/USD): that asset would be one slot's cash and the other's position
+    // at once, which neither the reserved-cash overlay nor CheckHoldings can
+    // tell apart.
+    for (std::size_t i = 0; mMultiSlot && i < mSlots.size(); ++i) {
+        for (const auto& norm : mSlots[i].norm_symbols) {
+            const auto parts = types::SplitSymbol(norm);
+            if (!parts) {
+                continue;
+            }
+            // A bare symbol (an equity) trades in the default quote asset.
+            const std::string quote = parts->quote.value_or(mDefaultQuoteAsset);
+            if (quote.empty()) {
+                continue;
+            }
+            if (const auto it = base_owners.find(quote);
+                it != base_owners.end() && it->second != i) {
+                return MakeError(ErrorCategory::kInvalidArgument,
+                                 "strategy slot '" + mSlots[i].label +
+                                     "' quotes in " + quote + ", which slot '" +
+                                     mSlots[it->second].label +
+                                     "' trades as a base asset");
+            }
+        }
     }
-    if (!requirements.quotes && requirements.bar_timeframes.empty()) {
-        return MakeError(ErrorCategory::kInvalidArgument,
-                         "strategy " + std::string(mStrategy->Name()) +
-                             " subscribes to neither quotes nor bars");
+
+    auto* binance_raw =
+        dynamic_cast<trading::BinanceUSTradingVenue*>(mRawVenue.get());
+    auto* kraken_raw =
+        dynamic_cast<trading::KrakenTradingVenue*>(mRawVenue.get());
+
+    if (mRecorderRouter) {
+        std::lock_guard lock(mRecorderRouter->mutex);
+        mRecorderRouter->by_symbol.clear();
     }
-    mWindowSize = std::max<std::size_t>(requirements.warmup_bars, 1);
+
+    for (std::size_t i = 0; i < mSlots.size(); ++i) {
+        StrategySlot& slot = mSlots[i];
+        if (slot.symbols.size() == 1 && !slot.log.Has("symbol")) {
+            slot.log = slot.log.With("symbol", slot.symbols.front());
+        }
+        if (!mMultiSlot && i == 0) {
+            mLog = slot.log;
+            mTracker->SetLog(mLog);
+        }
+        if (slot.recorder) {
+            slot.recorder->SetLog(slot.log);
+        }
+        if (slot.needs.state && mOptions.state_store) {
+            if (mMultiSlot) {
+                slot.state = std::make_shared<ScopedStateStore>(
+                    mOptions.state_store, "slot/" + slot.label + "/");
+            } else {
+                slot.state = mOptions.state_store;
+            }
+        } else {
+            slot.state.reset();
+        }
+        if (!mMultiSlot && i == 0) {
+            mState = slot.state;
+        }
+
+        slot.venue->SetNormSymbols(slot.norm_symbols);
+        if (slot.run_id && *slot.run_id > 0) {
+            for (const auto& sym : slot.symbols) {
+                if (mPaper) {
+                    mPaper->SetSymbolRunId(sym, *slot.run_id);
+                }
+                if (binance_raw) {
+                    binance_raw->SetSymbolRunId(sym, *slot.run_id);
+                }
+                if (kraken_raw) {
+                    kraken_raw->SetSymbolRunId(sym, *slot.run_id);
+                }
+            }
+        }
+        if (mRecorderRouter && slot.recorder) {
+            std::lock_guard lock(mRecorderRouter->mutex);
+            for (const auto& norm : slot.norm_symbols) {
+                mRecorderRouter->by_symbol[norm] = {slot.recorder, slot.run_id};
+            }
+        }
+
+        if (slot.needs.quotes) {
+            mStrategyQuotes = true;
+            const types::Timestamp now = mClock();
+            for (const auto& symbol : slot.symbols) {
+                mLastQuote[symbol] = now;
+            }
+        }
+
+        const std::size_t slot_win =
+            std::max<std::size_t>(slot.needs.warmup_bars, 1);
+        mWindowSize = std::max(mWindowSize, slot_win);
+        for (types::Timeframe tf : slot.needs.bar_timeframes) {
+            if (std::ranges::find(timeframes, tf) == timeframes.end()) {
+                timeframes.push_back(tf);
+            }
+            auto& syms = tf_symbols[tf];
+            for (const auto& sym : slot.symbols) {
+                if (std::ranges::find(syms, sym) == syms.end()) {
+                    syms.push_back(sym);
+                }
+                const types::Symbol norm =
+                    types::NormalizeSymbol(sym).value_or(sym);
+                mSeriesWindow[{sym, tf}] =
+                    std::max(mSeriesWindow[{sym, tf}], slot_win);
+                mSeriesWindow[{norm, tf}] =
+                    std::max(mSeriesWindow[{norm, tf}], slot_win);
+            }
+        }
+    }
+    if (mMultiSlot) {
+        mTracker->SetLog(mLog);
+    }
 
     // Each symbol's info, now rather than at its first order: an unknown
     // symbol stops the run before it starts (its bars and quotes would just
@@ -2648,20 +3999,22 @@ types::Result<void> Runner::Begin() {
     // failure (a timeout, say) only warns; the first order asks again.
     mSymbolInfos.clear();
     mStopDust.clear();
-    for (const auto& symbol : requirements.symbols) {
-        auto info = mData->GetSymbolInfo(symbol);
-        if (!info && info.error().category == ErrorCategory::kNotFound) {
-            types::Error error = info.error();
-            error.message = "strategy " + std::string(mStrategy->Name()) +
-                            ": " + symbol + ": " + error.message;
-            return std::unexpected(std::move(error));
-        }
-        if (!info) {
-            mLog.Warn("no symbol info for {} yet: {}", symbol,
-                      info.error().ToString());
-        } else {
-            mSymbolInfos[types::NormalizeSymbol(symbol).value_or(symbol)] =
-                *info;
+    for (const auto& slot : mSlots) {
+        for (const auto& symbol : slot.symbols) {
+            auto info = mData->GetSymbolInfo(symbol);
+            if (!info && info.error().category == ErrorCategory::kNotFound) {
+                types::Error error = info.error();
+                error.message = "strategy " + slot.label + ": " + symbol +
+                                ": " + error.message;
+                return std::unexpected(std::move(error));
+            }
+            if (!info) {
+                slot.log.Warn("no symbol info for {} yet: {}", symbol,
+                              info.error().ToString());
+            } else {
+                mSymbolInfos[types::NormalizeSymbol(symbol).value_or(symbol)] =
+                    *info;
+            }
         }
     }
 
@@ -2711,9 +4064,9 @@ types::Result<void> Runner::Begin() {
 
     // Subscribe before the warmup fetch so a bar that closes in between is
     // queued rather than lost; DeliverBar drops the overlap.
-    for (types::Timeframe timeframe : requirements.bar_timeframes) {
+    for (types::Timeframe timeframe : timeframes) {
         auto sub = mData->StreamBars(
-            requirements.symbols, timeframe,
+            tf_symbols[timeframe], timeframe,
             [this](const types::Symbol& symbol, types::Timeframe tf,
                    const types::Bar& bar) {
                 PushBar(BarEvent{symbol, tf, bar});
@@ -2733,18 +4086,15 @@ types::Result<void> Runner::Begin() {
     // trade against, and a loss limit and the recorded marks would be up to a
     // bar behind the market.
     const bool quote_stream =
-        requirements.quotes || mPaper || mGate || mRecorder;
+        mStrategyQuotes || mPaper || mGate || AnyRecorder();
     if (quote_stream) {
-        // Before the stream's thread starts, which notes each quote as it
-        // arrives (PushQuote), so a strategy slow to take them from the
-        // queue does not look like a stream down. Checked only in Run().
         if (mOptions.quote_stream_down > std::chrono::milliseconds::zero()) {
             mQuoteFeed = std::make_unique<data::FeedWatch>(
                 mOptions.quote_stream_down,
                 std::make_shared<const types::MarketHours>(mHours->Regular()));
         }
         auto sub = mData->StreamQuotes(
-            requirements.symbols, [this](const types::Quote& quote) {
+            mSymbols, [this](const types::Quote& quote) {
                 if (mQuoteFeed) {
                     if (const auto lasted = mQuoteFeed->Note(mClock())) {
                         mLog.Info(
@@ -2761,7 +4111,8 @@ types::Result<void> Runner::Begin() {
                 if (mPaper) {
                     mPaper->OnQuote(quote);
                 }
-                if (mStrategyQuotes || mGate || mRecorder || mOrderLatency ||
+                if (mStrategyQuotes || mGate || AnyRecorder() ||
+                    mOrderLatency ||
                     mOptions.clock_skew_warning >
                         std::chrono::milliseconds::zero()) {
                     PushQuote(quote);
@@ -2770,11 +4121,11 @@ types::Result<void> Runner::Begin() {
         if (!sub) {
             clear_subscriptions();
             types::Error error = sub.error();
-            if (!requirements.quotes) {
+            if (!mStrategyQuotes) {
                 error.message = std::string("quotes for ") +
-                                (mGate       ? "the risk gate"
-                                 : mRecorder ? "the recorded P&L"
-                                             : "the paper venue") +
+                                (mGate         ? "the risk gate"
+                                 : AnyRecorder() ? "the recorded P&L"
+                                                 : "the paper venue") +
                                 ": " + error.message;
             }
             return std::unexpected(std::move(error));
@@ -2787,7 +4138,7 @@ types::Result<void> Runner::Begin() {
         mSubscriptions.push_back(std::move(*sub));
     }
 
-    auto ready = Warmup(requirements);
+    auto ready = Warmup();
     if (!ready) {
         clear_subscriptions();
         return ready;
@@ -2798,35 +4149,37 @@ types::Result<void> Runner::Begin() {
         clear_subscriptions();
         return std::unexpected(basis.error());
     }
+    if (basis->venue_positions_loaded) {
+        mTracker->SetStartingPositions(basis->venue_positions);
+    } else if (mTracker->AllowsShort()) {
+        if (auto pos = mVenue->GetPositions()) {
+            mTracker->SetStartingPositions(*pos);
+        } else {
+            mTracker->SetStartingPositions({});
+        }
+    } else {
+        mTracker->SetStartingPositions({});
+    }
+
     if (mGate) {
-        // Losses are counted from here, from the positions the venue reports
-        // (none on spot), plus what the strategy adopts in OnStart
-        // (AdoptForGate): the gate limits only what the strategy holds, never
-        // coins the account had before the run that it does not claim.
-        // Boundary fill IDs already in the stored history are skipped. No
-        // order this run places can have filled before `since`, and only
-        // those count in the lead (not one the strategy adopts with
-        // TrackOrder), so reaching back kFillStartLead counts none twice.
         mGate->ResetDailyBaseline(basis->venue_positions, basis->since,
                                   basis->seen_fill_ids, kFillStartLead);
     }
-    // Before the holdings check below, which reuses the balances it reads.
     mPendingAdoption.reset();
     if (mGate) {
         mPendingAdoption = PrepareAdoption(*basis, quote_stream);
     }
-    if (mRecorder) {
+    if (AnyRecorder()) {
         for (const auto& [sym, mark] : basis->marks) {
             if (mark.fresh) {
-                mRecorder->NotePrice(sym, mark.price);
+                if (auto* slot = FindSlot(sym); slot && slot->recorder) {
+                    slot->recorder->NotePrice(sym, mark.price);
+                }
             }
         }
     }
 
     mRunStart = basis->since;
-    // A venue whose clock is behind ours can stamp a fill of an order placed
-    // just after the start before it; DeliverFill takes one only if its order
-    // is the run's.
     mFillWindowStart = mFillCursor = mMaxFillTime = mRunStart - kFillStartLead;
     mPublishedCursor = mFillCursor.time_since_epoch().count();
     mPendingUnverified.reset();
@@ -2843,26 +4196,33 @@ types::Result<void> Runner::Begin() {
         mSeenFills.emplace(id, basis->since);
     }
     mBaseAssets.clear();
+    mBaseToSlot.clear();
+    mBaseHasHeld.clear();
     mHoldingsStart.clear();
     mUnadoptedBase.clear();
     mNetBaseFills.clear();
     mHoldingsDriftStrikes.clear();
     mLastHoldingsCheck.reset();
     mHoldingsBaselineReady = false;
-    for (const auto& raw : mSymbols) {
-        const types::Symbol sym = types::NormalizeSymbol(raw).value_or(raw);
-        if (const auto parts = types::SplitSymbol(sym)) {
-            auto& entry = mBaseAssets[parts->base];
-            if (std::ranges::find(entry.symbols, sym) == entry.symbols.end()) {
-                entry.symbols.push_back(sym);
+    for (std::size_t i = 0; i < mSlots.size(); ++i) {
+        for (const auto& raw : mSlots[i].symbols) {
+            const types::Symbol sym = types::NormalizeSymbol(raw).value_or(raw);
+            if (const auto parts = types::SplitSymbol(sym)) {
+                auto& entry = mBaseAssets[parts->base];
+                if (std::ranges::find(entry.symbols, sym) ==
+                    entry.symbols.end()) {
+                    entry.symbols.push_back(sym);
+                }
+                entry.is_pair = entry.is_pair || parts->quote.has_value();
+                mBaseToSlot[parts->base] = i;
             }
-            entry.is_pair = entry.is_pair || parts->quote.has_value();
         }
     }
     bool pre_start_ok = false;
     if (mReconcileHoldings) {
         const bool need_shorts =
             (mOptions.risk && mOptions.risk->shorts) ||
+            (mGate && mGate->AllowsShort()) ||
             std::ranges::any_of(mBaseAssets, [](const auto& kv) {
                 return !kv.second.is_pair;
             });
@@ -2914,59 +4274,159 @@ types::Result<void> Runner::Begin() {
         // Pre-run startup calls (CancelAll) belong to no window or summary.
         mOrderLatency->Reset();
     }
-    if (mRecorder) {
-        mRecorder->Start(basis->positions, mClock());
+    const types::Timestamp rec_start = mClock();
+    for (auto& slot : mSlots) {
+        if (!slot.recorder) {
+            continue;
+        }
+        if (!mMultiSlot) {
+            slot.recorder->Start(basis->positions, rec_start);
+        } else {
+            std::vector<types::Position> slot_positions;
+            for (const auto& pos : basis->positions) {
+                const types::Symbol norm =
+                    types::NormalizeSymbol(pos.symbol).value_or(pos.symbol);
+                if (slot.norm_symbols.contains(norm)) {
+                    slot_positions.push_back(pos);
+                }
+            }
+            slot.recorder->Start(slot_positions, rec_start);
+        }
     }
+
     mBegun = true;
     if (mPendingAdoption) {
-        mTracker->SetBeforeOrderCallback([this] { AdoptForGate(); });
+        mTracker->SetBeforeOrderCallback([this] {
+            if (mCurrentOnStartSlot) {
+                AdoptForGateSlot(*mCurrentOnStartSlot);
+            }
+        });
     }
     mInOnStart = true;
-    Guarded("OnStart", [this] { mStrategy->OnStart(*this); });
+    for (std::size_t i = 0; i < mSlots.size(); ++i) {
+        StrategySlot& slot = mSlots[i];
+        mCurrentOnStartSlot = i;
+        std::optional<std::string> thrown;
+        try {
+            slot.strategy->OnStart(*slot.context);
+        } catch (const std::exception& e) {
+            slot.log.Error("OnStart threw: {}", e.what());
+            thrown = e.what();
+        } catch (...) {
+            slot.log.Error("OnStart threw a non-standard exception");
+            thrown = "non-standard exception";
+        }
+        if (thrown) {
+            for (std::size_t j = i; j < mSlots.size(); ++j) {
+                mSlots[j].faulted = true;
+            }
+            mInOnStart = false;
+            mCurrentOnStartSlot.reset();
+            mTracker->SetBeforeOrderCallback(nullptr);
+            mPendingAdoption.reset();
+            Guarded("the entry cancel", [this] {
+                CancelEntriesForSymbols(mSymbols, mLog,
+                                        /*record_stop_dust=*/false);
+            });
+            if (AnyRecorder()) {
+                PollFills();
+            }
+            {
+                std::lock_guard lock(mPollerMutex);
+                mStoppingExecutions = true;
+            }
+            clear_subscriptions();
+            {
+                std::lock_guard lock(mPollerMutex);
+                mSubscribingExecutions = false;
+                mStreamLive = false;
+                mLastStreamLive = {};
+                mLastStreamDown = {};
+                mLiveTransitionCatchUp = false;
+                mVenueCatchUp = false;
+            }
+            if (mLiveSkewSampling) {
+                mLiveSkewSampling->store(false, std::memory_order_relaxed);
+            }
+            const types::Timestamp fail_now = mClock();
+            for (auto& s : mSlots) {
+                if (s.recorder) {
+                    s.recorder->Finish(fail_now);
+                }
+            }
+            mBegun = false;
+            return MakeError(
+                ErrorCategory::kInternal,
+                "slot '" + slot.label + "' OnStart threw: " + *thrown);
+        }
+        if (mGate) {
+            AdoptForGateSlot(i);
+        }
+    }
     mInOnStart = false;
+    mCurrentOnStartSlot.reset();
     if (mGate) {
         mTracker->SetBeforeOrderCallback(nullptr);
         AdoptForGate();
     }
+
     if (mReconcileHoldings && pre_start_ok) {
-        if (const auto held = mStrategy->HeldPositions()) {
-            std::map<std::string, Decimal> adopted;
-            for (const auto& [raw_sym, qty] : *held) {
-                const types::Symbol sym =
-                    types::NormalizeSymbol(raw_sym).value_or(raw_sym);
-                if (const auto parts = types::SplitSymbol(sym)) {
-                    adopted[parts->base] += qty;
+        for (std::size_t i = 0; i < mSlots.size(); ++i) {
+            if (const auto held = mSlots[i].strategy->HeldPositions()) {
+                std::map<std::string, Decimal> adopted;
+                for (const auto& [raw_sym, qty] : *held) {
+                    const types::Symbol sym =
+                        types::NormalizeSymbol(raw_sym).value_or(raw_sym);
+                    if (const auto parts = types::SplitSymbol(sym)) {
+                        adopted[parts->base] += qty;
+                    }
                 }
-            }
-            for (const auto& [base, info] : mBaseAssets) {
-                (void)info;
-                mUnadoptedBase[base] = mHoldingsStart[base] - adopted[base];
+                for (const auto& [base, owner] : mBaseToSlot) {
+                    if (owner == i) {
+                        mUnadoptedBase[base] =
+                            mHoldingsStart[base] - adopted[base];
+                        mBaseHasHeld.insert(base);
+                    }
+                }
             }
         }
         mHoldingsBaselineReady = true;
     }
     StartSessions(mClock());
-    mTimerInterval = requirements.timer_interval;
-    if (mTimerInterval > std::chrono::milliseconds::zero()) {
-        mNextTimer = mClock() + mTimerInterval;
+    const types::Timestamp timer_now = mClock();
+    for (auto& slot : mSlots) {
+        slot.timer_interval = slot.needs.timer_interval;
+        if (slot.timer_interval > std::chrono::milliseconds::zero()) {
+            slot.next_timer = timer_now + slot.timer_interval;
+        } else {
+            slot.next_timer.reset();
+        }
     }
     return {};
 }
 
 void Runner::CheckTimer(types::Timestamp now) {
-    if (!mNextTimer) {
-        return;
+    for (auto& slot : mSlots) {
+        if (mOptions.fail_on_hook_exception && mHookError) {
+            return;
+        }
+        if (slot.faulted || !slot.next_timer) {
+            continue;
+        }
+        if (*slot.next_timer - now > slot.timer_interval) {
+            // The clock stepped back (NTP, a resumed VM): due an interval from
+            // now, not when the clock catches up.
+            slot.next_timer = now + slot.timer_interval;
+        }
+        if (now < *slot.next_timer) {
+            continue;
+        }
+        RunHook(slot, "OnTimer",
+                [&] { slot.strategy->OnTimer(*slot.context); });
+        if (!slot.faulted) {
+            slot.next_timer = mClock() + slot.timer_interval;
+        }
     }
-    if (*mNextTimer - now > mTimerInterval) {
-        // The clock stepped back (NTP, a resumed VM): due an interval from
-        // now, not when the clock catches up.
-        mNextTimer = now + mTimerInterval;
-    }
-    if (now < *mNextTimer) {
-        return;
-    }
-    Guarded("OnTimer", [this] { mStrategy->OnTimer(*this); });
-    mNextTimer = mClock() + mTimerInterval;  // an interval after it ran
 }
 
 void Runner::StartSessions(types::Timestamp now) {
@@ -3017,34 +4477,56 @@ void Runner::CheckSession(types::Timestamp now) {
         }
         if (!mOpenCalled && now >= mSession->start) {
             mOpenCalled = true;
-            Guarded("OnSessionOpen",
-                    [this] { mStrategy->OnSessionOpen(*this); });
+            for (auto& slot : mSlots) {
+                if (mOptions.fail_on_hook_exception && mHookError) {
+                    return;
+                }
+                if (!slot.faulted) {
+                    RunHook(slot, "OnSessionOpen", [&] {
+                        slot.strategy->OnSessionOpen(*slot.context);
+                    });
+                }
+            }
         }
         if (mOpenCalled && !mClosingCalled && now >= mSession->end - Lead()) {
             mClosingCalled = true;
             const auto close = mSession->end;
-            Guarded("OnSessionClosing", [this, close] {
-                mStrategy->OnSessionClosing(*this, close);
-            });
+            for (auto& slot : mSlots) {
+                if (mOptions.fail_on_hook_exception && mHookError) {
+                    return;
+                }
+                if (!slot.faulted) {
+                    RunHook(slot, "OnSessionClosing", [&] {
+                        slot.strategy->OnSessionClosing(*slot.context, close);
+                    });
+                }
+            }
         }
         return;
     }
 }
 
 void Runner::NoteQuote(const types::Symbol& symbol, types::Timestamp now) {
-    const auto it = mLastQuote.find(symbol);
+    auto it = mLastQuote.find(symbol);
     if (it == mLastQuote.end()) {
-        return;
+        const types::Symbol norm =
+            types::NormalizeSymbol(symbol).value_or(symbol);
+        it = mLastQuote.find(norm);
+        if (it == mLastQuote.end()) {
+            return;
+        }
     }
-    if (mGateStale.erase(symbol) > 0) {
-        mGate->SetQuotesStale(symbol, false);
-        mLog.Info("quotes for {} again; entries allowed", symbol);
+    const auto* slot = FindSlot(it->first);
+    const LogContext& log = (mMultiSlot && slot) ? slot->log : mLog;
+    if (mGateStale.erase(it->first) > 0) {
+        mGate->SetQuotesStale(it->first, false);
+        log.Info("quotes for {} again; entries allowed", it->first);
     }
-    if (mStaleQuotes.erase(symbol) > 0) {
-        mLog.Info("quotes for {} again, after {} s of open market", symbol,
-                  std::chrono::duration_cast<std::chrono::seconds>(
-                      mHours->OpenDuration(it->second, now))
-                      .count());
+    if (mStaleQuotes.erase(it->first) > 0) {
+        log.Info("quotes for {} again, after {} s of open market", it->first,
+                 std::chrono::duration_cast<std::chrono::seconds>(
+                     mHours->OpenDuration(it->second, now))
+                     .count());
     }
     it->second = now;
 }
@@ -3219,16 +4701,19 @@ void Runner::CheckQuoteFeeds(types::Timestamp now) {
         mOptions.stale_quote_warning > std::chrono::milliseconds::zero();
     // The gate's limits: a venue passed in already gated has no
     // mOptions.risk.
-    const auto pause = mGate ? mGate->MaxQuoteAge() : std::nullopt;
-    if (mLastQuote.empty() || (!warn && !pause) || !mHours->IsOpen(now)) {
+    const bool any_pause = mGate && mGate->HasMaxQuoteAge();
+    if (mLastQuote.empty() || (!warn && !any_pause) || !mHours->IsOpen(now)) {
         return;
     }
     // Only open time counts: quiet from the close to the open is normal.
     for (const auto& [symbol, last] : mLastQuote) {
         const auto quiet = mHours->OpenDuration(last, now);
+        const auto pause = mGate ? mGate->MaxQuoteAgeFor(symbol) : std::nullopt;
+        const auto* slot = FindSlot(symbol);
+        const LogContext& log = (mMultiSlot && slot) ? slot->log : mLog;
         if (pause && quiet >= *pause && mGateStale.insert(symbol).second) {
             mGate->SetQuotesStale(symbol, true);
-            mLog.Warn(
+            log.Warn(
                 "no quote for {} for {} s of open market; the risk gate "
                 "refuses new positions in it until quotes return",
                 symbol,
@@ -3237,7 +4722,7 @@ void Runner::CheckQuoteFeeds(types::Timestamp now) {
         }
         if (warn && quiet >= mOptions.stale_quote_warning &&
             mStaleQuotes.insert(symbol).second) {
-            mLog.Warn(
+            log.Warn(
                 "no quote for {} for {} s of open market; the feed may be "
                 "stale",
                 symbol,
@@ -3377,13 +4862,17 @@ EntryCancels EntriesToCancel(
     std::map<std::string, Decimal> kept_for_base;
     std::vector<types::Symbol> seen;
     for (const types::Symbol& symbol : symbols) {
-        if (std::ranges::find(seen, symbol) != seen.end()) {
+        const types::Symbol norm_sym =
+            types::NormalizeSymbol(symbol).value_or(symbol);
+        if (std::ranges::find(seen, norm_sym) != seen.end()) {
             continue;
         }
-        seen.push_back(symbol);
+        seen.push_back(norm_sym);
         std::vector<const types::OrderStatus*> orders;
         for (const auto& order : open) {
-            if (order.symbol == symbol) {
+            const types::Symbol order_norm =
+                types::NormalizeSymbol(order.symbol).value_or(order.symbol);
+            if (order_norm == norm_sym) {
                 orders.push_back(&order);
             }
         }
@@ -3395,13 +4884,16 @@ EntryCancels EntriesToCancel(
             held = Decimal();
             bool found = false;
             for (const auto& position : *positions) {
-                if (position.symbol == symbol) {
+                const types::Symbol pos_norm =
+                    types::NormalizeSymbol(position.symbol)
+                        .value_or(position.symbol);
+                if (pos_norm == norm_sym) {
                     held = position.quantity;
                     found = true;
                 }
             }
             if (!found) {
-                if (const auto parts = types::SplitSymbol(symbol)) {
+                if (const auto parts = types::SplitSymbol(norm_sym)) {
                     base_asset = parts->base;
                     from_balance = true;
                     if (const auto it = base_remaining.find(base_asset);
@@ -3505,9 +4997,15 @@ EntryCancels EntriesToCancel(
 }
 
 void Runner::CancelEntries() {
+    CancelEntriesForSymbols(mSymbols, mLog, /*record_stop_dust=*/true);
+}
+
+void Runner::CancelEntriesForSymbols(const std::vector<types::Symbol>& symbols,
+                                     const LogContext& log,
+                                     bool record_stop_dust) {
     auto open = mVenue->GetOpenOrders();
     if (!open) {
-        mLog.Error(
+        log.Error(
             "could not read open orders to cancel entries on stop; any left "
             "open stay open: {}",
             open.error().ToString());
@@ -3521,35 +5019,41 @@ void Runner::CancelEntries() {
         positions = std::move(*fetched_positions);
         balances = std::move(*fetched_balances);
     } else {
-        mLog.Warn(
+        log.Warn(
             "could not read holdings on stop; keeping open sells and "
             "cancelling open buys: {}",
             (fetched_positions ? fetched_balances.error()
                                : fetched_positions.error())
                 .ToString());
     }
-    const auto plan = EntriesToCancel(*open, mSymbols, positions, balances);
+    const auto plan = EntriesToCancel(*open, symbols, positions, balances);
     const auto& ids = plan.ids;
+    std::set<types::Symbol> norm_targets;
+    for (const auto& sym : symbols) {
+        norm_targets.insert(types::NormalizeSymbol(sym).value_or(sym));
+    }
     std::size_t kept = 0;
     for (const auto& order : *open) {
-        if (std::ranges::find(mSymbols, order.symbol) != mSymbols.end() &&
+        const types::Symbol order_norm =
+            types::NormalizeSymbol(order.symbol).value_or(order.symbol);
+        if (norm_targets.contains(order_norm) &&
             std::ranges::find(ids, order.order_id) == ids.end()) {
             ++kept;
-            mLog.Info("left open on stop: {} {} {} {}", order.order_id,
-                      order.symbol,
-                      order.side == types::Side::kBuy ? "buy" : "sell",
-                      (order.quantity - order.filled_quantity).ToString());
+            log.Info("left open on stop: {} {} {} {}", order.order_id,
+                     order.symbol,
+                     order.side == types::Side::kBuy ? "buy" : "sell",
+                     (order.quantity - order.filled_quantity).ToString());
         }
     }
     std::size_t cancelled = 0;
     for (const auto& id : ids) {
         if (auto outcome = mVenue->CancelOrder(id); !outcome) {
-            mLog.Error("could not cancel order {} on stop: {}", id,
-                       outcome.error().ToString());
+            log.Error("could not cancel order {} on stop: {}", id,
+                      outcome.error().ToString());
         } else if (*outcome == trading::CancelOutcome::kCancelled) {
             ++cancelled;
         } else if (*outcome == trading::CancelOutcome::kAlreadyFilled) {
-            mLog.Warn(
+            log.Warn(
                 "order {} filled before it could be cancelled on stop; the "
                 "strategy hears of the fill before it stops",
                 id);
@@ -3567,18 +5071,24 @@ void Runner::CancelEntries() {
                 dust = info->CheckDust(qty, CurrentPriceFor(symbol));
             }
             if (dust) {
+                const types::Symbol norm_sym =
+                    types::NormalizeSymbol(symbol).value_or(symbol);
                 const bool from_position =
                     positions &&
                     std::ranges::any_of(*positions, [&](const auto& pos) {
-                        return pos.symbol == symbol;
+                        return types::NormalizeSymbol(pos.symbol)
+                                   .value_or(pos.symbol) == norm_sym;
                     });
                 if (!from_position) {
-                    if (const auto parts = types::SplitSymbol(symbol)) {
-                        for (const auto& other : mSymbols) {
-                            if (other == symbol) {
+                    if (const auto parts = types::SplitSymbol(norm_sym)) {
+                        for (const auto& other : symbols) {
+                            const types::Symbol other_norm =
+                                types::NormalizeSymbol(other).value_or(other);
+                            if (other_norm == norm_sym) {
                                 continue;
                             }
-                            const auto other_parts = types::SplitSymbol(other);
+                            const auto other_parts =
+                                types::SplitSymbol(other_norm);
                             if (!other_parts ||
                                 other_parts->base != parts->base) {
                                 continue;
@@ -3599,15 +5109,17 @@ void Runner::CancelEntries() {
             }
         }
         if (dust) {
-            mStopDust.push_back("dust: " +
-                                types::FormatDust(symbol, qty, *dust));
+            if (record_stop_dust) {
+                mStopDust.push_back("dust: " +
+                                    types::FormatDust(symbol, qty, *dust));
+            }
         } else {
-            mLog.Warn("{} is held with no order left open to close it",
-                      warn_symbol);
+            log.Warn("{} is held with no order left open to close it",
+                     warn_symbol);
         }
     }
     if (cancelled > 0 || kept > 0) {
-        mLog.Info(
+        log.Info(
             "on stop, cancelled {} entry order(s), left {} closing order(s) "
             "open",
             cancelled, kept);
@@ -3634,7 +5146,7 @@ void Runner::End() {
     if (mOptions.cancel_entries_on_stop) {
         Guarded("the entry cancel", [this] { CancelEntries(); });
     }
-    if (mRecorder || mOptions.cancel_entries_on_stop) {
+    if (AnyRecorder() || mOptions.cancel_entries_on_stop) {
         PollFills();  // fills that landed since the last poll
     }
     // Stop the streams first so nothing is enqueued after the last hook.
@@ -3674,12 +5186,40 @@ void Runner::End() {
         mLiveTransitionCatchUp = false;
         mVenueCatchUp = false;
     }
-    Guarded("OnStop", [this] { mStrategy->OnStop(*this); });
+    for (auto& slot : mSlots) {
+        if (slot.faulted || !slot.strategy) {
+            continue;
+        }
+        try {
+            slot.strategy->OnStop(*slot.context);
+        } catch (const std::exception& e) {
+            slot.log.Error("OnStop threw: {}", e.what());
+            if (mOptions.fail_on_hook_exception && !mHookError) {
+                mHookError = MakeError(
+                                 ErrorCategory::kInternal,
+                                 "slot '" + slot.label +
+                                     "' OnStop threw: " + e.what())
+                                 .error();
+            }
+        } catch (...) {
+            slot.log.Error("OnStop threw a non-standard exception");
+            if (mOptions.fail_on_hook_exception && !mHookError) {
+                mHookError =
+                    MakeError(ErrorCategory::kInternal,
+                              "slot '" + slot.label +
+                                  "' OnStop threw a non-standard exception")
+                        .error();
+            }
+        }
+    }
     if (mLiveSkewSampling) {
         mLiveSkewSampling->store(false, std::memory_order_relaxed);
     }
-    if (mRecorder) {
-        mRecorder->Finish(mClock());
+    const types::Timestamp finish_now = mClock();
+    for (auto& slot : mSlots) {
+        if (slot.recorder) {
+            slot.recorder->Finish(finish_now);
+        }
     }
 }
 
@@ -3735,7 +5275,7 @@ types::Result<void> Runner::Run() {
             (!mLastQuote.empty() &&
              (mOptions.stale_quote_warning >
                   std::chrono::milliseconds::zero() ||
-              (mGate && mGate->MaxQuoteAge())))) {
+              (mGate && mGate->HasMaxQuoteAge())))) {
             // Often enough to notice a feed gone quiet with nothing else
             // arriving.
             const SteadyTime check = steady + std::chrono::seconds(10);
@@ -3759,12 +5299,15 @@ types::Result<void> Runner::Run() {
             const SteadyTime at = steady + wait;
             deadline = deadline ? std::min(*deadline, at) : at;
         }
-        if (mNextTimer) {
+        for (const auto& slot : mSlots) {
+            if (slot.faulted || !slot.next_timer) {
+                continue;
+            }
             // At most an interval, so a clock that steps back cannot stall
             // the timer (CheckTimer re-arms it).
             const auto wait = std::clamp<types::Timestamp::duration>(
-                *mNextTimer - mClock(), types::Timestamp::duration::zero(),
-                mTimerInterval);
+                *slot.next_timer - mClock(), types::Timestamp::duration::zero(),
+                slot.timer_interval);
             const SteadyTime at = steady + wait;
             deadline = deadline ? std::min(*deadline, at) : at;
         }
@@ -3777,7 +5320,11 @@ types::Result<void> Runner::Run() {
             const SteadyTime at = steady + wait;
             deadline = deadline ? std::min(*deadline, at) : at;
         }
-        if (mRecorder && mRecorder->HasQueuedOrders()) {
+        const bool any_queued_orders = std::ranges::any_of(
+            mSlots, [](const StrategySlot& s) {
+                return s.recorder && s.recorder->HasQueuedOrders();
+            });
+        if (any_queued_orders) {
             const SteadyTime flush = steady + RunRecorder::kOrderFlushInterval;
             deadline = deadline ? std::min(*deadline, flush) : flush;
         }
@@ -3794,18 +5341,30 @@ types::Result<void> Runner::Run() {
         }
         auto event = Pop(deadline);
         CheckSession(mClock());
+        if (mOptions.fail_on_hook_exception && mHookError) {
+            break;
+        }
         CheckQuoteFeeds(mClock());
         CheckTimer(mClock());
+        if (mOptions.fail_on_hook_exception && mHookError) {
+            break;
+        }
         if (event) {
             running = Handle(*event);
+        }
+        if (mOptions.fail_on_hook_exception && mHookError) {
+            break;
         }
         if (running && mReconcileHoldings) {
             CheckHoldings(mClock());
         }
         // After the event: a bar that was waiting in the queue counts.
         CheckStreams(mClock());
-        if (mRecorder) {
-            mRecorder->Tick(mClock());
+        const types::Timestamp tick_now = mClock();
+        for (auto& slot : mSlots) {
+            if (slot.recorder) {
+                slot.recorder->Tick(tick_now);
+            }
         }
         if (running && mOnLoopTurn) {
             mOnLoopTurn();
@@ -3813,20 +5372,35 @@ types::Result<void> Runner::Run() {
     }
 
     End();
+    if (mOptions.fail_on_hook_exception && mHookError) {
+        return std::unexpected(*mHookError);
+    }
     return {};
 }
 
 bool Runner::Drain() {
+    if (mHookError) {
+        return false;
+    }
     CheckSession(mClock());
+    if (mHookError) {
+        return false;
+    }
     CheckTimer(mClock());
+    if (mHookError) {
+        return false;
+    }
     do {
         while (auto event = TryPop()) {
-            if (!Handle(*event)) {
+            if (!Handle(*event) || mHookError) {
                 return false;
             }
         }
-    } while (Poll() > 0);
-    return true;
+        if (mHookError) {
+            return false;
+        }
+    } while (Poll() > 0 && !mHookError);
+    return !mHookError;
 }
 
 void Runner::SubscribeExecutions() {
@@ -3981,9 +5555,10 @@ void Runner::HandleExecution(const ExecutionEvent& event) {
             mPollerWake.notify_one();
         }
         CommitFillCursor(mPendingUnverified);
-        if (mRecorder) {
-            mRecorder->Flush();
-        }
+        FlushRecorders();
+    }
+    if (mOptions.fail_on_hook_exception && mHookError) {
+        return;
     }
     if (update.order && mTracker->Note(*update.order)) {
         if (!update.fill && mWatchingStreams && mOrderLatency &&
@@ -4027,8 +5602,13 @@ void Runner::HandleExecution(const ExecutionEvent& event) {
                                             venue_ts - rx);
             }
         }
-        Guarded("OnOrderUpdate",
-                [&] { mStrategy->OnOrderUpdate(*this, *update.order); });
+        if (auto* slot = FindSlotForOrder(update.order->symbol,
+                                          update.order->order_id);
+            slot && !slot->faulted) {
+            RunHook(*slot, "OnOrderUpdate", [&] {
+                slot->strategy->OnOrderUpdate(*slot->context, *update.order);
+            });
+        }
     }
 }
 
@@ -4042,24 +5622,28 @@ bool Runner::Handle(const Event& event) {
     } else if (const auto* quote = std::get_if<QuoteEvent>(&event)) {
         NoteQuote(quote->quote.symbol, mClock());
         NoteQuoteClockSkew(*quote);
+        auto* slot = FindSlot(quote->quote.symbol);
         if (auto price = QuotePrice(quote->quote)) {
             NoteLastPrice(quote->quote.symbol, *price);
-            if (mGate || mRecorder) {
+            if (mGate || AnyRecorder()) {
                 // The runner's own quotes reach the gate only in the hours
                 // the strategy's bars cover: a pre-market or after-hours
                 // print would otherwise pause or halt on a price the
                 // strategy never trades at.
-                if (mGate && (mStrategyQuotes || mHours->IsOpen(mClock()))) {
+                const bool takes_quotes =
+                    slot ? slot->needs.quotes : mStrategyQuotes;
+                if (mGate && (takes_quotes || mHours->IsOpen(mClock()))) {
                     mGate->NoteReferencePrice(quote->quote.symbol, *price);
                 }
-                if (mRecorder) {
-                    mRecorder->NotePrice(quote->quote.symbol, *price);
+                if (slot && slot->recorder) {
+                    slot->recorder->NotePrice(quote->quote.symbol, *price);
                 }
             }
         }
-        if (mStrategyQuotes) {
-            Guarded("OnQuote",
-                    [&] { mStrategy->OnQuote(*this, quote->quote); });
+        if (slot && slot->needs.quotes && !slot->faulted) {
+            RunHook(*slot, "OnQuote", [&] {
+                slot->strategy->OnQuote(*slot->context, quote->quote);
+            });
         }
     } else {
         return false;
@@ -4067,36 +5651,42 @@ bool Runner::Handle(const Event& event) {
     return true;
 }
 
-types::Result<void> Runner::Warmup(const Requirements& requirements) {
+types::Result<void> Runner::Warmup() {
     const types::Timestamp now = mClock();
-    for (types::Timeframe timeframe : requirements.bar_timeframes) {
-        for (const types::Symbol& symbol : requirements.symbols) {
-            auto& window = mBars[{symbol, timeframe}];
-            if (requirements.warmup_bars == 0) {
-                continue;
-            }
-            // The newest bars, however much closed time lies between them.
-            auto bars = data::RecentBars(*mData, symbol, timeframe,
-                                         requirements.warmup_bars, now);
-            if (!bars) {
-                return std::unexpected(bars.error());
-            }
-            window.assign(bars->begin(), bars->end());
-            if (window.size() < requirements.warmup_bars) {
-                // Not an error (a young market, a gap in stored bars), but the
-                // strategy starts on a shorter history than it asked for.
-                mLog.Warn("warmup for {} {} has {} of the {} bars asked for",
-                          symbol, types::ToString(timeframe), window.size(),
-                          requirements.warmup_bars);
-            }
-            if (!window.empty()) {
-                NoteLastPrice(symbol, window.back().close);
-                if (mGate) {
-                    mGate->NoteReferencePrice(symbol, window.back().close);
+    for (auto& slot : mSlots) {
+        const LogContext& warn_log = mMultiSlot ? slot.log : mLog;
+        for (types::Timeframe timeframe : slot.needs.bar_timeframes) {
+            for (const types::Symbol& symbol : slot.symbols) {
+                auto& window = mBars[{symbol, timeframe}];
+                if (slot.needs.warmup_bars == 0) {
+                    continue;
                 }
-                if (mRecorder && BarCloseTime(window.back(), timeframe) >=
-                                     now - kFreshBarAge) {
-                    mRecorder->NotePrice(symbol, window.back().close);
+                if (window.size() >= slot.needs.warmup_bars) {
+                    continue;
+                }
+                // The newest bars, however much closed time lies between them.
+                auto bars = data::RecentBars(*mData, symbol, timeframe,
+                                             slot.needs.warmup_bars, now);
+                if (!bars) {
+                    return std::unexpected(bars.error());
+                }
+                window.assign(bars->begin(), bars->end());
+                if (window.size() < slot.needs.warmup_bars) {
+                    warn_log.Warn(
+                        "warmup for {} {} has {} of the {} bars asked for",
+                        symbol, types::ToString(timeframe), window.size(),
+                        slot.needs.warmup_bars);
+                }
+                if (!window.empty()) {
+                    NoteLastPrice(symbol, window.back().close);
+                    if (mGate) {
+                        mGate->NoteReferencePrice(symbol, window.back().close);
+                    }
+                    if (slot.recorder &&
+                        BarCloseTime(window.back(), timeframe) >=
+                            now - kFreshBarAge) {
+                        slot.recorder->NotePrice(symbol, window.back().close);
+                    }
                 }
             }
         }
@@ -4108,7 +5698,7 @@ types::Result<Runner::StartingBasis> Runner::LoadStartingBasis(
     bool quote_stream) {
     StartingBasis basis;
     basis.since = mClock();
-    if (!mGate && !mRecorder) {
+    if (!mGate && !AnyRecorder()) {
         return basis;
     }
     auto positions = mVenue->GetPositions();
@@ -4133,7 +5723,7 @@ types::Result<Runner::StartingBasis> Runner::LoadStartingBasis(
     // a failure records P&L from no starting holdings, and the gate counts
     // what is adopted at the startup price.
     if (!basis.positions.empty() || mPaper || !mOptions.starting_fills ||
-        (!mRecorder && !mStrategy->MayAdopt())) {
+        (!AnyRecorder() && !AnyMayAdopt())) {
         return basis;
     }
     // `starting_fills` stamps `since` after its sync returns, so a fill the
@@ -4256,7 +5846,7 @@ Runner::PendingAdoption Runner::PrepareAdoption(StartingBasis& basis,
     // makes no venue or data call. Only for a strategy that may adopt, and
     // only a coin the account holds beyond the venue's position can be
     // adopted, so only those are priced.
-    if (!mStrategy->MayAdopt()) {
+    if (!AnyMayAdopt()) {
         return pending;
     }
     if (!basis.balances && !basis.balances_failed) {
@@ -4315,10 +5905,26 @@ void Runner::AdoptForGate() {
     if (!mPendingAdoption) {
         return;
     }
-    const PendingAdoption pending = std::move(*mPendingAdoption);
+    for (std::size_t i = 0; i < mSlots.size(); ++i) {
+        AdoptForGateSlot(i);
+    }
     mPendingAdoption.reset();
+}
+
+void Runner::AdoptForGateSlot(std::size_t slot_index) {
+    if (!mPendingAdoption || slot_index >= mSlots.size()) {
+        return;
+    }
+    StrategySlot& slot = mSlots[slot_index];
+    if (slot.gate_adopted || !slot.strategy) {
+        return;
+    }
+    slot.gate_adopted = true;
+    PendingAdoption& pending = *mPendingAdoption;
+    const LogContext& log = mMultiSlot ? slot.log : mLog;
+
     std::map<types::Symbol, Decimal> taken;
-    for (const auto& [raw, quantity] : mStrategy->AdoptedPositions()) {
+    for (const auto& [raw, quantity] : slot.strategy->AdoptedPositions()) {
         taken[types::NormalizeSymbol(raw).value_or(raw)] += quantity;
     }
     std::vector<types::Position> adopted;
@@ -4337,6 +5943,7 @@ void Runner::AdoptForGate() {
         if (beyond.Sign() <= 0) {
             continue;
         }
+        pending.covered[sym] = covered + beyond;
         std::optional<Decimal> mark = CurrentPriceFor(sym);
         if (!mark) {
             if (const auto price_it = pending.price.find(sym);
@@ -4373,7 +5980,7 @@ void Runner::AdoptForGate() {
                 if (counted.Sign() <= 0 ||
                     (info_it != mSymbolInfos.end() &&
                      info_it->second.IsDust(counted, counted_mark))) {
-                    mLog.Warn(
+                    log.Warn(
                         "risk gate: fill history explains only {} of the {} {} "
                         "the strategy took over at its start, and there is no "
                         "startup price for the rest: the gate does not count "
@@ -4382,7 +5989,7 @@ void Runner::AdoptForGate() {
                         counted.Normalized().ToString(), amount, sym);
                     continue;
                 }
-                mLog.Warn(
+                log.Warn(
                     "risk gate: fill history explains only {} of the {} {} the "
                     "strategy took over at its start, and there is no startup "
                     "price for the rest: counting {} {} at {} and leaving the "
@@ -4395,7 +6002,7 @@ void Runner::AdoptForGate() {
                 continue;
             }
             if (entry.history_quantity.Sign() == 0) {
-                mLog.Warn(
+                log.Warn(
                     "risk gate: no fill history for the {} {} the strategy "
                     "took over at its start; counting them at the startup "
                     "price, {}, so a loss on them before this start is not "
@@ -4404,7 +6011,7 @@ void Runner::AdoptForGate() {
             } else if (entry.startup_priced_quantity.Sign() > 0) {
                 const Decimal total =
                     entry.history_quantity + entry.startup_priced_quantity;
-                mLog.Warn(
+                log.Warn(
                     "risk gate: fill history explains only {} of {} {} ({} "
                     "valued at the startup price, {}); counting the {} {} the "
                     "strategy took over at its start at their blended cost, "
@@ -4416,7 +6023,7 @@ void Runner::AdoptForGate() {
                     entry.startup_price->Normalized().ToString(), amount, sym,
                     cost.Normalized().ToString());
             } else {
-                mLog.Info(
+                log.Info(
                     "risk gate: counting the {} {} the strategy took over at "
                     "its start at their cost from the fill history, {}",
                     amount, sym, cost.Normalized().ToString());
@@ -4425,7 +6032,7 @@ void Runner::AdoptForGate() {
                    price != pending.price.end()) {
             cost = price->second;
             if (!pending.replayed) {
-                mLog.Warn(
+                log.Warn(
                     "risk gate: no fill history for the {} {} the strategy "
                     "took over at its start (it is replayed only with a "
                     "[database], on a live spot venue); counting them at the "
@@ -4433,7 +6040,7 @@ void Runner::AdoptForGate() {
                     "is not counted",
                     amount, sym, cost.Normalized().ToString());
             } else {
-                mLog.Warn(
+                log.Warn(
                     "risk gate: no fill history for the {} {} the strategy "
                     "took over at its start; counting them at the startup "
                     "price, {}, so a loss on them before this start is not "
@@ -4441,7 +6048,7 @@ void Runner::AdoptForGate() {
                     amount, sym, cost.Normalized().ToString());
             }
         } else {
-            mLog.Warn(
+            log.Warn(
                 "risk gate: no fill history and no price for the {} {} the "
                 "strategy took over at its start: the gate does not count "
                 "them, close them, or let them be sold while it is halted",
@@ -4454,10 +6061,15 @@ void Runner::AdoptForGate() {
         return;
     }
     if (auto counted = mGate->AdoptPositions(adopted); !counted) {
-        mLog.Error(
+        log.Error(
             "risk gate: could not count the holdings the strategy took over "
             "at its start: {}",
             counted.error().ToString());
+    }
+    if (std::ranges::all_of(mSlots, [](const StrategySlot& s) {
+            return s.gate_adopted;
+        })) {
+        mPendingAdoption.reset();
     }
 }
 
@@ -4599,6 +6211,9 @@ void Runner::HandleBar(const BarEvent& event) {
                                       event.bar.open_time);
             if (gap) {
                 for (const types::Bar& bar : *gap) {
+                    if (mOptions.fail_on_hook_exception && mHookError) {
+                        return;
+                    }
                     DeliverBar(event.symbol, event.timeframe, bar);
                 }
             } else {
@@ -4607,6 +6222,9 @@ void Runner::HandleBar(const BarEvent& event) {
                           gap.error().ToString());
             }
         }
+    }
+    if (mOptions.fail_on_hook_exception && mHookError) {
+        return;
     }
     DeliverBar(event.symbol, event.timeframe, event.bar);
 }
@@ -4618,8 +6236,13 @@ void Runner::DeliverBar(const types::Symbol& symbol, types::Timeframe timeframe,
         return;
     }
     window.push_back(bar);
-    if (window.size() > mWindowSize) {
-        window.erase(window.begin());
+    const auto win_it = mSeriesWindow.find({symbol, timeframe});
+    const std::size_t max_bars =
+        win_it != mSeriesWindow.end() ? win_it->second : mWindowSize;
+    if (window.size() > max_bars) {
+        window.erase(window.begin(),
+                     window.begin() +
+                         static_cast<std::ptrdiff_t>(window.size() - max_bars));
     }
     const auto step = types::FixedDuration(timeframe);
     if (step && *step >= std::chrono::days(1)) {
@@ -4635,10 +6258,18 @@ void Runner::DeliverBar(const types::Symbol& symbol, types::Timeframe timeframe,
     if (mGate) {
         mGate->NoteReferencePrice(symbol, bar.close);
     }
-    if (mRecorder) {
-        mRecorder->NotePrice(symbol, bar.close);
+    auto* slot = FindSlot(symbol);
+    if (slot && slot->recorder) {
+        slot->recorder->NotePrice(symbol, bar.close);
     }
-    Guarded("OnBar", [&] { mStrategy->OnBar(*this, symbol, timeframe, bar); });
+    if (slot && !slot->faulted &&
+        (!mMultiSlot ||
+         std::ranges::find(slot->needs.bar_timeframes, timeframe) !=
+             slot->needs.bar_timeframes.end())) {
+        RunHook(*slot, "OnBar", [&] {
+            slot->strategy->OnBar(*slot->context, symbol, timeframe, bar);
+        });
+    }
 }
 
 std::size_t Runner::Poll() {
@@ -5089,7 +6720,12 @@ std::size_t Runner::DeliverPolled(const PolledEvent& polled) {
     std::size_t delivered = 0;
     std::optional<types::Timestamp> earliest_unverified;
     std::set<std::string> polled_ids;
+    bool aborted = false;
     for (const types::Fill& fill : polled.fills) {
+        if (mOptions.fail_on_hook_exception && mHookError) {
+            aborted = true;
+            break;
+        }
         if (!fill.fill_id.empty()) {
             polled_ids.insert(fill.fill_id);
         }
@@ -5113,10 +6749,20 @@ std::size_t Runner::DeliverPolled(const PolledEvent& polled) {
             ++delivered;
         }
     }
-    if (polled.fill_poll_ok && !mHeldPushedFills.empty()) {
+    if (!aborted && !(mOptions.fail_on_hook_exception && mHookError) &&
+        polled.fill_poll_ok && !mHeldPushedFills.empty()) {
         std::vector<types::Fill> held = std::move(mHeldPushedFills);
         mHeldPushedFills.clear();
-        for (const types::Fill& fill : held) {
+        for (std::size_t idx = 0; idx < held.size(); ++idx) {
+            if (mOptions.fail_on_hook_exception && mHookError) {
+                aborted = true;
+                mHeldPushedFills.insert(
+                    mHeldPushedFills.end(),
+                    held.begin() + static_cast<std::ptrdiff_t>(idx),
+                    held.end());
+                break;
+            }
+            const types::Fill& fill = held[idx];
             if (mSeenFills.contains(fill.fill_id)) {
                 continue;
             }
@@ -5136,7 +6782,8 @@ std::size_t Runner::DeliverPolled(const PolledEvent& polled) {
             }
         }
     }
-    if (polled.fill_poll_ok && polled.fill_poll_seq > mLastFillPollSeq) {
+    if (!aborted && !(mOptions.fail_on_hook_exception && mHookError) &&
+        polled.fill_poll_ok && polled.fill_poll_seq > mLastFillPollSeq) {
         mLastFillPollSeq = polled.fill_poll_seq;
         mPendingUnverified = earliest_unverified;
         bool wake_poller = false;
@@ -5176,14 +6823,19 @@ std::size_t Runner::DeliverPolled(const PolledEvent& polled) {
         }
         CommitFillCursor(mPendingUnverified);
     }
-    if (mRecorder) {
-        mRecorder->Flush();
-    }
+    FlushRecorders();
     for (const types::OrderStatus& status : polled.orders) {
+        if (mOptions.fail_on_hook_exception && mHookError) {
+            break;
+        }
         if (auto next = mTracker->TakePolled(status)) {
             ++delivered;
-            Guarded("OnOrderUpdate",
-                    [&] { mStrategy->OnOrderUpdate(*this, *next); });
+            if (auto* slot = FindSlotForOrder(next->symbol, next->order_id);
+                slot && !slot->faulted) {
+                RunHook(*slot, "OnOrderUpdate", [&] {
+                    slot->strategy->OnOrderUpdate(*slot->context, *next);
+                });
+            }
         }
     }
     return delivered;
@@ -5331,10 +6983,14 @@ bool Runner::DeliverFill(const types::Fill& fill,
     }
     NoteLastPrice(fill.symbol, fill.price);
     RecordBaseFill(fill);
-    if (mRecorder) {
-        mRecorder->NoteFill(fill);
+    auto* slot = FindSlotForOrder(fill.symbol, fill.order_id);
+    if (slot && slot->recorder) {
+        slot->recorder->NoteFill(fill);
     }
-    Guarded("OnFill", [&] { mStrategy->OnFill(*this, fill); });
+    if (slot && !slot->faulted) {
+        RunHook(*slot, "OnFill",
+                [&] { slot->strategy->OnFill(*slot->context, fill); });
+    }
     return true;
 }
 
@@ -5388,8 +7044,11 @@ void Runner::CheckHoldings(types::Timestamp now) {
             mOptions.holdings_check_interval, std::chrono::seconds(5));
         mLastHoldingsCheck = now - mOptions.holdings_check_interval + retry;
     };
-    if (mTracker->HasAwaitingFill() || mStrategy->BusyWithOrders() ||
-        HasQueuedExecutions()) {
+    const bool any_busy = std::ranges::any_of(
+        mSlots, [](const StrategySlot& s) {
+            return !s.faulted && s.strategy && s.strategy->BusyWithOrders();
+        });
+    if (mTracker->HasAwaitingFill() || any_busy || HasQueuedExecutions()) {
         // Defer without busy-spinning Pop(): try again in a fraction of the
         // interval (at most 5 s).
         schedule_retry();
@@ -5405,19 +7064,27 @@ void Runner::CheckHoldings(types::Timestamp now) {
         return;
     }
 
-    const auto strategy_held = mStrategy->HeldPositions();
-    bool include_shorts = mOptions.risk && mOptions.risk->shorts;
+    std::vector<std::optional<std::map<types::Symbol, Decimal>>> slot_held(
+        mSlots.size());
+    bool include_shorts =
+        (mOptions.risk && mOptions.risk->shorts) ||
+        (mGate && mGate->AllowsShort());
     for (const auto& [base, info] : mBaseAssets) {
         (void)base;
         if (!info.is_pair) {
             include_shorts = true;
         }
     }
-    if (strategy_held) {
-        for (const auto& [sym, qty] : *strategy_held) {
-            (void)sym;
-            if (qty.Sign() < 0) {
-                include_shorts = true;
+    for (std::size_t i = 0; i < mSlots.size(); ++i) {
+        if (!mSlots[i].faulted && mSlots[i].strategy) {
+            slot_held[i] = mSlots[i].strategy->HeldPositions();
+            if (slot_held[i]) {
+                for (const auto& [sym, qty] : *slot_held[i]) {
+                    (void)sym;
+                    if (qty.Sign() < 0) {
+                        include_shorts = true;
+                    }
+                }
             }
         }
     }
@@ -5435,29 +7102,38 @@ void Runner::CheckHoldings(types::Timestamp now) {
 
     if (!mHoldingsBaselineReady) {
         mHoldingsStart = *actual;
-        if (strategy_held) {
+        for (std::size_t i = 0; i < mSlots.size(); ++i) {
+            if (!slot_held[i]) {
+                continue;
+            }
             std::map<std::string, Decimal> adopted;
-            for (const auto& [raw_sym, qty] : *strategy_held) {
+            for (const auto& [raw_sym, qty] : *slot_held[i]) {
                 const types::Symbol sym =
                     types::NormalizeSymbol(raw_sym).value_or(raw_sym);
                 if (const auto parts = types::SplitSymbol(sym)) {
                     adopted[parts->base] += qty;
                 }
             }
-            for (const auto& [base, info] : mBaseAssets) {
-                (void)info;
-                mUnadoptedBase[base] = mHoldingsStart[base] - adopted[base];
+            for (const auto& [base, owner] : mBaseToSlot) {
+                if (owner == i) {
+                    mUnadoptedBase[base] =
+                        mHoldingsStart[base] - adopted[base];
+                    mBaseHasHeld.insert(base);
+                }
             }
         }
         mHoldingsBaselineReady = true;
     }
 
-    std::map<types::Symbol, Decimal> normalized_held;
-    if (strategy_held) {
-        for (const auto& [raw_sym, qty] : *strategy_held) {
-            const types::Symbol sym =
-                types::NormalizeSymbol(raw_sym).value_or(raw_sym);
-            normalized_held[sym] += qty;
+    std::vector<std::map<types::Symbol, Decimal>> normalized_held(
+        mSlots.size());
+    for (std::size_t i = 0; i < mSlots.size(); ++i) {
+        if (slot_held[i]) {
+            for (const auto& [raw_sym, qty] : *slot_held[i]) {
+                const types::Symbol sym =
+                    types::NormalizeSymbol(raw_sym).value_or(raw_sym);
+                normalized_held[i][sym] += qty;
+            }
         }
     }
 
@@ -5473,11 +7149,18 @@ void Runner::CheckHoldings(types::Timestamp now) {
     bool any_drift = false;
 
     for (const auto& [base, info] : mBaseAssets) {
+        const auto owner_it = mBaseToSlot.find(base);
+        const std::size_t owner =
+            owner_it != mBaseToSlot.end() ? owner_it->second : 0;
+        const bool use_slot_held =
+            owner < mSlots.size() && !mSlots[owner].faulted &&
+            slot_held[owner].has_value() && mBaseHasHeld.contains(base);
+
         Decimal expected;
-        if (strategy_held) {
+        if (use_slot_held) {
             expected = mUnadoptedBase[base];
             for (const auto& sym : info.symbols) {
-                expected += normalized_held[sym];
+                expected += normalized_held[owner][sym];
             }
         } else {
             expected = mHoldingsStart[base] + mNetBaseFills[base];
@@ -5488,7 +7171,7 @@ void Runner::CheckHoldings(types::Timestamp now) {
         Decimal lot;
         const Decimal excess = on_account - expected;
         bool own_dust =
-            strategy_held && excess.Sign() > 0 && !info.symbols.empty();
+            use_slot_held && excess.Sign() > 0 && !info.symbols.empty();
         for (const auto& sym : info.symbols) {
             if (auto sym_info = mData->GetSymbolInfo(sym)) {
                 if (sym_info->lot_size > lot) {
@@ -5542,10 +7225,18 @@ void Runner::CheckHoldings(types::Timestamp now) {
     }
 
     for (const auto& c : checks) {
+        const auto owner_it = mBaseToSlot.find(c.base);
+        const std::size_t owner =
+            owner_it != mBaseToSlot.end() ? owner_it->second : 0;
+        const LogContext& log =
+            (mMultiSlot && owner < mSlots.size()) ? mSlots[owner].log : mLog;
+        const std::string notice_name =
+            owner < mSlots.size() ? mSlots[owner].label : std::string("runner");
+
         if (c.drift > c.tolerance) {
             const std::size_t strikes = ++mHoldingsDriftStrikes[c.base];
             if (strikes == 1) {
-                mLog.Warn(
+                log.Warn(
                     "holdings mismatch on {}: strategy expects {} (unadopted "
                     "{}), account has {} (drift {}, tolerance {}); "
                     "re-checking next pass",
@@ -5561,12 +7252,15 @@ void Runner::CheckHoldings(types::Timestamp now) {
                     ", account has " + c.on_account.Normalized().ToString() +
                     " (drift " + c.drift.Normalized().ToString() +
                     " > tolerance " + c.tolerance.Normalized().ToString() + ")";
-                mLog.Error("{}", msg);
-                util::Notice(std::string(mStrategy->Name()) + ": " + msg);
+                log.Error("{}", msg);
+                std::string notice = notice_name;
+                notice += ": ";
+                notice += msg;
+                util::Notice(notice);
             }
         } else if (auto it = mHoldingsDriftStrikes.find(c.base);
                    it != mHoldingsDriftStrikes.end() && it->second > 0) {
-            mLog.Info(
+            log.Info(
                 "holdings for {} match the account again (expected {}, "
                 "account {})",
                 c.base, c.expected.Normalized().ToString(),

@@ -23,8 +23,12 @@ bool IsClosed(OrderState state) {
 }  // namespace
 
 SpotBook::SpotBook(const std::vector<types::Symbol>& symbols,
-                   types::Timeframe timeframe, const std::string& default_quote)
-    : mTimeframe(timeframe) {
+                   types::Timeframe timeframe, const std::string& default_quote,
+                   const Decimal& allocation)
+    : mTimeframe(timeframe), mAllocation(allocation) {
+    if (mAllocation.IsNegative()) {
+        throw std::invalid_argument("allocation cannot be negative");
+    }
     for (const auto& symbol : symbols) {
         auto parts = types::SplitSymbol(symbol);
         if (parts && !parts->quote && !default_quote.empty()) {
@@ -106,6 +110,10 @@ std::vector<SpotBook::Closed> SpotBook::Reconcile(Context& context) {
                           (!status && status.error().category ==
                                           types::ErrorCategory::kNotFound);
         if (!gone) {
+            if (status) {
+                it->second.venue_filled =
+                    std::max(it->second.venue_filled, status->filled_quantity);
+            }
             ++it;
             continue;
         }
@@ -132,8 +140,11 @@ std::vector<SpotBook::Closed> SpotBook::Reconcile(Context& context) {
         const auto& status = looked->found[0];
         if (!status.order_id.empty() && types::IsActive(status.state)) {
             context.TrackOrder(status);
-            mOrders[status.order_id] =
-                OrderInfo{it->sell, it->symbol, it->quantity, it->filled};
+            const Decimal venue_filled =
+                std::max(it->filled, status.filled_quantity);
+            mOrders[status.order_id] = OrderInfo{
+                it->sell, it->symbol, it->quantity, it->filled,
+                it->placed_price, venue_filled};
             it = mPending.erase(it);
             continue;
         }
@@ -148,7 +159,7 @@ std::vector<SpotBook::Closed> SpotBook::Reconcile(Context& context) {
             if (!status.order_id.empty()) {
                 CountFilled(status.order_id,
                             OrderInfo{it->sell, it->symbol, it->quantity,
-                                      it->filled},
+                                      it->filled, it->placed_price, Decimal()},
                             sym, status.filled_quantity);
             }
             closed.push_back({it->sell, any_filled, sym});
@@ -229,30 +240,7 @@ std::optional<Decimal> SpotBook::LastClose(Context& context,
     return bars.back().close;
 }
 
-std::optional<Decimal> SpotBook::Equity(Context& context) const {
-    auto balances = context.Venue().GetBalances();
-    if (!balances) {
-        return std::nullopt;
-    }
-    Decimal equity;
-    for (const auto& balance : *balances) {
-        if (balance.asset == mQuote) {
-            equity = balance.total;
-        }
-    }
-    for (const auto& [symbol, held] : mHeld) {
-        if (held.Sign() > 0) {
-            const auto price = LastClose(context, symbol);
-            if (!price) {
-                return std::nullopt;
-            }
-            equity += held * *price;
-        }
-    }
-    return equity;
-}
-
-std::optional<Decimal> SpotBook::FreeCash(Context& context) const {
+std::optional<Decimal> SpotBook::AvailableQuote(Context& context) const {
     auto balances = context.Venue().GetBalances();
     if (!balances) {
         return std::nullopt;
@@ -266,9 +254,118 @@ std::optional<Decimal> SpotBook::FreeCash(Context& context) const {
     return cash;
 }
 
+std::optional<Decimal> SpotBook::HeldValue(Context& context) const {
+    Decimal total;
+    for (const auto& [symbol, held] : mHeld) {
+        if (held.Sign() > 0) {
+            const auto price = LastClose(context, symbol);
+            if (!price) {
+                return std::nullopt;
+            }
+            total += held * *price;
+        }
+    }
+    return total;
+}
+
+// B_self. Under the runner, what it holds back for these buys (R_i(Q)), so
+// Equity = H + B_self + A_eff stays H + total for a book alone on the
+// account. Elsewhere, the book's own buys at the last close.
+std::optional<Decimal> SpotBook::OpenBuyReserve(Context& context) const {
+    if (auto tracked = context.OwnBuyReserve(mQuote)) {
+        // The runner reserves only what is still to fill. What the venue has
+        // filled but this book has not yet seen as fills is paid for and not
+        // yet in the holdings either: it belongs here until the fills come.
+        Decimal reserve = *tracked;
+        for (const auto& [id, order] : mOrders) {
+            (void)id;
+            const Decimal unseen = order.venue_filled - order.filled;
+            if (order.sell || unseen.Sign() <= 0) {
+                continue;
+            }
+            auto price = LastClose(context, order.symbol);
+            if (!price) {
+                price = order.placed_price;
+            }
+            if (!price) {
+                return std::nullopt;
+            }
+            reserve += unseen * *price;
+        }
+        return reserve;
+    } else if (tracked.error().category !=
+               types::ErrorCategory::kUnsupported) {
+        return std::nullopt;
+    }
+    Decimal reserve;
+    const auto add = [&](bool sell, const types::Symbol& symbol,
+                         const Decimal& quantity, const Decimal& filled,
+                         const std::optional<Decimal>& placed_price) -> bool {
+        if (sell || quantity <= filled) {
+            return true;
+        }
+        auto price = LastClose(context, symbol);
+        if (!price) {
+            price = placed_price;
+        }
+        if (!price) {
+            return false;
+        }
+        reserve += (quantity - filled) * *price;
+        return true;
+    };
+    for (const auto& [id, order] : mOrders) {
+        (void)id;
+        if (!add(order.sell, order.symbol, order.quantity, order.filled,
+                 order.placed_price)) {
+            return std::nullopt;
+        }
+    }
+    for (const auto& pending : mPending) {
+        if (!add(pending.sell, pending.symbol, pending.quantity, pending.filled,
+                 pending.placed_price)) {
+            return std::nullopt;
+        }
+    }
+    return reserve;
+}
+
+std::optional<Decimal> SpotBook::Equity(Context& context) const {
+    const auto available = AvailableQuote(context);
+    if (!available) {
+        return std::nullopt;
+    }
+    const auto held = HeldValue(context);
+    const auto reserved = OpenBuyReserve(context);
+    if (!held || !reserved) {
+        return std::nullopt;
+    }
+    const Decimal cash =
+        mAllocation.Sign() > 0
+            ? std::min(*available,
+                       std::max(Decimal(), mAllocation - *held - *reserved))
+            : *available;
+    return *held + *reserved + cash;
+}
+
+std::optional<Decimal> SpotBook::FreeCash(Context& context) const {
+    const auto available = AvailableQuote(context);
+    if (!available || mAllocation.IsZero()) {
+        return available;
+    }
+    const auto held = HeldValue(context);
+    const auto reserved = OpenBuyReserve(context);
+    if (!held || !reserved) {
+        return std::nullopt;
+    }
+    return std::min(*available,
+                    std::max(Decimal(), mAllocation - *held - *reserved));
+}
+
 std::optional<std::string> SpotBook::Place(Context& context,
                                            const types::Symbol& symbol,
                                            Side side, const Decimal& quantity) {
+    const auto placed_price = LastClose(context, symbol);
     types::OrderRequest request;
     request.symbol = symbol;
     request.side = side;
@@ -285,7 +382,8 @@ std::optional<std::string> SpotBook::Place(Context& context,
             trading::BuildPendingPlacement(request, context.Now()));
         mPending.push_back(PendingOrder{side == Side::kSell, symbol,
                                         sub.client_order_id, quantity,
-                                        Decimal(), std::move(placement)});
+                                        Decimal(), placed_price,
+                                        std::move(placement)});
         return std::nullopt;
     }
     context.Log().Info("{} {} {} (order {}, {})", types::ToString(side),
@@ -295,8 +393,9 @@ std::optional<std::string> SpotBook::Place(Context& context,
     // or Binance.US): its cash has moved but its fill is still on the way,
     // and until that is counted the holdings are out of date.
     if (!ClosedUnfilled(sub.ack->state)) {
-        mOrders[sub.ack->order_id] =
-            OrderInfo{side == Side::kSell, symbol, quantity, {}};
+        mOrders[sub.ack->order_id] = OrderInfo{
+            side == Side::kSell, symbol, quantity, Decimal(), placed_price,
+            sub.ack->state == OrderState::kFilled ? quantity : Decimal()};
     }
     return sub.ack->order_id;
 }
@@ -329,7 +428,8 @@ void SpotBook::OnFill(const types::Fill& fill) {
                 mPending.erase(p);
             } else if (!fill.order_id.empty()) {
                 mOrders[fill.order_id] =
-                    OrderInfo{p->sell, p->symbol, p->quantity, p->filled};
+                    OrderInfo{p->sell, p->symbol, p->quantity, p->filled,
+                              p->placed_price, p->filled};
                 mPending.erase(p);
             }
             break;
@@ -364,6 +464,8 @@ std::optional<SpotBook::Done> SpotBook::OnOrderUpdate(
         if (const auto it = mOrders.find(status.order_id);
             it != mOrders.end()) {
             if (!IsClosed(status.state)) {
+                it->second.venue_filled =
+                    std::max(it->second.venue_filled, status.filled_quantity);
                 return std::nullopt;
             }
             Done done{it->second.sell, status.state == OrderState::kFilled,
@@ -387,8 +489,11 @@ std::optional<SpotBook::Done> SpotBook::OnOrderUpdate(
         }
         if (types::IsActive(status.state)) {
             if (!status.order_id.empty()) {
-                mOrders[status.order_id] =
-                    OrderInfo{p->sell, p->symbol, p->quantity, p->filled};
+                const Decimal venue_filled =
+                    std::max(p->filled, status.filled_quantity);
+                mOrders[status.order_id] = OrderInfo{
+                    p->sell, p->symbol, p->quantity, p->filled,
+                    p->placed_price, venue_filled};
                 mPending.erase(p);
             }
             return std::nullopt;
@@ -399,7 +504,8 @@ std::optional<SpotBook::Done> SpotBook::OnOrderUpdate(
             if (!status.order_id.empty()) {
                 CountFilled(
                     status.order_id,
-                    OrderInfo{p->sell, p->symbol, p->quantity, p->filled},
+                    OrderInfo{p->sell, p->symbol, p->quantity, p->filled,
+                              p->placed_price, Decimal()},
                     done.symbol, status.filled_quantity);
             }
             mPending.erase(p);

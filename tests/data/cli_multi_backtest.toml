@@ -1,0 +1,17 @@
+# Used by the cli_* tests: a valid paper multi-strategy configuration that
+# never touches the network before the argument it is testing is refused.
+[general]
+provider = "binanceus"
+mode = "paper"
+
+[[strategies]]
+label = "btc_ma"
+strategy = "ma_crossover"
+symbol = "BTC/USD"
+quantity = "0.01"
+
+[[strategies]]
+label = "eth_mr"
+strategy = "mean_reversion"
+symbol = "ETH/USD"
+quantity = "0.1"

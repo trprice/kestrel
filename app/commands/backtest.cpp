@@ -41,17 +41,16 @@ auto WithMutedStrategyLogs(Fn&& fn) {
 
 class BacktestCommand : public Command {
    public:
-    BacktestCommand(std::string strategy_name, types::Timestamp from,
-                    types::Timestamp to, bool quotes_from_trades,
-                    bool bars_from_database, bool keep_flagged_bars,
-                    bool fill_at_close,
+    BacktestCommand(std::optional<std::string> strategy_name,
+                    types::Timestamp from, types::Timestamp to,
+                    bool quotes_from_trades, bool bars_from_database,
+                    bool keep_flagged_bars, bool fill_at_close,
                     std::optional<types::Timeframe> fill_timeframe,
                     std::chrono::milliseconds fill_delay,
                     std::string equity_csv,
                     std::chrono::milliseconds equity_interval,
                     std::size_t random_runs, std::uint64_t seed,
-                    std::vector<std::string> sweeps,
-                    std::string walk_forward)
+                    std::vector<std::string> sweeps, std::string walk_forward)
         : mName(std::move(strategy_name)),
           mFrom(from),
           mTo(to),
@@ -69,6 +68,16 @@ class BacktestCommand : public Command {
           mWalkForward(std::move(walk_forward)) {}
 
     int Run(const config::Configuration& config) override {
+        if (config.HasMultiStrategies()) {
+            return RunMultiStrategy(config);
+        }
+        if (!mName || mName->empty()) {
+            spdlog::error(
+                "backtest: strategy name is required unless [[strategies]] is "
+                "configured");
+            return 2;
+        }
+        const std::string& name = *mName;
         if (!mSweeps.empty()) {
             if (!mEquityCsv.empty()) {
                 spdlog::error("--sweep cannot be combined with --equity-csv");
@@ -79,7 +88,7 @@ class BacktestCommand : public Command {
                     "--sweep cannot be combined with --random-entries");
                 return 2;
             }
-            return RunSweepOrWalkForward(config);
+            return RunSweepOrWalkForward(config, name);
         }
         if (!mWalkForward.empty()) {
             spdlog::error("--walk-forward requires --sweep");
@@ -94,7 +103,7 @@ class BacktestCommand : public Command {
                 return 2;
             }
         }
-        auto limits = ResolveRiskLimits(mName, config);
+        auto limits = ResolveRiskLimits(name, config);
         if (!limits) {
             spdlog::error("risk: {}", limits.error().ToString());
             return 1;
@@ -103,7 +112,7 @@ class BacktestCommand : public Command {
         // passes them through, so the run is the same as without it. It
         // outlives the strategy, which keeps a pointer to it.
         backtest::EntryCounter counter;
-        auto strategy = CreateStrategy(mName, config);
+        auto strategy = CreateStrategy(name, config);
         if (!strategy) {
             spdlog::error("strategy: {}", strategy.error().ToString());
             return 1;
@@ -194,8 +203,8 @@ class BacktestCommand : public Command {
         // report. Errors still show. Put back however the runs end.
         auto baseline = WithMutedStrategyLogs([&] {
             return backtest::RunRandomBaseline(
-                replay, [&] { return CreateStrategy(mName, config); },
-                options, real, counter.Rate(), mRandomRuns, mSeed);
+                replay, [&] { return CreateStrategy(name, config); }, options,
+                real, counter.Rate(), mRandomRuns, mSeed);
         });
         if (!baseline) {
             return Fail("--random-entries", baseline.error());
@@ -205,6 +214,104 @@ class BacktestCommand : public Command {
     }
 
    private:
+    int RunMultiStrategy(const config::Configuration& config) {
+        if (mName.has_value()) {
+            spdlog::error(
+                "backtest: positional strategy '{}' cannot be combined with "
+                "[[strategies]]",
+                *mName);
+            return 2;
+        }
+        if (!mSweeps.empty()) {
+            spdlog::error("--sweep cannot be combined with [[strategies]]");
+            return 2;
+        }
+        if (!mWalkForward.empty()) {
+            spdlog::error(
+                "--walk-forward cannot be combined with [[strategies]]");
+            return 2;
+        }
+        if (mRandomRuns > 0) {
+            spdlog::error(
+                "--random-entries cannot be combined with [[strategies]]");
+            return 2;
+        }
+        std::ofstream csv;
+        if (!mEquityCsv.empty()) {
+            csv.open(mEquityCsv);
+            if (!csv) {
+                spdlog::error("--equity-csv: cannot write {}", mEquityCsv);
+                return 2;
+            }
+        }
+        auto session =
+            BuildConfiguredSession(config, /*use_paper_quote_asset=*/true);
+        if (!session) {
+            spdlog::error("backtest: {}", session.error().ToString());
+            return 1;
+        }
+        std::vector<strategy::Requirements> slot_needs;
+        slot_needs.reserve(session->slots.size());
+        for (const auto& slot : session->slots) {
+            slot_needs.push_back(slot.strategy->Needs());
+        }
+        for (const auto& needs : slot_needs) {
+            if (auto checked =
+                    backtest::CheckFillTimeframe(needs, mFillTimeframe);
+                !checked) {
+                return Fail("--fill-timeframe", checked.error());
+            }
+            if (auto checked = backtest::CheckFillOptions(
+                    needs, mFillTimeframe, mFillDelay, mFillAtClose);
+                !checked) {
+                return Fail("--fill-delay", checked.error());
+            }
+        }
+        std::shared_ptr<backtest::ReplayDataSource> replay;
+        if (const int code = LoadDataForSlots(config, slot_needs, mTo, replay);
+            code != 0) {
+            return code;
+        }
+        std::vector<backtest::BacktestSlot> bt_slots;
+        bt_slots.reserve(session->slots.size());
+        for (auto& slot : session->slots) {
+            bt_slots.push_back(backtest::BacktestSlot{
+                std::move(slot.label), std::move(slot.strategy_name),
+                std::move(slot.strategy), slot.allocation,
+                std::move(slot.risk_overrides)});
+        }
+        backtest::BacktestOptions options = Options(config, session->risk);
+        options.equity_interval = mEquityCsv.empty()
+                                      ? std::chrono::milliseconds::zero()
+                                      : mEquityInterval;
+        auto result =
+            backtest::RunBacktest(replay, std::move(bt_slots), options);
+        if (!result) {
+            return Fail("backtest", result.error());
+        }
+        PrintReport(*result);
+        if (!result->summary) {
+            std::cout << "summary: unavailable: "
+                      << result->summary.error().message << '\n';
+        } else {
+            PrintSummary(*result->summary);
+            if (csv.is_open()) {
+                WriteCurve(csv, *result->summary);
+                if (!csv) {
+                    spdlog::error("--equity-csv: writing {} failed",
+                                  mEquityCsv);
+                    return 1;
+                }
+                spdlog::info("equity curve: {} points written to {}",
+                             result->summary->curve.size(), mEquityCsv);
+            }
+        }
+        for (const auto& slot_summary : result->slots) {
+            PrintSlotSummary(slot_summary);
+        }
+        return 0;
+    }
+
     // Loads `needs` (with the fill timeframe's bars) from mFrom to `to`,
     // after `check_fill` passes against the provider's market hours. The
     // database is optional: without a [database] section, or if it cannot be
@@ -259,6 +366,56 @@ class BacktestCommand : public Command {
         return 0;
     }
 
+    int LoadDataForSlots(
+        const config::Configuration& config,
+        std::span<const strategy::Requirements> slot_needs, types::Timestamp to,
+        std::shared_ptr<backtest::ReplayDataSource>& out) const {
+        std::unique_ptr<db::BarStore> bar_store;
+        std::unique_ptr<db::QuoteStore> quote_store;
+        std::unique_ptr<db::MarketTradeStore> trade_store;
+        backtest::StoredData stored;
+        stored.quotes_from_trades = mQuotesFromTrades;
+        stored.bars_only = mBarsFromDatabase;
+        stored.keep_flagged_bars = mKeepFlaggedBars;
+        auto database = OpenDatabase(config);
+        if (database) {
+            bar_store = std::make_unique<db::BarStore>(*database);
+            quote_store = std::make_unique<db::QuoteStore>(*database);
+            trade_store = std::make_unique<db::MarketTradeStore>(*database);
+            stored.bars = bar_store.get();
+            stored.quotes = quote_store.get();
+            stored.trades = trade_store.get();
+        } else if (mBarsFromDatabase) {
+            spdlog::error("--bars-from-database: no database: {}",
+                          database.error().ToString());
+            return 1;
+        } else if (database.error().category !=
+                   types::ErrorCategory::kNotFound) {
+            spdlog::warn("database unavailable, using the venue: {}",
+                         database.error().ToString());
+        }
+        auto source = CreateDataSource(config);
+        if (!source) {
+            spdlog::error("startup: {}", source.error().ToString());
+            return 1;
+        }
+        for (const auto& needs : slot_needs) {
+            if (auto checked = backtest::CheckFillOptions(
+                    needs, mFillTimeframe, mFillDelay, mFillAtClose,
+                    (*source)->Hours().get());
+                !checked) {
+                return Fail("--fill-delay", checked.error());
+            }
+        }
+        auto replay = backtest::LoadReplayData(**source, slot_needs, mFrom, to,
+                                               stored, mFillTimeframe);
+        if (!replay) {
+            return Fail("data", replay.error());
+        }
+        out = std::move(*replay);
+        return 0;
+    }
+
     // The options for a run over mFrom..mTo.
     backtest::BacktestOptions Options(
         const config::Configuration& config,
@@ -274,7 +431,8 @@ class BacktestCommand : public Command {
         return options;
     }
 
-    int RunSweepOrWalkForward(const config::Configuration& config) {
+    int RunSweepOrWalkForward(const config::Configuration& config,
+                              const std::string& name) {
         if (mTo <= mFrom) {
             spdlog::error(
                 "data: the end of a backtest must be after its start");
@@ -302,14 +460,14 @@ class BacktestCommand : public Command {
         if (!grid) {
             return Fail("--sweep", grid.error());
         }
-        auto limits = ResolveRiskLimits(mName, config);
+        auto limits = ResolveRiskLimits(name, config);
         if (!limits) {
             spdlog::error("risk: {}", limits.error().ToString());
             return 1;
         }
         const backtest::StrategyParamsMaker make_strategy =
             [&](const config::StrategyParams& params) {
-                return CreateStrategy(mName, config, params);
+                return CreateStrategy(name, config, params);
             };
         auto validated = backtest::ValidateSweepGrid(
             *grid, make_strategy, mFillTimeframe, mFillDelay, mFillAtClose);
@@ -345,7 +503,7 @@ class BacktestCommand : public Command {
             if (!sweep) {
                 return Fail("--sweep", sweep.error());
             }
-            backtest::FormatSweepReport(std::cout, mName, *sweep);
+            backtest::FormatSweepReport(std::cout, name, *sweep);
             return 0;
         }
         spdlog::info(
@@ -359,7 +517,7 @@ class BacktestCommand : public Command {
         if (!wf) {
             return Fail("--walk-forward", wf.error());
         }
-        backtest::FormatWalkForwardReport(std::cout, mName, *wf);
+        backtest::FormatWalkForwardReport(std::cout, name, *wf);
         return 0;
     }
     // A bad range is a usage error; anything else a failure.
@@ -379,7 +537,16 @@ class BacktestCommand : public Command {
         }
         std::cout << "\nfills: " << result.fills.size() << '\n';
         for (const auto& f : result.fills) {
-            std::cout << types::FormatIso8601(f.time) << ' ' << f.symbol << ' '
+            std::cout << types::FormatIso8601(f.time);
+            if (!result.symbol_labels.empty()) {
+                const types::Symbol norm =
+                    types::NormalizeSymbol(f.symbol).value_or(f.symbol);
+                if (const auto it = result.symbol_labels.find(norm);
+                    it != result.symbol_labels.end()) {
+                    std::cout << " [" << it->second << ']';
+                }
+            }
+            std::cout << ' ' << f.symbol << ' '
                       << (f.side == types::Side::kBuy ? "buy" : "sell") << ' '
                       << f.quantity << " @ " << f.price << " fee=" << f.fee
                       << ' ' << f.fee_asset << '\n';
@@ -405,6 +572,34 @@ class BacktestCommand : public Command {
         const auto pct = (fraction * types::Decimal(100, 0))
                              .Rescale(2, types::Rounding::kNearest);
         return (pct.Sign() > 0 ? "+" : "") + pct.ToString() + "%";
+    }
+
+    static void PrintMarkouts(std::span<const backtest::Markout> markouts) {
+        std::cout << "  markouts       against the mid, fees not included\n";
+        for (const auto& m : markouts) {
+            std::string label =
+                !m.horizon                ? "at the end"
+                : m.horizon->count() == 0 ? "at the fill"
+                : m.horizon->count() % 60000 == 0
+                    ? std::to_string(m.horizon->count() / 60000) + " min"
+                    : std::to_string(m.horizon->count() / 1000) + " s";
+            label.resize(std::max<std::size_t>(label.size(), 12), ' ');
+            std::cout << "    " << label << ' '
+                      << (m.bps.Sign() > 0 ? "+" : "") << m.bps.ToString()
+                      << " bps (" << Signed(m.pnl) << ", " << m.fills
+                      << " fills)\n";
+        }
+    }
+
+    static void PrintSymbolSummaries(
+        std::span<const backtest::SymbolSummary> symbols) {
+        for (const auto& sym : symbols) {
+            std::cout << "  " << sym.symbol << "  " << Amount(sym.first_mark)
+                      << " -> " << Amount(sym.last_mark) << "; held "
+                      << Amount(sym.min_held) << " .. " << Amount(sym.max_held)
+                      << ' ' << sym.base << " (start " << Amount(sym.start_held)
+                      << ", end " << Amount(sym.end_held) << ")\n";
+        }
     }
 
     static void PrintSummary(const backtest::BacktestSummary& s) {
@@ -441,29 +636,42 @@ class BacktestCommand : public Command {
         }
         std::cout << '\n';
         if (s.fills > 0) {
-            std::cout
-                << "  markouts       against the mid, fees not included\n";
-            for (const auto& m : s.markouts) {
-                std::string label =
-                    !m.horizon                ? "at the end"
-                    : m.horizon->count() == 0 ? "at the fill"
-                    : m.horizon->count() % 60000 == 0
-                        ? std::to_string(m.horizon->count() / 60000) + " min"
-                        : std::to_string(m.horizon->count() / 1000) + " s";
-                label.resize(std::max<std::size_t>(label.size(), 12), ' ');
-                std::cout << "    " << label << ' '
-                          << (m.bps.Sign() > 0 ? "+" : "") << m.bps.ToString()
-                          << " bps (" << Signed(m.pnl) << ", " << m.fills
-                          << " fills)\n";
-            }
+            PrintMarkouts(s.markouts);
         }
-        for (const auto& sym : s.symbols) {
-            std::cout << "  " << sym.symbol << "  " << Amount(sym.first_mark)
-                      << " -> " << Amount(sym.last_mark) << "; held "
-                      << Amount(sym.min_held) << " .. " << Amount(sym.max_held)
-                      << ' ' << sym.base << " (start " << Amount(sym.start_held)
-                      << ", end " << Amount(sym.end_held) << ")\n";
+        PrintSymbolSummaries(s.symbols);
+    }
+
+    static void PrintSlotSummary(const backtest::SlotBacktestSummary& s) {
+        std::cout << "slot " << s.label << " (" << s.strategy << ", "
+                  << s.quote_asset;
+        if (s.allocation.Sign() > 0) {
+            std::cout << ", allocation " << Amount(s.allocation);
         }
+        std::cout << ")\n"
+                  << "  realized       " << Signed(s.realized) << '\n'
+                  << "  unrealized     " << Signed(s.unrealized) << '\n'
+                  << "  net pnl        " << Signed(s.net_pnl);
+        if (s.return_on_allocation.has_value()) {
+            std::cout << " (" << Percent(*s.return_on_allocation)
+                      << " on allocation)";
+        }
+        std::cout << '\n'
+                  << "  fills          " << s.fills << " (" << s.buys
+                  << " buy, " << s.sells << " sell; " << s.maker_fills
+                  << " maker, " << s.taker_fills << " taker)\n"
+                  << "  volume         " << Amount(s.volume) << '\n'
+                  << "  fees           " << Amount(s.fees) << '\n'
+                  << "  closing fills  " << s.closing_fills << ", "
+                  << s.winning_fills << " won";
+        if (s.closing_fills > 0) {
+            std::cout << " (" << s.winning_fills * 100 / s.closing_fills
+                      << "%)";
+        }
+        std::cout << '\n';
+        if (s.fills > 0) {
+            PrintMarkouts(s.markouts);
+        }
+        PrintSymbolSummaries(s.symbols);
     }
 
     void PrintBaseline(const backtest::RunOutcome& real,
@@ -517,7 +725,7 @@ class BacktestCommand : public Command {
         }
     }
 
-    std::string mName;
+    std::optional<std::string> mName;
     types::Timestamp mFrom;
     types::Timestamp mTo;
     bool mQuotesFromTrades;
@@ -535,7 +743,7 @@ class BacktestCommand : public Command {
 };
 
 struct Args {
-    std::string strategy;
+    std::optional<std::string> strategy;
     std::string from;
     std::string to;
     bool quotes_from_trades = false;
@@ -557,11 +765,12 @@ struct Args {
 void AddBacktestCommand(CLI::App& app, CommandSlot& slot) {
     auto* sub = AddSubcommand(
         app, "backtest",
-        "Backtest the named strategy over --from..--to using stored bars and "
-        "quotes from the database, falling back to the provider for missing "
-        "bars");
+        "Backtest the named strategy (or all [[strategies]] slots when "
+        "omitted) over --from..--to using stored bars and quotes from the "
+        "database, falling back to the provider for missing bars");
     auto args = std::make_shared<Args>();
-    sub->add_option("strategy", args->strategy, "Strategy name")->required();
+    sub->add_option("strategy", args->strategy,
+                    "Strategy name (omit when [[strategies]] is configured)");
     sub->add_option("--from", args->from,
                     "Start, YYYY-MM-DD or an ISO 8601 time (UTC)")
         ->required()

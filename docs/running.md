@@ -50,9 +50,9 @@ for the config file.
 | `stream <seconds> [--store]` | live quotes for that many seconds; Ctrl-C or SIGTERM stops it early, with the quotes stored; with `--store`, posts its error lines and start/stop notices to a configured Discord webhook and pings a configured heartbeat |
 | `stream-bars <timeframe> <seconds> [--store]` | completed bars as they close, for that many seconds (providers that offer it) |
 | `init-db` | creates or updates the database schema |
-| `backtest <strategy> --from <date> --to <date> [--quotes-from-trades] [--bars-from-database] [--keep-flagged-bars] [--fill-at-close] [--fill-timeframe TF [--fill-delay TF]] [--equity-csv FILE [--equity-interval TF]] [--random-entries N [--seed N]] [--sweep KEY=V1,V2... [--walk-forward TRAIN:TEST]]` | replays a strategy over stored bars and quotes (or quotes rebuilt from stored trades) and prints a P&L summary; `--bars-from-database` never fetches bars from the provider; `--keep-flagged-bars` leaves bars marked `bad` or `wick` in `bar_flags` untouched instead of dropping or clamping them; `--fill-at-close` fills orders placed on a bar's close at that close; `--fill-timeframe` fills on finer bars (e.g. `1m`) than the strategy's; `--fill-delay` holds the orders placed on a close for that fixed timeframe (e.g. `4h`, a whole number of `--fill-timeframe` bars and shorter than the strategy's; not with `--fill-at-close` or daily bars on a closing market) before they fill; `--equity-csv` also writes the equity curve, sampled every `--equity-interval` (default `1m`; use `1h` or `1d` for a backtest of years); without it only the curve's ends are kept; `--random-entries` also runs the strategy N times entering at random and ranks the real run among them; `--sweep` (repeatable) loads the market data once and replays each `[strategy]` parameter combination into one summary and markout table, or with `--walk-forward` tunes on `<train>` and evaluates out-of-sample on `<test>` across the range |
+| `backtest [<strategy>] --from <date> --to <date> [--quotes-from-trades] [--bars-from-database] [--keep-flagged-bars] [--fill-at-close] [--fill-timeframe TF [--fill-delay TF]] [--equity-csv FILE [--equity-interval TF]] [--random-entries N [--seed N]] [--sweep KEY=V1,V2... [--walk-forward TRAIN:TEST]]` | replays a strategy over stored bars and quotes (or quotes rebuilt from stored trades) and prints a P&L summary; `--bars-from-database` never fetches bars from the provider; `--keep-flagged-bars` leaves bars marked `bad` or `wick` in `bar_flags` untouched instead of dropping or clamping them; `--fill-at-close` fills orders placed on a bar's close at that close; `--fill-timeframe` fills on finer bars (e.g. `1m`) than the strategy's; `--fill-delay` holds the orders placed on a close for that fixed timeframe (e.g. `4h`, a whole number of `--fill-timeframe` bars and shorter than the strategy's; not with `--fill-at-close` or daily bars on a closing market) before they fill; `--equity-csv` also writes the equity curve, sampled every `--equity-interval` (default `1m`; use `1h` or `1d` for a backtest of years); without it only the curve's ends are kept; `--random-entries` also runs the strategy N times entering at random and ranks the real run among them; `--sweep` (repeatable) loads the market data once and replays each `[strategy]` parameter combination into one summary and markout table, or with `--walk-forward` tunes on `<train>` and evaluates out-of-sample on `<test>` across the range |
 | `trades --from <date> --to <date> [--store]` | the venue's public trades per symbol, a day at a time (Binance.US); `--store` saves them for `backtest --quotes-from-trades` |
-| `run <strategy>` | trades a strategy on live data, through the paper or live venue; with `[alerts]` configured, posts error lines, notices and start/stop messages to Discord and pings a dead-man's-switch heartbeat while the runner's loop turns (see [configuration.md](configuration.md#alerts)) |
+| `run [<strategy>]` | trades a strategy on live data, through the paper or live venue (with [`[[strategies]]`](#several-strategies-at-once), every slot, and no strategy is named); with `[alerts]` configured, posts error lines, notices and start/stop messages to Discord and pings a dead-man's-switch heartbeat while the runner's loop turns (see [configuration.md](configuration.md#alerts)) |
 | `report [--post]` | the daily P&L report from the `[database]`: a line per recorded run still going or ended in the last 24 hours, stale runs flagged; printed, or posted to `[alerts] report_webhook_url` with `--post`; see [below](#the-daily-pl-report) |
 | `alert [message] [--heartbeat]` | sends a test message to the Discord webhook, a test ping to the configured heartbeat (`--heartbeat`), or both, to check `[alerts]` before a run |
 | `account [--days N] [--order ID] [--store] [--backfill-orders] [--check-run RUN_ID]` | the venue's balances, positions, open orders and the fills of the last `N` days (default 7), and one order by ID; on Kraken, also the account's maker and taker fees on the `[general] symbols`; `--store` syncs fills into `account_fills`; `--backfill-orders` looks up unchecked Binance.US `account_fills` orders (`GET /api/v3/order`, weight 4 each) and records Kestrel's orders in `run_orders`; `--check-run` checks a live run's fills against `account_fills` (alone, it reads only the database); read-only on the venue |
@@ -333,7 +333,8 @@ refresh token had expired or been refused); there is no need to restart them.
   by default.
   Read [One trader per account](#one-trader-per-account) before a live run.
 - **`run` cancels every open order first.** Before the strategy starts,
-  `run` cancels every order open on the `[general] symbols`, whoever placed
+  `run` cancels every order open on the `[general] symbols` (with
+  `[[strategies]]`, the slots' symbols), whoever placed
   it, and logs the IDs it cancelled. If the cancel fails, `run` exits without
   trading. See [One trader per account](#one-trader-per-account).
 - **On stop, `run` cancels entries and keeps exits.** Before the strategy's
@@ -434,6 +435,65 @@ The strategies, with their parameters, are described in
 [strategies/](strategies/README.md), and the risk limits in
 [configuration.md](configuration.md#risk). To write your own strategy, see
 [writing-strategies.md](writing-strategies.md).
+
+### Several strategies at once
+
+With [`[[strategies]]`](configuration.md#strategies-several-strategies-in-one-process)
+in the config, `backtest` and `run` take no strategy name and run every
+slot in one process, over one data source, venue and risk gate:
+
+```sh
+./build/kestrel_app -c config/two.toml backtest --from 2026-01-01 --to 2026-11-01
+./build/kestrel_app -c config/two.toml run
+```
+
+- **Refused, with exit code 2:** a strategy name beside `[[strategies]]`, no
+  name without it, and `--sweep`, `--walk-forward` or `--random-entries`
+  with `[[strategies]]`.
+- **What each slot sees.** Each symbol and timeframe is subscribed to once,
+  and each slot gets only its own: the bars of its symbols (its warmup's
+  worth), their quotes if it takes quotes, and its own timer. Events with
+  the same time reach the slots in the order declared. A slot's venue shows
+  and cancels only its own symbols' open orders, and passes it only their
+  fills and order updates; with `[recording]`, its client order IDs carry
+  its own `run_id`. Its cash is shared with the slots on the same quote
+  asset (see [Sharing the
+  cash](configuration.md#strategies-several-strategies-in-one-process)).
+- **`run`** takes the live run lock (see [One trader per
+  account](#one-trader-per-account)), and cancels open orders at startup,
+  on every slot's symbols. On stop, each slot's entries are cancelled and
+  its exits kept, as for one strategy. With `[recording]`, each slot is a
+  run of its own in `runs` (its label as the strategy, its own symbols), so
+  the [daily report](#the-daily-pl-report) has a line per slot, and the
+  account's fills are synced once for them all. Alerts and the start and
+  stop messages name the slots by their labels, joined by commas.
+- **`backtest`** needs each slot's symbols to share one quote asset. It
+  prints the fills, tagged with their slot (`2026-10-12T00:00:00.000Z
+  [trend] BTC/USDT buy ...`), then the account's positions, balances and
+  summary as for one strategy (`--equity-csv` writes the account's curve),
+  and then a section per slot, in the order declared:
+
+  ```
+  slot zec_bo (breakout, USDT, allocation 5000)
+    realized       -1063.70709774
+    unrealized     -21.74436
+    net pnl        -1085.45145774 (-21.71% on allocation)
+    fills          749 (375 buy, 374 sell; 0 maker, 749 taker)
+    volume         699068.02649
+    fees           139.81360774
+    closing fills  374, 178 won (47%)
+    markouts       against the mid, fees not included
+    ...
+    ZEC/USDT  ...
+  ```
+
+  A slot's figures are those of its own fills and symbols, read as in the
+  account's summary; `net pnl` is realized plus unrealized, the latter
+  marked from each position's average cost, so the slots' net P&L can
+  differ from the account's return in the last decimal places. With no
+  `allocation` the section has no return on it. When the slots' quote
+  assets differ, the account's summary prints as unavailable, with the
+  reason, and each slot's section still prints.
 
 ## The daily P&L report
 
