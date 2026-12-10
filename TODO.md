@@ -108,7 +108,7 @@ Sections in priority order: safety first, then what is in use.
 - [#28](https://github.com/trprice/kestrel/issues/28) Random-entry modes for `breakout`, `trend_ensemble` and `momentum_rotation` (`backtest --random-entries` covers `ma_crossover` and `mean_reversion`)
 - [#29](https://github.com/trprice/kestrel/issues/29) A pair scanner
 - [#30](https://github.com/trprice/kestrel/issues/30) Benchmark comparison against buy-and-hold
-- [#65](https://github.com/trprice/kestrel/issues/65) Screen the VWAP trend-trading day strategy (Zarattini and Aziz 2023) on QQQ
+- [#65](https://github.com/trprice/kestrel/issues/65) Screen the VWAP trend-trading day strategy (Zarattini and Aziz 2023) on QQQ: screened Dec 8 2026 and fails (see Done); to close
 
 ### Strategies
 - [#32](https://github.com/trprice/kestrel/issues/32) Agent access: decide what it should look like
@@ -117,7 +117,6 @@ Sections in priority order: safety first, then what is in use.
 - [#36](https://github.com/trprice/kestrel/issues/36) Grid trading and dollar-cost averaging
 - [#37](https://github.com/trprice/kestrel/issues/37) Session VWAP reversion (`SessionVwap` is in)
 - [#39](https://github.com/trprice/kestrel/issues/39) Volatility-targeted position sizing helpers
-- [#40](https://github.com/trprice/kestrel/issues/40) `breakout`: the chandelier trailing stop (`trail_atr`) failed its test against the trailing 10-day low (Dec 8 2026) and stays off; to close
 
 #### Market maker
 Every item here is done (Nov 2026; see Done). The Nov 2026 replays found
@@ -737,9 +736,10 @@ the header of the code concerned.
       squeezed bars, and sells at the midline, a resting `atr_stop`,
       `max_hold_bars` or the session's close; on `SingleOrderPosition`,
       with `backtest --random-entries`. No saved state yet: a restart starts
-      flat. Not passed on crypto (docs/strategy-tests.md, Dec 8 2026); its
-      stock runs wait for a Schwab re-authorization
-      ([#33](https://github.com/trprice/kestrel/issues/33)).
+      flat. It fails its test (docs/strategy-tests.md): not passed on
+      crypto (Dec 8 2026), and on stocks (Dec 9) pooled t = 1.17 and the
+      random-entry check at −0.56 SE, so it gets no saved state and no paper
+      run ([#33](https://github.com/trprice/kestrel/issues/33)).
 - [x] `mean_reversion` keeps its position, entry price and ATR, stop level
       and bars held across a restart (`Context::State()`), taking the
       lesser of what was saved and what the venue holds, and with
@@ -1108,8 +1108,11 @@ the header of the code concerned.
 ### Breakout strategy
 - [x] `breakout`: `trail_atr`, a chandelier trailing stop from the highest
       close of the last `trail_bars` bars less `trail_atr` ATRs. It failed
-      its test (docs/strategy-tests.md, Dec 8 2026), so it is off by default
-      ([#40](https://github.com/trprice/kestrel/issues/40)).
+      its test (docs/strategy-tests.md, Dec 8 2026): behind the 20/10
+      Turtle's 10-day-low trail on every data set (Kraken BTC +0.39% a trade
+      over drift against +4.21%, worst fall −69.5% against −56.6%), so it is
+      off by default and gets no paper run
+      ([#40](https://github.com/trprice/kestrel/issues/40), closed Dec 10).
 - [x] `breakout`: fills and order updates delivered inside `Exit`'s
       `PlaceOrder` call are counted
       ([#69](https://github.com/trprice/kestrel/issues/69)); a holding
@@ -1398,6 +1401,15 @@ the header of the code concerned.
       history, and `Quote::last_taker_side` in the live quote stream (the
       Binance.US `m` flag), stored in `quotes`, and used by the conservative
       fill model
+- [x] Pre-registered screens of three intraday rules on 1-minute
+      Databento bars (docs/strategy-tests.md, Dec 8–9 2026), none built:
+      the VWAP trend rule (Zarattini and Aziz) reproduces the paper's QQQ
+      result before costs but loses 42% a year at 1 bps a side
+      ([#65](https://github.com/trprice/kestrel/issues/65)); the noise area
+      rule (Zarattini, Aziz and Barbon) passes on QQQ alone, and on five
+      symbols it had not seen (DIA, XLK, SMH, GLD, TLT) only XLK passes
+      (correlation 0.80 with QQQ's run) and the pool does not (+0.44 bps a
+      day, t = 0.67); session VWAP band reversion fails
 
 ### Operations
 - [x] Several strategies in one process (`[[strategies]]`): one data
