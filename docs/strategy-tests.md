@@ -1707,8 +1707,10 @@ worth a second test, on symbols it has not seen, written down first.
 The noise area rule failed [its first test](#session-vwap-trend-noise-area-and-band-reversion-planned-and-run-dec-8-2026)
 as written but passed on QQQ alone, the best of three symbols. This test
 asks whether that was chance. The rule is run unchanged on five symbols
-whose bars have not been imported, let alone looked at. All of it is
-written down before the import.
+whose 1-minute history has not been imported, let alone looked at. All of
+it is written down before the import. (Schwab's daily bars and a few
+weeks of its intraday bars are stored for four of the five and have been
+used in the daily tests above; none has been run through this rule.)
 
 **Symbols.** Chosen for what they are, before any price is seen:
 - **DIA**, **XLK** and **SMH**: US stock funds. XLK and SMH hold much of
