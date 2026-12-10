@@ -1824,7 +1824,7 @@ pool does not.** Average daily returns in bps, with t in brackets, net of
 index over one period, as planned. XLK repeats it, and nothing outside
 the Nasdaq-heavy funds does.
 
-### Volatility-targeted sizing on the Turtle, and pairs on daily bars (planned Dec 10 2026)
+### Volatility-targeted sizing on the Turtle, and pairs on daily bars (planned and run Dec 10 2026)
 
 Two tests, written down and pushed before any run of either; no setting
 changes after the results are seen.
@@ -1911,6 +1911,66 @@ rules were.
      untested, not failed.
 - **Seen before:** no run of this rule on any data.
 
+**Results, `target_vol` on the Turtle (run Dec 10 2026). Fails.** V holds
+the same trades as T at about half the size, so it falls about half as far,
+and makes about half as much: no more per unit of risk. Each data set's
+account:
+
+| Run | K | A8 | B | D |
+|---|---|---|---|---|
+| T, a year / Sharpe / worst fall | +56.3% / 1.27 / −56.1% | +182.2% / 2.99 / −25.0% | +34.9% / 0.89 / −38.1% | +19.3% / 0.88 / −22.9% |
+| V | +28.1% / 1.27 / −25.4% | +47.0% / 2.71 / −8.4% | +12.1% / 0.85 / −13.1% | +9.8% / 0.89 / −10.7% |
+| V50, reported only | +48.5% / 1.33 / −41.6% | +87.4% / 2.86 / −12.8% | +22.9% / 0.90 / −23.7% | +15.6% / 0.94 / −17.0% |
+| Volatility, T and V | 42.2%, 21.2% | 37.0%, 14.6% | 45.3%, 14.6% | 23.0%, 11.1% |
+| `rV − c·rT`, bps a day (t) | +0.02 (0.03) | −1.13 (−1.36) | −0.14 (−0.24) | +0.03 (0.06) |
+
+- **1 fails:** V's Sharpe is above T's on K (1.273 against 1.270) and D
+  (0.892 against 0.882), and below it on A8 and B.
+- **2 passes:** V's worst fall is −25.4% against −56.1% on K, and −10.7%
+  against −22.9% on D.
+- **3 fails:** stacked over the 8,245 days, `rV − c·rT` is −0.16 bps a day
+  (t = −0.44). At V's volatility T does as well: a smaller fixed share of
+  the cash would give V's shallower falls.
+- **The same trades:** both runs are in the market on the same days (42.2%
+  of them on K), and T on K gives the 79 trades of the chandelier test.
+  The one difference: on Kraken's ETH in Jan 2016, at about 1 USD, T's
+  entry sized at 0.99 of the cash needed 100,030 USD at the venue's tick,
+  over the 100,000 held, so 18 arms were refused and T missed a trade V
+  made (A8: 78 trades against 79).
+- `target_vol` stays off for the Turtle; run 61's sizing does not change.
+
+**Results, pairs on daily bars (run Dec 10 2026). Fails.** Over all 13
+pairs the bought leg beats its drift, but only through crypto's 2016–2020
+trades; on ETFs there is nothing, and the spread, what a long-short
+version would make, is not significant anywhere. Average trade net of
+costs, over drift (t):
+
+| | Trades | Over drift | H1 | H2 | Spread (laggard − leader) |
+|---|---|---|---|---|---|
+| ETFs, 8 pairs | 602 | +0.01% (0.02) | −0.61% (−1.29) | +0.39% (1.00) | +0.05% (0.26) |
+| Crypto, 5 pairs | 155 | +9.03% (2.26) | +20.82% (2.57) | +2.36% (0.57) | +4.30% (1.38) |
+| All | 757 | +1.85% (2.15) | | | +0.92% (1.40) |
+
+- **1 passes:** pooled, +1.85% a trade over drift, t = 2.15.
+- **2 fails:** ETFs make +0.01% a trade over drift, and lose in H1
+  (2000–2012); crypto's H2 (2021–2026) is +2.36%, t = 0.57.
+- **3 passes:** 757 trades.
+- **Not reversion:** most trades end at the time limit, not when the gap
+  closes (532 of 602 on ETFs, 133 of 155 on crypto). Crypto's gain is a
+  few laggards that rose with the market: the five best trades (LTC from
+  Nov 2017, +366% over drift; XLM from Nov 2024, +318%; ETH twice and LTC
+  in 2017) carry it, and without them the pool makes +0.53% (t = 1.00).
+- **By pair**, over drift: on ETFs every pair is within t = ±1 (GLD–SLV
+  +1.47% on 34 trades is the largest); on crypto BTC–ETH +10.85% (1.62),
+  BTC–LTC +15.52% (1.41), XRP–XLM +10.93% (0.82), ETH–ETC +3.99% (0.82),
+  XMR–ZEC +1.63% (0.26).
+- **Left out:** no trade crossed a gap of more than 7 days or filled on a
+  bar flagged bad. A pair starts trading once both legs have a full
+  window: crypto's from Jan 2016 (BTC–LTC) to Nov 2018 (XRP–XLM); ETFs'
+  from 2000 (SPY–DIA, SPY–QQQ, XLK–QQQ) to Sep 2019 (TLT–IEF).
+- **Not built:** no `pairs` strategy
+  ([#34](https://github.com/trprice/kestrel/issues/34)).
+
 ## Summary
 
 | Strategy | Market | Verdict |
@@ -1944,6 +2004,8 @@ rules were.
 | VWAP trend (Zarattini and Aziz), long above the session VWAP and short below (pre-registered) | SPY, QQQ and IWM, 1m, May 2018 – Oct 2026 | Fails: the paper's QQQ result reproduces with no costs (+41.5% a year, Sharpe 2.05, to 2022; +9.4% since), but the average trade is +0.65 bps, so it loses 42% a year at 1 bps a side. Long only and midday off no better |
 | Noise area (Zarattini, Aziz and Barbon), half-hourly breaks of the day's usual range with a VWAP stop (pre-registered) | The same | Fails as written: on SPY +0.99 bps a day at 1 bps a side (t = 1.06) and flat since 2023; loses on IWM. QQQ alone passes (+3.48 bps a day, t = 2.83, Sharpe 0.97, both halves up, under one trade a day). Retested on DIA, XLK, SMH, GLD and TLT (pre-registered): only XLK passes (+2.63, t = 2.01; correlation 0.80 with QQQ's run), and the pool of the five does not (+0.44, t = 0.67), so it is not built |
 | Session VWAP band reversion, 2 deviations on 5m bars (pre-registered) | The same | Fails: nothing before costs on any of the three (average trade −0.29 to +0.18 bps, half won); the ADX filter makes it worse |
+| `breakout` 20/10 Turtle sized by `target_vol = 0.25` (pre-registered) | Kraken BTC/USD 2016–2026, A8, 11 pairs 2018–2021; 7 Binance.US pairs 2022–2026 | Fails: the same trades at about half the size; worst fall −25.4% against −56.1% on BTC, but no better Sharpe (above T's on K and D, below on A8 and B) and nothing over T scaled to its volatility (t = −0.44) |
+| Pairs, long only: buy the laggard at 2 deviations of a rolling-beta spread (pre-registered) | 8 ETF pairs 2000–2026, 5 Kraken crypto pairs 2016–2026, daily | Fails: +1.85% a trade over drift pooled (t = 2.15), but ETFs +0.01% and negative in 2000–2012, crypto's gain from 2016–2020 and five trades; the long-short spread is not significant (t = 1.40) |
 
 ## Market maker (ZEC/USDT)
 
