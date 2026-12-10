@@ -1971,7 +1971,7 @@ costs, over drift (t):
 - **Not built:** no `pairs` strategy
   ([#34](https://github.com/trprice/kestrel/issues/34)).
 
-### The 10-day breakout and its volume filter on stocks (planned Dec 10 2026)
+### The 10-day breakout and its volume filter on stocks (planned and run Dec 10 2026)
 
 The 10-day breakout held for a day is the strongest single-symbol result
 on crypto (+0.82% a trade on Binance.US 2022–2026, and it passed on
@@ -2031,6 +2031,46 @@ If 1 and 2 hold but not 3, volume carries information on stocks but does
 not make the trade, and that is noted. V2 is reported beside V and not
 judged.
 
+**Results (run Dec 10 2026). Both fail.** On stocks the breakout makes
+less than holding in every period, most of all on ETFs before 2016, and
+volume does not rescue it. Trades, and the average a trade over drift
+(t):
+
+| Run | E0 (13 ETFs, 2000–2015) | E1 (2016–2020) | E2 (2021–2026) | All | E, ETFs | E, stocks |
+|---|---|---|---|---|---|---|
+| S | 5,272, −0.23% (−10.48) | 5,128, −0.04% (−1.15) | 6,184, −0.09% (−2.25) | 16,584, −0.12% (−6.00) | 6,152, −0.10% (−3.60) | 5,160, −0.03% (−0.57) |
+| C | 3,179, −0.27% (−9.75) | 3,109, −0.13% (−2.86) | 3,746, −0.13% (−2.88) | 10,034, −0.17% (−7.40) | 3,821, −0.14% (−5.19) | 3,034, −0.11% (−1.75) |
+| V | 647, −0.35% (−5.50) | 800, −0.16% (−1.31) | 953, −0.11% (−0.85) | 2,400, −0.19% (−2.83) | 814, −0.24% (−2.33) | 939, −0.04% (−0.28) |
+| V2 | 288, −0.35% (−3.45) | 357, −0.22% (−1.19) | 425, −0.04% (−0.18) | 1,070, −0.18% (−1.56) | 316, −0.21% (−0.83) | 466, −0.07% (−0.33) |
+| C's trades V took | 417, −0.28% | 519, +0.04% | 676, +0.01% | 1,612, −0.06% | | |
+| C's trades V skipped | 2,762, −0.27% | 2,590, −0.16% | 3,070, −0.16% | 8,422, −0.20% | | |
+| Welch t, took against skipped | −0.07 | 1.07 | 1.13 | 1.58 | | |
+
+- **The breakout fails all three:** below drift in E0, E1 and E2 (−0.23%,
+  −0.04% and −0.09% a trade), pooled t = −6.00, and below drift on the ETFs
+  (t = −3.60) as well as the stocks. 13 of the 43 symbols are above drift
+  over E. Before costs (5 bps a side) the average trade is about +0.08%,
+  against about +0.10% of drift over its two days.
+- **Volume fails all three:** V is behind C in E0 and E1 and ahead only in
+  E2 (−0.11% against −0.13%); the C trades it took beat those it skipped by
+  t = 1.58 pooled, under 2; and V is behind S in every period. V2 is no
+  better.
+- **So the crypto edge is crypto's.** The same entry and one-day hold that
+  makes +0.82% a trade over drift on Binance.US and passed on Kraken loses
+  to holding on stocks, and loses most on the broad ETFs, where short-term
+  moves tend to reverse (as the Connors RSI(2) runs found). Whether fading
+  the breakout on ETFs pays was not part of this test and is not
+  claimed.
+- **Found while running:** with `max_hold_bars = 1` a trade is held about
+  two bars (the entry day and the next), as on crypto, and drift is
+  counted over the days held. The five best trades (DKI twice, PLTR, AMD,
+  BA) carry nothing: without them S is −0.13% (t = −6.95). V's trades are
+  not a subset of C's: 788 of V's 2,400 are entered on a day C was still
+  holding an earlier trade it had taken, so the took-against-skipped rows
+  compare C's own trades. Five trades filled on bars flagged bad (BA, IWM
+  and SPY on Jun 5 2023, SPY in May 2008, XLV in Jan 2007) are left out.
+- Nothing is built for stocks.
+
 ## Summary
 
 | Strategy | Market | Verdict |
@@ -2066,6 +2106,7 @@ judged.
 | Session VWAP band reversion, 2 deviations on 5m bars (pre-registered) | The same | Fails: nothing before costs on any of the three (average trade −0.29 to +0.18 bps, half won); the ADX filter makes it worse |
 | `breakout` 20/10 Turtle sized by `target_vol = 0.25` (pre-registered) | Kraken BTC/USD 2016–2026, A8, 11 pairs 2018–2021; 7 Binance.US pairs 2022–2026 | Fails: the same trades at about half the size; worst fall −25.4% against −56.1% on BTC, but no better Sharpe (above T's on K and D, below on A8 and B) and nothing over T scaled to its volatility (t = −0.44) |
 | Pairs, long only: buy the laggard at 2 deviations of a rolling-beta spread (pre-registered) | 8 ETF pairs 2000–2026, 5 Kraken crypto pairs 2016–2026, daily | Fails: +1.85% a trade over drift pooled (t = 2.15), but ETFs +0.01% and negative in 2000–2012, crypto's gain from 2016–2020 and five trades; the long-short spread is not significant (t = 1.40) |
+| 10-day breakout held a day, and its volume filter, on stocks (pre-registered) | 43 stocks and ETFs, Schwab daily 2016–2026; 13 ETFs 2000–2015 | Fails: below drift in every period (−0.23%, −0.04% and −0.09% a trade; pooled t = −6.00), worst on the broad ETFs; the volume filter is behind the plain entry in every period and its trades do not beat the ones it skipped (t = 1.58). The crypto edge does not carry over |
 
 ## Market maker (ZEC/USDT)
 
