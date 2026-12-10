@@ -1824,6 +1824,93 @@ pool does not.** Average daily returns in bps, with t in brackets, net of
 index over one period, as planned. XLK repeats it, and nothing outside
 the Nasdaq-heavy funds does.
 
+### Volatility-targeted sizing on the Turtle, and pairs on daily bars (planned Dec 10 2026)
+
+Two tests, written down and pushed before any run of either; no setting
+changes after the results are seen.
+
+**1. `target_vol` on the 20/10 Turtle.** `breakout` can now size each
+entry to an annualized volatility target
+([#39](https://github.com/trprice/kestrel/issues/39)): `min(target_vol /
+vol, 0.99)` of the cash, `vol` being the sample volatility of the last
+`vol_bars` daily returns. The 20/10 Turtle (paper run 61) is the one
+single-symbol entry here that has passed a screen, so the question is
+whether this sizing would make a better account of it. A trade's return
+over drift does not depend on its size, so the measures here are the
+account's, not the trades'.
+
+| Run | Settings |
+|---|---|
+| T, the Turtle all in | T of [the chandelier test](#the-chandelier-stop-and-the-squeeze-breakout-planned-and-run-dec-8-2026) (`setup = "range"`, `range_bars = 20`, `entry = "stop"`, `confirm = "none"`, `arm_bars = 1`, `atr_stop = 2`, `atr_bars = 20`, `trail_bars = 10`, `stop_buffer_bps = 2`, `target_multiple = 0`), no `quantity`, `target_vol = 100` (always 0.99 of the cash) and `vol_bars = 90`, so its warm-up is V's |
+| V, volatility-targeted | T with `target_vol = 0.25` (the paper's and `trend_ensemble`'s target) |
+| V50, reported only | T with `target_vol = 0.5` |
+
+- **Data and costs:** K, A8, B and D of the chandelier test, as run there
+  (Kraken daily bars at 10 bps a side; Binance.US on 1-hour fills at 2 bps
+  and 5 bps), `--bars-from-database`, `days_per_year = 365`.
+- **Accounts:** each pair is its own account of 100,000 in its quote asset,
+  written out with `--equity-csv` at `1d`. A data set's series is the
+  equal-weight average of its pairs' daily returns (a day before a pair's
+  first bar counts as 0), so A8, B and D are each one account split evenly
+  over their pairs.
+- **Measures:** for each data set and run, the return a year, the Sharpe
+  ratio (daily returns, 365 days), the worst fall and the share of days
+  invested. And **V against T at V's volatility**: each day's `rV − c·rT`,
+  with `c = sd(rV) / sd(rT)` over that data set, so that a gain cannot come
+  only from holding less.
+- **Pass:** V replaces run 61's fixed `risk_per_trade` in its next paper run
+  only if all three hold:
+  1. V's Sharpe is above T's on K and on each of A8, B and D;
+  2. V's worst fall is no deeper than T's on K and on D;
+  3. `rV − c·rT`, stacked over the four data sets' days, has a mean above
+     0 with t ≥ 2.
+- **Seen before:** #39's own checks ran `breakout` with `target_vol` on
+  Kraken's daily bars, 2018–2021, to check each entry's size against a
+  recomputation. They reported sizes, not returns, and none of their
+  accounts were looked at for this test.
+
+**2. Pairs on daily bars, long only
+([#34](https://github.com/trprice/kestrel/issues/34)).** Pairs trading buys
+the one of two related symbols that has fallen behind the other and sells
+the leader, closing both when the gap closes. Kestrel's venues cannot sell
+short, so the test is whether **buying the laggard alone** beats holding it.
+It is screened in a script before anything is built, as the session VWAP
+rules were.
+
+- **Pairs**, chosen for a shared driver before any run:
+  - ETFs (Schwab daily bars, split-adjusted, without dividends): SPY–DIA,
+    SPY–QQQ, SPY–IWM, XLK–QQQ, EEM–EFA, GLD–SLV, TLT–IEF and XLE–USO, from
+    the later of the pair's first bars to Nov 1 2026, at 5 bps a side.
+  - Crypto (Kraken daily bars, against USD): BTC–ETH, BTC–LTC, ETH–ETC,
+    XMR–ZEC and XRP–XLM, Jan 1 2016 – Nov 1 2026, at 10 bps a side.
+- **The rule**, on each pair (A, B), each day:
+  - the spread `s = ln A − β ln B`, with β from a least-squares fit of
+    ln A on ln B over the last 252 bars (ETFs) or 365 bars (crypto),
+    ending at that close; `z` is today's spread less the window's mean
+    spread, over its standard deviation;
+  - while flat, a close with `z ≤ −2` buys A at the next open, and one
+    with `z ≥ 2` buys B;
+  - the position is sold at the next open after the first close where `z`
+    has come back through 0 (to `z ≥ 0` holding A, `z ≤ 0` holding B), or
+    after 20 bars held (ETFs) or 30 (crypto), whichever is first;
+  - one trade per pair at a time; a new one needs `|z| ≥ 2` at a later
+    close.
+- **Measures:** each trade's return net of costs, and over drift (the
+  bought leg's average daily close-to-close return over the pair's period
+  times the bars held), pooled with t. Reported beside it: the leader's
+  return over the same days, and the spread of the two (what a
+  long-short version would make before borrowing costs). Trades held over
+  a gap of more than 7 days, or filled on a bar `bar_flags` marks bad, are
+  left out and listed. **Halves:** ETFs' trades entered before Jan 1 2013
+  and from then on; crypto's in 2016–2020 and 2021–2026.
+- **Pass:** a long-only `pairs` strategy is built only if all hold:
+  1. pooled over every pair, the bought leg's average trade over drift is
+     above 0 with t ≥ 2;
+  2. it is above 0 in each group (ETFs, crypto) and in each half of each;
+  3. there are at least 100 trades in all; with fewer the rule is
+     untested, not failed.
+- **Seen before:** no run of this rule on any data.
+
 ## Summary
 
 | Strategy | Market | Verdict |
