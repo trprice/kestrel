@@ -1971,6 +1971,66 @@ costs, over drift (t):
 - **Not built:** no `pairs` strategy
   ([#34](https://github.com/trprice/kestrel/issues/34)).
 
+### The 10-day breakout and its volume filter on stocks (planned Dec 10 2026)
+
+The 10-day breakout held for a day is the strongest single-symbol result
+on crypto (+0.82% a trade on Binance.US 2022–2026, and it passed on
+Kraken 2015–2021), and the high-volume filter is a stock day-trader's
+rule, yet neither has been run on stocks. The Turtle runs on ETFs were a
+different trade (a 20-day range, held to a trailing low). Run on stocks,
+the two test whether the crypto edge is a breakout effect or crypto's
+own momentum. Written down and pushed before any run; no setting changes
+after the results are seen.
+
+**Runs**, each on every symbol, the settings of [The 10-day breakout on
+high volume](#the-10-day-breakout-on-high-volume-planned-and-run-dec-6-2026):
+
+| Run | Settings |
+|---|---|
+| S, the stop entry | `timeframe = "1d"`, `setup = "range"`, `range_bars = 10`, `confirm = "none"`, `entry = "stop"`, `arm_bars = 1`, `max_hold_bars = 1`, `target_multiple = 0`, `trend_sma = 0`, `stop_buffer_bps = 10` |
+| C, entry after a close above | S with `confirm = "closes"`, `confirm_closes = 1` |
+| V, the same on high volume | C with `volume_ratio = 1.5`, `volume_bars = 20` |
+| V2, reported only | C with `volume_ratio = 2`, `volume_bars = 20` |
+
+**Data and costs.** Schwab's daily bars from the database
+(`--bars-from-database`), split-adjusted and without dividends, filled on
+the daily bars (Kestrel's walk within the bar), 5 bps of slippage and no
+commission. A fixed `quantity` a symbol, the power of ten worth at least
+1,000 USD at its median close (as in the squeeze test), on a 10,000,000
+USD account so no entry is refused.
+- **E**, every stock and ETF stored (the 43 of the squeeze test), Jan 1
+  2016 – Nov 1 2026, later listings from their first bar; **E1** is the
+  trades entered in 2016–2020 and **E2** those entered in 2021–2026.
+- **E0**, Jan 1 2000 – Dec 31 2015, on the 13 ETFs with bars then: DIA,
+  EEM, EFA, GLD, IWM, QQQ, SPY, TLT, XLE, XLF, XLK, XLU and XLV (later
+  listings from their first bar). No stock or ETF here has been run with
+  this breakout on any period.
+
+**Measures**, as on crypto: each trade's return from its fills, and over
+drift (the symbol's average daily close-to-close return over the period
+times the days held), pooled with t. Trades held across a gap of more
+than 7 days, or filled on a bar `bar_flags` marks bad, are left out and
+listed. `breakout` has no random-entry mode, so over drift stands for the
+random entry: for a one-day hold it is what a random day's entry makes on
+average.
+
+**Pass, the breakout on stocks.** S is worth a stock paper run only if all
+hold:
+1. S's average trade over drift is above 0 in each of E0, E1 and E2 (a
+   period with fewer than 100 trades is not judged);
+2. pooled over E0, E1 and E2, t ≥ 2;
+3. within E, it is above 0 on the ETFs and on the single stocks.
+
+**Pass, the volume filter on stocks**, as on crypto:
+1. V beats C over drift in each of E0, E1 and E2;
+2. V's trades beat the C trades it skipped, pooled over the three, with
+   Welch t ≥ 2;
+3. V beats S over drift in each of E0, E1 and E2.
+
+If 1 and 2 hold but not 3, volume carries information on stocks but does
+not make the trade, and that is noted. V2 is reported beside V and not
+judged.
+
 ## Summary
 
 | Strategy | Market | Verdict |
