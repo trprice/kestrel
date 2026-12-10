@@ -11,14 +11,23 @@ namespace kestrel::strategy {
 using types::Decimal;
 using types::Side;
 
+namespace {
+
+const types::Symbol& CheckedSymbol(const types::Symbol& symbol) {
+    if (auto norm = types::NormalizeSymbol(symbol); !norm) {
+        throw std::invalid_argument(norm.error().message);
+    }
+    return symbol;
+}
+
+}  // namespace
+
 SqueezeBreakout::SqueezeBreakout(SqueezeBreakoutParams params)
-    : mParams(std::move(params)), mPosition(mParams.symbol, mParams.quantity) {
-    if (auto symbol = types::NormalizeSymbol(mParams.symbol); !symbol) {
-        throw std::invalid_argument(symbol.error().message);
-    }
-    if (mParams.quantity.Sign() <= 0) {
-        throw std::invalid_argument("quantity must be positive");
-    }
+    : mParams(std::move(params)),
+      mSizer(CheckedSymbol(mParams.symbol), mParams.timeframe, mParams.quantity,
+             {mParams.target_vol, mParams.vol_bars, mParams.days_per_year,
+              mParams.allocation, mParams.default_quote_asset}),
+      mPosition(mParams.symbol, mParams.quantity, mSizer.Budget()) {
     if (mParams.bb_period < 2) {
         throw std::invalid_argument("bb_period must be at least 2");
     }
@@ -58,9 +67,10 @@ Requirements SqueezeBreakout::Needs() const {
     // seeds' weight small across all `squeeze_bars + 1` evaluated bars.
     const std::size_t keltner_bars =
         std::max(3 * mParams.kc_ema_period, 6 * mParams.kc_atr_period + 1);
-    needs.warmup_bars = std::max({mParams.bb_period + mParams.squeeze_bars,
-                                  keltner_bars + mParams.squeeze_bars,
-                                  mParams.trend_sma});
+    needs.warmup_bars =
+        std::max({mParams.bb_period + mParams.squeeze_bars,
+                  keltner_bars + mParams.squeeze_bars, mParams.trend_sma,
+                  mSizer.WarmupBars()});
     return needs;
 }
 
@@ -73,6 +83,7 @@ void SqueezeBreakout::OnBar(Context& context, const types::Symbol& symbol,
     if (!mPosition.MatchesSymbol(symbol) || timeframe != mParams.timeframe) {
         return;
     }
+    mPosition.NoteReferencePrice(bar.close);
     // The position's own housekeeping, which can settle a stop whose fills
     // never came and so change what is held.
     Apply(context, mPosition.Tick(context));
@@ -151,6 +162,11 @@ void SqueezeBreakout::OnBar(Context& context, const types::Symbol& symbol,
             }
             mEntryAtr = kc0->atr;
             mStopPrice = stop;
+        }
+        if (mSizer.Enabled() && !mSizer.Volatility(bars)) {
+            mEntryAtr = Decimal();
+            mStopPrice = Decimal();
+            return;
         }
         if (!(mEntries ? mEntries->Enter(mParams.symbol, signal) : signal)) {
             mEntryAtr = Decimal();
@@ -361,7 +377,19 @@ void SqueezeBreakout::Trade(Context& context, Side side) {
         return;
     }
     if (side == Side::kBuy) {
-        const bool placed = mPosition.Buy(context);
+        bool placed = false;
+        if (mSizer.Enabled()) {
+            const auto bars = context.Bars(mParams.symbol, mParams.timeframe);
+            const Decimal ref_price =
+                bars.empty() ? Decimal() : bars.back().close;
+            if (const auto qty = mSizer.EntryQuantity(
+                    context, bars, ref_price, mParams.quantity,
+                    mPosition.Budget(), Log(context))) {
+                placed = mPosition.Buy(context, *qty);
+            }
+        } else {
+            placed = mPosition.Buy(context);
+        }
         if (mPosition.Long()) {
             // Filled inside the call.
             Apply(context, SingleOrderPosition::Change::kEntered);

@@ -18,7 +18,8 @@ venue refused or closed without filling, is tried again on the next bar while
 the signal stands. The averages are simple, or with `average = "ema"`
 exponential, which turn sooner. The warmup is the slow period and a bar for
 simple averages, and four slow periods and a bar for exponential ones, so the
-exponential average has settled from its seed.
+exponential average has settled from its seed (or `vol_bars + 1` with
+`target_vol`, if that is longer).
 
 Its orders go through `SingleOrderPosition` (see
 [writing-strategies.md](../writing-strategies.md)). It goes long or flat when
@@ -62,7 +63,7 @@ futures, from 1984, none beat the benchmark.
 | Sides | the returns after buy signals against those after sell signals | long or flat: a sell signal sells what it bought |
 | Band | none, or the fast average 1% beyond the slow | none: any difference trades |
 | Averages | simple, on daily closes | simple or exponential, on any `timeframe` (default `1h`, with 10 and 30 bars) |
-| Size | not set by the research | a fixed `quantity` a trade |
+| Size | not set by the research | a fixed `quantity` a trade, or volatility-targeted (`target_vol`) from available/allocated quote cash |
 
 ## Parameters
 
@@ -70,7 +71,10 @@ In the `[strategy]` table (see [configuration.md](../configuration.md#strategy))
 
 | Key | Meaning |
 |---|---|
-| `symbol`, `quantity` | required; `quantity` is base units per order, above zero |
+| `symbol` | required |
+| `quantity` | base units per order, above zero; optional upper cap when `target_vol` is set (0 or omitted: no cap) |
+| `target_vol`, `vol_bars`, `days_per_year` | annualized target volatility to size each entry to (`min(target_vol / vol, 0.99)` of available or allocated quote cash at the close, rounded down to the lot and skipped under the venue's minimums; default 0: off, buys `quantity`), return bars for the sample volatility (default 90; 2 to 10000; asks for `vol_bars + 1` warmup bars), and trading days a year to annualize daily bars (default 365, 252 for US stocks; other timeframes need 365; bars other than daily are annualized as trading round the clock, so on a stock's intraday bars the volatility reads about 2.3 times too high and entries come out that much smaller) |
+| `allocation` | with `target_vol`, cap the quote-asset cash sized from and spent (default 0: the whole available balance; reduced by net losses, not raised by profits; required above 0 when sharing a quote asset across `[[strategies]]` slots) |
 | `timeframe` | the bars it trades (default `1h`) |
 | `fast_period`, `slow_period` | the averages' periods (defaults 10 and 30); the fast must be shorter |
 | `average` | `sma` (default) or `ema` |

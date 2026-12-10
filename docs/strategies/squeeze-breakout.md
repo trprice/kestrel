@@ -119,7 +119,7 @@ begins flat and does not adopt pre-existing holdings.
 | Entry timing | entered as the squeeze fires | evaluated on the closed bar (`back = 0`); the market buy executes at the next price (next bar's open in a bar backtest) |
 | Exits | two bars of waning momentum histogram, plus an initial stop | midline cross (`bar.close <= bb0.middle`) on by default; optional resting `atr_stop` (in `kc0.atr` multiples), `max_hold_bars` and `flatten_at_close` |
 | Shorts | trades both upside and downside releases | long only (a downside release where `bb0.lower <= kc0.lower` and `bar.close <= bb0.upper` does not enter) |
-| Size | discretionary / account risk | a fixed `quantity` per trade |
+| Size | discretionary / account risk | a fixed `quantity` per trade, or volatility-targeted (`target_vol`) from available/allocated quote cash |
 | Restarts | not applicable | starts flat (`Requirements::state = false`); saved-state persistence omitted until screened |
 
 ## Parameters
@@ -128,7 +128,10 @@ In the `[strategy]` table (see [configuration.md](../configuration.md#strategy))
 
 | Key | Meaning |
 |---|---|
-| `symbol`, `quantity` | required; `symbol` must be in `[general] symbols`, `quantity` is base units per order, above zero |
+| `symbol` | required; must be in `[general] symbols` |
+| `quantity` | base units per order, above zero; optional upper cap when `target_vol` is set (0 or omitted: no cap) |
+| `target_vol`, `vol_bars`, `days_per_year` | annualized target volatility to size each entry to (`min(target_vol / vol, 0.99)` of available or allocated quote cash at the last close when the order goes out, rounded down to the lot and skipped under the venue's minimums; default 0: off, buys `quantity`), return bars for the sample volatility (default 90; 2 to 10000; asks for `vol_bars + 1` warmup bars), and trading days a year to annualize daily bars (default 365, 252 for US stocks; other timeframes need 365; bars other than daily are annualized as trading round the clock, so on a stock's intraday bars the volatility reads about 2.3 times too high and entries come out that much smaller) |
+| `allocation` | with `target_vol`, cap the quote-asset cash sized from and spent (default 0: the whole available balance; reduced by net losses, not raised by profits; required above 0 when sharing a quote asset across `[[strategies]]` slots) |
 | `timeframe` | the bars it trades (default `1h`) |
 | `bb_period` | Bollinger SMA and standard-deviation period (default `20`; at least `2`) |
 | `bb_width` | Bollinger band width in population standard deviations (default `2.0`; above zero) |
@@ -142,7 +145,8 @@ In the `[strategy]` table (see [configuration.md](../configuration.md#strategy))
 | `flatten_at_close` | sell in `OnSessionClosing` before the session closes and block new entries until `OnSessionOpen` (default `false`) |
 
 The warmup is `max(bb_period + squeeze_bars, max(3 * kc_ema_period, 6 *
-kc_atr_period + 1) + squeeze_bars, trend_sma)` (`127` bars at the defaults), so
+kc_atr_period + 1) + squeeze_bars, trend_sma)` (`127` bars at the defaults; and
+at least `vol_bars + 1` with `target_vol`), so
 both the EMA and Wilder's ATR inside `Keltner` have settled across all
 `squeeze_bars + 1` evaluated bars.
 

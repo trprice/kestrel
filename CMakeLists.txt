@@ -124,6 +124,7 @@ add_library(kestrel
   src/strategy/squeeze_breakout.cpp
   src/strategy/trend_ensemble.cpp
   src/strategy/orders.cpp
+  src/strategy/position_sizing.cpp
   src/strategy/single_order_position.cpp
   src/strategy/patterns.cpp
   src/strategy/breakout.cpp
@@ -342,6 +343,7 @@ if(KESTREL_BUILD_TESTS)
     tests/momentum_rotation_test.cpp
     tests/trend_ensemble_test.cpp
     tests/spot_book_test.cpp
+    tests/position_sizing_test.cpp
     tests/single_order_position_test.cpp
     tests/market_maker_test.cpp
     tests/config_test.cpp

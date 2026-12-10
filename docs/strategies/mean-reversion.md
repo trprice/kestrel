@@ -118,7 +118,7 @@ lack of balance, while a margin account (such as Schwab) could open a short.
 | Entry level | under 10, better under 5 | at or under `oversold`; the example uses 10 |
 | Exits | Connors: the 5-day average only, no stop | the same with `overbought = 0` and `exit_sma = 5`; Kestrel also has the RSI exit at `overbought` (on by default at 70) and optional `atr_stop` (a resting stop order), `max_hold_bars` and `flatten_at_close` |
 | Shorts | Connors shorts the mirror image below the 200-day average | long only |
-| Size | not set by the sources | a fixed `quantity` a trade |
+| Size | not set by the sources | a fixed `quantity` a trade, or volatility-targeted (`target_vol`) from available/allocated quote cash |
 | Restarts | not covered by the sources | kept across restarts through `[database]`, adopting or replacing an open stop |
 
 Kestrel's backtests found Connors's RSI(2) profitable on SPY and QQQ,
@@ -134,7 +134,10 @@ In the `[strategy]` table (see [configuration.md](../configuration.md#strategy))
 
 | Key | Meaning |
 |---|---|
-| `symbol`, `quantity` | required; `quantity` is base units per order, above zero |
+| `symbol` | required |
+| `quantity` | base units per order, above zero; optional upper cap when `target_vol` is set (0 or omitted: no cap) |
+| `target_vol`, `vol_bars`, `days_per_year` | annualized target volatility to size each entry to (`min(target_vol / vol, 0.99)` of available or allocated quote cash at the last close when the order goes out, rounded down to the lot and skipped under the venue's minimums; default 0: off, buys `quantity`), return bars for the sample volatility (default 90; 2 to 10000; asks for `vol_bars + 1` warmup bars), and trading days a year to annualize daily bars (default 365, 252 for US stocks; other timeframes need 365; bars other than daily are annualized as trading round the clock, so on a stock's intraday bars the volatility reads about 2.3 times too high and entries come out that much smaller) |
+| `allocation` | with `target_vol`, cap the quote-asset cash sized from and spent (default 0: the whole available balance; reduced by net losses in the run, including losses on a position restored at startup, and not raised by profits; required above 0 when sharing a quote asset across `[[strategies]]` slots) |
 | `timeframe` | the bars it trades (default `1h`) |
 | `rsi_period` | Wilder RSI period (default 14; above zero) |
 | `oversold` | the RSI to buy at or under (default 30; `0 < oversold < 100`) |
@@ -149,8 +152,8 @@ In the `[strategy]` table (see [configuration.md](../configuration.md#strategy))
 | `flatten_at_close` | sell before the session closes (default `false`) |
 
 The warmup is six RSI periods and a bar (and six ATR periods and a bar with a
-stop), so Wilder's smoothing has settled, or the longest average if that is
-longer.
+stop), so Wilder's smoothing has settled, or the longest average (or
+`vol_bars + 1` with `target_vol`) if that is longer.
 
 ### Example: RSI(14) under the lower band, hourly
 

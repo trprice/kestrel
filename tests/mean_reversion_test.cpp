@@ -1722,4 +1722,129 @@ TEST(MeanReversionTest,
     }
 }
 
+TEST(MeanReversionTest,
+     TargetVolSizesAtSessionOpenAndRestoredPositionShrinksAllocationOnLoss) {
+    MeanReversionParams p;
+    p.symbol = "SPY";
+    p.timeframe = Timeframe::kD1;
+    p.rsi_period = 2;
+    p.oversold = D("25");
+    p.overbought = D("0");
+    p.exit_sma = 3;
+    p.target_vol = D("0.20");
+    p.vol_bars = 3;
+    p.days_per_year = 252;
+    p.allocation = D("1000");
+
+    MemoryStateStore store;
+    // Simulate a restart holding 4 shares bought at 200 (800 deployed of 1,000)
+    // that subsequently exits at 150 (-200 loss -> 800 remaining allocation).
+    store.entries["mean_reversion/SPY"] =
+        "{\"held\":\"4\",\"entry_price\":\"200\",\"entry_atr\":\"0\","
+        "\"stop_price\":\"0\",\"bars_held\":1}";
+
+    MeanReversion strategy(p);
+    FakeContext ctx;
+    ctx.state = &store;
+    ctx.symbol_info =
+        types::SymbolInfo{"SPY", D("0.01"), D("1"), D("1"), D("1")};
+    ctx.venue.positions = {{"SPY", D("4"), D("200"), {}}};
+    ctx.venue.balances = {{"USD", D("10000"), D("10000"), D("0")}};
+
+    strategy.OnStart(ctx);
+    ASSERT_TRUE(strategy.HeldPositions().has_value());
+    EXPECT_EQ(strategy.HeldPositions()->at("SPY"), D("4"));
+
+    auto feed_daily = [&](const char* close) {
+        types::Bar bar;
+        bar.open_time = types::FromEpochSeconds(
+            86400 * static_cast<std::int64_t>(ctx.bars.size()));
+        bar.open = bar.high = bar.low = bar.close = D(close);
+        ctx.bars.push_back(bar);
+        strategy.OnBar(ctx, "SPY", Timeframe::kD1, ctx.bars.back());
+    };
+
+    // Market closed when daily bars close: rebound above 3-day SMA queues exit
+    // for OnSessionOpen, which sells the 4 restored shares at 150 (-200 loss).
+    ctx.market_open = false;
+    feed_daily("140");
+    feed_daily("145");
+    feed_daily("150");  // 3-day SMA = 145 <= 150 -> due sell
+    EXPECT_TRUE(ctx.venue.orders.empty());
+
+    ctx.market_open = true;
+    strategy.OnSessionOpen(ctx);
+    ASSERT_EQ(ctx.venue.orders.size(), 1u);
+    EXPECT_EQ(ctx.venue.orders[0].side, Side::kSell);
+    EXPECT_EQ(ctx.venue.orders[0].quantity, D("4"));
+    types::Fill exit_fill;
+    exit_fill.symbol = "SPY";
+    exit_fill.order_id = "order-1";
+    exit_fill.side = Side::kSell;
+    exit_fill.quantity = D("4");
+    exit_fill.price = D("150");
+    strategy.OnFill(ctx, exit_fill);
+    ctx.venue.positions.clear();
+
+    // Pullback triggers RSI(2) <= 25 while market is closed; entry waits for
+    // OnSessionOpen and sizes from 800 remaining allocation (not 1,000 or
+    // 10,000), buying whole shares at close 100. Use target_vol high enough
+    // to hit the 99% capital cap (0.99 * 800 = 792 -> 7 whole shares @ 100,
+    // whereas unshrunk 1,000 would buy 9 shares and 10,000 would buy 99).
+    p.target_vol = D("10");
+    MeanReversion high_tv(p);
+    store.entries["mean_reversion/SPY"] =
+        "{\"held\":\"4\",\"entry_price\":\"200\",\"entry_atr\":\"0\","
+        "\"stop_price\":\"0\",\"bars_held\":1}";
+    FakeContext ctx2;
+    ctx2.state = &store;
+    ctx2.symbol_info = ctx.symbol_info;
+    ctx2.venue.positions = {{"SPY", D("4"), D("200"), {}}};
+    ctx2.venue.balances = {{"USD", D("10000"), D("10000"), D("0")}};
+    high_tv.OnStart(ctx2);
+
+    auto feed2 = [&](const char* close) {
+        types::Bar bar;
+        bar.open_time = types::FromEpochSeconds(
+            86400 * static_cast<std::int64_t>(ctx2.bars.size()));
+        bar.open = bar.high = bar.low = bar.close = D(close);
+        ctx2.bars.push_back(bar);
+        high_tv.OnBar(ctx2, "SPY", Timeframe::kD1, ctx2.bars.back());
+    };
+    ctx2.market_open = false;
+    feed2("140");
+    feed2("145");
+    feed2("150");
+    ctx2.market_open = true;
+    high_tv.OnSessionOpen(ctx2);
+    ASSERT_EQ(ctx2.venue.orders.size(), 1u);
+    high_tv.OnFill(ctx2, exit_fill);
+    ctx2.venue.positions.clear();
+
+    ctx2.market_open = false;
+    feed2("149");
+    feed2("148");
+    feed2("100");
+    EXPECT_EQ(ctx2.venue.orders.size(), 1u);
+
+    ctx2.market_open = true;
+    high_tv.OnSessionOpen(ctx2);
+    ASSERT_EQ(ctx2.venue.orders.size(), 2u);
+    EXPECT_EQ(ctx2.venue.orders[1].side, Side::kBuy);
+    // Exact check: remaining allocation = 800 -> 0.99 * 800 / 100 = 7.92 ->
+    // 7 whole shares (proving restored position's -200 loss shrank 1000 -> 800,
+    // and first run's high-vol sub-1-share dip was cleanly skipped as dust).
+    EXPECT_EQ(ctx2.venue.orders[1].quantity, D("7"));
+
+    // Also verify the original p (target_vol = 0.20) skips an entry whose sized
+    // notional ($54.96 at $100/share = 0 shares) rounds under 1 share.
+    ctx.market_open = false;
+    feed_daily("149");
+    feed_daily("148");
+    feed_daily("100");
+    ctx.market_open = true;
+    strategy.OnSessionOpen(ctx);
+    EXPECT_EQ(ctx.venue.orders.size(), 1u);
+}
+
 }  // namespace

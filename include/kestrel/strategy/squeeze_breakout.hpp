@@ -3,8 +3,10 @@
 #include <cstddef>
 #include <map>
 #include <optional>
+#include <string>
 #include <string_view>
 
+#include "kestrel/strategy/position_sizing.hpp"
 #include "kestrel/strategy/single_order_position.hpp"
 #include "kestrel/strategy/strategy.hpp"
 #include "kestrel/types/decimal.hpp"
@@ -14,7 +16,9 @@ namespace kestrel::strategy {
 // The parameters are described in docs/strategies/squeeze-breakout.md.
 struct SqueezeBreakoutParams {
     types::Symbol symbol;
-    types::Decimal quantity;  // base-asset units per order
+    // Base-asset units per order; with `target_vol > 0`, optional upper cap
+    // (zero: no cap).
+    types::Decimal quantity;
     types::Timeframe timeframe = types::Timeframe::kH1;
     std::size_t bb_period = 20;
     types::Decimal bb_width{2, 0};  // 2.0 standard deviations
@@ -26,6 +30,11 @@ struct SqueezeBreakoutParams {
     types::Decimal atr_stop;              // zero: off
     std::size_t max_hold_bars = 0;        // zero: never
     bool flatten_at_close = false;
+    types::Decimal target_vol;  // annualized; zero: off
+    std::size_t vol_bars = kDefaultVolBars;
+    std::size_t days_per_year = kDefaultDaysPerYear;
+    types::Decimal allocation;  // with target_vol: quote budget cap
+    std::string default_quote_asset = "USD";
 };
 
 // Long-only volatility squeeze breakout (John Carter, Mastering the Trade,
@@ -71,10 +80,11 @@ class SqueezeBreakout : public Strategy {
             {mParams.symbol, mPosition.Held()}};
     }
     bool BusyWithOrders() const override { return mPosition.Busy(); }
-    // Asked on every flat bar where the indicators are ready, not in the
-    // closing window with flatten_at_close, and the filters pass (trend_sma,
-    // and with atr_stop a Keltner ATR giving a stop above zero) in place of
-    // the squeeze-release signal; the exits and the stop stay its own.
+    // Asked on every flat bar where the indicators (and, with target_vol, the
+    // volatility) are ready, not in the closing window with flatten_at_close,
+    // and the filters pass (trend_sma, and with atr_stop a Keltner ATR giving
+    // a stop above zero) in place of the squeeze-release signal; the exits and
+    // the stop stay its own.
     bool SetEntryOverride(EntryOverride* entries) override {
         mEntries = entries;
         return true;
@@ -98,6 +108,7 @@ class SqueezeBreakout : public Strategy {
     void Apply(Context& context, SingleOrderPosition::Change change);
 
     SqueezeBreakoutParams mParams;
+    VolatilitySizer mSizer;
     SingleOrderPosition mPosition;
     types::Decimal mEntryAtr;   // kc0.atr when the entry was signalled
     types::Decimal mStopPrice;  // zero: none

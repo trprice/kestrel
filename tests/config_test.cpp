@@ -3761,6 +3761,26 @@ TEST(Factory, BuildConfiguredSessionEnforcesSharedQuoteAllocationRule) {
              "symbol='BTC/USD'\nquantity='0.1'\n"
              "[[strategies]]\nlabel='bo'\nstrategy='breakout'\n"
              "symbol='ETH/USD'\nquantity='5'\nrisk_fraction='0.02'\n",
+             "[general]\nprovider='binanceus'\n"
+             "[[strategies]]\nlabel='s1'\nstrategy='ma_crossover'\n"
+             "symbol='BTC/USD'\ntarget_vol='0.25'\n"
+             "[[strategies]]\nlabel='s2'\nstrategy='mean_reversion'\n"
+             "symbol='ETH/USD'\nquantity='1'\n",
+             "[general]\nprovider='binanceus'\n"
+             "[[strategies]]\nlabel='s1'\nstrategy='ma_crossover'\n"
+             "symbol='BTC/USD'\nquantity='0.1'\n"
+             "[[strategies]]\nlabel='rev'\nstrategy='mean_reversion'\n"
+             "symbol='ETH/USD'\ntarget_vol='0.20'\n",
+             "[general]\nprovider='binanceus'\n"
+             "[[strategies]]\nlabel='s1'\nstrategy='ma_crossover'\n"
+             "symbol='BTC/USD'\nquantity='0.1'\n"
+             "[[strategies]]\nlabel='sq'\nstrategy='squeeze_breakout'\n"
+             "symbol='ETH/USD'\ntarget_vol='0.25'\n",
+             "[general]\nprovider='binanceus'\n"
+             "[[strategies]]\nlabel='s1'\nstrategy='ma_crossover'\n"
+             "symbol='BTC/USD'\nquantity='0.1'\n"
+             "[[strategies]]\nlabel='bo'\nstrategy='breakout'\n"
+             "symbol='ETH/USD'\ntarget_vol='0.30'\n",
          }) {
         auto cfg =
             config::BinanceUSConfiguration::Parse(missing_alloc, NoEnv());
@@ -3772,21 +3792,96 @@ TEST(Factory, BuildConfiguredSessionEnforcesSharedQuoteAllocationRule) {
     }
 
     // With allocation > 0 configured on all percentage-sizing slots on USD,
-    // they succeed.
+    // they succeed (including uncapped target_vol slots).
     auto with_alloc = config::BinanceUSConfiguration::Parse(
         "[general]\nprovider='binanceus'\n"
         "[[strategies]]\nlabel='s1'\nstrategy='ma_crossover'\n"
-        "symbol='BTC/USD'\nquantity='0.1'\n"
+        "symbol='BTC/USD'\ntarget_vol='0.25'\nvol_bars=45\nallocation='1000'\n"
         "[[strategies]]\nlabel='te'\nstrategy='trend_ensemble'\n"
         "symbols=['ETH/USD']\nallocation='4000'\n"
         "[[strategies]]\nlabel='mr'\nstrategy='momentum_rotation'\n"
         "symbols=['SOL/USD', 'DOT/USD']\ntop_n=1\nallocation='3000'\n"
         "[[strategies]]\nlabel='bo'\nstrategy='breakout'\n"
-        "symbol='ADA/USD'\nquantity='100'\nrisk_fraction='0.02'\n"
-        "allocation='2000'\n",
+        "symbol='ADA/USD'\ntarget_vol='0.30'\nallocation='2000'\n"
+        "[[strategies]]\nlabel='rev'\nstrategy='mean_reversion'\n"
+        "symbol='XRP/USD'\ntarget_vol='0.20'\nallocation='1500'\n"
+        "[[strategies]]\nlabel='sq'\nstrategy='squeeze_breakout'\n"
+        "symbol='AVAX/USD'\ntarget_vol='0.25'\nallocation='1200'\n",
         NoEnv());
     ASSERT_OK(with_alloc);
-    ASSERT_OK(BuildConfiguredSession(*with_alloc));
+    auto alloc_session = BuildConfiguredSession(*with_alloc);
+    ASSERT_OK(alloc_session);
+    EXPECT_EQ(alloc_session->slots[0].allocation,
+              *types::Decimal::Parse("1000"));
+    EXPECT_EQ(alloc_session->slots[3].allocation,
+              *types::Decimal::Parse("2000"));
+    EXPECT_EQ(alloc_session->slots[4].allocation,
+              *types::Decimal::Parse("1500"));
+    EXPECT_EQ(alloc_session->slots[5].allocation,
+              *types::Decimal::Parse("1200"));
+
+    // CreateStrategy parses target_vol, vol_bars, days_per_year and allocation
+    // across all four single-symbol bar strategies, allows omitting quantity
+    // when target_vol > 0, and rejects bad combinations.
+    for (const char* strat :
+         {"ma_crossover", "mean_reversion", "squeeze_breakout", "breakout"}) {
+        auto ok_cfg = config::BinanceUSConfiguration::Parse(
+            "[general]\nprovider='binanceus'\nsymbols=['BTC/USD']\n"
+            "[strategy]\nsymbol='BTC/USD'\ntimeframe='1d'\n"
+            "target_vol='0.25'\nvol_bars=30\ndays_per_year=252\n"
+            "allocation='5000'\n",
+            NoEnv());
+        ASSERT_OK(ok_cfg);
+        auto built = CreateStrategy(strat, *ok_cfg);
+        ASSERT_TRUE(built.has_value()) << strat << ": "
+                                       << built.error().ToString();
+        EXPECT_GE((*built)->Needs().warmup_bars, 31u) << strat;
+
+        auto zero_tv_no_qty = config::BinanceUSConfiguration::Parse(
+            "[general]\nprovider='binanceus'\nsymbols=['BTC/USD']\n"
+            "[strategy]\nsymbol='BTC/USD'\ntarget_vol='0'\n",
+            NoEnv());
+        ASSERT_OK(zero_tv_no_qty);
+        EXPECT_FALSE(CreateStrategy(strat, *zero_tv_no_qty).has_value())
+            << strat;
+
+        auto bad_dpy = config::BinanceUSConfiguration::Parse(
+            "[general]\nprovider='binanceus'\nsymbols=['BTC/USD']\n"
+            "[strategy]\nsymbol='BTC/USD'\ntimeframe='1h'\n"
+            "target_vol='0.25'\ndays_per_year=252\n",
+            NoEnv());
+        ASSERT_OK(bad_dpy);
+        EXPECT_FALSE(CreateStrategy(strat, *bad_dpy).has_value()) << strat;
+
+        auto alloc_only = config::BinanceUSConfiguration::Parse(
+            "[general]\nprovider='binanceus'\nsymbols=['BTC/USD']\n"
+            "[strategy]\nsymbol='BTC/USD'\nquantity='1'\nallocation='1000'\n",
+            NoEnv());
+        ASSERT_OK(alloc_only);
+        EXPECT_FALSE(CreateStrategy(strat, *alloc_only).has_value()) << strat;
+
+        // use_paper_quote_asset = true uses [paper] default_quote_asset even on
+        // mode = 'live' (single-strategy backtest / --sweep).
+        auto live_empty_paper_quote = config::BinanceUSConfiguration::Parse(
+            "[general]\nprovider='binanceus'\nmode='live'\nsymbols=['SPY']\n"
+            "[paper]\ndefault_quote_asset=''\n"
+            "[strategy]\nsymbol='SPY'\ntimeframe='1d'\ntarget_vol='0.25'\n",
+            NoEnv());
+        ASSERT_OK(live_empty_paper_quote);
+        EXPECT_TRUE(CreateStrategy(strat, *live_empty_paper_quote,
+                                   /*use_paper_quote_asset=*/false)
+                        .has_value())
+            << strat;
+        EXPECT_FALSE(CreateStrategy(strat, *live_empty_paper_quote,
+                                    /*use_paper_quote_asset=*/true)
+                         .has_value())
+            << strat;
+        EXPECT_FALSE(CreateStrategy(strat, *live_empty_paper_quote,
+                                    live_empty_paper_quote->GetStrategyParams(),
+                                    /*use_paper_quote_asset=*/true)
+                         .has_value())
+            << strat;
+    }
 
     // use_paper_quote_asset = true uses [paper] default_quote_asset even on a
     // mode = 'live' config: bare equity 'SPY' has quote 'USD' in live mode

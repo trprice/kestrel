@@ -22,11 +22,22 @@ constexpr std::size_t kStopFillWaitTicks = 3;
 
 }  // namespace
 
-SingleOrderPosition::SingleOrderPosition(types::Symbol symbol, Decimal quantity)
+SingleOrderPosition::SingleOrderPosition(types::Symbol symbol, Decimal quantity,
+                                         QuoteBudget budget)
     : mSymbol(std::move(symbol)),
       mNormSymbol(types::NormalizeSymbol(mSymbol).value_or(mSymbol)),
       mQuantity(quantity),
-      mBaseAsset(BaseAsset(mNormSymbol)) {}
+      mLastBuyQuantity(mQuantity),
+      mBaseAsset(BaseAsset(mNormSymbol)),
+      mBudget(std::move(budget)) {}
+
+void SingleOrderPosition::NoteReferencePrice(const Decimal& price) {
+    if (price.Sign() <= 0) {
+        return;
+    }
+    mLastPrice = price;
+    mBudget.LockUnpricedAdopted(price);
+}
 
 bool SingleOrderPosition::MatchesSymbol(const types::Symbol& symbol) const {
     return symbol == mSymbol ||
@@ -112,17 +123,23 @@ types::Result<Decimal> SingleOrderPosition::VenueHeld(Context& context) const {
 // Market orders
 // ---------------------------------------------------------------------------
 
-bool SingleOrderPosition::Buy(Context& context) {
+bool SingleOrderPosition::Buy(Context& context, const Decimal& requested) {
     if (Busy()) {
         return false;
     }
-    const Decimal quantity = RoundDownToLot(context, mSymbol, mQuantity);
+    const Decimal quantity = RoundDownToLot(context, mSymbol, requested);
     if (quantity.Sign() <= 0) {
         Log(context).Warn("quantity {} is under one lot; no buy",
-                          mQuantity.ToString());
+                          requested.ToString());
         return false;
     }
-    return Place(context, Side::kBuy, quantity);
+    const Decimal prev_last_buy = mLastBuyQuantity;
+    mLastBuyQuantity = quantity;
+    const bool placed = Place(context, Side::kBuy, quantity);
+    if (!placed && !mOrder && !mLong) {
+        mLastBuyQuantity = prev_last_buy;
+    }
+    return placed;
 }
 
 bool SingleOrderPosition::Sell(Context& context) {
@@ -164,7 +181,7 @@ bool SingleOrderPosition::Sell(Context& context) {
     // Long with nothing counted (a venue that reported no fill quantities):
     // sell what was bought.
     const Decimal quantity =
-        SellableQuantity(context, mHeld.Sign() > 0 ? mHeld : mQuantity);
+        SellableQuantity(context, mHeld.Sign() > 0 ? mHeld : mLastBuyQuantity);
     if (quantity.Sign() <= 0) {
         Log(context).Warn("{} is too little to sell; flat", mHeld.ToString());
         Exit(context);
@@ -289,6 +306,11 @@ SingleOrderPosition::Change SingleOrderPosition::Finish(Context& context) {
     if (order.unanswered && order.filled.Sign() <= 0) {
         if (auto held = VenueHeld(context);
             held && SellableQuantity(context, *held).Sign() <= 0) {
+            if (mHeld.Sign() > 0) {
+                const Decimal mark =
+                    mLastPrice.Sign() > 0 ? mLastPrice : mEntryPrice;
+                mBudget.NoteFallbackExit(mHeld, mark);
+            }
             mHeld = Decimal();
         }
     }
@@ -656,9 +678,20 @@ SingleOrderPosition::Change SingleOrderPosition::SettleOverdueStop(
                                       : status->filled_quantity;
             if (const Decimal unseen = total - mStop->filled;
                 unseen.Sign() > 0) {
+                const Decimal fallback_mark =
+                    mLastPrice.Sign() > 0 ? mLastPrice : mEntryPrice;
+                const Decimal est_price =
+                    (status->average_fill_price &&
+                     status->average_fill_price->Sign() > 0)
+                        ? *status->average_fill_price
+                        : (mStopPrice.Sign() > 0 ? mStopPrice : fallback_mark);
+                const Decimal credited = std::min(unseen, mHeld);
                 mHeld = std::max(mHeld - unseen, Decimal());
                 mStop->filled += unseen;
                 NoteCountedStopFill(id, unseen);
+                if (credited.Sign() > 0) {
+                    mBudget.NoteCountedSell(id, credited, est_price);
+                }
             }
             return SettleClosingStop(context,
                                      status->state != OrderState::kRejected);
@@ -679,7 +712,14 @@ SingleOrderPosition::Change SingleOrderPosition::SettleOverdueStop(
     // Counted on the stop as well, so that a late update saying it filled
     // is not taken for fills still to come (see OnStopUpdate).
     const Decimal sold = mHeld - left;
-    NoteCountedStopFill(mStop->id, sold);
+    if (sold.Sign() > 0) {
+        const Decimal fallback_mark =
+            mLastPrice.Sign() > 0 ? mLastPrice : mEntryPrice;
+        const Decimal est_price =
+            mStopPrice.Sign() > 0 ? mStopPrice : fallback_mark;
+        NoteCountedStopFill(mStop->id, sold);
+        mBudget.NoteCountedSell(mStop->id, sold, est_price);
+    }
     mStop->filled += sold;
     mHeld = left;
     return SettleClosingStop(context, false);
@@ -700,6 +740,7 @@ bool SingleOrderPosition::Restore(Context& context, const Decimal& saved_held,
     }
     const auto reset = [&] {
         mAdopted = mHeld = Decimal();
+        mBudget.Reset();
         mUnansweredStop = false;
         Exit(context);
     };
@@ -714,6 +755,7 @@ bool SingleOrderPosition::Restore(Context& context, const Decimal& saved_held,
         mEntryCost = held * entry_price;
         mEntryFilled = entry_price.Sign() > 0 ? held : Decimal();
         mStopPrice = RoundStopPrice(context, stop_price);
+        mBudget.NoteAdopted(held, entry_price);
     }
     if (!ReconcileOpenOrders(context, true)) {
         reset();
@@ -833,6 +875,7 @@ bool SingleOrderPosition::ReconcileOpenOrders(Context& context, bool startup) {
     mUnansweredStop = false;
     if (sold_out) {
         mAdopted = mHeld = Decimal();
+        mBudget.Reset();
         Exit(context);
     }
     return startup || (mPendingCancels.empty() && !(mStop && mStop->closing));
@@ -880,16 +923,32 @@ SingleOrderPosition::Change SingleOrderPosition::OnFill(
         if (ours) {
             quantity = std::max(mOrder->expected - mOrder->filled, Decimal());
         } else if (fill.side == Side::kBuy) {
-            quantity = mQuantity;
+            quantity = mLastBuyQuantity;
         } else {
             quantity = mHeld;
         }
     }
+    NoteReferencePrice(fill.price);
+    const Decimal raw_quantity = quantity;
+    const Decimal total_quote_fee =
+        (!mBudget.QuoteAsset().empty() &&
+         fill.fee_asset == mBudget.QuoteAsset())
+            ? fill.fee
+            : Decimal();
+    Decimal remaining_quote_fee = total_quote_fee;
     // A fill of a stop already settled by the venue's word (see
     // SettleOverdueStop): what was counted then is not counted again.
     if (fill.side == Side::kSell && !mBookedStopId.empty() &&
         fill.order_id == mBookedStopId && mCountedStopFill.Sign() > 0) {
         const Decimal skip = std::min(quantity, mCountedStopFill);
+        const Decimal skip_fee =
+            (raw_quantity.Sign() <= 0 || skip >= raw_quantity)
+                ? remaining_quote_fee
+                : Decimal::Divide(total_quote_fee * skip, raw_quantity, 8,
+                                  Rounding::kNearest);
+        remaining_quote_fee =
+            std::max(Decimal(), remaining_quote_fee - skip_fee);
+        mBudget.ReconcileCountedSell(fill.order_id, skip, fill.price, skip_fee);
         quantity -= skip;
         mCountedStopFill -= skip;
         if (mCountedStopFill.Sign() <= 0) {
@@ -900,9 +959,19 @@ SingleOrderPosition::Change SingleOrderPosition::OnFill(
         }
     }
     if (fill.side == Side::kBuy) {
+        mBudget.NoteBuy(quantity, fill.price, remaining_quote_fee);
         mHeld += ReceivedOnBuy(fill, mBaseAsset, quantity);
         NoteEntryFill(quantity, fill.price);
     } else {
+        const Decimal credited = std::min(quantity, mHeld);
+        if (credited.Sign() > 0) {
+            const Decimal sell_fee =
+                credited >= quantity
+                    ? remaining_quote_fee
+                    : Decimal::Divide(remaining_quote_fee * credited, quantity,
+                                      8, Rounding::kNearest);
+            mBudget.NoteSell(credited, fill.price, sell_fee);
+        }
         mHeld = std::max(mHeld - quantity, Decimal());
     }
 

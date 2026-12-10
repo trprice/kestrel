@@ -6,6 +6,7 @@
 #include <string>
 #include <vector>
 
+#include "kestrel/strategy/position_sizing.hpp"
 #include "kestrel/strategy/strategy.hpp"
 #include "kestrel/types/decimal.hpp"
 
@@ -47,7 +48,14 @@ class SingleOrderPosition {
     // What a fill, an update or a Tick did to the position.
     enum class Change { kNone, kEntered, kExited };
 
-    SingleOrderPosition(types::Symbol symbol, types::Decimal quantity);
+    SingleOrderPosition(types::Symbol symbol, types::Decimal quantity,
+                        QuoteBudget budget = {});
+
+    QuoteBudget& Budget() { return mBudget; }
+    const QuoteBudget& Budget() const { return mBudget; }
+    // Records the symbol's latest positive price (locking any unpriced
+    // restored holding and marking unanswered exits settled via VenueHeld).
+    void NoteReferencePrice(const types::Decimal& price);
 
     // The symbol in its normalized form ("BTC/USD"), for keys that should
     // not depend on how the configuration spelt it.
@@ -113,9 +121,11 @@ class SingleOrderPosition {
     // entry, so what it bought is saved as held.
     Change FinishIncompleteBuy(Context& context);
 
-    // Buys `quantity`, rounded down to the lot, at market; whether the venue
-    // took the order. Nothing is sent while Busy().
-    bool Buy(Context& context);
+    // Buys `quantity` (default: the configured quantity), rounded down to the
+    // lot, at market; whether the venue took the order. Nothing is sent while
+    // Busy().
+    bool Buy(Context& context) { return Buy(context, mQuantity); }
+    bool Buy(Context& context, const types::Decimal& quantity);
     // Sells what is held at market, cancelling the stop first; whether the
     // venue took the order. False while an order is working, while the venue
     // is closing the position, while the stop is still being cancelled or
@@ -273,7 +283,9 @@ class SingleOrderPosition {
     types::Symbol mSymbol;
     types::Symbol mNormSymbol;
     types::Decimal mQuantity;
+    types::Decimal mLastBuyQuantity;
     std::string mBaseAsset;
+    QuoteBudget mBudget;
     types::Decimal mAdopted;
     types::Decimal mHeld;
     bool mLong = false;
@@ -311,6 +323,7 @@ class SingleOrderPosition {
     types::Decimal mEntryCost;
     types::Decimal mEntryFilled;
     types::Decimal mEntryPrice;
+    types::Decimal mLastPrice;
 };
 
 }  // namespace kestrel::strategy

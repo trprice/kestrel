@@ -5,6 +5,7 @@
 #include <optional>
 #include <string>
 
+#include "kestrel/strategy/position_sizing.hpp"
 #include "kestrel/strategy/single_order_position.hpp"
 #include "kestrel/strategy/strategy.hpp"
 #include "kestrel/types/decimal.hpp"
@@ -14,7 +15,9 @@ namespace kestrel::strategy {
 // The parameters are described in docs/strategies/mean-reversion.md.
 struct MeanReversionParams {
     types::Symbol symbol;
-    types::Decimal quantity;  // base-asset units per order
+    // Base-asset units per order; with `target_vol > 0`, optional upper cap
+    // (zero: no cap).
+    types::Decimal quantity;
     types::Timeframe timeframe = types::Timeframe::kH1;
     std::size_t rsi_period = 14;
     types::Decimal oversold{30, 0};
@@ -27,6 +30,11 @@ struct MeanReversionParams {
     std::size_t atr_bars = 14;
     std::size_t max_hold_bars = 0;  // zero: never
     bool flatten_at_close = false;
+    types::Decimal target_vol;  // annualized; zero: off
+    std::size_t vol_bars = kDefaultVolBars;
+    std::size_t days_per_year = kDefaultDaysPerYear;
+    types::Decimal allocation;  // with target_vol: quote budget cap
+    std::string default_quote_asset = "USD";
 };
 
 // RSI and Bollinger Band mean reversion, covering both classic RSI /
@@ -72,9 +80,10 @@ class MeanReversion : public Strategy {
     }
     bool MayAdopt() const override { return true; }
     bool BusyWithOrders() const override { return mPosition.Busy(); }
-    // Asked on every flat bar where the filters pass (trend_sma, and with
-    // atr_stop an ATR giving a stop above zero) in place of the RSI and
-    // Bollinger signal; the exits and the stop stay the strategy's own.
+    // Asked on every flat bar where the filters pass (trend_sma, with
+    // atr_stop an ATR giving a stop above zero, and with target_vol the
+    // volatility ready) in place of the RSI and Bollinger signal; the exits
+    // and the stop stay the strategy's own.
     bool SetEntryOverride(EntryOverride* entries) override {
         mEntries = entries;
         return true;
@@ -104,6 +113,7 @@ class MeanReversion : public Strategy {
     void Apply(Context& context, SingleOrderPosition::Change change);
 
     MeanReversionParams mParams;
+    VolatilitySizer mSizer;
     bool mRsiExit = true;
     // False when the saved state or the venue could not be read at the
     // start: the strategy then does nothing, rather than trade blind.

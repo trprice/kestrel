@@ -119,8 +119,12 @@ also keep an optional resting sell-stop (`SetStop`, `SyncStop`, `Tick`),
 cancelling it before a market exit, reconcile a saved position and open stop
 across a restart (`Restore`), stay long in what remains after a partial sale
 by another order, and defer exits and replacement stops while
-`Venue().ClosingPosition(symbol)` reports an active risk-gate close. Smaller
-helpers (`Submit`, `RoundDownToLot`, `ReceivedOnBuy`, `ClosedUnfilled`) are in
+`Venue().ClosingPosition(symbol)` reports an active risk-gate close.
+Volatility-targeted position sizing and quote-allocation loss tracking
+(`VolatilitySizer`, `QuoteBudget`, `SizePositionForNotional`,
+`AnnualizedVolatility`, `VolatilityTargetWeight`) are in
+`include/kestrel/strategy/position_sizing.hpp`, and smaller order helpers
+(`Submit`, `RoundDownToLot`, `ReceivedOnBuy`, `ClosedUnfilled`) are in
 `include/kestrel/strategy/orders.hpp`.
 
 ## 3. Rules to follow

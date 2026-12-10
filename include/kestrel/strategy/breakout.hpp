@@ -9,6 +9,7 @@
 
 #include "kestrel/strategy/orders.hpp"
 #include "kestrel/strategy/patterns.hpp"
+#include "kestrel/strategy/position_sizing.hpp"
 #include "kestrel/strategy/strategy.hpp"
 #include "kestrel/types/decimal.hpp"
 
@@ -35,7 +36,9 @@ struct BreakoutParams {
     enum class Direction { kLong, kShort };
 
     types::Symbol symbol;
-    types::Decimal quantity;  // base-asset units per entry
+    // Base-asset units per entry; cap with `risk_per_trade`, `risk_fraction` or
+    // `target_vol` (optional with `target_vol`: zero means no base-unit cap).
+    types::Decimal quantity;
     types::Timeframe timeframe = types::Timeframe::kH1;
     Setup setup = Setup::kNarrowRange;
     Direction direction = Direction::kLong;
@@ -82,9 +85,15 @@ struct BreakoutParams {
     // balance (or `allocation`), leaving room for costs, and `quantity` caps
     // it.
     types::Decimal risk_fraction;
-    // Optional cap on the quote-asset balance that `risk_fraction` sizes from
-    // and spends (reduced by net losses, not raised by profits; for accounts
-    // such as Schwab where cash is the whole account's).
+    // Annualized target volatility to size each entry to (zero: off).
+    // Exclusive with `risk_per_trade` and `risk_fraction`; `quantity` (when
+    // positive) caps the base-asset size.
+    types::Decimal target_vol;
+    std::size_t vol_bars = kDefaultVolBars;
+    std::size_t days_per_year = kDefaultDaysPerYear;
+    // Optional cap on the quote-asset balance that `risk_fraction` or
+    // `target_vol` sizes from and spends (reduced by net losses, not raised by
+    // profits; for accounts such as Schwab where cash is the whole account's).
     types::Decimal allocation;
     // Quote asset for symbols without one (equities); USD in live mode, or
     // `[paper] default_quote_asset` in paper mode.
@@ -324,7 +333,7 @@ class Breakout : public Strategy {
     types::Decimal mEntryQuantity;  // what the entry out (or last) buys
     std::string mBaseAsset;         // base asset of mParams.symbol
     std::string mQuoteAsset;        // quote asset of mParams.symbol
-    types::Decimal mNetQuoteSpent;  // net quote cash put into counted fills
+    VolatilitySizer mVolSizer;      // volatility sizing and quote-budget ledger
     bool mBaseFeePaid = false;      // whether a buy paid a base-asset fee
     std::optional<types::Decimal> mTarget;
     Due mDue = Due::kStop;

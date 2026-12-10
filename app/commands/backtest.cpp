@@ -112,7 +112,8 @@ class BacktestCommand : public Command {
         // passes them through, so the run is the same as without it. It
         // outlives the strategy, which keeps a pointer to it.
         backtest::EntryCounter counter;
-        auto strategy = CreateStrategy(name, config);
+        auto strategy = CreateStrategy(name, config,
+                                       /*use_paper_quote_asset=*/true);
         if (!strategy) {
             spdlog::error("strategy: {}", strategy.error().ToString());
             return 1;
@@ -203,7 +204,12 @@ class BacktestCommand : public Command {
         // report. Errors still show. Put back however the runs end.
         auto baseline = WithMutedStrategyLogs([&] {
             return backtest::RunRandomBaseline(
-                replay, [&] { return CreateStrategy(name, config); }, options,
+                replay,
+                [&] {
+                    return CreateStrategy(name, config,
+                                          /*use_paper_quote_asset=*/true);
+                },
+                options,
                 real, counter.Rate(), mRandomRuns, mSeed);
         });
         if (!baseline) {
@@ -467,7 +473,8 @@ class BacktestCommand : public Command {
         }
         const backtest::StrategyParamsMaker make_strategy =
             [&](const config::StrategyParams& params) {
-                return CreateStrategy(name, config, params);
+                return CreateStrategy(name, config, params,
+                                      /*use_paper_quote_asset=*/true);
             };
         auto validated = backtest::ValidateSweepGrid(
             *grid, make_strategy, mFillTimeframe, mFillDelay, mFillAtClose);

@@ -3784,10 +3784,32 @@ TEST(Breakout, RefusesBadParameters) {
     bad.risk_per_trade = D("10");  // exclusive with risk_fraction
     EXPECT_THROW(Breakout{bad}, std::invalid_argument);
     bad = Params();
-    bad.allocation = D("1000");  // needs risk_fraction
+    bad.allocation = D("1000");  // needs risk_fraction or target_vol
     EXPECT_THROW(Breakout{bad}, std::invalid_argument);
     bad.risk_fraction = D("0.02");
     EXPECT_NO_THROW(Breakout{bad});
+    bad.target_vol = D("0.25");  // exclusive with risk_fraction
+    EXPECT_THROW(Breakout{bad}, std::invalid_argument);
+    bad.risk_fraction = types::Decimal();
+    EXPECT_NO_THROW(Breakout{bad});  // allocation + target_vol is valid
+    bad.quantity = types::Decimal();
+    EXPECT_NO_THROW(Breakout{bad});  // uncapped quantity with target_vol
+    bad.quantity = D("-1");
+    EXPECT_THROW(Breakout{bad}, std::invalid_argument);
+    bad.quantity = types::Decimal();
+    bad.target_vol = D("-0.2");  // reports negative target_vol, not quantity
+    try {
+        Breakout{bad};
+        FAIL() << "expected invalid_argument";
+    } catch (const std::invalid_argument& e) {
+        EXPECT_NE(std::string(e.what()).find("target_vol"), std::string::npos)
+            << e.what();
+    }
+    bad.target_vol = D("0.25");
+    bad.quantity = D("10");
+    bad.risk_per_trade = D("5");  // exclusive with target_vol
+    EXPECT_THROW(Breakout{bad}, std::invalid_argument);
+    bad.risk_per_trade = types::Decimal();
     bad.allocation = D("-1");
     EXPECT_THROW(Breakout{bad}, std::invalid_argument);
 }
@@ -6074,6 +6096,107 @@ TEST_F(BreakoutGateCloseWithAnExitDue, TheExitSellsWhatACancelledCloseLeft) {
     EXPECT_EQ(StrategyHolds(), D("0"));
     EXPECT_TRUE(RestingSells().empty());
     EXPECT_EQ(errors.Count(""), 0u);
+}
+
+TEST(Breakout,
+     TargetVolSizesAtTriggerShrinksAllocationOnLossAndWorksForShorts) {
+    // Two consecutive NR4 setups on a 10,000 USD account with allocation = 100,
+    // uncapped quantity = 0, vol_bars = 3, target_vol = 100 (high enough to hit
+    // the 99% capital cap at trigger 13.01: 99 / 13.01 = 7.6095 units, costing
+    // 98.999595 <= 100 even though trigger 13.01 > prior close 12!).
+    const auto two_losses = Nr4Then({{"12.5", "14", "12.4", "13.8"},
+                                     {"13", "13.2", "10.5", "12"},
+                                     {"12", "14", "10", "12"},
+                                     {"12", "15", "10", "12"},
+                                     {"12", "14", "10", "12"},
+                                     {"12", "13", "11", "12"},  // 2nd NR4
+                                     {"12.5", "14", "12.4", "13.8"},
+                                     {"13", "13.2", "10.5", "11"},
+                                     {"11", "11", "11", "11"}});
+    auto params = Params();
+    params.quantity = types::Decimal();  // uncapped
+    params.target_vol = D("100");
+    params.vol_bars = 3;
+    params.allocation = D("100");
+    EXPECT_GE(Breakout(params).Needs().warmup_bars, 4u);
+
+    auto res = backtest::RunBacktest(
+        two_losses, std::make_unique<Breakout>(params), Options(14));
+    ASSERT_OK(res);
+    ASSERT_EQ(res->fills.size(), 4u);
+    EXPECT_EQ(res->fills[0].quantity, D("7.6095"));
+    // Trade 1 stops out at 10.98 (losing 7.6095 * 2.03 = 15.447285 USD), so
+    // remaining allocation = 84.552715 -> 0.99 * 84.552715 / 13.01 = 6.4340.
+    EXPECT_EQ(res->fills[2].quantity, D("6.434"));
+
+    // Short breakout (`direction = kShort`) uses raw positive bars for return
+    // volatility (not negated mirrored closes) and shrinks allocation on loss.
+    AllowShort shorts;
+    const auto two_short_losses =
+        Nr4Then({{"11.5", "11.6", "10", "10.2"},
+                 {"11", "13.5", "10.8", "12"},  // stop at 13.02
+                 {"12", "14", "10", "12"},
+                 {"12", "15", "10", "12"},
+                 {"12", "14", "10", "12"},
+                 {"12", "13", "11", "12"},  // 2nd NR4
+                 {"11.5", "11.6", "10", "10.2"},
+                 {"11", "13.5", "10.8", "12"},
+                 {"12", "12", "12", "12"}});
+    auto short_params = params;
+    short_params.direction = BreakoutParams::Direction::kShort;
+    auto short_res = backtest::RunBacktest(
+        two_short_losses, std::make_unique<Breakout>(short_params),
+        Options(14));
+    ASSERT_OK(short_res);
+    ASSERT_EQ(short_res->fills.size(), 4u);
+    // Short trigger 10.99: 99 / 10.99 = 9.0081 units; stops at 13.02 (losing
+    // 9.0081 * 2.03 = 18.286443) -> remaining 81.713557 -> 0.99 * 81.713557 /
+    // 10.99 = 80.89642143 / 10.99 = 7.3609 units.
+    EXPECT_EQ(short_res->fills[0].quantity, D("9.0081"));
+    EXPECT_EQ(short_res->fills[2].quantity, D("7.3609"));
+
+    // Also covers confirm = kCloses (EnterAtMarket), entry = kThrowback
+    // (ArmThrowback), and reverse = true (Reverse) with target_vol.
+    auto closes_params = params;
+    closes_params.confirm = BreakoutParams::Confirm::kCloses;
+    closes_params.confirm_closes = 1;
+    auto closes_res = backtest::RunBacktest(
+        Nr4Then({{"12.5", "14", "12.4", "13.8"},
+                 {"13.8", "16", "13.5", "15.9"},
+                 {"15.9", "16", "15.8", "15.9"}}),
+        std::make_unique<Breakout>(closes_params), Options(8));
+    ASSERT_OK(closes_res);
+    ASSERT_GE(closes_res->fills.size(), 1u);
+    // Market entry after close 13.8: 99 / 13.8 = 7.1739 units.
+    EXPECT_EQ(closes_res->fills[0].quantity, D("7.1739"));
+
+    auto tb_params = params;
+    tb_params.entry = BreakoutParams::Entry::kThrowback;
+    auto tb_res = backtest::RunBacktest(
+        Nr4Then({{"12.5", "14", "12.4", "13.8"},
+                 {"13.5", "13.6", "12.8", "13.4"},
+                 {"13.4", "15.5", "13.3", "15.2"},
+                 {"15.2", "15.2", "15.2", "15.2"}}),
+        std::make_unique<Breakout>(tb_params), Options(9));
+    ASSERT_OK(tb_res);
+    ASSERT_GE(tb_res->fills.size(), 1u);
+    // Throwback limit at setup high 13.00: 99 / 13.00 = 7.6153 units.
+    EXPECT_EQ(tb_res->fills[0].quantity, D("7.6153"));
+
+    auto rev_params = params;
+    rev_params.reverse = true;
+    auto rev_res = backtest::RunBacktest(
+        Nr4Then({{"12.5", "14", "12.4", "13.8"},
+                 {"13", "13.2", "10.5", "11"},
+                 {"11", "13.5", "11", "13.5"},
+                 {"13.5", "13.5", "13.5", "13.5"}}),
+        std::make_unique<Breakout>(rev_params), Options(9));
+    ASSERT_OK(rev_res);
+    ASSERT_EQ(rev_res->fills.size(), 4u);
+    EXPECT_EQ(rev_res->fills[0].quantity, D("7.6095"));
+    // Reversal short sized at stop fill price 10.98 from remaining 84.552715:
+    // 0.99 * 84.552715 / 10.98 = 7.6236 units.
+    EXPECT_EQ(rev_res->fills[2].quantity, D("7.6236"));
 }
 
 }  // namespace

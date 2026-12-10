@@ -1673,4 +1673,176 @@ TEST(SingleOrderPositionTest,
     }
 }
 
+TEST(SingleOrderPositionTest,
+     QuoteBudgetHandlesOverdueStopsUnansweredSellsRestoreAndFees) {
+    // 1. SettleOverdueStop via GetOrder clamps unseen > mHeld (after a base
+    // buy fee), prorates late-fill quote fee, and ignores extra calls once
+    // reconciled.
+    {
+        FakeContext ctx;
+        ctx.lot = D("0.01");
+        ctx.venue.balances = {{"USD", D("5000"), D("5000"), D("0")}};
+        SingleOrderPosition pos("BTC/USD", D("0"),
+                                strategy::QuoteBudget("USD", D("1000")));
+
+        // Configured quantity == 0: Buy(ctx, 2) sets mLastBuyQuantity = 2;
+        // a refused Buy does not clobber mLastBuyQuantity.
+        ASSERT_TRUE(pos.Buy(ctx, D("2")));
+        types::Fill buy = Part(Side::kBuy, "0", "100", "order-1");
+        buy.fee = D("0.1");
+        buy.fee_asset = "BTC";  // base fee leaves 1.90 held; 200 USD spent
+        EXPECT_EQ(pos.OnFill(ctx, buy), Change::kEntered);
+        EXPECT_EQ(pos.Held(), D("1.9"));
+        EXPECT_EQ(pos.Budget().NetQuoteSpent(), D("200"));
+
+        pos.SetStop(ctx, D("80"));  // order-2 for 1.9
+        ASSERT_EQ(ctx.venue.orders.size(), 2u);
+
+        // Stop closes as kFilled with filled_quantity=0 while GetOrder reports
+        // overfilled quantity=2.0 (> 1.9 held) and average_fill_price=75.
+        types::OrderStatus closing;
+        closing.order_id = "order-2";
+        closing.symbol = "BTC/USD";
+        closing.side = Side::kSell;
+        closing.type = OrderType::kStop;
+        closing.state = OrderState::kFilled;
+        closing.quantity = D("2");
+        EXPECT_EQ(pos.OnOrderUpdate(ctx, closing), Change::kNone);
+        closing.average_fill_price = D("75");
+        ctx.venue.order_states["order-2"] = closing;
+
+        EXPECT_EQ(pos.Tick(ctx), Change::kNone);
+        EXPECT_EQ(pos.Tick(ctx), Change::kNone);
+        EXPECT_EQ(pos.Tick(ctx), Change::kExited);
+        // Estimated credit clamps to 1.9 * 75 = 142.5 -> net loss 57.5 ->
+        // remaining allocation 942.5 (NOT 2.0 * 75 = 150).
+        EXPECT_EQ(pos.Budget().AvailableCapital(ctx, ctx.log), D("942.5"));
+
+        // Refused Buy(ctx, 9) while flat preserves mLastBuyQuantity = 2.
+        ctx.venue.reject_orders = true;
+        EXPECT_FALSE(pos.Buy(ctx, D("9")));
+        ctx.venue.reject_orders = false;
+        types::Fill stray_zero = Part(Side::kBuy, "0", "50", "ext-buy");
+        EXPECT_EQ(pos.OnFill(ctx, stray_zero), Change::kEntered);
+        EXPECT_EQ(pos.Held(), D("2"));
+        // Sell out the 2 external shares at 50 (0 net P&L on ext-buy).
+        ASSERT_TRUE(pos.Sell(ctx));
+        EXPECT_EQ(pos.OnFill(ctx, Part(Side::kSell, "2", "50", "order-3")),
+                  Change::kExited);
+
+        // Late stop fill for order-2 arrives: 2.0 units at actual 70 with 2 USD
+        // fee -> matched 1.9/2.0 prorates fee to 1.9 USD -> actual proceeds
+        // 1.9 * 70 - 1.9 = 131.1 -> net loss 200 - 131.1 = 68.9 -> 931.1 left.
+        types::Fill late_stop = Part(Side::kSell, "2", "70", "order-2");
+        late_stop.fee = D("2");
+        late_stop.fee_asset = "USD";
+        EXPECT_EQ(pos.OnFill(ctx, late_stop), Change::kNone);
+        EXPECT_EQ(pos.Budget().NetQuoteSpent(), D("68.9"));
+        EXPECT_EQ(pos.Budget().AvailableCapital(ctx, ctx.log), D("931.1"));
+    }
+
+    // 2. SettleOverdueStop via VenueHeld (GetOrder kNotFound) + external sell
+    // > mHeld fee proration.
+    {
+        FakeContext ctx;
+        ctx.lot = D("0.01");
+        ctx.venue.balances = {
+            {"USD", D("5000"), D("5000"), D("0")},
+            {"BTC", D("0"), D("0"), D("0")},
+        };
+        SingleOrderPosition pos("BTC/USD", D("1"),
+                                strategy::QuoteBudget("USD", D("1000")));
+        ASSERT_TRUE(pos.Buy(ctx));
+        EXPECT_EQ(pos.OnFill(ctx, Part(Side::kBuy, "1", "100", "order-1")),
+                  Change::kEntered);
+        // External sell of 4 BTC (> 1 held) at 90 with 4 USD fee credits only
+        // 1 BTC and 1 USD prorated fee -> net spent 100 - 90 + 1 = 11.
+        types::Fill ext_sell = Part(Side::kSell, "4", "90", "manual-sell");
+        ext_sell.fee = D("4");
+        ext_sell.fee_asset = "USD";
+        EXPECT_EQ(pos.OnFill(ctx, ext_sell), Change::kExited);
+        EXPECT_EQ(pos.Budget().NetQuoteSpent(), D("11"));
+
+        // Second trade settles overdue stop via VenueHeld (GetOrder kNotFound)
+        // at mStopPrice = 80.
+        ASSERT_TRUE(pos.Buy(ctx));
+        EXPECT_EQ(pos.OnFill(ctx, Part(Side::kBuy, "1", "100", "order-2")),
+                  Change::kEntered);
+        pos.SetStop(ctx, D("80"));  // order-3
+        types::OrderStatus closing;
+        closing.order_id = "order-3";
+        closing.symbol = "BTC/USD";
+        closing.side = Side::kSell;
+        closing.type = OrderType::kStop;
+        closing.state = OrderState::kFilled;
+        closing.quantity = D("1");
+        EXPECT_EQ(pos.OnOrderUpdate(ctx, closing), Change::kNone);
+        EXPECT_EQ(pos.Tick(ctx), Change::kNone);
+        EXPECT_EQ(pos.Tick(ctx), Change::kNone);
+        EXPECT_EQ(pos.Tick(ctx), Change::kExited);
+        // Net loss = 11 + (100 - 80) = 31 -> remaining allocation = 969.
+        EXPECT_EQ(pos.Budget().AvailableCapital(ctx, ctx.log), D("969"));
+    }
+
+    // 3. Unanswered market Sell settled via VenueHeld on both an unpriced
+    // restored position (locked via NoteReferencePrice) and a priced position
+    // marked at a lower close, plus Restore sold_out resetting budget.
+    {
+        FakeContext ctx;
+        ctx.lot = D("1");
+        ctx.venue.balances = {
+            {"USD", D("5000"), D("5000"), D("0")},
+            {"BTC", D("3"), D("3"), D("0")},
+        };
+        SingleOrderPosition pos("BTC/USD", D("1"),
+                                strategy::QuoteBudget("USD", D("1000")));
+        // Restore with entry_price == 0, then lock at 200 (600 deployed).
+        ASSERT_TRUE(pos.Restore(ctx, D("3"), D("0"), D("0")));
+        pos.NoteReferencePrice(D("200"));
+        EXPECT_EQ(pos.Budget().NetQuoteSpent(), D("600"));
+
+        // Unanswered market sell after price drops to 180, then venue shows 0
+        // BTC held and order closes unfilled: marks exit at 180 (loss = 60,
+        // NOT leaking 600!).
+        pos.NoteReferencePrice(D("180"));
+        ctx.venue.reject_category = types::ErrorCategory::kTimeout;
+        EXPECT_FALSE(pos.Sell(ctx));
+        ctx.venue.reject_category.reset();
+        ctx.venue.balances[1].total = D("0");
+        ctx.venue.balances[1].available = D("0");
+        types::OrderStatus closed_unanswered;
+        closed_unanswered.symbol = "BTC/USD";
+        closed_unanswered.side = Side::kSell;
+        closed_unanswered.type = OrderType::kMarket;
+        closed_unanswered.state = OrderState::kExpired;
+        EXPECT_EQ(pos.OnOrderUpdate(ctx, closed_unanswered), Change::kExited);
+        EXPECT_EQ(pos.Budget().NetQuoteSpent(), D("60"));
+        EXPECT_EQ(pos.Budget().AvailableCapital(ctx, ctx.log), D("940"));
+
+        // Restore where stray startup sell returned kAlreadyFilled and
+        // VenueHeld is 0 (sold_out) resets the budget cleanly.
+        ctx.venue.balances[1].total = D("2");
+        bool first_read = true;
+        ctx.venue.on_get_positions = [&] {
+            if (!first_read) {
+                ctx.venue.balances[1].total = D("0");
+            }
+            first_read = false;
+        };
+        types::OrderStatus stray_sell;
+        stray_sell.order_id = "stray-1";
+        stray_sell.symbol = "BTC/USD";
+        stray_sell.side = Side::kSell;
+        stray_sell.type = OrderType::kLimit;
+        stray_sell.state = OrderState::kNew;
+        stray_sell.quantity = D("2");
+        ctx.venue.open_orders = {stray_sell};
+        ctx.venue.cancel_result.emplace(
+            trading::CancelOutcome::kAlreadyFilled);
+        ASSERT_TRUE(pos.Restore(ctx, D("2"), D("200"), D("0")));
+        EXPECT_FALSE(pos.Long());
+        EXPECT_EQ(pos.Budget().NetQuoteSpent(), D("0"));
+    }
+}
+
 }  // namespace

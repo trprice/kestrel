@@ -1280,4 +1280,33 @@ TEST(SqueezeBreakoutTest,
     }
 }
 
+TEST(SqueezeBreakoutTest, TargetVolSizesSqueezeReleaseAndRespectsWarmup) {
+    auto p = Params();
+    p.quantity = D("0");  // uncapped
+    p.target_vol = D("0.50");
+    p.vol_bars = 200;  // exceeds default Keltner/BB warmup
+    p.allocation = D("2000");
+
+    SqueezeBreakout warm_check(p);
+    EXPECT_EQ(warm_check.Needs().warmup_bars, 201u);
+
+    p.vol_bars = 6;
+    SqueezeBreakout s(p);
+    FakeContext ctx;
+    ctx.symbol_info =
+        types::SymbolInfo{"BTC/USD", D("0.01"), D("0.01"), D("0.01"), D("10")};
+    ctx.venue.balances = {{"USD", D("10000"), D("10000"), D("0")}};
+
+    for (int i = 0; i < 7; ++i) {
+        Feed(s, ctx, "100", "102", "98");
+    }
+    // Squeeze release at close 130: sized dynamically from 2,000 allocation
+    // (<= 0.99 * 2,000 / 130 = 15.23 BTC, rounded to 0.01 lot).
+    Feed(s, ctx, "130", "130", "100");
+    ASSERT_EQ(ctx.venue.orders.size(), 1u);
+    EXPECT_EQ(ctx.venue.orders[0].side, Side::kBuy);
+    EXPECT_GT(ctx.venue.orders[0].quantity, D("0"));
+    EXPECT_LE(ctx.venue.orders[0].quantity * D("130"), D("1980"));
+}
+
 }  // namespace

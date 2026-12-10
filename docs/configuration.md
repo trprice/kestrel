@@ -283,18 +283,23 @@ allocation = "2000"
   venue has not already set aside. A slot that sizes by a share of what it
   sees should be given its own `allocation`, a cap on what it may spend:
   `trend_ensemble` and `momentum_rotation` (as a decimal, default 0: all of
-  it) and `breakout` with `risk_fraction`. When two or more slots share a
-  quote asset, every one of those that sizes by a share (`invest_fraction`,
-  or `breakout`'s `risk_fraction`) must set `allocation` above 0. With it,
+  it), `breakout` with `risk_fraction` or `target_vol`, and `ma_crossover`,
+  `mean_reversion` and `squeeze_breakout` with `target_vol`. When two or more
+  slots share a quote asset, every one of those that sizes by a share
+  (`invest_fraction`, `breakout`'s `risk_fraction`, or `target_vol`) must set
+  `allocation` above 0. With it,
   `trend_ensemble` and `momentum_rotation` count as their equity what they
   hold, what they have on order to buy, and as cash what is left of
-  `allocation` (no more than the shared free cash); `breakout` sizes from
+  `allocation` (no more than the shared free cash); `breakout` and the
+  `target_vol` single-symbol strategies size from
   the smaller of the free cash and what is left of `allocation`. Net losses
   in a run reduce what is left of `allocation`, while profits do not raise
   the cap. The count is kept in memory only: a restarted `run` starts again
-  with the whole `allocation`, however much the slot lost before, so after
-  losses lower `allocation` before restarting. A slot with a fixed `quantity` takes what it needs while the cash
-  lasts. A single strategy, `[strategy]` included, sees its cash the same
+  with the whole `allocation`, however much the slot lost before (except any
+  position `mean_reversion` restores at startup, whose subsequent loss in the
+  new run still counts), so after losses lower `allocation` before
+  restarting. A slot with a fixed `quantity` takes what it needs while the
+  cash lasts. A single strategy, `[strategy]` included, sees its cash the same
   way, less its own orders only.
 - **Saved state** (`[strategy]` keys such as `market_maker`'s) is kept per
   slot: its keys gain `slot/<label>/` (see

@@ -15,23 +15,13 @@ using types::OrderState;
 using types::Rounding;
 using types::Side;
 
-namespace {
-
-// With risk_fraction, an entry spends at most this share of the capital it
-// sizes from, leaving room for the fee and for a fill above the price it was
-// sized at (a buy-stop that gaps through its trigger, a market entry's
-// slippage): a buy that costs the whole balance would be refused.
-const Decimal kNotionalShare(99, 2);  // 0.99
-
-}  // namespace
-
 Breakout::Breakout(BreakoutParams params)
     : mParams(std::move(params)),
       mShort(mParams.direction == BreakoutParams::Direction::kShort),
       mEntryQuantity(mParams.quantity),
       mBaseAsset(BaseAsset(mParams.symbol)),
       mQuoteAsset(QuoteAsset(mParams.symbol, mParams.default_quote_asset)) {
-    if (mParams.quantity.Sign() <= 0) {
+    if (mParams.target_vol.IsZero() && mParams.quantity.Sign() <= 0) {
         throw std::invalid_argument("quantity must be positive");
     }
     if (mParams.nr_bars < 2) {
@@ -86,30 +76,42 @@ Breakout::Breakout(BreakoutParams params)
         mParams.volume_ratio.IsNegative() || mParams.breakeven_r.IsNegative() ||
         mParams.atr_stop.IsNegative() || mParams.trail_atr.IsNegative() ||
         mParams.risk_per_trade.IsNegative() ||
-        mParams.risk_fraction.IsNegative() || mParams.allocation.IsNegative() ||
+        mParams.risk_fraction.IsNegative() ||
+        mParams.target_vol.IsNegative() || mParams.allocation.IsNegative() ||
         mParams.min_gap_bps.IsNegative()) {
         throw std::invalid_argument(
             "stop_buffer_bps, confirm_percent, target_multiple, volume_ratio, "
             "breakeven_r, atr_stop, trail_atr, risk_per_trade, risk_fraction, "
-            "allocation and min_gap_bps cannot be negative");
+            "target_vol, allocation and min_gap_bps cannot be negative");
     }
     if (mParams.trail_atr.Sign() > 0 && mParams.trail_bars == 0) {
         throw std::invalid_argument("trail_atr requires trail_bars");
     }
-    if (mParams.risk_per_trade.Sign() > 0 && mParams.risk_fraction.Sign() > 0) {
+    const int dynamic_modes = (mParams.risk_per_trade.Sign() > 0 ? 1 : 0) +
+                              (mParams.risk_fraction.Sign() > 0 ? 1 : 0) +
+                              (mParams.target_vol.Sign() > 0 ? 1 : 0);
+    if (dynamic_modes > 1) {
         throw std::invalid_argument(
-            "set risk_per_trade or risk_fraction, not both");
+            "set at most one of risk_per_trade, risk_fraction and target_vol");
     }
     const Decimal max_risk_fraction(1, 1);  // 0.1
     if (mParams.risk_fraction > max_risk_fraction) {
         throw std::invalid_argument("risk_fraction can be at most 0.1");
     }
-    if (mParams.allocation.Sign() > 0 && mParams.risk_fraction.Sign() == 0) {
-        throw std::invalid_argument("allocation requires risk_fraction");
+    if (mParams.allocation.Sign() > 0 && mParams.risk_fraction.Sign() == 0 &&
+        mParams.target_vol.Sign() == 0) {
+        throw std::invalid_argument(
+            "allocation requires risk_fraction or target_vol");
     }
     if (mParams.risk_fraction.Sign() > 0 && mQuoteAsset.empty()) {
         throw std::invalid_argument("risk_fraction requires a quote asset");
     }
+    mVolSizer = VolatilitySizer(
+        mParams.symbol, mParams.timeframe, mParams.quantity,
+        {mParams.target_vol, mParams.vol_bars, mParams.days_per_year,
+         mParams.allocation, mParams.default_quote_asset},
+        /*allow_allocation_without_target_vol=*/mParams.risk_fraction.Sign() >
+            0);
     if (mParams.volume_bars == 0 || mParams.atr_bars == 0) {
         throw std::invalid_argument(
             "volume_bars and atr_bars must be positive");
@@ -158,7 +160,8 @@ Requirements Breakout::Needs() const {
                                                   : std::size_t{0},
                   // Atr is smoothed over the whole window; Wilder's alpha of
                   // 1/n leaves the seed under 1% after six periods.
-                  uses_atr ? 6 * mParams.atr_bars + 1 : std::size_t{0}});
+                  uses_atr ? 6 * mParams.atr_bars + 1 : std::size_t{0},
+                  mVolSizer.WarmupBars()});
     return needs;
 }
 
@@ -311,6 +314,17 @@ std::optional<Breakout::Levels> Breakout::FindSetup(
                           .RoundToIncrement(tick, Rounding::kDown);
         if (Mirror(levels.stop).Sign() <= 0) {
             return std::nullopt;  // the ATR is wider than the price
+        }
+    }
+    if (mVolSizer.Enabled() &&
+        mParams.confirm != BreakoutParams::Confirm::kCloses &&
+        mParams.entry != BreakoutParams::Entry::kThrowback) {
+        const auto raw_bars = context.Bars(mParams.symbol, mParams.timeframe);
+        if (!mVolSizer.Volatility(raw_bars)) {
+            Log(context).Debug(
+                "setup not armed: no volatility over {} bars ({} loaded)",
+                mParams.vol_bars, raw_bars.size());
+            return std::nullopt;
         }
     }
     return levels;
@@ -535,60 +549,27 @@ std::optional<Breakout::SizingBudget> Breakout::EntryBudget(
     if (mParams.risk_per_trade.Sign() > 0) {
         return SizingBudget{mParams.risk_per_trade, std::nullopt};
     }
-    auto balances = context.Venue().GetBalances();
-    if (!balances) {
-        Log(context).Warn("cannot read balances to size the entry: {}",
-                          balances.error().ToString());
+    const auto capital =
+        mVolSizer.Budget().AvailableCapital(context, Log(context));
+    if (!capital) {
         return std::nullopt;
     }
-    Decimal available;
-    for (const auto& balance : *balances) {
-        if (balance.asset == mQuoteAsset) {
-            available = balance.available;
-            break;
-        }
-    }
-    if (available.Sign() <= 0) {
-        Log(context).Info("no available {} balance to size the entry; no entry",
-                          mQuoteAsset);
-        return std::nullopt;
-    }
-    Decimal capital = available;
-    if (mParams.allocation.Sign() > 0) {
-        const Decimal spent = std::max(Decimal(), mNetQuoteSpent);
-        const Decimal remaining =
-            std::max(Decimal(), mParams.allocation - spent);
-        capital = std::min(available, remaining);
-        if (capital.Sign() <= 0) {
-            Log(context).Info(
-                "no remaining {} allocation to size the entry; no entry",
-                mQuoteAsset);
-            return std::nullopt;
-        }
-    }
-    return SizingBudget{(capital * mParams.risk_fraction).Normalized(),
-                        (capital * kNotionalShare).Normalized()};
+    return SizingBudget{(*capital * mParams.risk_fraction).Normalized(),
+                        (*capital * kMaxCapitalNotionalShare).Normalized()};
 }
 
 void Breakout::NoteQuoteFill(const types::Fill& raw) {
-    if (raw.price.Sign() <= 0 || raw.quantity.Sign() <= 0 ||
-        raw.fee.Sign() < 0) {
-        return;
-    }
-    const Decimal notional = raw.quantity * raw.price;
-    if (raw.side == Side::kBuy) {
-        mNetQuoteSpent += notional;
-    } else {
-        mNetQuoteSpent -= notional;
-    }
-    if (!mQuoteAsset.empty() && raw.fee_asset == mQuoteAsset) {
-        mNetQuoteSpent += raw.fee;
-    }
+    mVolSizer.Budget().NoteFill(raw);
 }
 
 std::optional<Decimal> Breakout::EntrySize(Context& context,
                                            const Decimal& entry,
                                            const Decimal& stop) const {
+    if (mVolSizer.Enabled()) {
+        return mVolSizer.EntryQuantity(
+            context, context.Bars(mParams.symbol, mParams.timeframe),
+            entry.Abs(), mParams.quantity, Log(context));
+    }
     if (mParams.risk_per_trade.Sign() == 0 &&
         mParams.risk_fraction.Sign() == 0) {
         return mParams.quantity;
@@ -1726,8 +1707,11 @@ void Breakout::AwaitUnansweredExitFill(Context& context) {
             if (mHeld.Sign() > 0 && !IsHeldDust(context)) {
                 if (const auto mark = CurrentPrice(context);
                     mark && mark->Sign() > 0) {
-                    const Decimal notional = mHeld * *mark;
-                    mNetQuoteSpent += mShort ? notional : -notional;
+                    if (mShort) {
+                        mVolSizer.Budget().NoteBuy(mHeld, *mark);
+                    } else {
+                        mVolSizer.Budget().NoteSell(mHeld, *mark);
+                    }
                 }
             }
             mHeld = Decimal();

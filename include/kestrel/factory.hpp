@@ -72,10 +72,12 @@ std::vector<std::string> StrategyNames();
 // that is not in [general] symbols. Each strategy's parameters are listed in
 // docs/strategies/.
 types::Result<std::unique_ptr<strategy::Strategy>> CreateStrategy(
-    const std::string& name, const config::Configuration& configuration);
+    const std::string& name, const config::Configuration& configuration,
+    bool use_paper_quote_asset = false);
 types::Result<std::unique_ptr<strategy::Strategy>> CreateStrategy(
     const std::string& name, const config::Configuration& configuration,
-    const config::StrategyParams& params);
+    const config::StrategyParams& params,
+    bool use_paper_quote_asset = false);
 
 // One validated slot built from a [[strategies]] entry.
 struct ConfiguredStrategySlot {

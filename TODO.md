@@ -116,7 +116,6 @@ Sections in priority order: safety first, then what is in use.
 - [#35](https://github.com/trprice/kestrel/issues/35) `momentum_rotation` ranked and sized by volatility (`Atr` / close)
 - [#36](https://github.com/trprice/kestrel/issues/36) Grid trading and dollar-cost averaging
 - [#37](https://github.com/trprice/kestrel/issues/37) Session VWAP reversion (`SessionVwap` is in)
-- [#39](https://github.com/trprice/kestrel/issues/39) Volatility-targeted position sizing helpers
 
 #### Market maker
 Every item here is done (Nov 2026; see Done). The Nov 2026 replays found
@@ -180,12 +179,23 @@ the header of the code concerned.
   against the quote slot's cash, and holdings checks, adoption and risk limits
   read from the ledger instead of the balance. Until then, run such pairs on
   separate accounts.
-- `allocation` (`trend_ensemble`, `momentum_rotation`, `breakout`) shrinks by
-  a slot's net losses, counted in memory from the start of the run (#87). No
+- `allocation` (`trend_ensemble`, `momentum_rotation`, `breakout`, and with
+  `target_vol` `ma_crossover`, `mean_reversion` and `squeeze_breakout`) shrinks
+  by a slot's net losses, counted in memory from the start of the run (#87). No
   saved state keeps that count, so a restarted `run` starts with the whole
-  `allocation` again and a slot that lost can draw on the shared cash its
-  siblings count on. Lower `allocation` by hand before restarting after
-  losses; keeping the count needs saved state for these strategies.
+  `allocation` again (except a position `mean_reversion` restores at startup,
+  whose subsequent loss in the new run still counts) and a slot that lost can
+  draw on the shared cash its siblings count on. Lower `allocation` by hand
+  before restarting after losses; keeping the count needs saved state for these
+  strategies.
+- `target_vol` (`ma_crossover`, `mean_reversion`, `squeeze_breakout`,
+  `breakout`, and `trend_ensemble`'s own) annualizes bars other than daily as
+  trading round the clock (365 days of them), and refuses another
+  `days_per_year` on them. On a stock's intraday bars (6.5 hours, about 252
+  days) the volatility so reads about 2.3 times too high, and entries come out
+  that much smaller. Use daily bars, or raise `target_vol` to make up for it;
+  a fix would count the bars in a regular session from the market's hours
+  ([#88](https://github.com/trprice/kestrel/issues/88)).
 - Without pushes, `OnOrderUpdate` is found by polling (`GetOpenOrders`, plus
   `GetOrder` for an order that left the list) at `fill_poll_interval`, so a
   quick state change can be seen late or have intermediate states skipped. An
@@ -719,6 +729,17 @@ the header of the code concerned.
 - [x] Run recording: fills and P&L snapshots in the database (`[recording]`)
 
 ### Strategy system and risk gate
+- [x] Volatility-targeted position sizing helpers
+      (`strategy/position_sizing.hpp`: `VolatilitySizer`, `QuoteBudget`,
+      `SizePositionForNotional`, `VolatilityTargetWeight`,
+      `AnnualizedVolatility`, `ActiveBarSegment`, `PeriodsPerYear`) wired
+      into `ma_crossover`, `mean_reversion`, `squeeze_breakout` and
+      `breakout` (`target_vol`, `vol_bars`, `days_per_year`, `allocation`,
+      with `quantity` optional as an upper cap when `target_vol > 0`,
+      `SingleOrderPosition` quote-budget tracking across fills, restored
+      positions and settled overdue stops, and `[[strategies]]` shared-quote
+      `allocation > 0` enforcement)
+      ([#39](https://github.com/trprice/kestrel/issues/39), Dec 10 2026).
 - [x] `SingleOrderPosition` stays long in what is left when another order
       sells part of the position, with a stop or without. The risk gate
       refuses orders beside its own close and tells strategies through

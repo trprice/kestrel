@@ -1,5 +1,6 @@
 #include "kestrel/strategy/ma_crossover.hpp"
 
+#include <algorithm>
 #include <stdexcept>
 #include <utility>
 
@@ -9,13 +10,13 @@ namespace kestrel::strategy {
 
 MaCrossover::MaCrossover(MaCrossoverParams params)
     : mParams(std::move(params)),
-      mPosition(mParams.symbol, mParams.quantity) {
+      mSizer(mParams.symbol, mParams.timeframe, mParams.quantity,
+             {mParams.target_vol, mParams.vol_bars, mParams.days_per_year,
+              mParams.allocation, mParams.default_quote_asset}),
+      mPosition(mParams.symbol, mParams.quantity, mSizer.Budget()) {
     if (mParams.fast_period == 0 ||
         mParams.fast_period >= mParams.slow_period) {
         throw std::invalid_argument("need 0 < fast_period < slow_period");
-    }
-    if (mParams.quantity.Sign() <= 0) {
-        throw std::invalid_argument("quantity must be positive");
     }
 }
 
@@ -25,16 +26,21 @@ Requirements MaCrossover::Needs() const {
     needs.bar_timeframes = {mParams.timeframe};
     // Enough bars for the slow average (plus a bar); an EMA is smoothed over
     // the whole window, so give it four slow periods to settle.
-    needs.warmup_bars = mParams.average == MaCrossoverParams::Average::kEma
-                            ? 4 * mParams.slow_period + 1
-                            : mParams.slow_period + 1;
+    const std::size_t ma_bars =
+        mParams.average == MaCrossoverParams::Average::kEma
+            ? 4 * mParams.slow_period + 1
+            : mParams.slow_period + 1;
+    needs.warmup_bars = std::max(ma_bars, mSizer.WarmupBars());
     return needs;
 }
 
 void MaCrossover::OnBar(Context& context, const types::Symbol& symbol,
-                        types::Timeframe timeframe, const types::Bar&) {
-    if (mPosition.Busy() || symbol != mParams.symbol ||
-        timeframe != mParams.timeframe) {
+                        types::Timeframe timeframe, const types::Bar& bar) {
+    if (symbol != mParams.symbol || timeframe != mParams.timeframe) {
+        return;
+    }
+    mPosition.NoteReferencePrice(bar.close);
+    if (mPosition.Busy()) {
         return;
     }
     if (mPosition.Long() && mPosition.RetrySell()) {
@@ -54,9 +60,16 @@ void MaCrossover::OnBar(Context& context, const types::Symbol& symbol,
     }
 
     if (!mPosition.Long()) {
+        if (mSizer.Enabled() && !mSizer.Volatility(bars)) {
+            return;
+        }
         const bool signal = *fast > *slow;
         if (mEntries ? mEntries->Enter(symbol, signal) : signal) {
-            mPosition.Buy(context);
+            if (const auto qty = mSizer.EntryQuantity(
+                    context, bars, bar.close, mParams.quantity,
+                    mPosition.Budget(), Log(context))) {
+                mPosition.Buy(context, *qty);
+            }
         }
     } else if (*fast < *slow) {
         mPosition.Sell(context);

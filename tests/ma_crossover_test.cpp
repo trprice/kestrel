@@ -24,6 +24,9 @@ class FakeContext : public strategy::Context {
     types::Timestamp Now() const override { return types::FromEpochSeconds(0); }
     trading::TradingVenue& Venue() override { return venue; }
     types::Result<types::SymbolInfo> SymbolInfo(const types::Symbol&) override {
+        if (symbol_info) {
+            return *symbol_info;
+        }
         return types::MakeError(types::ErrorCategory::kNotFound, "none");
     }
     std::span<const types::Bar> Bars(const types::Symbol&,
@@ -42,6 +45,7 @@ class FakeContext : public strategy::Context {
 
     RecordingVenue venue;
     std::vector<types::Bar> bars;
+    std::optional<types::SymbolInfo> symbol_info;
 };
 
 MaCrossoverParams Params() {
@@ -720,6 +724,135 @@ TEST(MaCrossoverTest,
         EXPECT_EQ(inner->orders[2].side, Side::kSell);
         EXPECT_EQ(inner->orders[2].quantity, D("0.3"));
     }
+}
+
+TEST(MaCrossoverTest,
+     TargetVolSizesFromBalanceCapsWithQuantityAndShrinksAllocationOnLoss) {
+    auto p = Params();
+    p.timeframe = Timeframe::kD1;
+    p.days_per_year = 1;  // 1 period/yr so annualized vol == per-bar std dev
+    p.vol_bars = 4;
+    p.target_vol = D("0.01");
+    p.quantity = D("0");  // uncapped
+    p.allocation = D("1000");
+
+    MaCrossover strategy(p);
+    // Warmup is max(slow_period + 1 = 4, vol_bars + 1 = 5) = 5.
+    EXPECT_EQ(strategy.Needs().warmup_bars, 5u);
+
+    FakeContext ctx;
+    ctx.symbol_info =
+        types::SymbolInfo{"BTC/USD", D("0.01"), D("0.001"), D("0.001"), D("5")};
+    ctx.venue.balances = {{"USD", D("10000"), D("10000"), D("0")}};
+
+    auto add_day = [&](const char* close) {
+        types::Bar bar;
+        bar.open_time = types::FromEpochSeconds(
+            86400 * static_cast<std::int64_t>(ctx.bars.size()));
+        bar.open = bar.high = bar.low = bar.close = D(close);
+        ctx.bars.push_back(bar);
+        strategy.OnBar(ctx, "BTC/USD", Timeframe::kD1, ctx.bars.back());
+    };
+
+    // 4 bars (< vol_bars + 1 = 5): fast > slow on bar 4, but volatility is not
+    // ready yet so no order is placed.
+    add_day("100");
+    add_day("98");
+    add_day("100");
+    add_day("104");  // fast=102 > slow=100.67, only 3 returns (< 4) -> waits
+    EXPECT_TRUE(ctx.venue.orders.empty());
+
+    // 5th bar completes 4 returns -> enters sized from 1,000 allocation.
+    add_day("106");
+    ASSERT_EQ(ctx.venue.orders.size(), 1u);
+    EXPECT_EQ(ctx.venue.orders[0].side, Side::kBuy);
+    const types::Decimal first_qty = ctx.venue.orders[0].quantity;
+    EXPECT_GT(first_qty, D("0"));
+
+    types::Fill buy = FillOf(Side::kBuy);
+    buy.order_id = "order-1";
+    buy.quantity = first_qty;
+    buy.price = D("106");
+    strategy.OnFill(ctx, buy);
+
+    // Cross down and sell at a loss (80 vs 106).
+    add_day("90");
+    add_day("80");
+    ASSERT_EQ(ctx.venue.orders.size(), 2u);
+    EXPECT_EQ(ctx.venue.orders[1].side, Side::kSell);
+    types::Fill sell = FillOf(Side::kSell);
+    sell.order_id = "order-2";
+    sell.quantity = first_qty;
+    sell.price = D("80");
+    strategy.OnFill(ctx, sell);
+    const types::Decimal loss = first_qty * D("26");
+    EXPECT_EQ(loss.Sign(), 1);
+
+    // Re-enter with low volatility (target_vol >= 0.99 * vol -> 99% weight):
+    // remaining allocation is (1000 - loss), NOT replenished from 10,000 USD.
+    add_day("80");
+    add_day("80");
+    add_day("80");
+    add_day("80.1");  // fast=80.05 > slow=80.0333, tiny returns -> 0.99 weight
+    ASSERT_EQ(ctx.venue.orders.size(), 3u);
+    const types::Decimal expected_cap =
+        ((D("1000") - loss) * D("0.99"));
+    EXPECT_LE(ctx.venue.orders[2].quantity * D("80.1"), expected_cap);
+    EXPECT_LT(ctx.venue.orders[2].quantity * D("80.1"), D("900"));
+
+    // Positive `quantity` caps a volatility-sized entry when smaller.
+    p.quantity = D("1.25");
+    MaCrossover capped(p);
+    FakeContext cap_ctx;
+    cap_ctx.symbol_info = ctx.symbol_info;
+    cap_ctx.venue.balances = ctx.venue.balances;
+    for (const char* c : {"80", "80", "80", "80", "80.1"}) {
+        types::Bar bar;
+        bar.open_time = types::FromEpochSeconds(
+            86400 * static_cast<std::int64_t>(cap_ctx.bars.size()));
+        bar.open = bar.high = bar.low = bar.close = D(c);
+        cap_ctx.bars.push_back(bar);
+        capped.OnBar(cap_ctx, "BTC/USD", Timeframe::kD1, cap_ctx.bars.back());
+    }
+    ASSERT_EQ(cap_ctx.venue.orders.size(), 1u);
+    EXPECT_EQ(cap_ctx.venue.orders[0].quantity, D("1.25"));
+
+    // EntryOverride (--random-entries) is not asked before vol_bars + 1 bars
+    // are loaded, nor across a >7-day halt gap before vol_bars + 1 new bars.
+    struct CountingOverride : strategy::EntryOverride {
+        bool Enter(const types::Symbol&, bool) override {
+            ++calls;
+            return true;
+        }
+        int calls = 0;
+    } override_probe;
+    p.quantity = D("0");
+    MaCrossover with_override(p);
+    ASSERT_TRUE(with_override.SetEntryOverride(&override_probe));
+    FakeContext ov_ctx;
+    ov_ctx.symbol_info = ctx.symbol_info;
+    ov_ctx.venue.balances = ctx.venue.balances;
+    auto push_at = [&](std::int64_t day, const char* c) {
+        types::Bar bar;
+        bar.open_time = types::FromEpochSeconds(day * 86400);
+        bar.open = bar.high = bar.low = bar.close = D(c);
+        ov_ctx.bars.push_back(bar);
+        with_override.OnBar(ov_ctx, "BTC/USD", Timeframe::kD1,
+                            ov_ctx.bars.back());
+    };
+    push_at(0, "100");
+    push_at(1, "101");
+    push_at(2, "102");
+    push_at(3, "103");  // slow MA ready, but only 3 returns (< vol_bars=4)
+    EXPECT_EQ(override_probe.calls, 0);
+    // 30-day halt gap resets active segment: still not ready until 5 bars post.
+    push_at(35, "100");
+    push_at(36, "101");
+    push_at(37, "102");
+    push_at(38, "103");
+    EXPECT_EQ(override_probe.calls, 0);
+    push_at(39, "104");
+    EXPECT_EQ(override_probe.calls, 1);
 }
 
 }  // namespace

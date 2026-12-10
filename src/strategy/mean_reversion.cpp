@@ -15,10 +15,11 @@ using types::Decimal;
 using types::Side;
 
 MeanReversion::MeanReversion(MeanReversionParams params)
-    : mParams(std::move(params)), mPosition(mParams.symbol, mParams.quantity) {
-    if (mParams.quantity.Sign() <= 0) {
-        throw std::invalid_argument("quantity must be positive");
-    }
+    : mParams(std::move(params)),
+      mSizer(mParams.symbol, mParams.timeframe, mParams.quantity,
+             {mParams.target_vol, mParams.vol_bars, mParams.days_per_year,
+              mParams.allocation, mParams.default_quote_asset}),
+      mPosition(mParams.symbol, mParams.quantity, mSizer.Budget()) {
     if (mParams.rsi_period == 0) {
         throw std::invalid_argument("rsi_period must be positive");
     }
@@ -69,7 +70,8 @@ Requirements MeanReversion::Needs() const {
         std::max({6 * mParams.rsi_period + 1, mParams.bollinger_period,
                   mParams.exit_sma, mParams.trend_sma,
                   mParams.atr_stop.Sign() > 0 ? 6 * mParams.atr_bars + 1
-                                              : std::size_t{0}});
+                                              : std::size_t{0},
+                  mSizer.WarmupBars()});
     return needs;
 }
 
@@ -153,6 +155,10 @@ void MeanReversion::OnStart(Context& context) {
         SyncState(context);  // sold while the run was down: erase it
         return;
     }
+    const auto warmup = context.Bars(mParams.symbol, mParams.timeframe);
+    if (!warmup.empty() && warmup.back().close.Sign() > 0) {
+        mPosition.NoteReferencePrice(warmup.back().close);
+    }
     mInPosition = true;
     mEntryAtr = *entry_atr;
     mStopPrice = mPosition.StopPrice();
@@ -200,6 +206,7 @@ void MeanReversion::OnBar(Context& context, const types::Symbol& symbol,
         timeframe != mParams.timeframe) {
         return;
     }
+    mPosition.NoteReferencePrice(bar.close);
     // A flat state that could not be erased is tried again.
     if (mStateDirty && !mPosition.Long()) {
         SyncState(context);
@@ -265,6 +272,11 @@ void MeanReversion::OnBar(Context& context, const types::Symbol& symbol,
             }
             mEntryAtr = *atr;
             mStopPrice = stop;
+        }
+        if (mSizer.Enabled() && !mSizer.Volatility(bars)) {
+            mEntryAtr = Decimal();
+            mStopPrice = Decimal();
+            return;
         }
         if (!(mEntries ? mEntries->Enter(mParams.symbol, signal) : signal)) {
             mEntryAtr = Decimal();
@@ -508,7 +520,19 @@ void MeanReversion::Trade(Context& context, Side side) {
         return;
     }
     if (side == Side::kBuy) {
-        const bool placed = mPosition.Buy(context);
+        bool placed = false;
+        if (mSizer.Enabled()) {
+            const auto bars = context.Bars(mParams.symbol, mParams.timeframe);
+            const Decimal ref_price =
+                bars.empty() ? Decimal() : bars.back().close;
+            if (const auto qty = mSizer.EntryQuantity(
+                    context, bars, ref_price, mParams.quantity,
+                    mPosition.Budget(), Log(context))) {
+                placed = mPosition.Buy(context, *qty);
+            }
+        } else {
+            placed = mPosition.Buy(context);
+        }
         if (mPosition.Long()) {
             // Filled inside the call.
             Apply(context, SingleOrderPosition::Change::kEntered);

@@ -296,7 +296,11 @@ class ParamReader {
                    : "USD";
     }
 
-    Result<types::Decimal> Quantity(const std::string& key) {
+    Result<types::Decimal> Quantity(const std::string& key,
+                                    bool optional = false) {
+        if (optional && !mParams.contains(key)) {
+            return types::Decimal();
+        }
         auto text = Required(key);
         if (!text) {
             return std::unexpected(text.error());
@@ -491,41 +495,6 @@ class ParamReader {
     std::set<std::string> mUsed;
 };
 
-Result<StrategyPtr> BuildMaCrossover(ParamReader& p) {
-    strategy::MaCrossoverParams params;
-    auto symbol = p.Symbol();
-    auto quantity = p.Quantity("quantity");
-    auto timeframe = p.Timeframe("timeframe", params.timeframe);
-    auto fast = p.Count("fast_period", params.fast_period);
-    auto slow = p.Count("slow_period", params.slow_period);
-    std::string average = "sma";
-    auto average_word = p.Word("average", average, {"sma", "ema"});
-    if (!symbol) return std::unexpected(symbol.error());
-    if (!quantity) return std::unexpected(quantity.error());
-    if (!timeframe) return std::unexpected(timeframe.error());
-    if (!fast) return std::unexpected(fast.error());
-    if (!slow) return std::unexpected(slow.error());
-    if (!average_word) return std::unexpected(average_word.error());
-    if (auto ok = p.Finish(); !ok) {
-        return std::unexpected(ok.error());
-    }
-    params.symbol = *symbol;
-    params.quantity = *quantity;
-    params.timeframe = *timeframe;
-    params.fast_period = *fast;
-    params.slow_period = *slow;
-    params.average = *average_word == "ema"
-                         ? strategy::MaCrossoverParams::Average::kEma
-                         : strategy::MaCrossoverParams::Average::kSma;
-    try {
-        return StrategyPtr(
-            std::make_unique<strategy::MaCrossover>(std::move(params)));
-    } catch (const std::invalid_argument& e) {
-        return MakeError(ErrorCategory::kInvalidArgument,
-                         std::string("[strategy] ") + e.what());
-    }
-}
-
 // Stores a read parameter, keeping the first error.
 template <typename T>
 void Take(Result<T> read, T& target, std::optional<types::Error>& error) {
@@ -533,6 +502,41 @@ void Take(Result<T> read, T& target, std::optional<types::Error>& error) {
         target = *read;
     } else if (!error) {
         error = read.error();
+    }
+}
+
+Result<StrategyPtr> BuildMaCrossover(ParamReader& p) {
+    strategy::MaCrossoverParams params;
+    std::optional<types::Error> error;
+    Take(p.Symbol(), params.symbol, error);
+    Take(p.Number("target_vol", params.target_vol), params.target_vol, error);
+    Take(p.Count("vol_bars", params.vol_bars), params.vol_bars, error);
+    Take(p.Count("days_per_year", params.days_per_year), params.days_per_year,
+         error);
+    Take(p.Number("allocation", params.allocation), params.allocation, error);
+    Take(p.Quantity("quantity", !params.target_vol.IsZero()), params.quantity,
+         error);
+    Take(p.Timeframe("timeframe", params.timeframe), params.timeframe, error);
+    Take(p.Count("fast_period", params.fast_period), params.fast_period, error);
+    Take(p.Count("slow_period", params.slow_period), params.slow_period, error);
+    std::string average = "sma";
+    Take(p.Word("average", average, {"sma", "ema"}), average, error);
+    params.average = average == "ema"
+                         ? strategy::MaCrossoverParams::Average::kEma
+                         : strategy::MaCrossoverParams::Average::kSma;
+    params.default_quote_asset = p.DefaultQuoteAsset();
+    if (error) {
+        return std::unexpected(*error);
+    }
+    if (auto ok = p.Finish(); !ok) {
+        return std::unexpected(ok.error());
+    }
+    try {
+        return StrategyPtr(
+            std::make_unique<strategy::MaCrossover>(std::move(params)));
+    } catch (const std::invalid_argument& e) {
+        return MakeError(ErrorCategory::kInvalidArgument,
+                         std::string("[strategy] ") + e.what());
     }
 }
 
@@ -665,7 +669,12 @@ Result<StrategyPtr> BuildBreakout(ParamReader& p) {
     Params params;
     std::optional<types::Error> error;
     Take(p.Symbol(), params.symbol, error);
-    Take(p.Quantity("quantity"), params.quantity, error);
+    Take(p.Number("target_vol", params.target_vol), params.target_vol, error);
+    Take(p.Count("vol_bars", params.vol_bars), params.vol_bars, error);
+    Take(p.Count("days_per_year", params.days_per_year), params.days_per_year,
+         error);
+    Take(p.Quantity("quantity", !params.target_vol.IsZero()), params.quantity,
+         error);
     Take(p.Timeframe("timeframe", params.timeframe), params.timeframe, error);
     std::string setup = "nr";
     Take(
@@ -844,7 +853,13 @@ Result<StrategyPtr> BuildMeanReversion(ParamReader& p) {
     strategy::MeanReversionParams params;
     std::optional<types::Error> error;
     Take(p.Symbol(), params.symbol, error);
-    Take(p.Quantity("quantity"), params.quantity, error);
+    Take(p.Number("target_vol", params.target_vol), params.target_vol, error);
+    Take(p.Count("vol_bars", params.vol_bars), params.vol_bars, error);
+    Take(p.Count("days_per_year", params.days_per_year), params.days_per_year,
+         error);
+    Take(p.Number("allocation", params.allocation), params.allocation, error);
+    Take(p.Quantity("quantity", !params.target_vol.IsZero()), params.quantity,
+         error);
     Take(p.Timeframe("timeframe", params.timeframe), params.timeframe, error);
     Take(p.Count("rsi_period", params.rsi_period), params.rsi_period, error);
     Take(p.Number("oversold", params.oversold), params.oversold, error);
@@ -861,6 +876,7 @@ Result<StrategyPtr> BuildMeanReversion(ParamReader& p) {
          error);
     Take(p.Flag("flatten_at_close", params.flatten_at_close),
          params.flatten_at_close, error);
+    params.default_quote_asset = p.DefaultQuoteAsset();
     if (error) {
         return std::unexpected(*error);
     }
@@ -880,7 +896,13 @@ Result<StrategyPtr> BuildSqueezeBreakout(ParamReader& p) {
     strategy::SqueezeBreakoutParams params;
     std::optional<types::Error> error;
     Take(p.Symbol(), params.symbol, error);
-    Take(p.Quantity("quantity"), params.quantity, error);
+    Take(p.Number("target_vol", params.target_vol), params.target_vol, error);
+    Take(p.Count("vol_bars", params.vol_bars), params.vol_bars, error);
+    Take(p.Count("days_per_year", params.days_per_year), params.days_per_year,
+         error);
+    Take(p.Number("allocation", params.allocation), params.allocation, error);
+    Take(p.Quantity("quantity", !params.target_vol.IsZero()), params.quantity,
+         error);
     Take(p.Timeframe("timeframe", params.timeframe), params.timeframe, error);
     Take(p.Count("bb_period", params.bb_period), params.bb_period, error);
     Take(p.Number("bb_width", params.bb_width), params.bb_width, error);
@@ -898,6 +920,7 @@ Result<StrategyPtr> BuildSqueezeBreakout(ParamReader& p) {
          error);
     Take(p.Flag("flatten_at_close", params.flatten_at_close),
          params.flatten_at_close, error);
+    params.default_quote_asset = p.DefaultQuoteAsset();
     if (error) {
         return std::unexpected(*error);
     }
@@ -1065,14 +1088,17 @@ std::string JoinSlotLabels(const ConfiguredSession& session) {
 
 Result<StrategyPtr> CreateStrategy(const std::string& name,
                                    const config::Configuration& cfg,
-                                   const config::StrategyParams& params) {
+                                   const config::StrategyParams& params,
+                                   bool use_paper_quote_asset) {
     return BuildStrategyWithQuoteMode(name, cfg, params,
-                                      /*use_paper_quote_asset=*/false);
+                                      use_paper_quote_asset);
 }
 
 Result<StrategyPtr> CreateStrategy(const std::string& name,
-                                   const config::Configuration& cfg) {
-    return CreateStrategy(name, cfg, cfg.GetStrategyParams());
+                                   const config::Configuration& cfg,
+                                   bool use_paper_quote_asset) {
+    return CreateStrategy(name, cfg, cfg.GetStrategyParams(),
+                          use_paper_quote_asset);
 }
 
 Result<ConfiguredSession> BuildConfiguredSession(
@@ -1225,17 +1251,23 @@ Result<ConfiguredSession> BuildConfiguredSession(
             slot.allocation = *alloc;
         }
 
-        bool pct_sizing = spec.strategy == "trend_ensemble" ||
-                          spec.strategy == "momentum_rotation";
-        if (spec.strategy == "breakout") {
-            if (const auto it = spec.params.find("risk_fraction");
-                it != spec.params.end()) {
-                if (const auto rf = types::Decimal::Parse(it->second);
-                    rf && rf->Sign() > 0) {
-                    pct_sizing = true;
-                }
+        const auto positive_param = [&](const char* key) {
+            const auto it = spec.params.find(key);
+            if (it == spec.params.end()) {
+                return false;
             }
-        }
+            const auto val = types::Decimal::Parse(it->second);
+            return val && val->Sign() > 0;
+        };
+        const bool pct_sizing =
+            spec.strategy == "trend_ensemble" ||
+            spec.strategy == "momentum_rotation" ||
+            (spec.strategy == "breakout" && positive_param("risk_fraction")) ||
+            ((spec.strategy == "breakout" ||
+              spec.strategy == "ma_crossover" ||
+              spec.strategy == "mean_reversion" ||
+              spec.strategy == "squeeze_breakout") &&
+             positive_param("target_vol"));
         slot_pct_sizing[i] = pct_sizing;
 
         if (const auto r_it = cfg.GetRiskOverrides().find(label);
