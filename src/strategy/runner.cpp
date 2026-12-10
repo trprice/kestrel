@@ -374,6 +374,7 @@ class OrderTracker : public trading::TradingVenue {
         OrderMeta meta;
         bool venue_closed = false;
         Decimal venue_filled{};
+        Decimal venue_fill_qty{};
     };
     struct MissingOrder {
         std::size_t polls = 0;
@@ -413,6 +414,35 @@ class OrderTracker : public trading::TradingVenue {
     struct UnansweredLeg {
         OrderMeta meta;
         bool resolved = false;
+        std::string venue_order_id{};
+    };
+    struct VenueProgress {
+        types::Symbol symbol;
+        std::string order_id;
+        types::Side side = types::Side::kBuy;
+        bool side_known = false;
+        bool owned = false;
+        Decimal order_qty{};
+        Decimal status_filled{};
+        Decimal adopted_filled{};
+        types::Timestamp adopted_at{};
+        Decimal fill_qty{};
+        Decimal post_adopt_fill_qty{};
+        std::set<std::string> fill_ids{};
+        bool closed = false;
+        bool closed_full = false;
+
+        Decimal KnownFilled() const {
+            Decimal known = std::max({status_filled, fill_qty,
+                                      adopted_filled + post_adopt_fill_qty});
+            if (closed_full && order_qty.Sign() > 0) {
+                known = std::max(known, order_qty);
+            }
+            if (order_qty.Sign() > 0) {
+                known = std::min(known, order_qty);
+            }
+            return known;
+        }
     };
     struct UnansweredEntry {
         trading::PendingPlacement pending;
@@ -557,6 +587,131 @@ class OrderTracker : public trading::TradingVenue {
         mOwnedPrefixes.insert(std::move(prefix));
     }
 
+    // Records venue-confirmed fill quantities and terminal order states on
+    // `mVenueProgress` (and `Seen` / `mUnanswered` when present) as soon as a
+    // pushed execution arrives, even if it beats `PlaceOrder`'s return, so
+    // GetEffectiveBalances does not reserve cash the venue already deducted.
+    void NoteVenueExecution(const trading::ExecutionUpdate& update) {
+        std::lock_guard lock(mMutex);
+        if (update.fill) {
+            const types::Fill& fill = *update.fill;
+            if (!fill.order_id.empty() && fill.price.Sign() > 0 &&
+                fill.quantity.Sign() > 0 && fill.fee.Sign() >= 0) {
+                const types::Symbol norm =
+                    ResolveOrderSymbolLocked(fill.symbol, fill.order_id);
+                VenueProgress& prog =
+                    TouchVenueProgressLocked(norm, fill.order_id);
+                prog.side = fill.side;
+                prog.side_known = true;
+                NoteProgressFillLocked(prog, fill);
+                if (auto it = FindOrder(mActive, norm, fill.order_id);
+                    it != mActive.end()) {
+                    prog.owned = true;
+                    prog.side = it->second.meta.side;
+                    if (it->second.meta.quantity.Sign() > 0) {
+                        prog.order_qty = std::max(prog.order_qty,
+                                                  it->second.meta.quantity);
+                    }
+                    SyncSeenFromProgressLocked(it->second);
+                } else if (FindOrder(mKnown, norm, fill.order_id) !=
+                               mKnown.end() ||
+                           FindOrder(mAwaitingFill, norm, fill.order_id) !=
+                               mAwaitingFill.end()) {
+                    prog.owned = true;
+                } else if (!mUnanswered.empty()) {
+                    BindUnansweredVenueOrderLocked(norm, fill.side,
+                                                   fill.client_order_id,
+                                                   fill.order_id, prog);
+                }
+            }
+        }
+        if (update.order) {
+            const types::OrderStatus& status = *update.order;
+            if (!status.order_id.empty()) {
+                const types::Symbol norm =
+                    ResolveOrderSymbolLocked(status.symbol, status.order_id);
+                VenueProgress& prog =
+                    TouchVenueProgressLocked(norm, status.order_id);
+                if (status.quantity.Sign() > 0) {
+                    prog.order_qty =
+                        std::max(prog.order_qty, status.quantity);
+                }
+                if (status.filled_quantity.Sign() > 0) {
+                    prog.status_filled =
+                        std::max(prog.status_filled, status.filled_quantity);
+                }
+                if (status.state == types::OrderState::kFilled) {
+                    prog.closed = true;
+                    prog.closed_full = true;
+                } else if (!types::IsActive(status.state)) {
+                    prog.closed = true;
+                }
+                if (auto it = FindOrder(mActive, norm, status.order_id);
+                    it != mActive.end()) {
+                    prog.owned = true;
+                    prog.side = it->second.meta.side;
+                    prog.side_known = true;
+                    if (it->second.meta.quantity.Sign() > 0) {
+                        prog.order_qty = std::max(prog.order_qty,
+                                                  it->second.meta.quantity);
+                    }
+                    SyncSeenFromProgressLocked(it->second);
+                } else if (FindOrder(mKnown, norm, status.order_id) !=
+                               mKnown.end() ||
+                           FindOrder(mAwaitingFill, norm, status.order_id) !=
+                               mAwaitingFill.end()) {
+                    prog.owned = true;
+                    if (!prog.side_known) {
+                        prog.side = status.side;
+                        prog.side_known = true;
+                    }
+                } else if (!mUnanswered.empty()) {
+                    BindUnansweredVenueOrderLocked(norm, status.side,
+                                                   status.client_order_id,
+                                                   status.order_id, prog);
+                }
+            }
+        }
+    }
+
+    Decimal VenueFilled(const types::Symbol& symbol,
+                        const std::string& order_id) const {
+        if (order_id.empty()) {
+            return {};
+        }
+        std::lock_guard lock(mMutex);
+        const types::Symbol norm = ResolveOrderSymbolLocked(symbol, order_id);
+        const Decimal delivered = DeliveredFilledLocked(norm, order_id);
+        const Decimal recent = RecentFillsLocked(norm, order_id).quantity;
+        Decimal known = std::max(delivered, recent);
+        Decimal cap{};
+        if (const auto it = FindOrder(mActive, norm, order_id);
+            it != mActive.end()) {
+            known = std::max({known, it->second.filled, it->second.venue_filled,
+                              it->second.venue_fill_qty});
+            cap = it->second.meta.quantity;
+        }
+        if (const auto aw = FindOrder(mAwaitingFill, norm, order_id);
+            aw != mAwaitingFill.end()) {
+            known = std::max(
+                {known, aw->second.quantity, aw->second.seen_quantity});
+            if (cap.Sign() <= 0) {
+                cap = aw->second.meta.quantity;
+            }
+        }
+        if (const auto vp = FindOrder(mVenueProgress, norm, order_id);
+            vp != mVenueProgress.end() && vp->second.owned) {
+            known = std::max(known, vp->second.KnownFilled());
+            if (cap.Sign() <= 0) {
+                cap = vp->second.order_qty;
+            }
+        }
+        if (cap.Sign() > 0) {
+            known = std::min(known, cap);
+        }
+        return known;
+    }
+
     std::optional<types::Symbol> SymbolForOrder(
         const std::string& order_id) const {
         if (order_id.empty()) {
@@ -606,6 +761,7 @@ class OrderTracker : public trading::TradingVenue {
             Decimal sum_filled;
             std::optional<Decimal> max_price;
             std::uint64_t min_seq = 0;
+            bool any_open = false;
         };
 
         std::vector<LogicalBuy> buys;
@@ -628,7 +784,8 @@ class OrderTracker : public trading::TradingVenue {
             };
 
             const auto collect_meta = [&](const OrderMeta& meta,
-                                          const Decimal& leg_filled) {
+                                          const Decimal& leg_filled,
+                                          bool venue_closed) {
                 if (meta.side != types::Side::kBuy ||
                     meta.quantity.Sign() <= 0) {
                     return;
@@ -644,24 +801,30 @@ class OrderTracker : public trading::TradingVenue {
                         oco_index.try_emplace(oco_key, oco_groups.size());
                     if (inserted) {
                         oco_groups.push_back(OcoGroupAcc{
-                            meta.symbol, Decimal(), Decimal(), std::nullopt,
-                            meta.placement_seq});
+                            meta.symbol, Decimal(), Decimal(), std::nullopt, 0,
+                            false});
                         sequence.emplace_back(true, it->second);
                     }
                     OcoGroupAcc& g = oco_groups[it->second];
                     if (g.symbol.empty()) {
                         g.symbol = meta.symbol;
                     }
-                    if (g.min_seq == 0 ||
-                        (meta.placement_seq != 0 &&
-                         meta.placement_seq < g.min_seq)) {
-                        g.min_seq = meta.placement_seq;
-                    }
-                    g.max_qty = std::max(g.max_qty, meta.quantity);
                     g.sum_filled += std::max(Decimal(), leg_filled);
-                    add_max_opt(g.max_price, meta.oco_reserve_price);
-                    add_max_opt(g.max_price, meta.limit_price);
-                    add_max_opt(g.max_price, meta.stop_price);
+                    if (!venue_closed) {
+                        g.any_open = true;
+                        if (g.min_seq == 0 ||
+                            (meta.placement_seq != 0 &&
+                             meta.placement_seq < g.min_seq)) {
+                            g.min_seq = meta.placement_seq;
+                        }
+                        g.max_qty = std::max(g.max_qty, meta.quantity);
+                        add_max_opt(g.max_price, meta.oco_reserve_price);
+                        add_max_opt(g.max_price, meta.limit_price);
+                        add_max_opt(g.max_price, meta.stop_price);
+                    }
+                    return;
+                }
+                if (venue_closed) {
                     return;
                 }
                 const Decimal rem =
@@ -690,19 +853,46 @@ class OrderTracker : public trading::TradingVenue {
                 buys.push_back(std::move(lb));
             };
 
+            std::map<types::Symbol, Decimal> undelivered_buy_filled;
+            if (mAllowShort) {
+                for (const auto& [vp_key, prog] : mVenueProgress) {
+                    (void)vp_key;
+                    if (!prog.owned || !prog.side_known ||
+                        prog.side != types::Side::kBuy ||
+                        prog.symbol.empty()) {
+                        continue;
+                    }
+                    const Decimal known = prog.KnownFilled();
+                    const Decimal deliv =
+                        DeliveredFilledLocked(prog.symbol, prog.order_id);
+                    if (known > deliv) {
+                        undelivered_buy_filled[NormSymbol(prog.symbol)] +=
+                            known - deliv;
+                    }
+                }
+            }
             for (const auto& [key, seen] : mActive) {
                 (void)key;
-                if (seen.synthetic_id != 0 || seen.venue_closed ||
-                    !types::IsActive(seen.state)) {
+                if (seen.synthetic_id != 0 || !types::IsActive(seen.state)) {
                     continue;
                 }
-                const Decimal filled = std::max(
-                    {seen.filled, seen.venue_filled,
-                     DeliveredFilledLocked(seen.symbol, seen.order_id)});
+                const Decimal delivered =
+                    DeliveredFilledLocked(seen.symbol, seen.order_id);
+                Decimal filled = std::max(
+                    {seen.filled, seen.venue_filled, seen.venue_fill_qty,
+                     delivered});
+                if (const auto vp =
+                        FindOrder(mVenueProgress, seen.symbol, seen.order_id);
+                    vp != mVenueProgress.end()) {
+                    filled = std::max(filled, vp->second.KnownFilled());
+                }
+                if (seen.meta.quantity.Sign() > 0) {
+                    filled = std::min(filled, seen.meta.quantity);
+                }
                 if (only && !only->contains(NormSymbol(seen.meta.symbol))) {
                     continue;
                 }
-                collect_meta(seen.meta, filled);
+                collect_meta(seen.meta, filled, seen.venue_closed);
             }
             for (const auto& [id, entry] : mUnanswered) {
                 (void)id;
@@ -715,12 +905,28 @@ class OrderTracker : public trading::TradingVenue {
                          !only->contains(NormSymbol(leg.meta.symbol)))) {
                         continue;
                     }
-                    const Decimal filled =
-                        leg.meta.order_id.empty()
+                    const std::string& oid = !leg.meta.order_id.empty()
+                                                 ? leg.meta.order_id
+                                                 : leg.venue_order_id;
+                    Decimal filled =
+                        oid.empty()
                             ? Decimal()
-                            : DeliveredFilledLocked(leg.meta.symbol,
-                                                    leg.meta.order_id);
-                    collect_meta(leg.meta, filled);
+                            : DeliveredFilledLocked(leg.meta.symbol, oid);
+                    bool closed = false;
+                    if (!oid.empty()) {
+                        if (const auto vp = FindOrder(
+                                mVenueProgress, leg.meta.symbol, oid);
+                            vp != mVenueProgress.end()) {
+                            filled = std::max(filled, vp->second.KnownFilled());
+                            closed = vp->second.closed ||
+                                     (leg.meta.quantity.Sign() > 0 &&
+                                      filled >= leg.meta.quantity);
+                        }
+                    }
+                    if (leg.meta.quantity.Sign() > 0) {
+                        filled = std::min(filled, leg.meta.quantity);
+                    }
+                    collect_meta(leg.meta, filled, closed);
                 }
             }
 
@@ -729,6 +935,9 @@ class OrderTracker : public trading::TradingVenue {
             for (const auto& [is_oco, idx] : sequence) {
                 if (is_oco) {
                     const OcoGroupAcc& g = oco_groups[idx];
+                    if (!g.any_open) {
+                        continue;
+                    }
                     const Decimal rem =
                         std::max(Decimal(), g.max_qty - g.sum_filled);
                     if (rem.Sign() > 0) {
@@ -745,24 +954,29 @@ class OrderTracker : public trading::TradingVenue {
                 std::ranges::stable_sort(ordered, {}, &LogicalBuy::seq);
                 std::map<types::Symbol, Decimal> short_room;
                 for (const auto& item : ordered) {
-                    if (short_room.contains(item.symbol)) {
+                    const types::Symbol item_sym = NormSymbol(item.symbol);
+                    if (short_room.contains(item_sym)) {
                         continue;
                     }
                     Decimal net;
-                    if (const auto s = mStartingHeld.find(item.symbol);
+                    if (const auto s = mStartingHeld.find(item_sym);
                         s != mStartingHeld.end()) {
                         net += s->second;
                     }
-                    if (const auto d = mDeliveredHeld.find(item.symbol);
+                    if (const auto d = mDeliveredHeld.find(item_sym);
                         d != mDeliveredHeld.end()) {
                         net += d->second;
                     }
-                    short_room[item.symbol] =
+                    if (const auto u = undelivered_buy_filled.find(item_sym);
+                        u != undelivered_buy_filled.end()) {
+                        net += u->second;
+                    }
+                    short_room[item_sym] =
                         net.Sign() < 0 ? -net : Decimal();
                 }
                 buys.clear();
                 for (auto& item : ordered) {
-                    Decimal& room = short_room[item.symbol];
+                    Decimal& room = short_room[NormSymbol(item.symbol)];
                     if (room.Sign() > 0) {
                         const Decimal covered =
                             std::min(item.remaining_qty, room);
@@ -936,10 +1150,12 @@ class OrderTracker : public trading::TradingVenue {
             std::lock_guard lock(mMutex);
             meta.placement_seq = ++mNextPlacementSeq;
             RememberKnownLocked(key, norm, request.quantity, local_now);
+            NoteMetaInProgressLocked(meta, ack->state, Decimal());
             if (types::IsActive(ack->state)) {
                 mActive[key] =
                     Seen{ack->order_id, norm, ack->state, Decimal(), false,
                          0,             0,    false,      std::move(meta)};
+                SyncSeenFromProgressLocked(mActive[key]);
             } else if (ack->state == types::OrderState::kFilled) {
                 const RecentFills recent =
                     RecentFillsLocked(norm, ack->order_id);
@@ -1045,10 +1261,12 @@ class OrderTracker : public trading::TradingVenue {
                 meta.placement_seq = placement_seq;
                 meta.created_time =
                     leg->time != types::Timestamp{} ? leg->time : now;
+                NoteMetaInProgressLocked(meta, leg->state, Decimal());
                 if (types::IsActive(leg->state)) {
                     mActive[key] =
                         Seen{leg->order_id, norm, leg->state, Decimal(), false,
                              0,             0,    false,      std::move(meta)};
+                    SyncSeenFromProgressLocked(mActive[key]);
                 } else if (leg->state == types::OrderState::kFilled) {
                     const RecentFills recent =
                         RecentFillsLocked(norm, leg->order_id);
@@ -1284,11 +1502,14 @@ class OrderTracker : public trading::TradingVenue {
                                 : mClock();
                         to_record.push_back(std::move(rec));
                     }
+                    NoteMetaInProgressLocked(leg.meta, status.state,
+                                             status.filled_quantity);
                     if (types::IsActive(status.state)) {
-                        mActive[key] = Seen{
-                            status.order_id, norm, status.state,
-                            status.filled_quantity, false, 0, 0, false,
-                            leg.meta};
+                        AssignActivePreservingVenueLocked(
+                            key,
+                            Seen{status.order_id, norm, status.state,
+                                 status.filled_quantity, false, 0, 0, false,
+                                 leg.meta});
                     } else if (status.state == types::OrderState::kFilled) {
                         const RecentFills recent =
                             RecentFillsLocked(norm, status.order_id);
@@ -1372,6 +1593,9 @@ class OrderTracker : public trading::TradingVenue {
             !Ahead(it->second, status)) {
             return false;
         }
+        NoteMetaInProgressLocked(it->second.meta, status.state,
+                                 status.filled_quantity);
+        SyncSeenFromProgressLocked(it->second);
         mQueuedPolled[it->first].push_back(0);
         guard.mEntries.push_back(RollbackEntry{it->first, 0, std::nullopt});
         return true;
@@ -1502,18 +1726,13 @@ class OrderTracker : public trading::TradingVenue {
                 }
                 const bool added_awaiting =
                     !had_awaiting && mAwaitingFill.contains(key);
-                mActive[key] =
-                    Seen{status.order_id,
-                         norm,
-                         types::OrderState::kNew,
-                         Decimal(),
-                         true,
-                         0,
-                         0,
-                         false,
-                         leg.meta,
-                         !types::IsActive(status.state),
-                         status.filled_quantity};
+                NoteMetaInProgressLocked(leg.meta, status.state,
+                                         status.filled_quantity);
+                AssignActivePreservingVenueLocked(
+                    key, Seen{status.order_id, norm, types::OrderState::kNew,
+                              Decimal(), true, 0, 0, false, leg.meta,
+                              !types::IsActive(status.state),
+                              status.filled_quantity});
                 mQueuedPolled[key].push_back(0);
                 RollbackEntry rb;
                 rb.key = key;
@@ -1705,10 +1924,13 @@ class OrderTracker : public trading::TradingVenue {
                                                      leg.meta});
                                 }
                             }
-                            mActive[key] = Seen{
-                                status.order_id, norm, types::OrderState::kNew,
-                                Decimal(),       true, 0,
-                                0,               false, leg.meta};
+                            NoteMetaInProgressLocked(leg.meta, status.state,
+                                                     status.filled_quantity);
+                            AssignActivePreservingVenueLocked(
+                                key,
+                                Seen{status.order_id, norm,
+                                     types::OrderState::kNew, Decimal(), true,
+                                     0, 0, false, leg.meta});
                             leg.resolved = true;
                             const bool all_resolved = std::ranges::all_of(
                                 u_it->second.legs,
@@ -1742,6 +1964,8 @@ class OrderTracker : public trading::TradingVenue {
                         it->second.from_overdue_fill = false;
                     }
                     if (Ahead(it->second, status)) {
+                        NoteMetaInProgressLocked(it->second.meta, status.state,
+                                                 status.filled_quantity);
                         if (types::IsActive(status.state)) {
                             const types::Symbol sym =
                                 it->second.symbol.empty()
@@ -1751,10 +1975,8 @@ class OrderTracker : public trading::TradingVenue {
                             it->second.meta.symbol = sym;
                             it->second.state = status.state;
                             it->second.filled = status.filled_quantity;
-                            it->second.venue_filled =
-                                std::max(it->second.venue_filled,
-                                         status.filled_quantity);
                             it->second.pending_initial = false;
+                            SyncSeenFromProgressLocked(it->second);
                         } else {
                             ReleaseCloseHoldsToVecLocked(it->first, releases);
                             on_release = mOnReleaseHold;
@@ -1856,6 +2078,8 @@ class OrderTracker : public trading::TradingVenue {
                         }
                     } else if (Ahead(it->second, status)) {
                         MergeStatusIntoMeta(it->second.meta, status);
+                        NoteMetaInProgressLocked(it->second.meta, status.state,
+                                                 status.filled_quantity);
                         if (types::IsActive(status.state)) {
                             const types::Symbol sym =
                                 it->second.symbol.empty()
@@ -1865,10 +2089,8 @@ class OrderTracker : public trading::TradingVenue {
                             it->second.meta.symbol = sym;
                             it->second.state = status.state;
                             it->second.filled = status.filled_quantity;
-                            it->second.venue_filled =
-                                std::max(it->second.venue_filled,
-                                         status.filled_quantity);
                             it->second.pending_initial = false;
+                            SyncSeenFromProgressLocked(it->second);
                         } else {
                             ReleaseCloseHoldsToVecLocked(it->first, releases);
                             mActive.erase(it);
@@ -1923,9 +2145,21 @@ class OrderTracker : public trading::TradingVenue {
             meta.reference_price = ref_price;
             meta.placement_seq = ++mNextPlacementSeq;
             meta.created_time = created_at;
-            mActive.try_emplace(key, Seen{status.order_id, norm, status.state,
-                                          status.filled_quantity, false, 0,
-                                          0, false, std::move(meta)});
+            NoteMetaInProgressLocked(meta, status.state,
+                                     status.filled_quantity);
+            VenueProgress& prog =
+                TouchVenueProgressLocked(norm, status.order_id);
+            if (status.filled_quantity.Sign() > 0 &&
+                prog.adopted_filled.IsZero() && prog.fill_ids.empty()) {
+                prog.adopted_filled = status.filled_quantity;
+                prog.adopted_at = status.updated_time;
+            }
+            auto [it, inserted] = mActive.try_emplace(
+                key, Seen{status.order_id, norm, status.state,
+                          status.filled_quantity, false, 0, 0, false,
+                          std::move(meta)});
+            (void)inserted;
+            SyncSeenFromProgressLocked(it->second);
         }
     }
 
@@ -1939,6 +2173,36 @@ class OrderTracker : public trading::TradingVenue {
                 fill.quantity.Sign() >= 0 && fill.fee.Sign() >= 0) {
                 const types::Symbol norm = NormSymbol(fill.symbol);
                 RememberFillLocked(norm, fill, &progressed);
+                if (!fill.fill_id.empty() && fill.quantity.Sign() > 0) {
+                    const types::Symbol resolved_norm =
+                        ResolveOrderSymbolLocked(norm, fill.order_id);
+                    VenueProgress& prog =
+                        TouchVenueProgressLocked(resolved_norm, fill.order_id);
+                    prog.side = fill.side;
+                    prog.side_known = true;
+                    NoteProgressFillLocked(prog, fill);
+                    if (auto it =
+                            FindOrder(mActive, resolved_norm, fill.order_id);
+                        it != mActive.end()) {
+                        prog.owned = true;
+                        prog.side = it->second.meta.side;
+                        if (it->second.meta.quantity.Sign() > 0) {
+                            prog.order_qty = std::max(
+                                prog.order_qty, it->second.meta.quantity);
+                        }
+                        SyncSeenFromProgressLocked(it->second);
+                    } else if (FindOrder(mKnown, resolved_norm,
+                                         fill.order_id) != mKnown.end() ||
+                               FindOrder(mAwaitingFill, resolved_norm,
+                                         fill.order_id) !=
+                                   mAwaitingFill.end()) {
+                        prog.owned = true;
+                    } else if (!mUnanswered.empty()) {
+                        BindUnansweredVenueOrderLocked(
+                            resolved_norm, fill.side, fill.client_order_id,
+                            fill.order_id, prog);
+                    }
+                }
             }
         }
         for (auto& [key, awaiting] : mAwaitingFill) {
@@ -1999,10 +2263,22 @@ class OrderTracker : public trading::TradingVenue {
         if (meta.order_id.empty()) {
             meta.order_id = order_id;
         }
-        mActive[OrderKey(norm, order_id)] =
+        const std::string key = OrderKey(norm, order_id);
+        VenueProgress& prog = TouchVenueProgressLocked(norm, order_id);
+        prog.owned = true;
+        prog.side = meta.side;
+        prog.side_known = true;
+        if (meta.quantity.Sign() > 0) {
+            prog.order_qty = std::max(prog.order_qty, meta.quantity);
+        }
+        prog.closed = !types::IsActive(status.state);
+        prog.closed_full = status.state == types::OrderState::kFilled;
+        prog.status_filled = std::max(Decimal(), status.filled_quantity);
+        mActive[key] =
             Seen{order_id, norm, status.state, status.filled_quantity,
                  true,     0,    0,            false,
                  std::move(meta)};
+        SyncSeenFromProgressLocked(mActive[key]);
         return true;
     }
 
@@ -2030,6 +2306,10 @@ class OrderTracker : public trading::TradingVenue {
         types::OrderStatus terminal =
             SynthesizeExpiredLocked(meta, std::move(reason));
         const std::string key = OrderKey(norm, resolved_id);
+        VenueProgress& prog = TouchVenueProgressLocked(norm, resolved_id);
+        prog.closed = true;
+        prog.closed_full = false;
+        prog.status_filled = DeliveredFilledLocked(norm, resolved_id);
         const std::uint64_t tag = ++mNextSyntheticId;
         mActive[key] =
             Seen{resolved_id, norm,  types::OrderState::kNew,
@@ -2174,6 +2454,7 @@ class OrderTracker : public trading::TradingVenue {
                             0,
                             false,
                             std::move(meta)};
+                        SyncSeenFromProgressLocked(mActive[key]);
                     }
                 }
             } else if (fill.quantity.Sign() > 0) {
@@ -2195,6 +2476,30 @@ class OrderTracker : public trading::TradingVenue {
                     it->second.overfill_logged = true;
                     overfill =
                         std::make_pair(it->second.filled, it->second.requested);
+                }
+            }
+            if (fill.quantity.Sign() > 0 && fill.price.Sign() > 0 &&
+                fill.fee.Sign() >= 0) {
+                const types::Symbol resolved_norm =
+                    ResolveOrderSymbolLocked(norm, fill.order_id);
+                VenueProgress& prog =
+                    TouchVenueProgressLocked(resolved_norm, fill.order_id);
+                if (it != mKnown.end()) {
+                    prog.owned = true;
+                    if (it->second.requested.Sign() > 0) {
+                        prog.order_qty =
+                            std::max(prog.order_qty, it->second.requested);
+                    }
+                }
+                prog.side = fill.side;
+                prog.side_known = true;
+                NoteProgressFillLocked(prog, fill);
+                if (auto act =
+                        FindOrder(mActive, resolved_norm, fill.order_id);
+                    act != mActive.end()) {
+                    prog.owned = true;
+                    prog.side = act->second.meta.side;
+                    SyncSeenFromProgressLocked(act->second);
                 }
             }
         }
@@ -2513,7 +2818,7 @@ class OrderTracker : public trading::TradingVenue {
             meta.reference_price = ref_price;
             meta.oco_reserve_price = oco_reserve;
             meta.created_time = pending.placed_at;
-            entry.legs.push_back(UnansweredLeg{std::move(meta), false});
+            entry.legs.push_back(UnansweredLeg{std::move(meta), false, {}});
         }
         LogContext log_copy;
         Decimal qty;
@@ -2554,15 +2859,222 @@ class OrderTracker : public trading::TradingVenue {
         }
     }
 
-    void MarkVenueClosedLocked(const std::string& order_id) {
+    types::Symbol ResolveOrderSymbolLocked(std::string_view symbol,
+                                           const std::string& order_id) const {
+        if (!symbol.empty()) {
+            return NormSymbol(symbol);
+        }
+        if (const auto it = FindOrder(mActive, {}, order_id);
+            it != mActive.end() && !it->second.symbol.empty()) {
+            return it->second.symbol;
+        }
+        if (const auto it = FindOrder(mKnown, {}, order_id);
+            it != mKnown.end() && !it->second.symbol.empty()) {
+            return it->second.symbol;
+        }
+        if (const auto it = FindOrder(mAwaitingFill, {}, order_id);
+            it != mAwaitingFill.end() && !it->second.symbol.empty()) {
+            return it->second.symbol;
+        }
+        if (const auto it = FindOrder(mVenueProgress, {}, order_id);
+            it != mVenueProgress.end() && !it->second.symbol.empty()) {
+            return it->second.symbol;
+        }
+        return {};
+    }
+
+    VenueProgress& TouchVenueProgressLocked(const types::Symbol& norm,
+                                            const std::string& order_id) {
+        const std::string key = OrderKey(norm, order_id);
+        auto [it, inserted] = mVenueProgress.try_emplace(key);
+        if (inserted) {
+            it->second.symbol = norm;
+            it->second.order_id = order_id;
+            if (!norm.empty()) {
+                const std::string empty_key = OrderKey({}, order_id);
+                if (const auto empty_it = mVenueProgress.find(empty_key);
+                    empty_it != mVenueProgress.end()) {
+                    VenueProgress& dst = it->second;
+                    const VenueProgress& src = empty_it->second;
+                    if (src.side_known) {
+                        dst.side = src.side;
+                        dst.side_known = true;
+                    }
+                    dst.owned = dst.owned || src.owned;
+                    dst.order_qty = std::max(dst.order_qty, src.order_qty);
+                    dst.status_filled =
+                        std::max(dst.status_filled, src.status_filled);
+                    dst.adopted_filled =
+                        std::max(dst.adopted_filled, src.adopted_filled);
+                    if (dst.adopted_at == types::Timestamp{}) {
+                        dst.adopted_at = src.adopted_at;
+                    }
+                    dst.fill_qty = src.fill_qty;
+                    dst.post_adopt_fill_qty = src.post_adopt_fill_qty;
+                    dst.fill_ids = src.fill_ids;
+                    dst.closed = dst.closed || src.closed;
+                    dst.closed_full = dst.closed_full || src.closed_full;
+                    mVenueProgress.erase(empty_it);
+                    std::erase(mVenueProgressOrder, empty_key);
+                }
+            }
+            mVenueProgressOrder.push_back(key);
+            while (mVenueProgressOrder.size() > kMaxRecentFillOrders) {
+                mVenueProgress.erase(mVenueProgressOrder.front());
+                mVenueProgressOrder.pop_front();
+            }
+        } else if (it->second.symbol.empty() && !norm.empty()) {
+            it->second.symbol = norm;
+        }
+        return it->second;
+    }
+
+    static void NoteProgressFillLocked(VenueProgress& prog,
+                                       const types::Fill& fill) {
+        if (fill.quantity.Sign() <= 0) {
+            return;
+        }
+        if (fill.fill_id.empty()) {
+            prog.status_filled = std::max(prog.status_filled, fill.quantity);
+            return;
+        }
+        if (prog.fill_ids.insert(fill.fill_id).second) {
+            prog.fill_qty += fill.quantity;
+            if (prog.adopted_at == types::Timestamp{} ||
+                fill.time == types::Timestamp{} ||
+                fill.time > prog.adopted_at) {
+                prog.post_adopt_fill_qty += fill.quantity;
+            }
+        }
+    }
+
+    void NoteMetaInProgressLocked(const OrderMeta& meta,
+                                  types::OrderState state,
+                                  const Decimal& filled_qty) {
+        if (meta.order_id.empty()) {
+            return;
+        }
+        const types::Symbol norm =
+            ResolveOrderSymbolLocked(meta.symbol, meta.order_id);
+        VenueProgress& prog = TouchVenueProgressLocked(norm, meta.order_id);
+        prog.owned = true;
+        prog.side = meta.side;
+        prog.side_known = true;
+        if (meta.quantity.Sign() > 0) {
+            prog.order_qty = std::max(prog.order_qty, meta.quantity);
+        }
+        if (filled_qty.Sign() > 0) {
+            prog.status_filled = std::max(prog.status_filled, filled_qty);
+        }
+        if (state == types::OrderState::kFilled) {
+            prog.closed = true;
+            prog.closed_full = true;
+        } else if (!types::IsActive(state)) {
+            prog.closed = true;
+        }
+    }
+
+    void SyncSeenFromProgressLocked(Seen& seen) {
+        if (seen.order_id.empty()) {
+            return;
+        }
+        const auto vp =
+            FindOrder(mVenueProgress, seen.symbol, seen.order_id);
+        if (vp == mVenueProgress.end()) {
+            return;
+        }
+        const Decimal known = vp->second.KnownFilled();
+        seen.venue_filled = std::max(seen.venue_filled, known);
+        seen.venue_fill_qty =
+            std::max(seen.venue_fill_qty, vp->second.fill_qty);
+        const Decimal qty = seen.meta.quantity;
+        if (vp->second.closed_full ||
+            (qty.Sign() > 0 &&
+             std::max(seen.venue_filled, seen.venue_fill_qty) >= qty)) {
+            MarkVenueClosedLocked(seen.symbol, seen.order_id);
+        } else if (vp->second.closed) {
+            seen.venue_closed = true;
+        }
+    }
+
+    void AssignActivePreservingVenueLocked(const std::string& key,
+                                           Seen next) {
+        if (const auto prev = mActive.find(key); prev != mActive.end()) {
+            next.venue_closed = next.venue_closed || prev->second.venue_closed;
+            next.venue_filled =
+                std::max(next.venue_filled, prev->second.venue_filled);
+            next.venue_fill_qty =
+                std::max(next.venue_fill_qty, prev->second.venue_fill_qty);
+        }
+        auto [it, inserted] = mActive.insert_or_assign(key, std::move(next));
+        (void)inserted;
+        SyncSeenFromProgressLocked(it->second);
+    }
+
+    void BindUnansweredVenueOrderLocked(const types::Symbol& norm,
+                                        types::Side side,
+                                        std::string_view client_order_id,
+                                        const std::string& order_id,
+                                        VenueProgress& prog) {
+        if (FindOrder(mKnown, norm, order_id) != mKnown.end()) {
+            return;
+        }
+        for (auto& [id, entry] : mUnanswered) {
+            (void)id;
+            for (auto& leg : entry.legs) {
+                if (leg.resolved) {
+                    continue;
+                }
+                if (leg.venue_order_id == order_id) {
+                    prog.owned = true;
+                    prog.side = leg.meta.side;
+                    prog.side_known = true;
+                    if (leg.meta.quantity.Sign() > 0) {
+                        prog.order_qty =
+                            std::max(prog.order_qty, leg.meta.quantity);
+                    }
+                    return;
+                }
+                if (!leg.venue_order_id.empty()) {
+                    continue;
+                }
+                bool matched = false;
+                if (!client_order_id.empty()) {
+                    matched = !leg.meta.client_order_id.empty() &&
+                              leg.meta.client_order_id == client_order_id;
+                } else if (!mVenue->HasSharedAccountFills()) {
+                    matched = entry.pending.symbol == norm &&
+                              leg.meta.side == side &&
+                              !entry.pending.known_before.contains(order_id);
+                }
+                if (matched) {
+                    leg.venue_order_id = order_id;
+                    prog.owned = true;
+                    prog.side = leg.meta.side;
+                    prog.side_known = true;
+                    if (leg.meta.quantity.Sign() > 0) {
+                        prog.order_qty =
+                            std::max(prog.order_qty, leg.meta.quantity);
+                    }
+                    return;
+                }
+            }
+        }
+    }
+
+    void MarkVenueClosedLocked(std::string_view symbol,
+                               const std::string& order_id) {
         if (order_id.empty()) {
             return;
         }
+        const types::Symbol norm = NormSymbol(symbol);
         std::set<std::uint64_t> oco_groups;
         std::set<std::pair<types::Symbol, std::string>> oco_ids;
         for (auto& [key, seen] : mActive) {
             (void)key;
-            if (seen.order_id == order_id) {
+            if (seen.order_id == order_id &&
+                (norm.empty() || seen.symbol.empty() ||
+                 seen.symbol == norm)) {
                 seen.venue_closed = true;
                 if (seen.meta.oco_group != 0) {
                     oco_groups.insert(seen.meta.oco_group);
@@ -2571,6 +3083,9 @@ class OrderTracker : public trading::TradingVenue {
                     oco_ids.emplace(seen.symbol, seen.meta.oco_id);
                 }
             }
+        }
+        if (!norm.empty()) {
+            TouchVenueProgressLocked(norm, order_id).closed = true;
         }
         if (oco_groups.empty() && oco_ids.empty()) {
             return;
@@ -2584,6 +3099,10 @@ class OrderTracker : public trading::TradingVenue {
                 seen.venue_closed = true;
             }
         }
+    }
+
+    void MarkVenueClosedLocked(const std::string& order_id) {
+        MarkVenueClosedLocked({}, order_id);
     }
 
     void ReleaseHoldLocked(const types::Symbol& norm,
@@ -2823,6 +3342,8 @@ class OrderTracker : public trading::TradingVenue {
     std::map<std::string, AwaitingFill> mAwaitingFill;
     std::map<std::string, RecentFills> mRecentFillOrders;
     std::deque<std::string> mRecentFillOrderQueue;
+    std::map<std::string, VenueProgress> mVenueProgress;
+    std::deque<std::string> mVenueProgressOrder;
 };
 
 class Runner::ScopedVenue final : public trading::TradingVenue {
@@ -3147,6 +3668,10 @@ class Runner::SlotContext final : public Context {
         }
         const auto it = reserved.amounts.find(quote_asset);
         return it == reserved.amounts.end() ? Decimal() : it->second;
+    }
+    Decimal VenueFilled(const types::Symbol& symbol,
+                        const std::string& order_id) override {
+        return mRunner.mTracker->VenueFilled(symbol, order_id);
     }
 
    private:
@@ -5421,6 +5946,7 @@ void Runner::SubscribeExecutions() {
                 NoteStreamExecution(update);
             }
             if (update.fill || update.order) {
+                mTracker->NoteVenueExecution(update);
                 const types::Timestamp rx = mClock();
                 bool stream_live = false;
                 types::Timestamp last_live{};

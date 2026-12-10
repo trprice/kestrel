@@ -25,12 +25,12 @@ class SpotBook {
    public:
     // A symbol without a quote asset (a stock, "SPY") is quoted in
     // `default_quote`. `allocation` optionally caps the quote-asset budget
-    // (cash plus holdings and open buy orders; 0 uses the whole available
-    // quote balance). Throws std::invalid_argument when `allocation` is
-    // negative, or when a symbol has no quote asset and there is no default,
-    // is listed twice, shares its base asset with another ("SPY" and
-    // "SPY/USD": their holdings would be one balance), or the quote assets
-    // differ.
+    // put in (cash left of `allocation`, reduced by net losses, plus holdings
+    // and open buy orders; 0 uses the whole available quote balance). Throws
+    // std::invalid_argument when `allocation` is negative, or when a symbol
+    // has no quote asset and there is no default, is listed twice, shares its
+    // base asset with another ("SPY" and "SPY/USD": their holdings would be
+    // one balance), or the quote assets differ.
     SpotBook(const std::vector<types::Symbol>& symbols,
              types::Timeframe timeframe, const std::string& default_quote = {},
              const types::Decimal& allocation = {});
@@ -109,6 +109,8 @@ class SpotBook {
     const types::Timeframe mTimeframe;
     std::string mQuote;                          // the shared quote asset
     types::Decimal mAllocation;                  // quote budget cap; 0 = none
+    mutable types::Decimal mNetQuoteSpent;       // net quote cash put in so far
+    mutable std::map<types::Symbol, types::Decimal> mUnpricedAdopted;
     std::map<types::Symbol, std::string> mBase;  // each symbol's base asset
     std::map<types::Symbol, types::Decimal> mHeld;
     std::map<types::Symbol, types::Decimal> mAdopted;
@@ -127,11 +129,18 @@ class SpotBook {
     std::optional<types::Decimal> AvailableQuote(Context& context) const;
     std::optional<types::Decimal> HeldValue(Context& context) const;
     std::optional<types::Decimal> OpenBuyReserve(Context& context) const;
+    std::optional<types::Decimal> NetQuoteSpent(Context& context) const;
+    std::optional<types::Decimal> BudgetedCash(
+        Context& context, const types::Decimal& available,
+        const types::Decimal& held, const types::Decimal& reserved) const;
+    void LockUnpricedAdopted(const types::Symbol& symbol,
+                             const types::Decimal& price);
     // Counts what a closed order's status says filled beyond the fills seen,
     // and notes it so those fills are not counted again when they come.
     void CountFilled(const std::string& order_id, const OrderInfo& info,
                      const types::Symbol& symbol,
-                     const types::Decimal& filled_quantity);
+                     const types::Decimal& filled_quantity,
+                     const std::optional<types::Decimal>& fill_price);
     struct PendingOrder {
         bool sell = false;
         types::Symbol symbol;
@@ -143,9 +152,16 @@ class SpotBook {
     };
     std::map<std::string, OrderInfo> mOrders;  // active orders by ID
     std::vector<PendingOrder> mPending;        // unanswered orders
-    // Of orders found closed by Reconcile, what was counted from their status
-    // and not yet seen as fills: those fills are not counted again.
-    std::map<std::string, types::Decimal> mCounted;
+    // Of orders found closed by Reconcile or OnOrderUpdate, what was counted
+    // from their status and not yet seen as fills: those fills are not counted
+    // again, and their estimated quote flow holds its place until OnFill.
+    struct CountedOrder {
+        bool sell = false;
+        types::Symbol symbol;
+        types::Decimal remaining;
+        std::optional<types::Decimal> price;
+    };
+    std::map<std::string, CountedOrder> mCounted;
 };
 
 // Gathers one period's bars across a universe that arrive one at a time.

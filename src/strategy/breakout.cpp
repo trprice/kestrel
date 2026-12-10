@@ -553,11 +553,37 @@ std::optional<Breakout::SizingBudget> Breakout::EntryBudget(
                           mQuoteAsset);
         return std::nullopt;
     }
-    const Decimal capital = mParams.allocation.Sign() > 0
-                                ? std::min(available, mParams.allocation)
-                                : available;
+    Decimal capital = available;
+    if (mParams.allocation.Sign() > 0) {
+        const Decimal spent = std::max(Decimal(), mNetQuoteSpent);
+        const Decimal remaining =
+            std::max(Decimal(), mParams.allocation - spent);
+        capital = std::min(available, remaining);
+        if (capital.Sign() <= 0) {
+            Log(context).Info(
+                "no remaining {} allocation to size the entry; no entry",
+                mQuoteAsset);
+            return std::nullopt;
+        }
+    }
     return SizingBudget{(capital * mParams.risk_fraction).Normalized(),
                         (capital * kNotionalShare).Normalized()};
+}
+
+void Breakout::NoteQuoteFill(const types::Fill& raw) {
+    if (raw.price.Sign() <= 0 || raw.quantity.Sign() <= 0 ||
+        raw.fee.Sign() < 0) {
+        return;
+    }
+    const Decimal notional = raw.quantity * raw.price;
+    if (raw.side == Side::kBuy) {
+        mNetQuoteSpent += notional;
+    } else {
+        mNetQuoteSpent -= notional;
+    }
+    if (!mQuoteAsset.empty() && raw.fee_asset == mQuoteAsset) {
+        mNetQuoteSpent += raw.fee;
+    }
 }
 
 std::optional<Decimal> Breakout::EntrySize(Context& context,
@@ -1697,6 +1723,13 @@ void Breakout::AwaitUnansweredExitFill(Context& context) {
                 "the unanswered exit's fill has not arrived after {} bars, "
                 "and the venue shows the position gone; treating it as sold",
                 mUnansweredExitBars);
+            if (mHeld.Sign() > 0 && !IsHeldDust(context)) {
+                if (const auto mark = CurrentPrice(context);
+                    mark && mark->Sign() > 0) {
+                    const Decimal notional = mHeld * *mark;
+                    mNetQuoteSpent += mShort ? notional : -notional;
+                }
+            }
             mHeld = Decimal();
             GoFlat();
             return;
@@ -1863,6 +1896,7 @@ void Breakout::OnFill(Context& context, const types::Fill& raw) {
             // fill): the stop must cover it too.
             Log(context).Warn("late entry fill of {}; resizing the stop",
                               fill.quantity.ToString());
+            NoteQuoteFill(raw);
             mHeld += received;
             mEntryFilled += fill.quantity;
             if (mClosingSession) {
@@ -1893,6 +1927,7 @@ void Breakout::OnFill(Context& context, const types::Fill& raw) {
             // the exit already out was sized before it.
             Log(context).Error("late entry fill of {} ({}) while exiting",
                                fill.quantity.ToString(), fill.order_id);
+            NoteQuoteFill(raw);
             mHeld += received;
             mEntryFilled += fill.quantity;
             return;
@@ -1910,6 +1945,7 @@ void Breakout::OnFill(Context& context, const types::Fill& raw) {
             mEntryTime = fill.time;
         }
         mHeld += received;
+        NoteQuoteFill(raw);
         mEntryFilled += fill.quantity;
         if (mEntryFilled >= mEntryQuantity) {
             GoLong(context);
@@ -1929,6 +1965,19 @@ void Breakout::OnFill(Context& context, const types::Fill& raw) {
         Log(context).Error("unexpected sell of {} ({}) while {}",
                            fill.quantity.ToString(), fill.order_id,
                            StateName());
+        if (mHeld.Sign() > 0) {
+            types::Fill closed = raw;
+            closed.quantity = std::min(raw.quantity, mHeld);
+            if (closed.quantity < raw.quantity && raw.quantity.Sign() > 0 &&
+                raw.fee.Sign() > 0) {
+                closed.fee = Decimal::Divide(raw.fee * closed.quantity,
+                                             raw.quantity, 8,
+                                             Rounding::kNearest);
+            }
+            NoteQuoteFill(closed);
+        }
+    } else {
+        NoteQuoteFill(raw);
     }
     if (mPlacingExit && mExitId.empty() && !raw.order_id.empty() &&
         !mClosers.contains(raw.order_id) &&

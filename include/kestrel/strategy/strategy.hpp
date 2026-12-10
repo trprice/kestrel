@@ -93,6 +93,16 @@ class Context {
                                 "this context does not track orders");
     }
 
+    // How much of `order_id` on `symbol` the venue has already reported filled
+    // (via push or poll), even while its fill events are still queued for
+    // delivery; zero where nothing tracks the orders.
+    virtual types::Decimal VenueFilled(const types::Symbol& symbol,
+                                       const std::string& order_id) {
+        (void)symbol;
+        (void)order_id;
+        return {};
+    }
+
     // The strategy's structured log context (its name, symbol and any
     // run-specific fields).
     virtual const LogContext& Log() const {

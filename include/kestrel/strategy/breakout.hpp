@@ -83,8 +83,8 @@ struct BreakoutParams {
     // it.
     types::Decimal risk_fraction;
     // Optional cap on the quote-asset balance that `risk_fraction` sizes from
-    // and spends (for accounts such as Schwab where cash is the whole
-    // account's).
+    // and spends (reduced by net losses, not raised by profits; for accounts
+    // such as Schwab where cash is the whole account's).
     types::Decimal allocation;
     // Quote asset for symbols without one (equities); USD in live mode, or
     // `[paper] default_quote_asset` in paper mode.
@@ -185,6 +185,7 @@ class Breakout : public Strategy {
     // `risk_per_trade` or `risk_fraction` (capped by `allocation`). nullopt
     // (logged) when the quote balance cannot be read or none is available.
     std::optional<SizingBudget> EntryBudget(Context& context) const;
+    void NoteQuoteFill(const types::Fill& raw);
     // The entry's size, buying at `entry` with the stop at `stop`: quantity,
     // or with risk_per_trade / risk_fraction what loses that much at the stop
     // (and with risk_fraction costs at most 99% of the available or
@@ -323,6 +324,7 @@ class Breakout : public Strategy {
     types::Decimal mEntryQuantity;  // what the entry out (or last) buys
     std::string mBaseAsset;         // base asset of mParams.symbol
     std::string mQuoteAsset;        // quote asset of mParams.symbol
+    types::Decimal mNetQuoteSpent;  // net quote cash put into counted fills
     bool mBaseFeePaid = false;      // whether a buy paid a base-asset fee
     std::optional<types::Decimal> mTarget;
     Due mDue = Due::kStop;

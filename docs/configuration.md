@@ -289,9 +289,13 @@ allocation = "2000"
   `trend_ensemble` and `momentum_rotation` count as their equity what they
   hold, what they have on order to buy, and as cash what is left of
   `allocation` (no more than the shared free cash); `breakout` sizes from
-  the smaller of the free cash and `allocation`. A slot with a fixed `quantity` takes
-  what it needs while the cash lasts. A single strategy, `[strategy]`
-  included, sees its cash the same way, less its own orders only.
+  the smaller of the free cash and what is left of `allocation`. Net losses
+  in a run reduce what is left of `allocation`, while profits do not raise
+  the cap. The count is kept in memory only: a restarted `run` starts again
+  with the whole `allocation`, however much the slot lost before, so after
+  losses lower `allocation` before restarting. A slot with a fixed `quantity` takes what it needs while the cash
+  lasts. A single strategy, `[strategy]` included, sees its cash the same
+  way, less its own orders only.
 - **Saved state** (`[strategy]` keys such as `market_maker`'s) is kept per
   slot: its keys gain `slot/<label>/` (see
   [database.md](database.md#tables)), so a strategy moved from `[strategy]`

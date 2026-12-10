@@ -758,5 +758,35 @@ TEST(TrendEnsemble, AllocationCapsBudgetExcludesSiblingLocksAndClampsAboveCap) {
     EXPECT_LT(spent, D("250"));
 }
 
+TEST(TrendEnsemble, AllocationShrinksOnRealizedLossesWithoutRefillingFromCash) {
+    auto params = Params();
+    params.allocation = D("400");
+    // Account has 1000 USD; A breaks out on day 3 at 20 (both 3- and 5-bar
+    // models long on day 5 -> buys ~200 USD of A), then A crashes to 4 on day
+    // 6 (selling A for ~160 USD realized loss), then B breaks out on day 7.
+    Live losing({{"A/USD", {"10", "10", "10", "20", "20", "20", "4", "4"}},
+                 {"B/USD", {"15", "14", "13", "12", "11", "10", "9", "16"}}},
+                params);
+    for (int d = 1; d <= 6; ++d) {
+        losing.CloseDay(d);
+    }
+    const Decimal cash_after_a_loss = losing.context.BalanceOf("USD");
+    const Decimal realized_loss = D("1000") - cash_after_a_loss;
+    ASSERT_GT(realized_loss, D("100"));
+
+    const std::size_t before_b = losing.context.venue.orders.size();
+    losing.CloseDay(7);  // B's 3- and 5-bar models both go long (1/2 of equity)
+    ASSERT_EQ(losing.context.venue.orders.size(), before_b + 1);
+    const auto& b_buy = losing.context.venue.orders.back();
+    EXPECT_EQ(b_buy.symbol, "B/USD");
+    EXPECT_EQ(b_buy.side, Side::kBuy);
+    // Half of reduced equity (400 - realized_loss), strictly smaller than half
+    // of an unreduced 400 allocation (200 USD).
+    const Decimal expected_half = (D("400") - realized_loss) * D("0.5");
+    const Decimal b_notional = b_buy.quantity * D("16");
+    EXPECT_LE(b_notional, expected_half + D("0.5"));
+    EXPECT_LT(b_notional, D("150"));
+}
+
 }  // namespace
 }  // namespace kestrel::strategy

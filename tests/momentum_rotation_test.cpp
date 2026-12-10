@@ -580,6 +580,39 @@ TEST(MomentumRotation,
     // After selling A at a profit, account cash exceeds 1000 USD, yet B is
     // still sized from allocation = 400 (~380 USD), not the 1000+ USD account.
     EXPECT_LE(trades[2].quantity * trades[2].price, D("381"));
+
+    // 5. Realized losses shrink remaining allocation rather than refilling back
+    // to 400 from the shared 1000 USD account, and exhausting 400 stops buying.
+    auto loss_params = Params();
+    loss_params.top_n = 1;
+    loss_params.allocation = D("400");
+    auto loss_data = Data(
+        {{"A/USD", {"10", "10", "12", "20", "10", "10", "10", "10"}},
+         {"B/USD", {"10", "10", "10", "10", "12", "1", "1", "1"}},
+         {"C/USD", {"10", "10", "10", "10", "10", "12", "12", "12"}}});
+    const auto loss_trades = Rotate(loss_data, loss_params, 8);
+    // Day 3 buys A (~380 USD at 20 = 19 units); day 4 sells A at 10 (190 USD
+    // loss -> remaining allocation = 210) and buys B with 0.95 * 210 = 199.5
+    // USD (not 380 USD!). Day 5 sells B at 1 (~183 USD loss -> remaining ~27
+    // USD) and buys C with only ~25.7 USD, leaving > 600 USD untouched.
+    ASSERT_GE(loss_trades.size(), 4u);
+    EXPECT_EQ(loss_trades[0].symbol, "A/USD");
+    const types::Decimal first_buy =
+        loss_trades[0].quantity * loss_trades[0].price;
+    EXPECT_GE(first_buy, D("379"));
+    EXPECT_LE(first_buy, D("381"));
+    EXPECT_EQ(loss_trades[2].symbol, "B/USD");
+    EXPECT_EQ(loss_trades[2].side, Side::kBuy);
+    const types::Decimal second_buy =
+        loss_trades[2].quantity * loss_trades[2].price;
+    EXPECT_GE(second_buy, D("197.5"));
+    EXPECT_LE(second_buy, D("201.5"));
+    types::Decimal net_spent;
+    for (const auto& f : loss_trades) {
+        net_spent +=
+            (f.side == Side::kBuy ? D("1") : D("-1")) * f.quantity * f.price;
+    }
+    EXPECT_LE(net_spent, D("400"));
 }
 
 // Consecutive US equity trading days starting at or after `first`.

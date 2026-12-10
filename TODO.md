@@ -134,17 +134,6 @@ Other engineering:
 - [#54](https://github.com/trprice/kestrel/issues/54) Integration tests against venue sandboxes or recorded responses
 - [#56](https://github.com/trprice/kestrel/issues/56) MSVC: a fallback for `Decimal`'s `__int128`
 
-Checks of `[[strategies]]` on real data (an old-style `[strategy]` config
-matching the previous build, and one slot matching `[strategy]`, passed on
-Dec 10 2026):
-- [#78](https://github.com/trprice/kestrel/issues/78) Slots with ample cash trade as they would alone
-- [#79](https://github.com/trprice/kestrel/issues/79) Slots sharing less cash than their allocations
-- [#80](https://github.com/trprice/kestrel/issues/80) `[risk.<label>]` limits hold back only their slot
-- [#81](https://github.com/trprice/kestrel/issues/81) Slots on different quote assets
-- [#82](https://github.com/trprice/kestrel/issues/82) Mixed timeframes, and declaration order with ample cash
-- [#83](https://github.com/trprice/kestrel/issues/83) Kraken daily archive, 2018–2021
-- [#84](https://github.com/trprice/kestrel/issues/84) Schwab stocks as slots
-
 ## Known limitations
 
 Things that work but have edges a user could trip over. Each is also noted in
@@ -191,6 +180,12 @@ the header of the code concerned.
   against the quote slot's cash, and holdings checks, adoption and risk limits
   read from the ledger instead of the balance. Until then, run such pairs on
   separate accounts.
+- `allocation` (`trend_ensemble`, `momentum_rotation`, `breakout`) shrinks by
+  a slot's net losses, counted in memory from the start of the run (#87). No
+  saved state keeps that count, so a restarted `run` starts with the whole
+  `allocation` again and a slot that lost can draw on the shared cash its
+  siblings count on. Lower `allocation` by hand before restarting after
+  losses; keeping the count needs saved state for these strategies.
 - Without pushes, `OnOrderUpdate` is found by polling (`GetOpenOrders`, plus
   `GetOrder` for an order that left the list) at `fill_poll_interval`, so a
   quick state change can be seen late or have intermediate states skipped. An
@@ -1478,6 +1473,20 @@ the header of the code concerned.
       (`sql::ParseNumber`, `sql::ParseDecimal`).
 
 ### Engineering
+- [x] Real-data `[[strategies]]` backtest checks passed across Binance.US,
+      Kraken and Schwab ([#78](https://github.com/trprice/kestrel/issues/78),
+      [#79](https://github.com/trprice/kestrel/issues/79),
+      [#80](https://github.com/trprice/kestrel/issues/80),
+      [#81](https://github.com/trprice/kestrel/issues/81),
+      [#82](https://github.com/trprice/kestrel/issues/82),
+      [#83](https://github.com/trprice/kestrel/issues/83),
+      [#84](https://github.com/trprice/kestrel/issues/84)), fixing two bugs
+      exposed by `#83`: buy fills already processed on the venue and sitting in
+      `Runner`'s queue are no longer double-deducted from `GetBalances()`
+      ([#86](https://github.com/trprice/kestrel/issues/86)), and `allocation`
+      in `SpotBook` and `Breakout` shrinks on net losses rather than refilling
+      from shared account cash
+      ([#87](https://github.com/trprice/kestrel/issues/87)) (Dec 10 2026).
 - [x] `Migrate()`'s failure paths tested (`MigrateTest`, in scratch schemas;
       `MigrationListTest`): a migration that ends its own transaction is
       reported unrecorded, applied migrations are matched by version and

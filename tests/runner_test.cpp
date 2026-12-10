@@ -11670,4 +11670,904 @@ quantity = "1"
     }
 }
 
+TEST(RunnerTestMultiSlot,
+     QueuedBuyFillsAreNotDoubleDeductedAcrossPushesOcosAndShorts) {
+    using kestrel::testing::D;
+    const auto t0 = Hour(100);
+
+    const auto usd_available = [](trading::TradingVenue& v) {
+        auto bals = v.GetBalances();
+        EXPECT_TRUE(bals.has_value());
+        if (!bals) {
+            return types::Decimal();
+        }
+        for (const auto& b : *bals) {
+            if (b.asset == "USD") {
+                return b.available;
+            }
+        }
+        return types::Decimal();
+    };
+
+    // 1. Pushed buy fill on Slot 2 queued behind Slot 1's sell fill on
+    // PaperTradingVenue (#86): Slot 1 sees exact post-fill available cash
+    // (500 USD, not 0 from double-deducting Slot 2's 700 USD buy), while Slot
+    // 2's SpotBook keeps Equity = 800 and FreeCash = 100 via VenueFilled.
+    {
+        types::Timestamp now = t0;
+        auto ds = std::make_shared<MultiSlotDataSource>();
+        for (const char* sym : {"A/USD", "B/USD", "C/USD"}) {
+            ds->bars_by_symbol[{sym, Timeframe::kD1}] = {
+                MakeRecentBar(t0 - std::chrono::hours(24), "100", "100", "100",
+                              "100")};
+        }
+        trading::PaperOptions paper_opts;
+        paper_opts.initial_balances = {{"USD", D("1000")}, {"A", D("2")}};
+        paper_opts.maker_fee_rate = D("0");
+        paper_opts.taker_fee_rate = D("0");
+        paper_opts.slippage = D("0");
+        auto pv = std::make_shared<trading::PaperTradingVenue>(
+            ds, paper_opts, [&] { return now; });
+
+        struct CoreSlot final : strategy::Strategy {
+            types::Decimal avail_on_sell_fill;
+            bool c_buy_placed = false;
+            std::string_view Name() const override { return "core"; }
+            Requirements Needs() const override {
+                Requirements r;
+                r.symbols = {"A/USD", "C/USD"};
+                r.bar_timeframes = {Timeframe::kD1};
+                r.warmup_bars = 2;
+                return r;
+            }
+            void OnBar(strategy::Context& ctx, const types::Symbol& sym,
+                       Timeframe, const types::Bar&) override {
+                if (sym == "A/USD") {
+                    types::OrderRequest sell;
+                    sell.symbol = "A/USD";
+                    sell.side = types::Side::kSell;
+                    sell.type = types::OrderType::kMarket;
+                    sell.quantity = D("2");
+                    EXPECT_TRUE(ctx.Venue().PlaceOrder(sell).has_value());
+                }
+            }
+            void OnFill(strategy::Context& ctx,
+                        const types::Fill& fill) override {
+                if (fill.symbol == "A/USD" &&
+                    fill.side == types::Side::kSell) {
+                    auto bals = ctx.Venue().GetBalances();
+                    ASSERT_TRUE(bals.has_value());
+                    for (const auto& b : *bals) {
+                        if (b.asset == "USD") {
+                            avail_on_sell_fill = b.available;
+                        }
+                    }
+                    types::OrderRequest buy;
+                    buy.symbol = "C/USD";
+                    buy.side = types::Side::kBuy;
+                    buy.type = types::OrderType::kMarket;
+                    buy.quantity = D("3");
+                    c_buy_placed = ctx.Venue().PlaceOrder(buy).has_value();
+                }
+            }
+        };
+
+        struct RotSlot final : strategy::Strategy {
+            strategy::SpotBook book{{"B/USD"}, Timeframe::kD1, {}, D("800")};
+            bool placed = false;
+            std::optional<types::Decimal> queued_free;
+            std::optional<types::Decimal> queued_equity;
+            std::string_view Name() const override { return "rot"; }
+            Requirements Needs() const override {
+                Requirements r;
+                r.symbols = {"B/USD"};
+                r.bar_timeframes = {Timeframe::kD1};
+                r.warmup_bars = 2;
+                return r;
+            }
+            void OnBar(strategy::Context& ctx, const types::Symbol&, Timeframe,
+                       const types::Bar&) override {
+                if (!placed) {
+                    placed = true;
+                    EXPECT_TRUE(
+                        book.Place(ctx, "B/USD", types::Side::kBuy, D("7"))
+                            .has_value());
+                } else {
+                    queued_free = book.FreeCash(ctx);
+                    queued_equity = book.Equity(ctx);
+                }
+            }
+            void OnFill(strategy::Context&, const types::Fill& fill) override {
+                book.OnFill(fill);
+            }
+            void OnOrderUpdate(strategy::Context&,
+                               const types::OrderStatus& st) override {
+                book.OnOrderUpdate(st);
+            }
+        };
+
+        auto core = std::make_unique<CoreSlot>();
+        auto rot = std::make_unique<RotSlot>();
+        CoreSlot* core_ptr = core.get();
+        RotSlot* rot_ptr = rot.get();
+
+        std::vector<strategy::RunnerSlot> slots;
+        slots.push_back({"core", std::move(core), {}, nullptr});
+        slots.push_back({"rot", std::move(rot), {}, nullptr});
+        strategy::Runner runner(ds, pv, std::move(slots), {},
+                                [&] { return now; });
+        ASSERT_OK(runner.Begin());
+
+        const auto feed_quote = [&](const char* sym) {
+            types::Quote q;
+            q.symbol = sym;
+            q.bid = D("100");
+            q.ask = D("100");
+            q.bid_size = D("100");
+            q.ask_size = D("100");
+            q.received_time = now;
+            pv->OnQuote(q);
+        };
+        feed_quote("A/USD");
+        feed_quote("B/USD");
+        feed_quote("C/USD");
+
+        // Day 1 bars run under SetDeferMatching(true) (as in RunBacktest) so
+        // the market sell (2 A/USD) and buy (7 B/USD) rest until Day 2's open.
+        pv->SetDeferMatching(true);
+        now = t0 + std::chrono::hours(24);
+        ds->EmitBar("A/USD", Timeframe::kD1,
+                    MakeRecentBar(t0, "100", "100", "100", "100"));
+        ds->EmitBar("B/USD", Timeframe::kD1,
+                    MakeRecentBar(t0, "100", "100", "100", "100"));
+        ASSERT_TRUE(runner.Drain());
+
+        // Queue B/USD's next bar #1, then lift SetDeferMatching and feed
+        // opening quotes before Drain(): A/USD sell fills (#2, USD total
+        // 1000 -> 1200) and B/USD buy fills (#3, USD total 1200 -> 500) while
+        // both fills remain queued.
+        now = t0 + std::chrono::hours(48);
+        ds->EmitBar("B/USD", Timeframe::kD1,
+                    MakeRecentBar(t0 + std::chrono::hours(24), "100", "100",
+                                  "100", "100"));
+        pv->SetDeferMatching(false);
+        feed_quote("C/USD");
+        feed_quote("A/USD");
+        feed_quote("B/USD");
+
+        ASSERT_TRUE(runner.Drain());
+        ASSERT_TRUE(rot_ptr->queued_free.has_value());
+        ASSERT_TRUE(rot_ptr->queued_equity.has_value());
+        EXPECT_EQ(*rot_ptr->queued_free, D("100"));
+        EXPECT_EQ(*rot_ptr->queued_equity, D("800"));
+        EXPECT_EQ(core_ptr->avail_on_sell_fill, D("500"));
+        EXPECT_TRUE(core_ptr->c_buy_placed);
+        EXPECT_EQ(rot_ptr->book.Held("B/USD"), D("7"));
+        runner.End();
+    }
+
+    // 2. Streaming non-locking venue: OCO buy partial fill (0.4 of 1.0 @ 100) +
+    // sibling stop leg kCancelled queued before Drain(), plus short-covering
+    // buy fill queued before Drain() under shorts = true.
+    {
+        class StreamSlotVenue final : public trading::TradingVenue {
+           public:
+            std::vector<types::Balance> balances;
+            std::vector<types::Position> positions;
+            trading::ExecutionCallback exec_cb;
+            int next_id = 1;
+
+            std::string_view Name() const override { return "fake_live"; }
+            types::Result<types::OrderAcknowledgement> PlaceOrder(
+                const types::OrderRequest&) override {
+                types::OrderAcknowledgement ack;
+                ack.order_id = "ord-" + std::to_string(next_id++);
+                ack.state = types::OrderState::kNew;
+                return ack;
+            }
+            types::Result<types::OcoAcknowledgement> PlaceOco(
+                const types::OcoRequest&) override {
+                types::OcoAcknowledgement ack;
+                ack.limit.order_id = "oco-lim";
+                ack.limit.state = types::OrderState::kNew;
+                ack.stop.order_id = "oco-stp";
+                ack.stop.state = types::OrderState::kNew;
+                return ack;
+            }
+            types::Result<trading::CancelOutcome> CancelOrder(
+                const std::string&) override {
+                return trading::CancelOutcome::kCancelled;
+            }
+            types::Result<std::vector<std::string>> CancelAll() override {
+                return std::vector<std::string>{};
+            }
+            types::Result<types::OrderStatus> GetOrder(
+                const std::string&) override {
+                return types::MakeError(ErrorCategory::kNotFound, "none");
+            }
+            types::Result<std::vector<types::OrderStatus>> GetOpenOrders()
+                override {
+                return std::vector<types::OrderStatus>{};
+            }
+            types::Result<std::vector<types::Fill>> GetFills(
+                types::Timestamp) override {
+                return std::vector<types::Fill>{};
+            }
+            types::Result<std::vector<types::Position>> GetPositions()
+                override {
+                return positions;
+            }
+            types::Result<std::vector<types::Balance>> GetBalances() override {
+                return balances;
+            }
+            types::Result<std::unique_ptr<data::Subscription>> StreamExecutions(
+                trading::ExecutionCallback cb) override {
+                exec_cb = std::move(cb);
+                struct Sub final : data::Subscription {
+                    void Stop() override {}
+                };
+                return std::make_unique<Sub>();
+            }
+        };
+
+        auto ds = std::make_shared<MultiSlotDataSource>();
+        ds->bars_by_symbol[{"A/USD", Timeframe::kH1}] = {
+            MakeRecentBar(t0 - std::chrono::hours(1), "100", "100", "100",
+                          "100")};
+        auto sv = std::make_shared<StreamSlotVenue>();
+        sv->balances = {{"USD", D("1000"), D("1000"), D("0")}};
+        sv->positions = {{"A/USD", D("-2"), D("100"), D("0")}};
+
+        struct Inspector final : strategy::Strategy {
+            std::function<void(strategy::Context&)> on_bar;
+            std::string_view Name() const override { return "insp"; }
+            Requirements Needs() const override {
+                Requirements r;
+                r.symbols = {"A/USD"};
+                r.bar_timeframes = {Timeframe::kH1};
+                r.warmup_bars = 2;
+                return r;
+            }
+            void OnBar(strategy::Context& ctx, const types::Symbol&, Timeframe,
+                       const types::Bar&) override {
+                if (on_bar) {
+                    on_bar(ctx);
+                }
+            }
+        };
+
+        auto insp = std::make_unique<Inspector>();
+        Inspector* insp_ptr = insp.get();
+        strategy::RunnerOptions opts;
+        trading::RiskLimits risk;
+        risk.shorts = true;
+        opts.risk = risk;
+        strategy::Runner runner(ds, sv, std::move(insp), opts,
+                                [&] { return t0; });
+        ASSERT_OK(runner.Begin());
+        ASSERT_TRUE(static_cast<bool>(sv->exec_cb));
+
+        // Step A: Short -2 A/USD. Place Buy #1 (2 @ 100, covers short -> 0
+        // reserved) and Buy #2 (3 @ 100, opens long -> 300 reserved) + Buy OCO
+        // (1 @ limit 100 / stop 110 -> 110 reserved).
+        std::string cover_id;
+        insp_ptr->on_bar = [&](strategy::Context& ctx) {
+            types::OrderRequest b1;
+            b1.symbol = "A/USD";
+            b1.side = types::Side::kBuy;
+            b1.type = types::OrderType::kLimit;
+            b1.quantity = D("2");
+            b1.limit_price = D("100");
+            auto a1 = ctx.Venue().PlaceOrder(b1);
+            ASSERT_TRUE(a1.has_value());
+            cover_id = a1->order_id;
+
+            types::OrderRequest b2 = b1;
+            b2.quantity = D("3");
+            ASSERT_TRUE(ctx.Venue().PlaceOrder(b2).has_value());
+
+            types::OcoRequest oco;
+            oco.symbol = "A/USD";
+            oco.side = types::Side::kBuy;
+            oco.quantity = D("1");
+            oco.limit_price = D("100");
+            oco.stop_price = D("110");
+            ASSERT_TRUE(ctx.Venue().PlaceOco(oco).has_value());
+            // 1000 - 300 - 110 = 590.
+            EXPECT_EQ(usd_available(ctx.Venue()), D("590"));
+        };
+        ds->EmitBar("A/USD", Timeframe::kH1,
+                    MakeRecentBar(t0 + std::chrono::hours(1), "100", "100",
+                                  "100", "100"));
+        ASSERT_TRUE(runner.Drain());
+
+        // Step B: Queue next bar #1, then before Drain() push:
+        //  - Full fill of cover_id (2 @ 100 -> USD total drops by 200 to 800)
+        //  - Partial fill of oco-lim (0.4 @ 100 -> USD total drops by 40 to
+        //    760) + OrderStatus(oco-lim, kPartiallyFilled, 0.4) +
+        //    OrderStatus(oco-stp, kCancelled, 0).
+        // Remaining reserve must be 300 (Buy #2, since short_room is consumed
+        // by undelivered cover_id!) + 0.6 x 110 = 66 (remaining open OCO leg!)
+        // = 366 -> available = 760 - 366 = 394!
+        types::Decimal observed_before_fill_delivery;
+        insp_ptr->on_bar = [&](strategy::Context& ctx) {
+            observed_before_fill_delivery = usd_available(ctx.Venue());
+        };
+        ds->EmitBar("A/USD", Timeframe::kH1,
+                    MakeRecentBar(t0 + std::chrono::hours(2), "100", "100",
+                                  "100", "100"));
+
+        sv->balances = {{"USD", D("760"), D("760"), D("0")}};
+        {
+            trading::ExecutionUpdate u1;
+            types::Fill f;
+            f.fill_id = "cf-1";
+            f.order_id = cover_id;
+            f.symbol = "A/USD";
+            f.side = types::Side::kBuy;
+            f.quantity = D("2");
+            f.price = D("100");
+            f.fee_asset = "USD";
+            f.time = t0;
+            u1.fill = f;
+            sv->exec_cb(u1);
+        }
+        {
+            trading::ExecutionUpdate u2;
+            types::Fill f;
+            f.fill_id = "of-1";
+            f.order_id = "oco-lim";
+            f.symbol = "A/USD";
+            f.side = types::Side::kBuy;
+            f.quantity = D("0.4");
+            f.price = D("100");
+            f.fee_asset = "USD";
+            f.time = t0;
+            u2.fill = f;
+            types::OrderStatus lim_st;
+            lim_st.order_id = "oco-lim";
+            lim_st.oco_id = "oco-1";
+            lim_st.symbol = "A/USD";
+            lim_st.side = types::Side::kBuy;
+            lim_st.type = types::OrderType::kLimit;
+            lim_st.quantity = D("1");
+            lim_st.filled_quantity = D("0.4");
+            lim_st.limit_price = D("100");
+            lim_st.state = types::OrderState::kPartiallyFilled;
+            u2.order = lim_st;
+            sv->exec_cb(u2);
+        }
+        {
+            trading::ExecutionUpdate u3;
+            types::OrderStatus stp_st;
+            stp_st.order_id = "oco-stp";
+            stp_st.oco_id = "oco-1";
+            stp_st.symbol = "A/USD";
+            stp_st.side = types::Side::kBuy;
+            stp_st.type = types::OrderType::kStop;
+            stp_st.quantity = D("1");
+            stp_st.stop_price = D("110");
+            stp_st.state = types::OrderState::kCancelled;
+            u3.order = stp_st;
+            sv->exec_cb(u3);
+        }
+
+        ASSERT_TRUE(runner.Drain());
+        EXPECT_EQ(observed_before_fill_delivery, D("394"));
+        runner.End();
+    }
+
+    // 3. Pre-active WS execution beating PlaceOrder, synchronous partial fill
+    // in PaperTradingVenue::PlaceOrder, unanswered buy fill before resolution,
+    // empty-fill_id replay + per-symbol order IDs, OrderStatus(kFilled,
+    // filled_quantity=0) ahead of Fill, and immediate kFilled ack + terminal
+    // Note() ahead of Fill under shorts = true.
+    {
+        // 3a. PaperTradingVenue synchronous partial fill during PlaceOrder
+        // (`cap_limit_fills_at_quote_size = true`): exec_cb fires BEFORE
+        // PlaceOrder returns OrderAcknowledgement{kPartiallyFilled}.
+        types::Timestamp now = t0;
+        auto pds = std::make_shared<MultiSlotDataSource>();
+        pds->bars_by_symbol[{"A/USD", Timeframe::kH1}] = {
+            MakeRecentBar(t0 - std::chrono::hours(1), "100", "100", "100",
+                          "100")};
+        trading::PaperOptions popts;
+        popts.initial_balances = {{"USD", D("1000")}};
+        popts.maker_fee_rate = D("0");
+        popts.taker_fee_rate = D("0");
+        popts.cap_limit_fills_at_quote_size = true;
+        auto pv = std::make_shared<trading::PaperTradingVenue>(
+            pds, popts, [&] { return now; });
+        types::Quote touch;
+        touch.symbol = "A/USD";
+        touch.bid = D("99");
+        touch.ask = D("100");
+        touch.bid_size = D("4");
+        touch.ask_size = D("4");
+        touch.received_time = now;
+        pv->OnQuote(touch);
+
+        struct SyncPartial7 final : strategy::Strategy {
+            types::Decimal avail_after;
+            types::Decimal vfilled_after;
+            std::string_view Name() const override { return "sp7"; }
+            Requirements Needs() const override {
+                Requirements r;
+                r.symbols = {"A/USD"};
+                r.bar_timeframes = {Timeframe::kH1};
+                r.warmup_bars = 2;
+                return r;
+            }
+            void OnBar(strategy::Context& ctx, const types::Symbol&, Timeframe,
+                       const types::Bar&) override {
+                types::OrderRequest lim;
+                lim.symbol = "A/USD";
+                lim.side = types::Side::kBuy;
+                lim.type = types::OrderType::kLimit;
+                lim.quantity = D("7");
+                lim.limit_price = D("100");
+                auto ack = ctx.Venue().PlaceOrder(lim);
+                ASSERT_TRUE(ack.has_value());
+                EXPECT_EQ(ack->state, types::OrderState::kPartiallyFilled);
+                vfilled_after = ctx.VenueFilled("A/USD", ack->order_id);
+                auto bals = ctx.Venue().GetBalances();
+                ASSERT_TRUE(bals.has_value());
+                for (const auto& b : *bals) {
+                    if (b.asset == "USD") {
+                        avail_after = b.available;
+                    }
+                }
+            }
+        };
+        auto sp = std::make_unique<SyncPartial7>();
+        SyncPartial7* sp_ptr = sp.get();
+        strategy::Runner prunner(pds, pv, std::move(sp), {},
+                                 [&] { return now; });
+        ASSERT_OK(prunner.Begin());
+        pv->OnQuote(touch);
+        pds->EmitBar("A/USD", Timeframe::kH1,
+                     MakeRecentBar(t0, "100", "100", "100", "100"));
+        ASSERT_TRUE(prunner.Drain());
+        EXPECT_EQ(sp_ptr->vfilled_after, D("4"));
+        EXPECT_EQ(sp_ptr->avail_after, D("300"));
+        prunner.End();
+    }
+
+    {
+        // 3b. Live venue races:
+        //  - WS fill + kFilled pushed INSIDE PlaceOrder before returning kNew;
+        //  - Unanswered (kTimeout) buy receiving WS fill before resolution;
+        //  - Reconnect replay of empty-fill_id partial fill + per-symbol ID "1"
+        //    on A/USD and B/USD;
+        //  - Immediate kFilled ack (mAwaitingFill) and OrderStatus(kFilled,
+        //    filled_quantity=0) delivered ahead of Fill under shorts = true.
+        class RaceVenue final : public trading::TradingVenue {
+           public:
+            std::vector<types::Balance> balances;
+            std::vector<types::Position> positions;
+            trading::ExecutionCallback exec_cb;
+            std::function<types::Result<types::OrderAcknowledgement>(
+                const types::OrderRequest&)>
+                on_place;
+
+            std::string_view Name() const override { return "race_live"; }
+            types::Result<types::OrderAcknowledgement> PlaceOrder(
+                const types::OrderRequest& req) override {
+                return on_place(req);
+            }
+            types::Result<trading::CancelOutcome> CancelOrder(
+                const std::string&) override {
+                return trading::CancelOutcome::kCancelled;
+            }
+            types::Result<std::vector<std::string>> CancelAll() override {
+                return std::vector<std::string>{};
+            }
+            types::Result<types::OrderStatus> GetOrder(
+                const std::string&) override {
+                return types::MakeError(ErrorCategory::kNotFound, "none");
+            }
+            types::Result<std::vector<types::OrderStatus>> GetOpenOrders()
+                override {
+                return std::vector<types::OrderStatus>{};
+            }
+            types::Result<std::vector<types::Fill>> GetFills(
+                types::Timestamp) override {
+                return std::vector<types::Fill>{};
+            }
+            types::Result<std::vector<types::Position>> GetPositions()
+                override {
+                return positions;
+            }
+            types::Result<std::vector<types::Balance>> GetBalances() override {
+                return balances;
+            }
+            types::Result<std::unique_ptr<data::Subscription>> StreamExecutions(
+                trading::ExecutionCallback cb) override {
+                exec_cb = std::move(cb);
+                struct Sub final : data::Subscription {
+                    void Stop() override {}
+                };
+                return std::make_unique<Sub>();
+            }
+        };
+
+        auto ds = std::make_shared<MultiSlotDataSource>();
+        for (const char* sym : {"A/USD", "B/USD"}) {
+            ds->bars_by_symbol[{sym, Timeframe::kH1}] = {
+                MakeRecentBar(t0 - std::chrono::hours(1), "100", "100", "100",
+                              "100")};
+        }
+        auto rv = std::make_shared<RaceVenue>();
+        rv->balances = {{"USD", D("1000"), D("1000"), D("0")}};
+        rv->positions = {{"A/USD", D("-2"), D("100"), D("0")}};
+
+        struct Driver final : strategy::Strategy {
+            std::function<void(strategy::Context&)> on_bar;
+            std::function<void(strategy::Context&, const types::OrderStatus&)>
+                on_update;
+            std::string_view Name() const override { return "drv"; }
+            Requirements Needs() const override {
+                Requirements r;
+                r.symbols = {"A/USD", "B/USD"};
+                r.bar_timeframes = {Timeframe::kH1};
+                r.warmup_bars = 2;
+                return r;
+            }
+            void OnBar(strategy::Context& ctx, const types::Symbol&, Timeframe,
+                       const types::Bar&) override {
+                if (on_bar) {
+                    on_bar(ctx);
+                }
+            }
+            void OnOrderUpdate(strategy::Context& ctx,
+                               const types::OrderStatus& st) override {
+                if (on_update) {
+                    on_update(ctx, st);
+                }
+            }
+        };
+
+        auto drv = std::make_unique<Driver>();
+        Driver* drv_ptr = drv.get();
+        strategy::RunnerOptions opts;
+        trading::RiskLimits risk;
+        risk.shorts = true;
+        opts.risk = risk;
+        strategy::Runner runner(ds, rv, std::move(drv), opts,
+                                [&] { return t0; });
+        ASSERT_OK(runner.Begin());
+
+        // (i) WS fill + kFilled pushed INSIDE PlaceOrder before returning kNew
+        // (short-covering buy of 2 A/USD @ 100, USD total 1000 -> 800),
+        // followed immediately by a long-opening buy of 3 A/USD @ 100 (kNew):
+        // available must be 800 - 300 = 500 (neither double-deducting the 200
+        // WS fill NOR reusing short_room = 2!).
+        int call = 0;
+        rv->on_place = [&](const types::OrderRequest& req)
+            -> types::Result<types::OrderAcknowledgement> {
+            ++call;
+            if (call == 1) {
+                rv->balances = {{"USD", D("800"), D("800"), D("0")}};
+                trading::ExecutionUpdate u;
+                types::Fill f;
+                f.fill_id = "early-f1";
+                f.order_id = "early-1";
+                f.client_order_id = req.client_order_id;
+                f.symbol = "A/USD";
+                f.side = types::Side::kBuy;
+                f.quantity = D("2");
+                f.price = D("100");
+                f.fee_asset = "USD";
+                f.time = t0;
+                u.fill = f;
+                types::OrderStatus st;
+                st.order_id = "early-1";
+                st.symbol = "A/USD";
+                st.side = types::Side::kBuy;
+                st.state = types::OrderState::kFilled;
+                u.order = st;
+                rv->exec_cb(u);
+                return types::OrderAcknowledgement{
+                    "early-1", req.client_order_id, types::OrderState::kNew,
+                    t0};
+            }
+            return types::OrderAcknowledgement{
+                "long-2", req.client_order_id, types::OrderState::kNew, t0};
+        };
+
+        drv_ptr->on_bar = [&](strategy::Context& ctx) {
+            types::OrderRequest b1;
+            b1.symbol = "A/USD";
+            b1.side = types::Side::kBuy;
+            b1.type = types::OrderType::kLimit;
+            b1.quantity = D("2");
+            b1.limit_price = D("100");
+            auto a1 = ctx.Venue().PlaceOrder(b1);
+            ASSERT_TRUE(a1.has_value());
+            EXPECT_EQ(ctx.VenueFilled("A/USD", "early-1"), D("2"));
+            EXPECT_EQ(usd_available(ctx.Venue()), D("800"));
+
+            types::OrderRequest b2 = b1;
+            b2.quantity = D("3");
+            ASSERT_TRUE(ctx.Venue().PlaceOrder(b2).has_value());
+            EXPECT_EQ(usd_available(ctx.Venue()), D("500"));
+        };
+        ds->EmitBar("A/USD", Timeframe::kH1,
+                    MakeRecentBar(t0, "100", "100", "100", "100"));
+        ASSERT_TRUE(runner.Drain());
+
+        // (ii) OrderStatus("long-2", kFilled, filled_quantity = 0) delivered
+        // ahead of Fill("long-2"): VenueFilled("A/USD", "long-2") must be 3 and
+        // reserve drops to 0. Also place per-symbol ID "1" on A/USD (2 @ 100)
+        // and B/USD (2 @ 100) + an unanswered buy on B/USD (1 @ 100, kTimeout).
+        rv->balances = {{"USD", D("500"), D("500"), D("0")}};
+        int step2_call = 0;
+        std::string unans_cid;
+        rv->on_place = [&](const types::OrderRequest& req)
+            -> types::Result<types::OrderAcknowledgement> {
+            ++step2_call;
+            if (step2_call <= 2) {
+                return types::OrderAcknowledgement{
+                    "1", req.client_order_id, types::OrderState::kNew, t0};
+            }
+            unans_cid = req.client_order_id;
+            return types::MakeError(ErrorCategory::kTimeout, "timed out");
+        };
+
+        types::Decimal vfilled_on_zero_qty_kfilled;
+        drv_ptr->on_update = [&](strategy::Context& ctx,
+                                 const types::OrderStatus& st) {
+            if (st.order_id == "long-2") {
+                vfilled_on_zero_qty_kfilled =
+                    ctx.VenueFilled("A/USD", "long-2");
+            }
+        };
+        drv_ptr->on_bar = [&](strategy::Context& ctx) {
+            types::OrderRequest a_ord;
+            a_ord.symbol = "A/USD";
+            a_ord.side = types::Side::kBuy;
+            a_ord.type = types::OrderType::kLimit;
+            a_ord.quantity = D("2");
+            a_ord.limit_price = D("100");
+            ASSERT_TRUE(ctx.Venue().PlaceOrder(a_ord).has_value());
+
+            types::OrderRequest b_ord = a_ord;
+            b_ord.symbol = "B/USD";
+            ASSERT_TRUE(ctx.Venue().PlaceOrder(b_ord).has_value());
+
+            types::OrderRequest b_unans = b_ord;
+            b_unans.quantity = D("1");
+            b_unans.client_order_id = "cid-unans-b";
+            EXPECT_FALSE(ctx.Venue().PlaceOrder(b_unans).has_value());
+            // 500 - 200 (A#1) - 200 (B#1) - 100 (B unans) = 0.
+            EXPECT_EQ(usd_available(ctx.Venue()), D("0"));
+        };
+        {
+            trading::ExecutionUpdate u;
+            types::OrderStatus st;
+            st.order_id = "long-2";
+            st.symbol = "A/USD";
+            st.side = types::Side::kBuy;
+            st.state = types::OrderState::kFilled;
+            st.filled_quantity = D("0");
+            u.order = st;
+            rv->exec_cb(u);
+        }
+        ds->EmitBar("A/USD", Timeframe::kH1,
+                    MakeRecentBar(t0 + std::chrono::hours(1), "100", "100",
+                                  "100", "100"));
+        ASSERT_TRUE(runner.Drain());
+        EXPECT_EQ(vfilled_on_zero_qty_kfilled, D("3"));
+
+        // (iii) Before Drain():
+        //  - Replay empty-fill_id partial fill of 1 (of 2) on A/USD order "1"
+        //    TWICE: must NOT double-count to 2/2 or close A/USD "1" (still 100
+        //    reserved on A/USD "1");
+        //  - Close A/USD "1" in full via fill_id "a1-f2": must NOT close B/USD
+        //    order "1" (B/USD "1" still reserves 200);
+        //  - Push WS fill for unanswered B/USD buy (`cid-unans-b`, 1 @ 100):
+        //    must stop reserving the 100 unanswered buy before Drain()!
+        // Venue USD total after A#1 (200) + B_unans (100) filled = 500 - 300 =
+        // 200; only B/USD "1" (200) remains open -> available = 0 after first
+        // partial (total 400 - A#1 rem 100 - B#1 200 - B_unans 100 = 0), and
+        // let's check exact mid-queue balances!
+        types::Decimal avail_after_empty_replay_and_unans;
+        drv_ptr->on_bar = [&](strategy::Context& ctx) {
+            avail_after_empty_replay_and_unans = usd_available(ctx.Venue());
+        };
+        ds->EmitBar("B/USD", Timeframe::kH1,
+                    MakeRecentBar(t0 + std::chrono::hours(2), "100", "100",
+                                  "100", "100"));
+        // Venue filled 1 of 2 on A/USD "1" (100) + 1 of 1 on B_unans (100) ->
+        // USD total = 500 - 200 = 300. Open reserves left: A/USD "1" remaining
+        // 1 (100) + B/USD "1" remaining 2 (200) = 300. Let's bump total to 600
+        // so available = 600 - 300 = 300 (would be 400 if empty fill_id
+        // double-counted A/USD "1" as closed, 200 if B_unans double-deducted,
+        // or 500 if A/USD "1" closed B/USD "1"!).
+        rv->balances = {{"USD", D("600"), D("600"), D("0")}};
+        for (int rep = 0; rep < 2; ++rep) {
+            trading::ExecutionUpdate u;
+            types::Fill f;
+            f.order_id = "1";
+            f.symbol = "A/USD";
+            f.side = types::Side::kBuy;
+            f.quantity = D("1");
+            f.price = D("100");
+            f.fee_asset = "USD";
+            f.time = t0;
+            u.fill = f;  // empty fill_id replayed twice!
+            rv->exec_cb(u);
+        }
+        {
+            trading::ExecutionUpdate u;
+            types::Fill f;
+            f.fill_id = "unans-f1";
+            f.order_id = "b-real-99";
+            f.client_order_id = unans_cid;
+            f.symbol = "B/USD";
+            f.side = types::Side::kBuy;
+            f.quantity = D("1");
+            f.price = D("100");
+            f.fee_asset = "USD";
+            f.time = t0;
+            u.fill = f;
+            rv->exec_cb(u);
+        }
+        ASSERT_TRUE(runner.Drain());
+        EXPECT_EQ(avail_after_empty_replay_and_unans, D("300"));
+
+        // Now close A/USD "1" completely before Drain(), while B/USD "1" (same
+        // order_id "1"!) remains open: B/USD "1" must STILL reserve 200!
+        types::Decimal avail_after_a1_closed;
+        drv_ptr->on_bar = [&](strategy::Context& ctx) {
+            avail_after_a1_closed = usd_available(ctx.Venue());
+        };
+        ds->EmitBar("B/USD", Timeframe::kH1,
+                    MakeRecentBar(t0 + std::chrono::hours(3), "100", "100",
+                                  "100", "100"));
+        rv->balances = {{"USD", D("500"), D("500"), D("0")}};
+        {
+            trading::ExecutionUpdate u;
+            types::OrderStatus st;
+            st.order_id = "1";
+            st.symbol = "A/USD";
+            st.side = types::Side::kBuy;
+            st.state = types::OrderState::kFilled;
+            st.filled_quantity = D("2");
+            u.order = st;
+            rv->exec_cb(u);
+        }
+        ASSERT_TRUE(runner.Drain());
+        EXPECT_EQ(avail_after_a1_closed, D("300"));  // 500 - 200 (B/USD "1")
+        runner.End();
+    }
+
+    {
+        // 3c. Immediate kFilled ack (mAwaitingFill, not mActive) under
+        // shorts = true consumes short_room immediately before Drain() delivers
+        // its fill, plus polling venue (StreamExecutions unimplemented) updates
+        // NoteFillPoll / QueuePolled cleanly.
+        auto ds = std::make_shared<MultiSlotDataSource>();
+        ds->bars_by_symbol[{"A/USD", Timeframe::kH1}] = {
+            MakeRecentBar(t0 - std::chrono::hours(1), "100", "100", "100",
+                          "100")};
+        auto fv = std::make_shared<ThreadSafeSlotVenue>();
+        fv->balances = {{"USD", D("1000"), D("1000"), D("0")}};
+        fv->positions = {{"A/USD", D("-2"), D("100"), D("0")}};
+
+        class ImmediateCoverVenue final : public trading::TradingVenue {
+           public:
+            explicit ImmediateCoverVenue(
+                std::shared_ptr<ThreadSafeSlotVenue> base)
+                : mBase(std::move(base)) {}
+            bool first_immediate = true;
+            std::string_view Name() const override { return "poll_live"; }
+            types::Result<types::OrderAcknowledgement> PlaceOrder(
+                const types::OrderRequest& req) override {
+                if (first_immediate) {
+                    first_immediate = false;
+                    mBase->balances = {{"USD", D("800"), D("800"), D("0")}};
+                    types::Fill f;
+                    f.fill_id = "imm-f1";
+                    f.order_id = "imm-1";
+                    f.symbol = req.symbol;
+                    f.side = req.side;
+                    f.quantity = req.quantity;
+                    f.price = D("100");
+                    f.fee_asset = "USD";
+                    f.time = types::FromEpochSeconds(100 * 3600);
+                    mBase->fills.push_back(f);
+                    return types::OrderAcknowledgement{
+                        "imm-1", req.client_order_id,
+                        types::OrderState::kFilled, f.time};
+                }
+                return mBase->PlaceOrder(req);
+            }
+            types::Result<trading::CancelOutcome> CancelOrder(
+                const std::string& id) override {
+                return mBase->CancelOrder(id);
+            }
+            types::Result<std::vector<std::string>> CancelAll() override {
+                return mBase->CancelAll();
+            }
+            types::Result<types::OrderStatus> GetOrder(
+                const std::string& id) override {
+                return mBase->GetOrder(id);
+            }
+            types::Result<std::vector<types::OrderStatus>> GetOpenOrders()
+                override {
+                return mBase->GetOpenOrders();
+            }
+            types::Result<std::vector<types::Fill>> GetFills(
+                types::Timestamp since) override {
+                return mBase->GetFills(since);
+            }
+            types::Result<std::vector<types::Position>> GetPositions()
+                override {
+                return mBase->GetPositions();
+            }
+            types::Result<std::vector<types::Balance>> GetBalances() override {
+                return mBase->GetBalances();
+            }
+
+           private:
+            std::shared_ptr<ThreadSafeSlotVenue> mBase;
+        };
+
+        auto icv = std::make_shared<ImmediateCoverVenue>(fv);
+        struct CoverCheck final : strategy::Strategy {
+            types::Decimal avail_before_fill_drain;
+            types::Decimal vfilled_imm;
+            std::string_view Name() const override { return "cc"; }
+            Requirements Needs() const override {
+                Requirements r;
+                r.symbols = {"A/USD"};
+                r.bar_timeframes = {Timeframe::kH1};
+                r.warmup_bars = 2;
+                return r;
+            }
+            void OnBar(strategy::Context& ctx, const types::Symbol&, Timeframe,
+                       const types::Bar&) override {
+                // Buy #1 (2 @ market) gets immediate kFilled ack -> goes to
+                // mAwaitingFill (not mActive). Buy #2 (3 @ 100 limit) opens
+                // long and must reserve all 300 -> available = 800 - 300 = 500!
+                types::OrderRequest b1;
+                b1.symbol = "A/USD";
+                b1.side = types::Side::kBuy;
+                b1.type = types::OrderType::kMarket;
+                b1.quantity = D("2");
+                auto a1 = ctx.Venue().PlaceOrder(b1);
+                ASSERT_TRUE(a1.has_value());
+                vfilled_imm = ctx.VenueFilled("A/USD", a1->order_id);
+
+                types::OrderRequest b2;
+                b2.symbol = "A/USD";
+                b2.side = types::Side::kBuy;
+                b2.type = types::OrderType::kLimit;
+                b2.quantity = D("3");
+                b2.limit_price = D("100");
+                ASSERT_TRUE(ctx.Venue().PlaceOrder(b2).has_value());
+                auto bals = ctx.Venue().GetBalances();
+                ASSERT_TRUE(bals.has_value());
+                avail_before_fill_drain = (*bals)[0].available;
+            }
+        };
+        auto cc = std::make_unique<CoverCheck>();
+        CoverCheck* cc_ptr = cc.get();
+        strategy::RunnerOptions opts;
+        trading::RiskLimits risk;
+        risk.shorts = true;
+        opts.risk = risk;
+        strategy::Runner runner(ds, icv, std::move(cc), opts,
+                                [&] { return t0; });
+        ASSERT_OK(runner.Begin());
+        ds->EmitBar("A/USD", Timeframe::kH1,
+                    MakeRecentBar(t0, "100", "100", "100", "100"));
+        ASSERT_TRUE(runner.Drain());
+        EXPECT_EQ(cc_ptr->vfilled_imm, D("2"));
+        EXPECT_EQ(cc_ptr->avail_before_fill_drain, D("500"));
+        runner.End();
+    }
+}
+
 }  // namespace

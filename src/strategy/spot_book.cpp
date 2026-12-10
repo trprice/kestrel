@@ -20,6 +20,17 @@ bool IsClosed(OrderState state) {
     return state == OrderState::kFilled || ClosedUnfilled(state);
 }
 
+std::optional<Decimal> PositiveOr(const std::optional<Decimal>& primary,
+                                  const std::optional<Decimal>& fallback) {
+    if (primary && primary->Sign() > 0) {
+        return primary;
+    }
+    if (fallback && fallback->Sign() > 0) {
+        return fallback;
+    }
+    return std::nullopt;
+}
+
 }  // namespace
 
 SpotBook::SpotBook(const std::vector<types::Symbol>& symbols,
@@ -94,6 +105,12 @@ void SpotBook::AdoptHoldings(Context& context, bool adopt) {
                 // What is free to sell: a part locked in an order is not.
                 mHeld[symbol] = balance.available;
                 mAdopted[symbol] = balance.available;
+                if (const auto price = LastClose(context, symbol);
+                    price && price->Sign() > 0) {
+                    mNetQuoteSpent += balance.available * *price;
+                } else {
+                    mUnpricedAdopted[symbol] = balance.available;
+                }
                 context.Log().Info(
                     "adopting {} {} the account holds: held from now on",
                     balance.available.Normalized().ToString(), base);
@@ -126,7 +143,10 @@ std::vector<SpotBook::Closed> SpotBook::Reconcile(Context& context) {
                         status->filled_quantity.Sign() > 0)) ||
             it->second.filled.Sign() > 0;
         if (status) {
-            CountFilled(it->first, it->second, sym, status->filled_quantity);
+            const auto fill_price =
+                PositiveOr(status->average_fill_price, it->second.placed_price);
+            CountFilled(it->first, it->second, sym, status->filled_quantity,
+                        fill_price);
         }
         closed.push_back({it->second.sell, any_filled, sym});
         it = mOrders.erase(it);
@@ -157,10 +177,12 @@ std::vector<SpotBook::Closed> SpotBook::Reconcile(Context& context) {
                                     status.filled_quantity.Sign() > 0 ||
                                     it->filled.Sign() > 0;
             if (!status.order_id.empty()) {
+                const auto fill_price =
+                    PositiveOr(status.average_fill_price, it->placed_price);
                 CountFilled(status.order_id,
                             OrderInfo{it->sell, it->symbol, it->quantity,
                                       it->filled, it->placed_price, Decimal()},
-                            sym, status.filled_quantity);
+                            sym, status.filled_quantity, fill_price);
             }
             closed.push_back({it->sell, any_filled, sym});
             it = mPending.erase(it);
@@ -171,16 +193,38 @@ std::vector<SpotBook::Closed> SpotBook::Reconcile(Context& context) {
     return closed;
 }
 
+void SpotBook::LockUnpricedAdopted(const types::Symbol& symbol,
+                                   const Decimal& price) {
+    if (price.Sign() <= 0) {
+        return;
+    }
+    if (const auto it = mUnpricedAdopted.find(symbol);
+        it != mUnpricedAdopted.end()) {
+        mNetQuoteSpent += it->second * price;
+        mUnpricedAdopted.erase(it);
+    }
+}
+
 void SpotBook::CountFilled(const std::string& order_id, const OrderInfo& info,
                            const types::Symbol& symbol,
-                           const Decimal& filled_quantity) {
+                           const Decimal& filled_quantity,
+                           const std::optional<Decimal>& fill_price) {
     if (order_id.empty() || filled_quantity <= info.filled || symbol.empty()) {
         return;
+    }
+    if (fill_price && fill_price->Sign() > 0) {
+        LockUnpricedAdopted(symbol, *fill_price);
     }
     const Decimal delta = filled_quantity - info.filled;
     Decimal& held = mHeld[symbol];
     held = info.sell ? std::max(held - delta, Decimal()) : held + delta;
-    mCounted[order_id] += delta;
+    auto& counted = mCounted[order_id];
+    counted.sell = info.sell;
+    counted.symbol = symbol;
+    counted.remaining += delta;
+    if (!counted.price && fill_price && fill_price->Sign() > 0) {
+        counted.price = fill_price;
+    }
 }
 
 bool SpotBook::SellOut() const {
@@ -278,8 +322,10 @@ std::optional<Decimal> SpotBook::OpenBuyReserve(Context& context) const {
         // yet in the holdings either: it belongs here until the fills come.
         Decimal reserve = *tracked;
         for (const auto& [id, order] : mOrders) {
-            (void)id;
-            const Decimal unseen = order.venue_filled - order.filled;
+            const Decimal venue_filled =
+                std::max(order.venue_filled,
+                         context.VenueFilled(order.symbol, id));
+            const Decimal unseen = venue_filled - order.filled;
             if (order.sell || unseen.Sign() <= 0) {
                 continue;
             }
@@ -330,6 +376,44 @@ std::optional<Decimal> SpotBook::OpenBuyReserve(Context& context) const {
     return reserve;
 }
 
+std::optional<Decimal> SpotBook::NetQuoteSpent(Context& context) const {
+    for (auto it = mUnpricedAdopted.begin(); it != mUnpricedAdopted.end();) {
+        const auto price = LastClose(context, it->first);
+        if (!price || price->Sign() <= 0) {
+            return std::nullopt;
+        }
+        mNetQuoteSpent += it->second * *price;
+        it = mUnpricedAdopted.erase(it);
+    }
+    Decimal spent = mNetQuoteSpent;
+    for (const auto& [id, counted] : mCounted) {
+        (void)id;
+        if (counted.remaining.Sign() <= 0) {
+            continue;
+        }
+        auto price = counted.price ? counted.price
+                                   : LastClose(context, counted.symbol);
+        if (!price || price->Sign() <= 0) {
+            return std::nullopt;
+        }
+        const Decimal notional = counted.remaining * *price;
+        spent += counted.sell ? -notional : notional;
+    }
+    return spent;
+}
+
+std::optional<Decimal> SpotBook::BudgetedCash(Context& context,
+                                              const Decimal& available,
+                                              const Decimal& held,
+                                              const Decimal& reserved) const {
+    const auto spent = NetQuoteSpent(context);
+    if (!spent) {
+        return std::nullopt;
+    }
+    const Decimal committed = std::max(held, *spent) + reserved;
+    return std::min(available, std::max(Decimal(), mAllocation - committed));
+}
+
 std::optional<Decimal> SpotBook::Equity(Context& context) const {
     const auto available = AvailableQuote(context);
     if (!available) {
@@ -340,11 +424,15 @@ std::optional<Decimal> SpotBook::Equity(Context& context) const {
     if (!held || !reserved) {
         return std::nullopt;
     }
-    const Decimal cash =
-        mAllocation.Sign() > 0
-            ? std::min(*available,
-                       std::max(Decimal(), mAllocation - *held - *reserved))
-            : *available;
+    Decimal cash = *available;
+    if (mAllocation.Sign() > 0) {
+        const auto budgeted = BudgetedCash(context, *available, *held,
+                                           *reserved);
+        if (!budgeted) {
+            return std::nullopt;
+        }
+        cash = *budgeted;
+    }
     return *held + *reserved + cash;
 }
 
@@ -358,8 +446,7 @@ std::optional<Decimal> SpotBook::FreeCash(Context& context) const {
     if (!held || !reserved) {
         return std::nullopt;
     }
-    return std::min(*available,
-                    std::max(Decimal(), mAllocation - *held - *reserved));
+    return BudgetedCash(context, *available, *held, *reserved);
 }
 
 std::optional<std::string> SpotBook::Place(Context& context,
@@ -436,13 +523,23 @@ void SpotBook::OnFill(const types::Fill& fill) {
         }
     }
     // A fill of an order Reconcile counted from its status: not again.
+    LockUnpricedAdopted(fill.symbol, fill.price);
+    const Decimal quote_notional = fill.quantity * fill.price;
+    if (fill.side == Side::kBuy) {
+        mNetQuoteSpent += quote_notional;
+    } else {
+        mNetQuoteSpent -= quote_notional;
+    }
+    if (fill.fee_asset == mQuote) {
+        mNetQuoteSpent += fill.fee;
+    }
     Decimal quantity = fill.quantity;
     if (const auto counted = mCounted.find(fill.order_id);
         counted != mCounted.end()) {
-        const Decimal skip = std::min(quantity, counted->second);
+        const Decimal skip = std::min(quantity, counted->second.remaining);
         quantity -= skip;
-        counted->second -= skip;
-        if (counted->second.Sign() <= 0) {
+        counted->second.remaining -= skip;
+        if (counted->second.remaining.Sign() <= 0) {
             mCounted.erase(counted);
         }
     }
@@ -473,8 +570,10 @@ std::optional<SpotBook::Done> SpotBook::OnOrderUpdate(
                                              : it->second.symbol};
             // Its fills may not have been seen yet (an update can come before
             // them): counted from the status, and not again when they come.
+            const auto fill_price =
+                PositiveOr(status.average_fill_price, it->second.placed_price);
             CountFilled(it->first, it->second, done.symbol,
-                        status.filled_quantity);
+                        status.filled_quantity, fill_price);
             mOrders.erase(it);
             return done;
         }
@@ -502,11 +601,13 @@ std::optional<SpotBook::Done> SpotBook::OnOrderUpdate(
             Done done{p->sell, status.state == OrderState::kFilled,
                       !status.symbol.empty() ? status.symbol : p->symbol};
             if (!status.order_id.empty()) {
+                const auto fill_price =
+                    PositiveOr(status.average_fill_price, p->placed_price);
                 CountFilled(
                     status.order_id,
                     OrderInfo{p->sell, p->symbol, p->quantity, p->filled,
                               p->placed_price, Decimal()},
-                    done.symbol, status.filled_quantity);
+                    done.symbol, status.filled_quantity, fill_price);
             }
             mPending.erase(p);
             return done;

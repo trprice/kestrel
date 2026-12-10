@@ -78,9 +78,15 @@ class BookContext : public Context {
         }
         return Context::OwnBuyReserve(quote_asset);
     }
+    types::Decimal VenueFilled(const types::Symbol&,
+                               const std::string& order_id) override {
+        const auto it = venue_filled.find(order_id);
+        return it == venue_filled.end() ? types::Decimal() : it->second;
+    }
     kestrel::testing::RecordingVenue venue;
     std::map<types::Symbol, std::vector<types::Bar>> bars;
     std::optional<types::Result<types::Decimal>> own_reserve;
+    std::map<std::string, types::Decimal> venue_filled;
 };
 
 types::Fill FillOf(const char* id, Side side, const char* quantity,
@@ -544,6 +550,188 @@ TEST(SpotBook, CountsABuyFilledAheadOfItsFillsUnderTheRunner) {
         EXPECT_EQ(*pbook.Equity(pctx), D("400"));
         EXPECT_EQ(*pbook.FreeCash(pctx), D("250"));
     }
+
+    // Active kNew order whose fill is queued in the runner
+    // (Context::VenueFilled reports 6 of 10 filled before OnFill or Reconcile
+    // runs; runner reserves remaining 4 x 15 = 60).
+    BookContext qctx;
+    qctx.Price("A/USD", "15");
+    qctx.venue.balances = {{"USD", D("1000"), D("1000"), D("0")}};
+    SpotBook qbook({"A/USD"}, Timeframe::kD1, {}, D("400"));
+    const auto qid = qbook.Place(qctx, "A/USD", Side::kBuy, D("10"));
+    ASSERT_TRUE(qid);
+    qctx.venue_filled[*qid] = D("6");
+    qctx.own_reserve = D("60");
+    qctx.venue.balances = {{"USD", D("910"), D("850"), D("60")}};
+    EXPECT_EQ(*qbook.Equity(qctx), D("400"));
+    EXPECT_EQ(*qbook.FreeCash(qctx), D("250"));
+}
+
+TEST(SpotBook, AllocationShrinksOnLossesCapsProfitsAndCountsAdoptedHoldings) {
+    BookContext context;
+    context.Price("A/USD", "10");
+    context.venue.balances = {{"USD", D("1000"), D("1000"), D("0")}};
+
+    SpotBook book({"A/USD"}, Timeframe::kD1, {}, D("400"));
+    // Buy 20 A/USD at 10 (spent = 200, held = 200).
+    book.OnFill(FillOf("b1", Side::kBuy, "20"));
+    context.venue.balances = {{"USD", D("800"), D("800"), D("0")}};
+    EXPECT_EQ(*book.FreeCash(context), D("200"));
+    EXPECT_EQ(*book.Equity(context), D("400"));
+
+    // Price falls to 6 (held = 120, unrealized loss = 80): FreeCash stays 200
+    // (does not refill 80 from the 800 USD account), and Equity is 320.
+    context.Price("A/USD", "6");
+    EXPECT_EQ(*book.FreeCash(context), D("200"));
+    EXPECT_EQ(*book.Equity(context), D("320"));
+
+    // Sell all 20 A/USD at 6 with a 5 USD quote fee (spent = 200 - 120 + 5 =
+    // 85 realized loss): FreeCash and Equity stay at 400 - 85 = 315.
+    types::Fill loss_sell = FillOf("s1", Side::kSell, "20", "5", "USD");
+    loss_sell.price = D("6");
+    book.OnFill(loss_sell);
+    context.venue.balances = {{"USD", D("915"), D("915"), D("0")}};
+    EXPECT_EQ(*book.FreeCash(context), D("315"));
+    EXPECT_EQ(*book.Equity(context), D("315"));
+
+    // Reconcile/OnOrderUpdate closing a buy ahead of OnFill holds its spent
+    // place via mCounted so FreeCash does not spike before OnFill arrives.
+    context.Price("A/USD", "10");
+    const auto cid = book.Place(context, "A/USD", Side::kBuy, D("10"));
+    ASSERT_TRUE(cid);
+    types::OrderStatus closed;
+    closed.order_id = *cid;
+    closed.symbol = "A/USD";
+    closed.side = Side::kBuy;
+    closed.type = types::OrderType::kMarket;
+    closed.state = types::OrderState::kFilled;
+    closed.quantity = D("10");
+    closed.filled_quantity = D("10");
+    closed.average_fill_price = D("10");
+    EXPECT_TRUE(book.OnOrderUpdate(closed).has_value());
+    context.venue.balances = {{"USD", D("815"), D("815"), D("0")}};
+    EXPECT_EQ(*book.FreeCash(context), D("215"));  // 400 - (85 + 100)
+    EXPECT_EQ(*book.Equity(context), D("315"));    // 100 + 215
+    book.OnFill(FillOf(cid->c_str(), Side::kBuy, "10"));
+    EXPECT_EQ(*book.FreeCash(context), D("215"));
+    EXPECT_EQ(*book.Equity(context), D("315"));
+
+    // Cumulative net losses reaching >= 400 exhaust allocation completely,
+    // leaving sibling cash in the account untouched.
+    types::Fill wipe_buy = FillOf("b2", Side::kBuy, "31.5");
+    wipe_buy.price = D("10");
+    book.OnFill(wipe_buy);
+    types::Fill wipe_sell = FillOf("s2", Side::kSell, "41.5");
+    wipe_sell.price = D("2");
+    book.OnFill(wipe_sell);  // spent = 85 + 100 + 315 - 83 = 417 >= 400
+    context.venue.balances = {{"USD", D("583"), D("583"), D("0")}};
+    EXPECT_EQ(*book.FreeCash(context), D("0"));
+    EXPECT_EQ(*book.Equity(context), D("0"));
+
+    // Realized profits do not raise the cap above allocation = 400, while
+    // cushioning subsequent losses up to cumulative net-zero spent.
+    BookContext pctx;
+    pctx.Price("A/USD", "10");
+    pctx.venue.balances = {{"USD", D("1000"), D("1000"), D("0")}};
+    SpotBook winning({"A/USD"}, Timeframe::kD1, {}, D("400"));
+    winning.OnFill(FillOf("wb1", Side::kBuy, "20"));
+    types::Fill win_sell = FillOf("ws1", Side::kSell, "20");
+    win_sell.price = D("15");
+    winning.OnFill(win_sell);  // spent = -100 (realized profit of 100)
+    pctx.venue.balances = {{"USD", D("1100"), D("1100"), D("0")}};
+    EXPECT_EQ(*winning.FreeCash(pctx), D("400"));
+    EXPECT_EQ(*winning.Equity(pctx), D("400"));
+    winning.OnFill(FillOf("wb2", Side::kBuy, "20"));
+    types::Fill loss_after = FillOf("ws2", Side::kSell, "20");
+    loss_after.price = D("3");
+    winning.OnFill(loss_after);  // -100 + (200 - 60) = +40 net loss
+    pctx.venue.balances = {{"USD", D("960"), D("960"), D("0")}};
+    EXPECT_EQ(*winning.FreeCash(pctx), D("360"));
+    EXPECT_EQ(*winning.Equity(pctx), D("360"));
+
+    // AdoptHoldings counts adopted coins at startup price (or first seen close
+    // if bars were absent at AdoptHoldings) against allocation.
+    BookContext actx;
+    actx.venue.balances = {{"USD", D("1000"), D("1000"), D("0")},
+                           {"A", D("10"), D("10"), D("0")}};
+    SpotBook adopted({"A/USD"}, Timeframe::kD1, {}, D("400"));
+    adopted.AdoptHoldings(actx, true);
+    EXPECT_FALSE(adopted.FreeCash(actx).has_value());
+    actx.Price("A/USD", "12");  // locks in 10 x 12 = 120
+    EXPECT_EQ(*adopted.FreeCash(actx), D("280"));
+    EXPECT_EQ(*adopted.Equity(actx), D("400"));
+    types::Fill adopt_sell = FillOf("as1", Side::kSell, "10");
+    adopt_sell.price = D("7");  // 50 loss on adopted holding -> spent = 50
+    adopted.OnFill(adopt_sell);
+    actx.venue.balances = {{"USD", D("1070"), D("1070"), D("0")}};
+    EXPECT_EQ(*adopted.FreeCash(actx), D("350"));
+    EXPECT_EQ(*adopted.Equity(actx), D("350"));
+
+    // Unpriced adopted coin sold before any bar arrives recovers cleanly
+    // instead of leaving NetQuoteSpent permanently nullopt.
+    BookContext unpriced_sold_ctx;
+    unpriced_sold_ctx.venue.balances = {{"USD", D("1000"), D("1000"), D("0")},
+                                        {"A", D("10"), D("10"), D("0")}};
+    SpotBook unpriced_sold({"A/USD"}, Timeframe::kD1, {}, D("400"));
+    unpriced_sold.AdoptHoldings(unpriced_sold_ctx, true);
+    EXPECT_FALSE(unpriced_sold.FreeCash(unpriced_sold_ctx).has_value());
+    types::Fill immediate_sell = FillOf("us1", Side::kSell, "10");
+    immediate_sell.price = D("12");
+    unpriced_sold.OnFill(immediate_sell);
+    unpriced_sold_ctx.venue.balances = {{"USD", D("1120"), D("1120"), D("0")}};
+    EXPECT_EQ(*unpriced_sold.FreeCash(unpriced_sold_ctx), D("400"));
+    EXPECT_EQ(*unpriced_sold.Equity(unpriced_sold_ctx), D("400"));
+
+    // Base-asset buy fee, mCounted sell ahead of OnFill (with zero
+    // average_fill_price falling back to placed_price), and max(held, *spent)
+    // crossover across realized loss + unrealized gain.
+    BookContext xctx;
+    xctx.Price("A/USD", "10");
+    xctx.venue.balances = {{"USD", D("1000"), D("1000"), D("0")}};
+    SpotBook xbook({"A/USD"}, Timeframe::kD1, {}, D("400"));
+    // Buy 10 A/USD @ 10 with 0.2 A base fee: spent = 100, held = 9.8 x 10 = 98.
+    xbook.OnFill(FillOf("xb1", Side::kBuy, "10", "0.2", "A"));
+    xctx.venue.balances = {{"USD", D("900"), D("900"), D("0")}};
+    EXPECT_EQ(*xbook.FreeCash(xctx), D("300"));  // 400 - max(98, 100)
+    EXPECT_EQ(*xbook.Equity(xctx), D("398"));    // 98 + 300
+
+    // Close a sell of 9.8 A/USD at placed_price = 5 via OnOrderUpdate with
+    // average_fill_price = 0 (falls back to placed_price = 5) ahead of OnFill:
+    // spent = 100 - 49 = 51 realized loss -> FreeCash = 349 before & after.
+    xctx.Price("A/USD", "5");
+    const auto sid = xbook.Place(xctx, "A/USD", Side::kSell, D("9.8"));
+    ASSERT_TRUE(sid);
+    types::OrderStatus sclosed;
+    sclosed.order_id = *sid;
+    sclosed.symbol = "A/USD";
+    sclosed.side = Side::kSell;
+    sclosed.type = types::OrderType::kMarket;
+    sclosed.state = types::OrderState::kFilled;
+    sclosed.quantity = D("9.8");
+    sclosed.filled_quantity = D("9.8");
+    sclosed.average_fill_price = D("0");
+    EXPECT_TRUE(xbook.OnOrderUpdate(sclosed).has_value());
+    xctx.venue.balances = {{"USD", D("949"), D("949"), D("0")}};
+    EXPECT_EQ(*xbook.FreeCash(xctx), D("349"));
+    EXPECT_EQ(*xbook.Equity(xctx), D("349"));
+    types::Fill sfill = FillOf(sid->c_str(), Side::kSell, "9.8");
+    sfill.price = D("5");
+    xbook.OnFill(sfill);
+    EXPECT_EQ(*xbook.FreeCash(xctx), D("349"));
+    EXPECT_EQ(*xbook.Equity(xctx), D("349"));
+
+    // Prior realized loss (spent = 51) + new buy of 10 @ 10 (spent = 151,
+    // held = 100 -> FreeCash = 249, Equity = 349); when A appreciates to 20
+    // (held = 200 > spent = 151), committed crosses over to held = 200 ->
+    // FreeCash = 200, Equity = 400 (capped at allocation).
+    xctx.Price("A/USD", "10");
+    xbook.OnFill(FillOf("xb2", Side::kBuy, "10"));
+    xctx.venue.balances = {{"USD", D("849"), D("849"), D("0")}};
+    EXPECT_EQ(*xbook.FreeCash(xctx), D("249"));
+    EXPECT_EQ(*xbook.Equity(xctx), D("349"));
+    xctx.Price("A/USD", "20");
+    EXPECT_EQ(*xbook.FreeCash(xctx), D("200"));
+    EXPECT_EQ(*xbook.Equity(xctx), D("400"));
 }
 
 }  // namespace

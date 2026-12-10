@@ -252,6 +252,119 @@ TEST(Breakout, RiskFractionLeavesRoomForCostsInTheAllocation) {
               (std::vector<types::Decimal>{D("7.6388"), D("7.6388")}));
 }
 
+TEST(Breakout, AllocationShrinksOnLossesCapsProfitsAndHandlesShorts) {
+    // Two consecutive NR4 setups on a 10,000 USD account with allocation = 50
+    // and risk_fraction = 0.1 (first entry risks 5 over 2.03 -> 2.463 units,
+    // losing ~5 USD when stopped at 10.98).
+    const auto two_losses = Nr4Then({{"12.5", "14", "12.4", "13.8"},
+                                     {"13", "13.2", "10.5", "12"},
+                                     {"12", "14", "10", "12"},
+                                     {"12", "15", "10", "12"},
+                                     {"12", "14", "10", "12"},
+                                     {"12", "13", "11", "12"},  // 2nd NR4
+                                     {"12.5", "14", "12.4", "13.8"},
+                                     {"13", "13.2", "10.5", "11"},
+                                     {"11", "11", "11", "11"}});
+    auto params = RiskFractionParams("0.1");
+    params.allocation = D("50");
+    auto res = backtest::RunBacktest(
+        two_losses, std::make_unique<Breakout>(params), Options(14));
+    ASSERT_TRUE(res.has_value()) << res.error().ToString();
+    ASSERT_EQ(res->fills.size(), 4u);
+    EXPECT_EQ(res->fills[0].quantity, D("2.463"));
+    // Trade 1 lost 2.463 x 2.03 = 4.99989 -> remaining allocation = 45.00011 ->
+    // 0.1 * 45.00011 / 2.03 = 2.2167 (strictly smaller than 2.463, not refilled
+    // from the 10,000 USD account).
+    EXPECT_EQ(res->fills[2].quantity, D("2.2167"));
+
+    // After a winning first trade (+4.90137 profit), Trade 2 is still capped at
+    // allocation = 50 (2.463 units, not raised by the profit).
+    const auto win_then_nr4 = Nr4Then({{"12.5", "14", "12.4", "13.8"},
+                                       {"13.8", "15.5", "13.5", "15.2"},
+                                       {"15", "16", "11", "12"},
+                                       {"12", "15", "10", "12"},
+                                       {"12", "14", "10", "12"},
+                                       {"12", "13", "11", "12"},  // 2nd NR4
+                                       {"12.5", "14", "12.4", "13.8"},
+                                       {"13", "13.2", "10.5", "11"},
+                                       {"11", "11", "11", "11"}});
+    auto win_res = backtest::RunBacktest(
+        win_then_nr4, std::make_unique<Breakout>(params), Options(14));
+    ASSERT_TRUE(win_res.has_value()) << win_res.error().ToString();
+    ASSERT_EQ(win_res->fills.size(), 4u);
+    EXPECT_EQ(win_res->fills[0].quantity, D("2.463"));
+    EXPECT_EQ(win_res->fills[2].quantity, D("2.463"));
+
+    // Exhausted allocation (entry + 2% taker fee + target exit at 0.01 open
+    // loses > 10 USD allocated): next NR4 logs no remaining allocation and arms
+    // nothing.
+    const auto wiped = Bars({{"12", "14", "10", "12"},
+                             {"12", "13", "10", "12"},
+                             {"12", "15", "10", "12"},
+                             {"12", "14", "10", "12"},
+                             {"12.9", "12.95", "12.86", "12.9"},
+                             {"12.9", "13.2", "12.88", "13.1"},
+                             {"0.01", "0.02", "0.01", "0.01"},  // 0.01 open
+                             {"12", "14", "10", "12"},
+                             {"12", "15", "10", "12"},
+                             {"12", "14", "10", "12"},
+                             {"12", "13", "11", "12"},  // 2nd NR4
+                             {"12.5", "14", "12.4", "13.8"},
+                             {"13.8", "14", "13.5", "13.8"}});
+    auto tiny = RiskFractionParams("0.1");
+    tiny.allocation = D("10");
+    auto wiped_opts = Options(14);
+    wiped_opts.paper.taker_fee_rate = D("0.02");
+    auto wiped_res = backtest::RunBacktest(
+        wiped, std::make_unique<Breakout>(tiny), wiped_opts);
+    ASSERT_TRUE(wiped_res.has_value()) << wiped_res.error().ToString();
+    ASSERT_EQ(wiped_res->fills.size(), 2u);  // Trade 2 skipped (0 remaining)
+
+    // Short breakout (`direction = kShort`) with `allocation = 50` shrinks
+    // remaining allocation after a losing short cover just like a long.
+    const auto two_short_losses =
+        Nr4Then({{"11.5", "11.6", "10", "10.2"},
+                 {"11", "13.5", "10.8", "12"},  // stop at 13.02
+                 {"12", "14", "10", "12"},
+                 {"12", "15", "10", "12"},
+                 {"12", "14", "10", "12"},
+                 {"12", "13", "11", "12"},  // 2nd NR4
+                 {"11.5", "11.6", "10", "10.2"},
+                 {"11", "13.5", "10.8", "12"},
+                 {"12", "12", "12", "12"}});
+    auto short_params = RiskFractionParams("0.1");
+    short_params.direction = BreakoutParams::Direction::kShort;
+    short_params.allocation = D("50");
+    auto short_opts = Options(14);
+    short_opts.paper.allow_short = true;
+    auto short_res = backtest::RunBacktest(
+        two_short_losses, std::make_unique<Breakout>(short_params), short_opts);
+    ASSERT_TRUE(short_res.has_value()) << short_res.error().ToString();
+    ASSERT_EQ(short_res->fills.size(), 4u);
+    EXPECT_EQ(short_res->fills[0].quantity, D("2.463"));
+    EXPECT_EQ(short_res->fills[2].quantity, D("2.2167"));
+
+    // Stop-and-reverse (`reverse = true`) with `allocation = 50`: when the
+    // initial long stops out for ~5 USD loss, the immediate short reversal
+    // inside OnFill sizes from remaining allocation (~45 USD), not 50 USD.
+    auto rev_params = params;
+    rev_params.reverse = true;
+    auto rev_opts = Options(8);
+    rev_opts.paper.allow_short = true;
+    auto rev_res = backtest::RunBacktest(
+        RiskBars(), std::make_unique<Breakout>(rev_params), rev_opts);
+    ASSERT_TRUE(rev_res.has_value()) << rev_res.error().ToString();
+    ASSERT_GE(rev_res->fills.size(), 3u);
+    EXPECT_EQ(rev_res->fills[0].side, Side::kBuy);
+    EXPECT_EQ(rev_res->fills[0].quantity, D("2.463"));
+    EXPECT_EQ(rev_res->fills[1].side, Side::kSell);  // long stop
+    EXPECT_EQ(rev_res->fills[2].side, Side::kSell);  // short reversal entry
+    // Reversal enters at 10.98 with stop at 13.02 (distance 2.04):
+    // 0.1 * 45.00011 / 2.04 = 2.2058 (strictly smaller than 0.1 * 50 / 2.04 =
+    // 2.4509).
+    EXPECT_EQ(rev_res->fills[2].quantity, D("2.2058"));
+}
+
 TEST(Breakout, AnUntriggeredEntryExpires) {
     // Hour 5 never reaches 13.01 (and, wide, is no new setup); hour 6 would
     // have, but the entry was cancelled at hour 5's close.
@@ -2249,6 +2362,83 @@ TEST(Breakout, ADoubleTimeoutOnExitAndStopStillChecksTheHolding) {
         strategy.OnFill(
             context, SymbolFill("SPY", "exit-unseen", Side::kSell, "1", "12"));
         EXPECT_FALSE(strategy.BusyWithOrders());
+    }
+
+    // (d) Allocated equity (`allocation = 100`, `risk_fraction = 0.1`): an
+    // unanswered exit settled via AwaitUnansweredExitFill (`Holding::kSold`)
+    // marks the exit at the current bar close (8.01, a 25 USD loss on 5 shares
+    // bought at 13.01), NOT at mEntryPrice (which would erase the loss), and a
+    // partial entry closed unexpectedly while still kArmed also credits the
+    // closed shares against mNetQuoteSpent.
+    {
+        auto params = FlattenAtClose();
+        params.symbol = "SPY";
+        params.quantity = D("200");
+        params.risk_fraction = D("0.1");
+        params.allocation = D("100");
+        Breakout strategy(params);
+        SymbolContext context;
+        context.custom_venue.balances = {
+            {"USD", D("10000"), D("10000"), D("0")}};
+        // Arm first NR4: 0.1 * 100 = 10 risk / 2.03 = 4.9261 shares @ 13.01.
+        strategy.OnBar(context, "SPY", Timeframe::kH1, context.bars.back());
+        ASSERT_EQ(context.custom_venue.orders.size(), 1u);
+        EXPECT_EQ(context.custom_venue.orders[0].quantity, D("4.9261"));
+
+        context.custom_venue.positions = {PositionOf("SPY", "4.9261")};
+        strategy.OnFill(context, SymbolFill("SPY", "order-1", Side::kBuy,
+                                            "4.9261", "13.01"));
+        context.custom_venue.cancel_result = trading::CancelOutcome::kCancelled;
+        context.custom_venue.reject_category = types::ErrorCategory::kTimeout;
+        strategy.OnSessionClosing(context, Hour(6));
+        context.custom_venue.reject_category.reset();
+
+        // Unanswered exit sold on the venue at a deep drop (close = 8.01);
+        // ReconcileUnansweredClosers sees kSold -> kExiting, then 2 bars later
+        // AwaitUnansweredExitFill settles flat at CurrentPrice = 8.01
+        // (loss = 4.9261 * 5.00 = 24.6305 -> remaining allocation = 75.3695).
+        context.custom_venue.positions.clear();
+        strategy.OnBar(context, "SPY", Timeframe::kH1,
+                       context.Add({"12", "14", "10", "12"}));
+        strategy.OnBar(context, "SPY", Timeframe::kH1,
+                       context.Add({"12", "15", "10", "12"}));
+        strategy.OnBar(context, "SPY", Timeframe::kH1,
+                       context.Add({"9", "11", "8", "8.01"}));
+        EXPECT_FALSE(strategy.BusyWithOrders());
+
+        // Late sell fill arriving after GoFlat() is NOT double-credited.
+        strategy.OnFill(context, SymbolFill("SPY", "late-exit", Side::kSell,
+                                            "4.9261", "8.01"));
+        strategy.OnSessionOpen(context);
+
+        // Feed a fresh NR4 setup at [11..13] (trigger 13.01, stop 10.98, dist
+        // 2.03): sized from 75.3695 -> 0.1 * 75.3695 / 2.03 = 3.7127.
+        const std::vector<std::array<const char*, 4>> nr4_bars = {
+            {"12", "14", "10", "12"},
+            {"12", "13", "10", "12"},
+            {"12", "15", "10", "12"},
+            {"12", "14", "10", "12"},
+            {"12", "13", "11", "12"}};
+        for (const auto& b : nr4_bars) {
+            strategy.OnBar(context, "SPY", Timeframe::kH1, context.Add(b));
+        }
+        const auto& next_entry = context.custom_venue.orders.back();
+        EXPECT_EQ(next_entry.side, Side::kBuy);
+        EXPECT_EQ(next_entry.quantity, D("3.7127"));
+
+        // Partial fill of 2.0 @ 13.01 while still kArmed, followed by an
+        // unexpected external/risk-gate sell of 2.0 @ 11.01 (4.00 loss ->
+        // remaining allocation = 71.3695), then Disarm on next bar.
+        strategy.OnFill(
+            context, SymbolFill("SPY", "order-3", Side::kBuy, "2", "13.01"));
+        strategy.OnFill(
+            context, SymbolFill("SPY", "ext-close", Side::kSell, "2", "11.01"));
+        for (const auto& b : nr4_bars) {
+            strategy.OnBar(context, "SPY", Timeframe::kH1, context.Add(b));
+        }
+        // 0.1 * 71.3695 / 2.03 = 3.5157 (< 3.7127, and far above what an
+        // uncredited 2 x 13.01 = 26.02 phantom loss would have left: 2.4310).
+        EXPECT_EQ(context.custom_venue.orders.back().quantity, D("3.5157"));
     }
 
     // (c) Both exit-late and stop-late are open: stop-late is cancelled and

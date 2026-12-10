@@ -171,7 +171,7 @@ The defaults are the paper's, except where spot trading rules them out.
 | `rebalance_threshold` | resize a holding whose signal has not changed only when it is more than this fraction of its target away from it (default 0.2; 0 resizes at every rebalance) |
 | `invest_fraction` | share of equity the symbols split equally; the rest covers fees and the move to the fill (default 0.95; above 0, at most 1) |
 | `adopt_holdings` | count the coins of the universe the account holds at startup as held (default `false`); for an account of its own |
-| `allocation` | the most of the quote asset it may put in, for a share of an account (default 0: the whole balance; not negative): its equity is then what it holds, what it has on order to buy, and as cash what is left of `allocation`, no more than the account's free cash. Required above 0 when another `[[strategies]]` slot shares the quote asset |
+| `allocation` | the most of the quote asset it may put in, for a share of an account (default 0: the whole balance; not negative): its equity is then what it holds, what it has on order to buy, and as cash what is left of `allocation` (net losses reduce what is left; profits do not raise it; a restart forgets the losses, so lower `allocation` before restarting after them), no more than the account's free cash. Required above 0 when another `[[strategies]]` slot shares the quote asset |
 
 At the default `target_vol` the strategy holds little: a coin at 70%
 volatility with every model long holds about a third of its share, so even
