@@ -1904,6 +1904,15 @@ TEST(ApplyFlagsTest, WithoutFlagsEveryBarStays) {
     EXPECT_EQ(bars.size(), 2u);
 }
 
+// Counts of the callbacks a CustomSlotStrategy received, held apart from it
+// so a test can read them after RunBacktest has destroyed the strategy.
+struct SlotCallbackCounts {
+    int bars_seen = 0;
+    int quotes_seen = 0;
+    int fills_seen = 0;
+    int timers_seen = 0;
+};
+
 class CustomSlotStrategy final : public strategy::Strategy {
    public:
     CustomSlotStrategy(std::string name, strategy::Requirements req)
@@ -1919,25 +1928,25 @@ class CustomSlotStrategy final : public strategy::Strategy {
     }
     void OnBar(strategy::Context& ctx, const types::Symbol& sym,
                types::Timeframe tf, const types::Bar& bar) override {
-        ++bars_seen;
+        ++seen->bars_seen;
         if (on_bar) {
             on_bar(ctx, sym, tf, bar);
         }
     }
     void OnQuote(strategy::Context& ctx, const types::Quote& q) override {
-        ++quotes_seen;
+        ++seen->quotes_seen;
         if (on_quote) {
             on_quote(ctx, q);
         }
     }
     void OnFill(strategy::Context& ctx, const types::Fill& f) override {
-        ++fills_seen;
+        ++seen->fills_seen;
         if (on_fill) {
             on_fill(ctx, f);
         }
     }
     void OnTimer(strategy::Context& ctx) override {
-        ++timers_seen;
+        ++seen->timers_seen;
         if (on_timer) {
             on_timer(ctx);
         }
@@ -1956,10 +1965,8 @@ class CustomSlotStrategy final : public strategy::Strategy {
     std::function<void(strategy::Context&, const types::Fill&)> on_fill;
     std::function<void(strategy::Context&)> on_timer;
     std::function<void(strategy::Context&)> on_stop;
-    int bars_seen = 0;
-    int quotes_seen = 0;
-    int fills_seen = 0;
-    int timers_seen = 0;
+    std::shared_ptr<SlotCallbackCounts> seen =
+        std::make_shared<SlotCallbackCounts>();
 
    private:
     std::string mName;
@@ -2440,7 +2447,7 @@ TEST(MultiSlotBacktestTest,
     req_btc.warmup_bars = 1;
 
     auto s_zec = std::make_unique<CustomSlotStrategy>("mm", req_zec);
-    auto* zec_ptr = s_zec.get();
+    auto zec_seen = s_zec->seen;
     s_zec->on_quote = [](strategy::Context& ctx, const types::Quote& q) {
         if (q.seq == 1) {
             types::OrderRequest buy;
@@ -2453,7 +2460,7 @@ TEST(MultiSlotBacktestTest,
     };
 
     auto s_btc = std::make_unique<CustomSlotStrategy>("bar_s", req_btc);
-    auto* btc_ptr = s_btc.get();
+    auto btc_seen = s_btc->seen;
     s_btc->on_bar = [](strategy::Context& ctx, const types::Symbol&, Timeframe,
                        const types::Bar& bar) {
         if (bar.open_time == Hour(1)) {
@@ -2479,9 +2486,9 @@ TEST(MultiSlotBacktestTest,
     ASSERT_OK(result);
     EXPECT_EQ(result->quotes_replayed, 3u);
     EXPECT_EQ(result->bars_replayed, 2u);
-    EXPECT_EQ(zec_ptr->quotes_seen, 3);
-    EXPECT_EQ(btc_ptr->quotes_seen, 0);
-    EXPECT_EQ(btc_ptr->bars_seen, 2);
+    EXPECT_EQ(zec_seen->quotes_seen, 3);
+    EXPECT_EQ(btc_seen->quotes_seen, 0);
+    EXPECT_EQ(btc_seen->bars_seen, 2);
     ASSERT_OK(result->summary);
     ASSERT_EQ(result->summary->symbols.size(), 2u);
     // BTC bought 1 @ 550 at Hour(2) open is valued immediately at 550 on q3
@@ -2532,7 +2539,7 @@ TEST(MultiSlotBacktestTest,
     {
         auto s0 = std::make_unique<CustomSlotStrategy>("s0", req0);
         auto s1 = std::make_unique<CustomSlotStrategy>("s1", req1);
-        auto* s1_ptr = s1.get();
+        auto s1_seen = s1->seen;
         s0->on_bar = [](strategy::Context&, const types::Symbol&, Timeframe,
                         const types::Bar&) {
             throw std::runtime_error("runtime on_bar boom");
@@ -2543,7 +2550,7 @@ TEST(MultiSlotBacktestTest,
         auto res = RunBacktest(data, std::move(slots), opts);
         ASSERT_FALSE(res);
         EXPECT_EQ(res.error().category, ErrorCategory::kInternal);
-        EXPECT_EQ(s1_ptr->bars_seen, 0);
+        EXPECT_EQ(s1_seen->bars_seen, 0);
     }
 
     // 3. Single-strategy RunBacktest runtime OnFill exception also fails
