@@ -23,10 +23,98 @@ Unless a test says otherwise:
 
 ## Upcoming tests
 
-None planned (Dec 11 2026). A new test is written here in full, with its
-data, settings and pass rules, and pushed before it runs; once it has run,
-its results are added and it moves to [Pre-registered
-tests](#pre-registered-tests).
+A new test is written here in full, with its data, settings and pass
+rules, and pushed before it runs; once it has run, its results are added
+and it moves to [Pre-registered tests](#pre-registered-tests). Two are
+planned (Dec 11 2026), from a review by Gemini of the stored data,
+checked and adjusted by Claude.
+
+### The trend ensemble and the 10-day breakout together, and the breakout on Kraken's hourly bars (planned Dec 11 2026)
+
+The two crypto strategies that passed, `trend_ensemble` and the 10-day
+breakout held a day, are paper-run side by side (runs 59 and 62–68). Two
+questions before either trades real money:
+
+**1. Does the breakout add anything beside the trend ensemble?** The
+ensemble holds about 10% of its equity in coins on average; the breakout
+is in the market about 41–55% of the time; their daily returns correlate
++0.59 to +0.68 ([The 10-day breakout as one
+account](#the-10-day-breakout-as-one-account-planned-and-run-nov-25-2026)).
+If a blend is no better than the ensemble alone at the same volatility,
+running the ensemble alone is simpler.
+
+- **Not as one `[[strategies]]` account:** slots may not share a coin, and
+  both trade the same coins. Each strategy keeps its own share of the
+  capital, as separate accounts or processes would, and the blend is the
+  weighted sum of the two accounts' daily returns, rebalanced daily.
+- **The ensemble:** `trend_ensemble` at the paper's defaults (as runs 59
+  and 69), 100,000 in the quote asset, one backtest per period on its
+  pairs, from `--bars-from-database`.
+- **The breakout:** the settings of runs 62–68 (`range_bars = 10`, stop
+  entry, `confirm = "none"`, `arm_bars = 1`, `max_hold_bars = 1`,
+  `stop_buffer_bps = 10`, no target or trend filter), one backtest per
+  pair on its own 100,000, each entry 0.99 of that pair's cash
+  (`target_vol = 100`, `vol_bars = 90`, which only sizes); the breakout
+  account is the equal-weight average of its pairs' daily returns: N equal
+  slots, as in the one-account test.
+- **Periods and costs:** **A8**, Kraken's eight pairs (BTC, ETH, LTC, XRP,
+  XMR, ETC, ZEC, DASH against USD), 2015–2017, and **B**, those and XLM, REP
+  and EOS, 2018–2021, on daily bars filled at the next price after the
+  close, 5 bps fee and 5 slippage (B also at 30 and 5, reported); **D**,
+  Binance.US Jan 1 2022 – Nov 1 2026, the ensemble on run 59's 11 USDT
+  pairs and the breakout on runs 62–68's seven pairs, filled on 1-hour
+  bars at 2 bps and 5 bps.
+- **Blends:** 50/50 (judged) and 70/30 ensemble/breakout (reported).
+- **Measures**, per period: the return a year, Sharpe (daily, 365 days),
+  worst day, worst fall and volatility of the ensemble, the breakout, each
+  blend, and BTC and cash at the blend's volatility. The ensemble scaled to
+  the blend's volatility (`c·r`, `c` the ratio of the two volatilities)
+  has the ensemble's Sharpe; it is reported with `c` and whether the
+  ensemble's most invested day times `c` stays under 100%, that is,
+  whether a higher `target_vol` could reach it at all.
+- **Pass:** the breakout earns its place beside the ensemble only if the
+  50/50 blend's Sharpe is above the ensemble's in each of A8, B and D, and
+  its worst fall is no deeper than the ensemble's scaled to the blend's
+  volatility in each. Reported: the daily `r_blend − c·r_ensemble`,
+  stacked over the three periods, with t.
+
+**2. Does the breakout's Kraken pass hold on hourly fills, and on Kraken
+pairs it has not seen?** Its Kraken passes (2015–2021) filled each stop
+entry by walking the daily bar (open, nearer extreme, other extreme,
+close). Its Binance.US pass used 1-hour bars. Kraken's archive (the file
+already used, kept outside the repository) also has 1-hour bars.
+
+- **Import:** the archive's `_60.csv` files of the 15 pairs above and
+  ADA, LINK, DOGE (`XDG`) and SOL against USD, as `kraken` `1h` bars, with
+  the daily import's checks (seven fields a row, whole-hour timestamps,
+  plain decimals; read with `python3 -I`). Then
+  `scripts/scan_bad_bars.sh`, and flags for what it finds, by the rules of
+  `scripts/bar_flags.sql`, before any run. An hour with no trade has no bar
+  in the archive; the fill walk goes on to the next bar.
+- **Runs:** S of [The 10-day breakout on high
+  volume](#the-10-day-breakout-on-high-volume-planned-and-run-dec-6-2026)
+  (the settings above, a fixed `quantity` worth about 1,000 USD at the
+  pair's first price in the period, on a 10,000,000 USD account) on A8 and
+  B with `--fill-timeframe 1h`, at 10 bps a side (5 and 5) and 35 bps (30
+  and 5); and on **N4**, ADA, LINK, DOGE and SOL from their first bars to
+  Dec 31 2021, which no breakout test has run, with 1-hour fills at
+  10 bps.
+- **Measures:** as in that test: each trade's return from its fills, over
+  drift (the pair's average daily close-to-close return over the period
+  times the days held), pooled with t; trades over a gap of more than 7
+  days or filled on a flagged bar are left out and listed. Beside each, the
+  daily-walk result of Dec 6 (A8 419 trades, +2.32% a trade over drift,
+  t = 3.64; B 1,275, +0.68%, t = 2.43).
+- **Pass:** the Kraken pass stands on hourly fills if S on 1-hour fills is
+  above drift with t ≥ 2 in each of A8 and B at 10 bps. N4 is judged only
+  for its sign (above drift), and only with 100 trades or more; with fewer
+  it is reported, not judged. If the hourly results fall short, the paper
+  runs' expectations (runs 62–68) are taken from the Binance.US figures
+  alone, and that is noted.
+
+**Seen before:** every series here except the 1-hour Kraken bars, through
+the tests linked above. No blend of the two has been computed, and no
+breakout has run on ADA, LINK, DOGE or SOL before 2022.
 
 ## Pre-registered tests
 
