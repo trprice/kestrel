@@ -3799,7 +3799,7 @@ TEST(Breakout, RefusesBadParameters) {
     bad.quantity = types::Decimal();
     bad.target_vol = D("-0.2");  // reports negative target_vol, not quantity
     try {
-        Breakout{bad};
+        [[maybe_unused]] const Breakout built{bad};
         FAIL() << "expected invalid_argument";
     } catch (const std::invalid_argument& e) {
         EXPECT_NE(std::string(e.what()).find("target_vol"), std::string::npos)

@@ -13,7 +13,7 @@ using types::Side;
 
 namespace {
 
-const types::Symbol& CheckedSymbol(const types::Symbol& symbol) {
+types::Symbol CheckedSymbol(const types::Symbol& symbol) {
     if (auto norm = types::NormalizeSymbol(symbol); !norm) {
         throw std::invalid_argument(norm.error().message);
     }

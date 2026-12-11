@@ -29,6 +29,9 @@ std::optional<Decimal> SafeDivideDown(const Decimal& a, const Decimal& b,
         try {
             return Decimal::Divide(a, b, scale, Rounding::kDown);
         } catch (const std::overflow_error&) {
+            if (scale == min_scale) {
+                return std::nullopt;  // no coarser scale left to try
+            }
         }
     }
     return std::nullopt;

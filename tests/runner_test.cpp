@@ -12475,7 +12475,8 @@ TEST(RunnerTestMultiSlot,
                     f.quantity = req.quantity;
                     f.price = D("100");
                     f.fee_asset = "USD";
-                    f.time = types::FromEpochSeconds(100 * 3600);
+                    f.time =
+                        types::FromEpochSeconds(std::int64_t{100} * 3600);
                     mBase->fills.push_back(f);
                     return types::OrderAcknowledgement{
                         "imm-1", req.client_order_id,

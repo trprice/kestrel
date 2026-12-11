@@ -204,7 +204,7 @@ class VolatilitySizer {
 
    private:
     types::Symbol mSymbol;
-    types::Timeframe mTimeframe;
+    types::Timeframe mTimeframe = types::Timeframe::kD1;
     VolatilitySizingParams mParams;
     QuoteBudget mBudget;
     std::size_t mPeriodsPerYear = 0;
