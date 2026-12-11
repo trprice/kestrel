@@ -2071,6 +2071,76 @@ volume does not rescue it. Trades, and the average a trade over drift
   and SPY on Jun 5 2023, SPY in May 2008, XLV in Jan 2007) are left out.
 - Nothing is built for stocks.
 
+### Connors RSI(2) on ETFs before 2016 (planned Dec 10 2026)
+
+Connors RSI(2) with the 200-day filter is the one stock rule that has come
+close: +0.14% a trade over drift on 35 symbols in 2016–2026 (t = 1.9), its
+entry above random entries overall though not in either half once they
+keep its same-day clusters. Those years have been used to choose among
+many rules, so its result is the best of many tries. This test runs it on
+years it was not chosen on. Connors published the rule around 2008 (*Short
+Term Trading Strategies That Work*), from data before then, so 2000–2007 is
+his own data and is reported only; **2008–2015 is judged**, unseen here and
+after the rule was public. A pass does not forecast the future: it decides
+whether the rule earns a paper run. Written down and pushed before any run;
+no setting changes after the results are seen.
+
+**The rule:** `mean_reversion` at the settings of the 2016–2026 runs:
+`timeframe = "1d"`, `rsi_period = 2`, `oversold = 10`, `overbought = 90`,
+`exit_sma = 5`, `trend_sma = 200`, no `max_hold_bars` and no stop. It buys
+at the next open after a close at an RSI(2) of 10 or under above the
+200-day average, and sells at the next open after a close at or above the
+5-day average or at an RSI(2) of 90 or more.
+
+**Data and costs.** The 13 ETFs with Schwab daily bars before 2016: DIA,
+EEM, EFA, GLD, IWM, QQQ, SPY, TLT, XLE, XLF, XLK, XLU and XLV (EEM, EFA,
+GLD, IWM and TLT from their first bars, after 200 bars of warm-up), from
+the database (`--bars-from-database`), split-adjusted and without
+dividends. One Kestrel backtest per ETF, Jan 1 2000 – Jan 1 2016, 100
+shares a trade on a 10,000,000 USD account, filled at the open at 5 bps of
+slippage and no commission (the open's measured half-spread on these ETFs
+is under that today; it was wider in the 2000s, so 5 bps flatters H0 most).
+- **H0:** trades entered in 2000–2007, reported only.
+- **H1:** trades entered in 2008–2015, judged.
+- **H2:** the same rule on the same 13 ETFs, Jan 1 2016 – Nov 1 2026,
+  already seen (+0.014% a trade over drift on 14 ETFs), run again only for
+  the trend below.
+
+**Measures.** Each trade's return from its fills, and over drift: the
+ETF's average daily close-to-close return over the trade's period (H0, H1
+or H2) times the days held, open to open. Pooled per period with the
+plain t and the t clustered by entry day (its entries bunch on sell-offs).
+Trades held across a gap of more than 7 days, filled on a bar `bar_flags`
+marks bad, or still open at the period's end are left out and listed.
+- **Random entries:** a script outside Kestrel, 1,000 runs per period.
+  Before it is trusted, it runs the rule itself and must match Kestrel's
+  trades (count within 2%, average within 0.05% a trade). **Clustered:**
+  each real entry day, with its set of ETFs, is moved to a random trading
+  day of the same calendar year on which each of them closed above its
+  200-day average and none is already held; they are bought at the next
+  open and sold by the rule's exit, at the same costs. **Plain,** reported
+  only: each ETF gets as many random entries a year as the rule made,
+  without overlap, on days that closed above its 200-day average.
+- **Trend:** every trade's return over drift in H0, H1 and H2, regressed
+  on its entry date in years, with t clustered by entry day, and the
+  average by year.
+- Reported only: each ETF's average over drift, and H1 at 10 bps a side.
+
+**Pass.** RSI(2) on ETFs gets a pre-registered Schwab paper run only if
+all hold, at 5 bps a side:
+1. H1's average trade over drift is above 0 with clustered t ≥ 2;
+2. it is above the 95th percentile of H1's clustered random entries;
+3. the trend over 2000–2026 is not falling: the slope's t > −2.
+
+With fewer than 100 trades in H1 the rule is untested, not failed. If 1
+and 2 hold but 3 does not, the edge was real and has faded, and that is
+noted. One that fails is written up here and not re-tuned on these years.
+
+**Seen before:** no run of RSI(2) before 2016 on any symbol. These ETFs'
+bars before 2016 were used today for the 10-day breakout (E0) and in the
+bar checks, not with this rule. Running this needed one check of the
+backtest's settings on SPY in 2024, inside H2's seen years.
+
 ## Summary
 
 | Strategy | Market | Verdict |
