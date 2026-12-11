@@ -1,11 +1,12 @@
 # Strategy tests
 
-The backtests and paper runs done so far (Oct to Nov 2026), and what each
+The backtests and paper runs done so far (Oct to Dec 2026), and what each
 found. These are research notes, not tuned results: most tests tried
 several settings and report the best, so treat each edge as an upper bound.
-[Pre-registered and upcoming tests](#pre-registered-and-upcoming-tests)
-come first: tests written down in full, with their settings and what
-counts as passing, before they were run, and their results.
+[Upcoming tests](#upcoming-tests) come first, then [Pre-registered
+tests](#pre-registered-tests): tests written down in full, with their
+settings and what counts as passing, before they were run, and their
+results. The [Summary](#summary) lists every verdict.
 
 Unless a test says otherwise:
 - **Crypto** is Binance.US, at its 2 bps taker and 0 maker fee, with 5 bps
@@ -20,7 +21,17 @@ Unless a test says otherwise:
   mid-day's; see [Stock spreads at the open](#stock-spreads-at-the-open).
 - **"Hold"** is buying the same amount at the start and keeping it.
 
-## Pre-registered and upcoming tests
+## Upcoming tests
+
+None planned (Dec 11 2026). A new test is written here in full, with its
+data, settings and pass rules, and pushed before it runs; once it has run,
+its results are added and it moves to [Pre-registered
+tests](#pre-registered-tests).
+
+## Pre-registered tests
+
+Each test below was written down and pushed before it ran, and each has
+run: its results follow its plan. Oldest first.
 
 ### Crypto on Kraken, 2015–2021 (planned Nov 24 2026, run Nov 25)
 
@@ -405,7 +416,7 @@ Next: the two checks below, both run Nov 25 2026. The bad prints change
 no verdict. As one account the breakout fails at 35 bps in 2018–2021 but
 leads BTC and cash at low costs, so its paper run is on Binance.US only.
 
-### Bad prints in the stored bars (planned Nov 25 2026)
+### Bad prints in the stored bars (planned and run Nov 25 2026)
 
 Kraken's archive had two bad opens that the bar check missed (see Found
 while running, above). Every other result here rests on bars that had
@@ -553,7 +564,7 @@ rule as Kraken's.
 - **Still open:** Kestrel does not yet check or flag bars at import
   (see [#25](https://github.com/trprice/kestrel/issues/25)).
 
-### The 10-day breakout as one account (planned Nov 25 2026)
+### The 10-day breakout as one account (planned and run Nov 25 2026)
 
 The breakout's results so far are per trade: an average over drift,
 pooled over pairs. They do not show what one account trading every pair
@@ -860,7 +871,7 @@ and the rules are the ETF run's.
   close, EEM's on Aug 12 2019, already 0.7% from what Schwab serves now.
 - Every bar is checked for shape (high and low enclosing open and close)
   and for the bad-print outliers of [Bad prints in the stored
-  bars](#bad-prints-in-the-stored-bars-planned-nov-25-2026); flagged bars
+  bars](#bad-prints-in-the-stored-bars-planned-and-run-nov-25-2026); flagged bars
   are left in, and any fill on one is listed.
 
 **Periods**, each with the bars before it as warm-up (1,081 for the
@@ -986,7 +997,7 @@ strategy: each says whether the result stands up, and is reported as such.
 
 **1. The same run on Kraken's bars.** The Binance.US run (11 USDT pairs,
 2022–2026) uses one venue's thin books, with the bad prints of [Bad prints
-in the stored bars](#bad-prints-in-the-stored-bars-planned-nov-25-2026).
+in the stored bars](#bad-prints-in-the-stored-bars-planned-and-run-nov-25-2026).
 Kraken's archive has the same coins against USD, so the same rules can be
 run on bars from another venue.
 - **Data:** Kraken's OHLCVT archive (the file the Kraken test used, kept
@@ -1173,7 +1184,7 @@ own costs):
     rather than the next open.
 - **Data checks on the six imported Kraken series** (11,993 daily bars,
   by the rules of [Bad prints in the stored
-  bars](#bad-prints-in-the-stored-bars-planned-nov-25-2026)): no shape
+  bars](#bad-prints-in-the-stored-bars-planned-and-run-nov-25-2026)): no shape
   failures and no missing days. Four bars fail at `f = 2`, all wicks:
   DOGE/USD on Oct 10 2025 in the holdout (a low of 0.091, venue-only
   against Binance.US's 0.174–0.254) and on its Dec 19 2019 listing day
@@ -1265,7 +1276,7 @@ judged: one threshold, chosen before the runs, is the test.
 +0.76% a trade. With `--keep-flagged-bars` it gives exactly 697 and +0.82%,
 so the difference is the bad-print handling added since Nov 24 (wicks cut,
 bad bars dropped; see [Bad prints in the stored
-bars](#bad-prints-in-the-stored-bars-planned-nov-25-2026)), not the runs.
+bars](#bad-prints-in-the-stored-bars-planned-and-run-nov-25-2026)), not the runs.
 The test keeps the default handling. One ZEC trade in each of S and C
 filled on the bad 1-minute bars of Nov 7 2025 and is left out; LTC's
 16-day trade of Mar 2015 is left out of A8's S under the gap rule. On
@@ -1406,8 +1417,8 @@ drift (t), pooled over the pairs:
   holds longer (18.7 bars against 16.0) and does worse there too.
 - `trail_atr` stays off, and gets no paper run.
 
-**Results, the squeeze breakout (run Dec 8 2026). Not passed on crypto;
-the stock runs are still to do.**
+**Results, the squeeze breakout on crypto (run Dec 8 2026). Not passed
+on crypto; with the stock runs of Dec 9 (below) it fails.**
 
 | Run | K | A8 | B | D | A8, B and D pooled |
 |---|---|---|---|---|---|
@@ -1419,7 +1430,7 @@ the stock runs are still to do.**
   must fall on the same bar. No one crypto data set reaches the 100 trades
   that criterion 1 asks for, so none is judged alone; each is positive
   over drift.
-- **2 fails so far:** pooled over A8, B and D, t = 1.44.
+- **2 fails on crypto alone:** pooled over A8, B and D, t = 1.44.
 - **3 holds on crypto:** over the 12 pairs with at least 5 trades, the
   real run beat 66.7% of its random runs on average, 2.00 standard errors
   above a half. The spread is wide: EOS, ETC, BTC and XMR in B beat 96% or
@@ -1427,8 +1438,8 @@ the stock runs are still to do.**
 - **The trades it takes are large and mostly lose:** 38% won, with an
   average of +10.4% a trade, so a few long runs carry it.
 - Q200 is reported only: fewer trades, the same t.
-- No saved state and no paper run until the stock runs are in and the
-  test is judged whole.
+- Saved state and a paper run waited on the stock runs, which were run on
+  Dec 9 and fail (below).
 
 **Results, the squeeze breakout on stocks (run Dec 9 2026). Fails, and
 the test is judged whole.** E is the 43 stocks and ETFs with Schwab daily
@@ -1594,7 +1605,7 @@ and its t.
   is at or under VWAP. Under 5%, there is nothing to test.
 - **VWAP anchored to an event.** The anchor (which swing, which breakout)
   is a free choice and the published use is discretionary; there is no
-  stated rule to test. It waits for one.
+  stated rule to test, so it is not tested.
 
 **Results (Dec 8 2026).** One run of the script, with nothing changed
 after. Average daily returns are in bps with t in brackets. Holding over
@@ -2071,7 +2082,7 @@ volume does not rescue it. Trades, and the average a trade over drift
   and SPY on Jun 5 2023, SPY in May 2008, XLV in Jan 2007) are left out.
 - Nothing is built for stocks.
 
-### Connors RSI(2) on ETFs before 2016 (planned Dec 10 2026)
+### Connors RSI(2) on ETFs before 2016 (planned and run Dec 10 2026)
 
 Connors RSI(2) with the 200-day filter is the one stock rule that has come
 close: +0.14% a trade over drift on 35 symbols in 2016–2026 (t = 1.9), its
@@ -2189,7 +2200,7 @@ average a trade, and over drift (t, then t clustered by entry day):
 | Strategy | Market | Verdict |
 |---|---|---|
 | `market_maker` | ZEC/USDT and 6 more crypto pairs, quotes | Doesn't beat holding once latency is modelled, on any pair |
-| `breakout` range 1h, `trend_sma = 1000` | 7 crypto pairs, 2022–2026 | +0.11% a trade, +0.10% without ZEC, and 2025 lost without ZEC: thin; falls of 50–90% of a trade's size are normal; paper-trading now |
+| `breakout` range 1h, `trend_sma = 1000` | 7 crypto pairs, 2022–2026 | +0.11% a trade, +0.10% without ZEC, and 2025 lost without ZEC: thin; falls of 50–90% of a trade's size are normal; paper-traded Nov 7–12 2026 (runs 16–21; see Paper runs), stopped |
 | `breakout` 10-day high, hold 1 day | 7 crypto pairs, daily, 2022–2026 | +0.80% a trade (+0.82% with the hold fix), 7/7 pairs up: the strongest single-symbol result; beats holding on 5 of 7 pairs, not on ZEC or HYPE |
 | `momentum_rotation` | 11 USDT pairs, daily, 2022–2026 | +609% (+51% without ZEC) against +66% for BTC; deep drawdowns |
 | Pre-registered test: `trend_ensemble`, the 10-day breakout, `momentum_rotation` | 11 Kraken USD pairs, daily, 2015–2017 and 2018–2021 | `trend_ensemble` passes (Sharpe 3.01 and 1.05 against 2.04 and 0.79 for BTC and cash at its volatility); `[20, 55]` is no better. The breakout passes: +1.99% and +0.67% a trade over drift, above random entries, with two bad prints left out. As one account it fails at 35 bps in 2018–2021 (Sharpe 0.46 against 0.78), and leads at 10 bps and on Binance.US (1.13 against 0.46). `momentum_rotation` fails: behind in both periods, −34% and a 90% drawdown in 2018–2021 |
@@ -2369,7 +2380,7 @@ return per trade, net of costs.
 - **Daily 10-day-high breakout, sold after one day:** +0.80% a trade (697
   trades, 51% won), 7 of 7 pairs up, +0.80% without ZEC. Only 2022 lost
   (−0.29%). Found before the hold fix of Nov 24 2026 (see
-  [Pre-registered and upcoming tests](#pre-registered-and-upcoming-tests)):
+  [Pre-registered tests](#pre-registered-tests)):
   a trade whose stop filled at the day's open time was sold a day early.
   Run again with the fix: +0.82% a trade, the same 697 trades, 15 of them
   held a day longer; the table below is from before it. On Kraken's
@@ -2456,7 +2467,7 @@ that it beat BTC without ZEC no longer does, except at 14 days.
 On Kraken's 2015–2021 bars the default failed the pre-registered test:
 behind BTC and cash in 2015–2017 (Sharpe 2.99 against 3.32 from its
 first trade), and −34% with a 90% drawdown in 2018–2021 (see
-[Pre-registered and upcoming tests](#pre-registered-and-upcoming-tests)).
+[Pre-registered tests](#pre-registered-tests)).
 
 ## Intraday momentum
 
@@ -2595,7 +2606,7 @@ the period, and these setups hold for 15–28 bars, so drift alone is worth
   about 4 bars, so per day in the market it earns about one and a half
   times holding's rate. On ETFs it is only +0.02%, and t = 1.9 is weak.
   Its entry beat random entries (see
-  [Pre-registered and upcoming tests](#pre-registered-and-upcoming-tests),
+  [Pre-registered tests](#pre-registered-tests),
   Nov 25 2026): +0.14% over drift a trade, against a 95th percentile of
   +0.05% for random entries in an uptrend with the same exit. Random
   entries that keep its same-day clusters reach +0.11%: it beats them
@@ -2842,8 +2853,9 @@ for:
 - **Turnover was about five times equity a year:** 5,278 fills in under five
   years, most of them a few USDT as one model of nine changed, which is
   why the account needs to be large enough for Binance.US's 1 USDT minimum.
-- Paper-trading on 1,000 USDT, as runs 49 (default) and 51 (`[20, 55]`)
-  from Nov 23 2026; see Paper runs.
+- Paper-trading on 1,000 USDT on Binance.US as runs 59 (default) and 60
+  (`[20, 55]`) since Nov 30 2026 (runs 49 and 51 before them, from Nov 23),
+  and on 1,000 USD on Kraken as run 69 since Dec 3; see Paper runs.
 
 ### On 13 ETFs (Schwab daily bars, 2019–2026)
 
@@ -3162,7 +3174,7 @@ for crypto:
     longer history (2016 on) would show whether the shortest and longest
     channels are a drag outside this sample.
     Done Nov 25 2026 (see
-    [Pre-registered and upcoming tests](#pre-registered-and-upcoming-tests)):
+    [Pre-registered tests](#pre-registered-tests)):
     on 11 Kraken pairs over 2015–2021, `[20, 55]` was ahead of the default by
     0.01 and 0.10 in Sharpe (p = 0.48 and 0.26). The default stays.
 
@@ -3211,21 +3223,48 @@ first look:
 
 ## Paper runs
 
-All on Binance.US market data, in paper mode, from
-`~/.local/share/kestrel-paper`, at a 2 bps taker fee and 5 bps of slippage.
-Each records its fills and P&L to the database (`runs`, `fills`,
-`pnl_snapshots`).
+In paper mode, from `~/.local/share/kestrel-paper`, on Binance.US market
+data at a 2 bps taker fee and 5 bps of slippage unless a run says
+otherwise. Each records its fills and P&L to the database (`runs`,
+`fills`, `pnl_snapshots`), and `kestrel_app report` gives a line for each.
 
-**Running now** (restarted 16:50–16:51 UTC Nov 30 2026, after the
-machine restarted for updates; all on the build of 0c9e077, a copy named
-`kestrel_app-0c9e077`):
+**Running now** (Dec 11 2026):
 
-| Runs | Strategy | Account | Judged against |
-|---|---|---|---|
-| 59 | `trend_ensemble`, the paper's defaults, 11 USDT pairs | 1,000 USDT | BTC and cash at the backtests' volatility (about 15% BTC) |
-| 60 | `trend_ensemble`, `lookbacks = [20, 55]`, the same pairs | 1,000 USDT | the same, and run 59 |
-| 61 | `breakout` BTC/USDT, long-only 20/10 Turtle | 100 USDT | holding BTC |
-| 62–68 | `breakout` 10-day high, sold after a day: BTC/USDT, SOL/USDT, ZEC/USDT, ETH/USD, ADA/USD, XRP/USD, HYPE/USD, one process each | 100 USDT or USD each | holding each pair, and the seven as one account |
+| Runs | Strategy | Account | Build, started | Judged against |
+|---|---|---|---|---|
+| 59 | `trend_ensemble`, the paper's defaults, 11 USDT pairs | 1,000 USDT | 0c9e077, Nov 30 | BTC and cash at the backtests' volatility (about 15% BTC) |
+| 60 | `trend_ensemble`, `lookbacks = [20, 55]`, the same pairs | 1,000 USDT | 0c9e077, Nov 30 | the same, and run 59 |
+| 61 | `breakout` BTC/USDT, long-only 20/10 Turtle | 100 USDT | 0c9e077, Nov 30 | holding BTC |
+| 62–68 | `breakout` 10-day high, sold after a day: BTC/USDT, SOL/USDT, ZEC/USDT, ETH/USD, ADA/USD, XRP/USD, HYPE/USD, one process each | 100 USDT or USD each | 0c9e077, Nov 30 | holding each pair, and the seven as one account |
+| 69 | `trend_ensemble`, the paper's defaults, the same 11 coins against USD on **Kraken**, at the account's real fees (40 bps maker, 80 taker) and 5 bps of slippage | 1,000 USD | 6b0863c, Dec 3 | run 59, and BTC and cash as for it |
+| 76, 77 | one process, two strategies (`[[strategies]]`, [#85](https://github.com/trprice/kestrel/issues/85)): `eth_mr`, `mean_reversion` on ETH/USDT 1m (RSI(2) ≤ 10, exit at 70, `atr_stop = 2`, 0.01 ETH), and `trend`, `trend_ensemble` on BTC/USDT and SOL/USDT with `allocation = "500"` | 1,000 USDT shared | 3e0330f, Dec 10 | an operational check of running several strategies at once, not a strategy test |
+
+**Where they stand** (`report`, Dec 11 2026 15:08 UTC; since each run's
+start, realized and unrealized, in its quote currency): run 59 −4.40
+(holding 5 coins), 60 −1.34 (flat), 61 0 (never entered), 62–68 0 except
+ZEC (64) +0.84 and HYPE (68) −7.91 (all flat), 69 −2.93 (holding 4 coins),
+76 `eth_mr` −2.28 over 101 round trips, about the fees and slippage on
+0.01 ETH, and 77 `trend` −0.26 (holding 0.00024 BTC). Too few trades to
+judge any strategy yet
+([#23](https://github.com/trprice/kestrel/issues/23)).
+
+**Fills against backtests:**
+- Runs 59–69 (checked Dec 9 2026, backtests from 00:00 UTC Nov 30, run 69
+  from Dec 3): 26 of 28 paper fills matched the backtest's by day, pair,
+  side and quantity; the two that did not were on a bar not yet closed.
+  Stop entries filled within a few bps of the backtest; market orders at
+  the daily close mostly within ±20 bps, one at +119 bps (NEAR/USDT,
+  Dec 5). Starting a backtest inside a bar delays its first entry by a bar
+  ([#77](https://github.com/trprice/kestrel/issues/77)).
+- `eth_mr` (runs 74 and 76, checked Dec 10 2026; see
+  [#26](https://github.com/trprice/kestrel/issues/26)): 51 of 61 paper
+  fills matched, under 1 bps apart on average. Every divergence came from
+  a stop: the entry price moving the ATR stop, paper stops triggering on
+  the bid where the backtest uses the bar's low
+  ([#90](https://github.com/trprice/kestrel/issues/90)), and the bar's
+  close arriving a second after the next minute starts. The paper runs
+  made 3 more round trips and lost about 20% more, so a backtest flatters
+  tight-stop intraday strategies a little.
 
 They are runs 49–58 with the same settings, started again on fresh paper
 accounts, so run 59 starts from cash; only ZEC's quantity changed (below).
@@ -3265,7 +3304,7 @@ down for 5 minutes and the risk gate's actions to Discord.
   `arm_bars = 1`, `max_hold_bars = 1`, `stop_buffer_bps = 10`, no target
   or trend filter):
   - One process per pair on its own 100, the separate-balances view of
-    [The 10-day breakout as one account](#the-10-day-breakout-as-one-account-planned-nov-25-2026).
+    [The 10-day breakout as one account](#the-10-day-breakout-as-one-account-planned-and-run-nov-25-2026).
   - Each buys a fixed quantity, as the backtests sized it: 0.0015 BTC,
     1.256 SOL, 0.0541 ETH, 607 ADA, 94.9 XRP and 1.416 HYPE, about 90 at
     the Nov 27 close, and 0.088 ZEC. It does not compound.
@@ -3291,6 +3330,10 @@ down for 5 minutes and the risk gate's actions to Discord.
     two strategies would suggest.
 
 **Stopped:**
+- **Runs 74 and 75 (Dec 10 2026):** the first half of the multi-strategy
+  run on 45ef06f, stopped with SIGINT at 20:30 UTC while `eth_mr` held a
+  position, to check the stop (its entries cancelled, its protective stop
+  kept) and the restart, which went on as runs 76 and 77 on 3e0330f.
 - **Runs 49–58 (Nov 23–30 and Nov 28–30):** stopped cleanly at 16:45 UTC
   Nov 30, each with its end time in `runs`, for the machine's restart,
   and started again as runs 59–68. PostgreSQL restarted a minute before
@@ -3317,11 +3360,11 @@ down for 5 minutes and the risk gate's actions to Discord.
   - SOL was below its average throughout, so it made no entries.
   - ZEC entered 0.07 ZEC at 1289.23 on Nov 8, its only trade, and lost
     3.82 USDT on it. It was below its average from then on.
-- **Restarted with risk limits (runs 19 ZEC, 20 SOL and 21 BTC, from Nov
-  11 2026):** the same settings, plus `max_loss_per_position` 15, 15 and
+- **Restarted with risk limits (runs 19 ZEC, 20 SOL and 21 BTC, Nov 11–12
+  2026):** the same settings, plus `max_loss_per_position` 15, 15 and
   10 USDT, `max_daily_loss` 15 and `max_consecutive_losses` 3, from the
   losing-streak test above. Each trade is 70–76 USDT of a 100 USDT
   account.
-  - BTC/USDT has no trend filter. It is there to exercise live orders,
-    fills, stops and exits now, while the market is below its averages.
-    Expect a small loss: unfiltered, range 1h lost 0.05% a trade.
+  - BTC/USDT had no trend filter. It was there to exercise live orders,
+    fills, stops and exits while the market was below its averages, at
+    an expected small loss (unfiltered, range 1h lost 0.05% a trade).
