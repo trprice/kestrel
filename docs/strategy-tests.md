@@ -2141,6 +2141,49 @@ bars before 2016 were used today for the 10-day breakout (E0) and in the
 bar checks, not with this rule. Running this needed one check of the
 backtest's settings on SPY in 2024, inside H2's seen years.
 
+**Results (run Dec 10 2026). Fails.** In 2008–2015 the rule beats drift
+by +0.20% a trade and beats its random entries, but its entries come on so
+few days that the edge is not clear of chance: t = 2.73 counting trades,
+1.54 counting entry days. On these ETFs it is gone in 2016–2026. Trades,
+average a trade, and over drift (t, then t clustered by entry day):
+
+| | Trades | Entry days | A trade | Over drift (t, clustered) | Clustered random entries, 95th percentile (share at or above) |
+|---|---|---|---|---|---|
+| H0, 2000–2007 (reported) | 593 | 333 | +0.345% | +0.228% (2.95, 2.18) | +0.120% (0.000) |
+| **H1, 2008–2015 (judged)** | 704 | 357 | +0.288% | **+0.203% (2.73, 1.54)** | +0.119% (0.001) |
+| H1 at 10 bps a side | 704 | | +0.188% | +0.103% (1.39, 0.78) | |
+| H2, 2016–2026 (seen) | 1,009 | 582 | +0.182% | −0.000% (−0.00, −0.00) | +0.028% (0.107) |
+
+- **1 fails:** H1's clustered t is 1.54, under 2. Thirteen ETFs that move
+  together sell off together, so 704 trades come on 357 days, and the
+  days, not the trades, are the independent tries.
+- **2 passes:** +0.203% is above the 95th percentile of the clustered
+  random entries (+0.119%); 1 run in 1,000 reached it. The plain random
+  entries' 95th percentile is +0.084%. Buying after an RSI(2) of 10 or
+  under does better than buying a random up-trend day with the same exit.
+- **3 passes:** over 2000–2026 the edge falls by 0.010% a trade a year,
+  clustered t = −1.31: from about +0.2% a trade before 2016 to nothing
+  since, but not a significant fall.
+- **By year,** over drift: positive in 18 of 27 years; the worst were
+  2008 (−0.95%, 28 trades), 2018 (−0.94%) and 2022 (−0.67%), years of
+  deep sell-offs. Since 2016 only 2017, 2021, 2025 and 2026 are well above
+  zero.
+- **By ETF,** H1: 11 of 13 above drift, XLF the most (+0.80%, 55
+  trades); XLU (−0.31%) and EEM (−0.02%) below. In H2, 8 of 13 are above.
+- **At 10 bps a side** H1 is +0.10% a trade over drift (clustered
+  t = 0.78): another 5 bps a side takes half the edge, so 2008–2015's
+  wider spreads would have taken much of it.
+- **Found while running:** the script matched Kestrel's trade counts in
+  every ETF and period, and 1,291 of the 1,300 trades of 2000–2015 and
+  1,006 of the 1,009 of 2016–2026 exactly; the rest exit a bar apart,
+  where a close sits on its 5-day average or the RSI(2) on 90 (averages
+  +0.316% and +0.352% a trade, within the plan's 0.05%). Left out: DIA
+  from Jan 23 2007 and TLT from Nov 20 2012 (bad bars) and XLE from
+  Apr 25 2008 (held across an 8-trading-day gap). No position was open at
+  a period's end.
+- No paper run. RSI(2) on ETFs is closed on these results, and is not
+  re-tuned on these years.
+
 ## Summary
 
 | Strategy | Market | Verdict |
@@ -2177,6 +2220,7 @@ backtest's settings on SPY in 2024, inside H2's seen years.
 | `breakout` 20/10 Turtle sized by `target_vol = 0.25` (pre-registered) | Kraken BTC/USD 2016–2026, A8, 11 pairs 2018–2021; 7 Binance.US pairs 2022–2026 | Fails: the same trades at about half the size; worst fall −25.4% against −56.1% on BTC, but no better Sharpe (above T's on K and D, below on A8 and B) and nothing over T scaled to its volatility (t = −0.44) |
 | Pairs, long only: buy the laggard at 2 deviations of a rolling-beta spread (pre-registered) | 8 ETF pairs 2000–2026, 5 Kraken crypto pairs 2016–2026, daily | Fails: +1.85% a trade over drift pooled (t = 2.15), but ETFs +0.01% and negative in 2000–2012, crypto's gain from 2016–2020 and five trades; the long-short spread is not significant (t = 1.40) |
 | 10-day breakout held a day, and its volume filter, on stocks (pre-registered) | 43 stocks and ETFs, Schwab daily 2016–2026; 13 ETFs 2000–2015 | Fails: below drift in every period (−0.23%, −0.04% and −0.09% a trade; pooled t = −6.00), worst on the broad ETFs; the volume filter is behind the plain entry in every period and its trades do not beat the ones it skipped (t = 1.58). The crypto edge does not carry over |
+| Connors RSI(2) with the 200-day filter on 13 ETFs before 2016 (pre-registered) | Schwab daily, 2000–2007 reported, 2008–2015 judged; 2016–2026 for the trend | Fails: +0.20% a trade over drift in 2008–2015 and above its clustered random entries (1 run in 1,000 reached it), but its 704 trades fall on 357 days, so t = 1.54 by entry day; +0.10% at 10 bps a side. About +0.2% before 2016 and nothing since on these ETFs (trend t = −1.31). No paper run |
 
 ## Market maker (ZEC/USDT)
 
