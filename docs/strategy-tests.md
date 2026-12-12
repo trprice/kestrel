@@ -27,7 +27,7 @@ A new test is written here in full, with its data, settings and pass
 rules, and pushed before it runs; once it has run, its results are added
 and it moves to [Pre-registered tests](#pre-registered-tests).
 
-The three below come from a list of published ideas drawn up by Claude,
+These come from a list of published ideas drawn up by Claude,
 reviewed by Gemini against the code and the stored data, and adjusted. Each
 is a script screen: nothing is built in Kestrel unless one passes. Each
 script reads downloaded or exported data with `python3 -I`, from its own
@@ -118,59 +118,6 @@ reconsidered.
 
 **Seen before:** the fixed lists over all three periods. No run has used a
 list chosen by a rule, or most of these coins.
-
-### Market intraday momentum on eight ETFs (planned Dec 12 2026)
-
-Does a day's return so far predict its last half hour? The 181-day check in
-[Intraday momentum](#intraday-momentum) was too short to say. Eight years
-of 1-minute bars are now stored.
-
-**References:** Gao, Han, Li and Zhou, "Market Intraday Momentum" (Journal
-of Financial Economics, 2018): the first half hour's return (from the
-previous close to 10:00) predicts the last half hour's (15:30–16:00) on
-SPY. Baltussen, Da, Lammers and Martens, "Hedging Demand and Market Intraday
-Momentum" (Journal of Financial Economics, 2021): the return from the
-previous close to 30 minutes before the close predicts the last half hour,
-across equity, bond and commodity futures.
-
-**Data:** venue `databento` (XNAS.ITCH, Nasdaq's own trades), 1-minute
-bars, regular hours, May 1 2018 – Oct 30 2026, for SPY, QQQ, IWM, DIA, XLK,
-SMH, GLD and TLT (about 2,130 sessions each). Sessions whose last bar is
-before 15:59 (half days) are left out, as is each symbol's first session.
-**H1** is May 2018 – Dec 2022 and **H2** Jan 2023 – Oct 2026, as in the
-Session VWAP test.
-
-**Prices:** a time's price is the close of the last bar at or before the
-minute before it (10:00 is the 09:59 bar's close), within 5 minutes;
-without one, the day is skipped for that symbol and counted. The previous
-close is the previous session's 15:59 bar.
-
-**Signals:** **S1** (Gao et al.): previous close to 10:00. **S2**
-(Baltussen et al.): previous close to 15:30.
-
-**Trade:** at 15:30, buy if the signal is above zero; sell at **E1**,
-15:55, when Kestrel's session-closing hook fires (judged), or at **E2**,
-16:00 (reported). Long and short on the signal's sign is reported too;
-live venues here do not short. Costs 1 bps a side (judged); 0 and 2 bps
-reported. Median recorded Schwab spreads are 0.40 bps on SPY and 1.6–2.3
-on sector ETFs, so 1 bps a side is about half the spread on most of these.
-
-**Measures:** the account gives each ETF an eighth of its capital: its
-daily return is the average of the eight (zero for one not traded), with t
-over days. Also each ETF's average a trade, t and trade count, by half and
-by group (SPY, QQQ, IWM, DIA; XLK, SMH; GLD, TLT); the gross average
-15:30–15:55 return on days the signal is above zero, beside the same on
-every day.
-
-**Pass:** for S1 or S2, long only, E1, at 1 bps: the account's average
-daily return above zero with t ≥ 2.24 (two signals, 5%, Bonferroni) over
-the whole period, and above zero in each of H1 and H2. A pass would need a
-time-of-day entry in Kestrel and goes to paper first.
-
-**Seen before:** SPY, QQQ and IWM's bars over these years, in the Session
-VWAP and noise-area tests, but not these signals. S1 on SPY and QQQ on 30m
-bars, Feb–Nov 2026: inside H2, and it is reported with and without those
-days.
 
 ### A leveraged S&P fund held over SPY's 200-day average (planned Dec 12 2026)
 
@@ -2547,6 +2494,95 @@ over drift (t):
   counts drift slightly differently (not traced). The comparison judged
   here, daily walk against hourly fills, uses the same script for both.
 
+### Market intraday momentum on eight ETFs (planned and run Dec 12 2026)
+
+From a list of published ideas drawn up by Claude and reviewed by Gemini;
+a script screen, run on the bars exported from the database.
+
+Does a day's return so far predict its last half hour? The 181-day check in
+[Intraday momentum](#intraday-momentum) was too short to say. Eight years
+of 1-minute bars are now stored.
+
+**References:** Gao, Han, Li and Zhou, "Market Intraday Momentum" (Journal
+of Financial Economics, 2018): the first half hour's return (from the
+previous close to 10:00) predicts the last half hour's (15:30–16:00) on
+SPY. Baltussen, Da, Lammers and Martens, "Hedging Demand and Market Intraday
+Momentum" (Journal of Financial Economics, 2021): the return from the
+previous close to 30 minutes before the close predicts the last half hour,
+across equity, bond and commodity futures.
+
+**Data:** venue `databento` (XNAS.ITCH, Nasdaq's own trades), 1-minute
+bars, regular hours, May 1 2018 – Oct 30 2026, for SPY, QQQ, IWM, DIA, XLK,
+SMH, GLD and TLT (about 2,130 sessions each). Sessions whose last bar is
+before 15:59 (half days) are left out, as is each symbol's first session.
+**H1** is May 2018 – Dec 2022 and **H2** Jan 2023 – Oct 2026, as in the
+Session VWAP test.
+
+**Prices:** a time's price is the close of the last bar at or before the
+minute before it (10:00 is the 09:59 bar's close), within 5 minutes;
+without one, the day is skipped for that symbol and counted. The previous
+close is the previous session's 15:59 bar.
+
+**Signals:** **S1** (Gao et al.): previous close to 10:00. **S2**
+(Baltussen et al.): previous close to 15:30.
+
+**Trade:** at 15:30, buy if the signal is above zero; sell at **E1**,
+15:55, when Kestrel's session-closing hook fires (judged), or at **E2**,
+16:00 (reported). Long and short on the signal's sign is reported too;
+live venues here do not short. Costs 1 bps a side (judged); 0 and 2 bps
+reported. Median recorded Schwab spreads are 0.40 bps on SPY and 1.6–2.3
+on sector ETFs, so 1 bps a side is about half the spread on most of these.
+
+**Measures:** the account gives each ETF an eighth of its capital: its
+daily return is the average of the eight (zero for one not traded), with t
+over days. Also each ETF's average a trade, t and trade count, by half and
+by group (SPY, QQQ, IWM, DIA; XLK, SMH; GLD, TLT); the gross average
+15:30–15:55 return on days the signal is above zero, beside the same on
+every day.
+
+**Pass:** for S1 or S2, long only, E1, at 1 bps: the account's average
+daily return above zero with t ≥ 2.24 (two signals, 5%, Bonferroni) over
+the whole period, and above zero in each of H1 and H2. A pass would need a
+time-of-day entry in Kestrel and goes to paper first.
+
+**Seen before:** SPY, QQQ and IWM's bars over these years, in the Session
+VWAP and noise-area tests, but not these signals. S1 on SPY and QQQ on 30m
+bars, Feb–Nov 2026: inside H2, and it is reported with and without those
+days.
+
+**Results (Dec 12 2026).** One run of the scoring script, with nothing
+changed after. 2,119 sessions: the 18 half days and each symbol's first
+session left out, and one GLD day skipped (Sep 25 2018, no bar from 15:25
+to 15:29). Ten sessions were checked by hand against the raw bars. S1
+reproduces the 30m check: over Feb–Nov 2026, long and short to 16:00
+before costs, QQQ +2.56 bps a day (t = 1.49) and SPY +0.70 (0.59),
+against +2.69 and +0.91 on the 30m bars.
+
+The account, long only, exit at 15:55 (E1), bps a day (t):
+
+| Signal | 0 bps | 1 bps (judged) | 2 bps | H1 at 1 bps | H2 at 1 bps |
+|---|---|---|---|---|---|
+| S1, previous close to 10:00 | +0.02 (0.07) | −1.06 (−3.48) | −2.14 (−7.01) | −1.21 (−2.53) | −0.87 (−2.58) |
+| S2, previous close to 15:30 | +0.29 (0.93) | −0.79 (−2.57) | −1.86 (−6.07) | −0.21 (−0.44) | −1.49 (−4.48) |
+
+**Fails.** Neither signal is above zero after costs, and before costs
+neither is significant:
+- **Long and short before costs:** S1 +0.11 bps a day (t = 0.27). S2
+  +0.64 (1.49) to 15:55 and +0.98 (1.82) to 16:00; to 16:00 that is +2.58
+  (t = 2.94) in H1 and −0.98 (−1.85) in H2. The effect Baltussen et al.
+  found was there in 2018–2022 and has reversed since 2023.
+- **Every ETF loses** long only at 1 bps on both signals: −0.55 to −3.31
+  bps a trade. Exiting at 16:00 (E2) changes little (S1 −1.13, S2 −0.54,
+  t = −1.45).
+- **The signal does sort the last half hour,** but by too little: on days
+  S2 is above zero the gross 15:30–15:55 return beats every day's average
+  on all eight (SPY +0.55 against −0.15 bps, QQQ +0.98 against −0.05, GLD
+  +0.76 against +0.19, TLT +1.45 against +0.92), by at most 1.1 bps, under
+  the 2 bps of a round trip.
+- **Without Feb–Nov 2026** (seen on 30m bars): S1 −1.17 (t = −3.59).
+
+Not built, so Kestrel needs no time-of-day entry for it.
+
 ## Summary
 
 | Strategy | Market | Verdict |
@@ -2586,6 +2622,7 @@ over drift (t):
 | Connors RSI(2) with the 200-day filter on 13 ETFs before 2016 (pre-registered) | Schwab daily, 2000–2007 reported, 2008–2015 judged; 2016–2026 for the trend | Fails: +0.20% a trade over drift in 2008–2015 and above its clustered random entries (1 run in 1,000 reached it), but its 704 trades fall on 357 days, so t = 1.54 by entry day; +0.10% at 10 bps a side. About +0.2% before 2016 and nothing since on these ETFs (trend t = −1.31). No paper run |
 | `trend_ensemble` and the 10-day breakout as a 50/50 blend (pre-registered) | Kraken A8 and B, Binance.US 2022–2026, daily | Fails: ahead of the ensemble at the same volatility in 2015–2017, behind it in 2018–2021 (Sharpe 1.02 against 1.05), and a deeper fall in 2022–2026 (−11.6% against −9.7%) despite a better Sharpe (1.20 against 0.93); stacked t = 0.47. A higher `target_vol` on the ensemble does as well |
 | 10-day breakout on Kraken's 1-hour fills, and on ADA, LINK, DOGE and SOL before 2022 (pre-registered) | Kraken A8 2015–2017 and 11 pairs 2018–2021, 1-hour fills | Passes: +2.04% (t = 3.17) and +0.62% (t = 2.21) a trade over drift, within 0.07 points of the daily walk; the unseen pairs +3.26% (t = 1.85, 239 trades), mostly DOGE; still fails at 35 bps in 2018–2021 |
+| Market intraday momentum (Gao et al., Baltussen et al.; pre-registered) | SPY, QQQ, IWM, DIA, XLK, SMH, GLD and TLT, 1m, May 2018 – Oct 2026 | Fails: long only, the eight-ETF account makes +0.02 (from 10:00) and +0.29 (from 15:30) bps a day before costs, t < 1, and −1.06 and −0.79 at 1 bps a side (t = −3.48, −2.57). Long and short from 15:30 worked in 2018–2022 (+2.58 bps a day to 16:00, t = 2.94) and has reversed since 2023 |
 
 ## Market maker (ZEC/USDT)
 
