@@ -23,10 +23,204 @@ Unless a test says otherwise:
 
 ## Upcoming tests
 
-None planned (Dec 11 2026). A new test is written here in full, with its
-data, settings and pass rules, and pushed before it runs; once it has run,
-its results are added and it moves to [Pre-registered
-tests](#pre-registered-tests).
+A new test is written here in full, with its data, settings and pass
+rules, and pushed before it runs; once it has run, its results are added
+and it moves to [Pre-registered tests](#pre-registered-tests).
+
+The three below come from a list of published ideas drawn up by Claude,
+reviewed by Gemini against the code and the stored data, and adjusted. Each
+is a script screen: nothing is built in Kestrel unless one passes. Each
+script reads downloaded or exported data with `python3 -I`, from its own
+directory.
+
+### Trend ensemble on a coin list chosen each quarter (planned Dec 12 2026)
+
+Every `trend_ensemble` result on crypto used a list of coins picked by
+hand: the large Kraken USD pairs of 2015–2018 for 2015–2021, and today's
+large Binance.US pairs (run 59's eleven) for 2022–2026. A list picked
+knowing which coins survived can flatter the strategy, and ZEC alone
+carried much of 2025–2026. Here the list is chosen by a rule, each quarter,
+from what was liquid on Kraken at the time, as a live run could have.
+
+**Reference:** Zarattini, Pagani and Barbon, the paper `trend_ensemble`
+follows, which picks its coins by trailing liquidity; this checks Kestrel's
+result, not a new idea.
+
+**Data:** Kraken's OHLCVT archive (the file already used, kept outside the
+repository), every daily file `<BASE>USD_1440.csv`: 760 of them, to Sep 30
+2026. Each row is time, open, high, low, close, volume in the base asset,
+trade count; imported with the daily import's checks.
+
+**Excluded from the list,** by name: fiat (AUD, EUR, GBP); stablecoins and
+fiat tokens (AUDX, AUSD, BRL1, DAI, EURC, EUROP, EURQ, EURR, EURT, MIM,
+MXNB, OUSD, PYUSD, QCAD, RLUSD, TGBP, TUSD, USAT, USD1, USDC, USDD, USDE,
+USDG, USDGO, USDPT, USDQ, USDR, USDS, USDSM, USDT, USDUC, UST); pairs quoted
+in PYUSD (ETHPY, XBTPY); wrapped and staked copies (WBTC, TBTC, CMETH,
+LSETH, LSSOL, METH, MSOL, JITOSOL); gold and commodity tokens (PAXG, XAUT,
+XU3O8). And by rule, for any other name, within each ranking window: a pair
+whose close is between 0.95 and 1.05 USD on 90% of its days (a stablecoin),
+or whose daily returns correlate above 0.98 with XBT, ETH or SOL (a wrapped
+or staked copy).
+
+**The list:** on the first day of each quarter (Jan, Apr, Jul, Oct), the
+eligible pairs ranked by their median daily dollar volume (close times
+volume) over the 90 days before. A pair needs 60 bars in those 90 days and
+90 bars in all (`vol_bars`). The top 11 are the list for the quarter,
+the same count as the paper runs; 20 is reported beside it, not judged.
+When fewer than 11 qualify (most of 2015–2016), the empty slots sit in
+cash.
+
+**The strategy:** `trend_ensemble` at the paper's defaults (`lookbacks =
+[5, 10, 20, 30, 60, 90, 150, 250, 360]`, `vol_bars = 90`, `target_vol =
+0.25`, `max_weight = 1`, `rebalance_threshold = 0.2`, `invest_fraction =
+0.95`), each of 11 slots taking `0.95 / 11` of equity as in Kestrel. A
+coin's models run on all its bars, as a run warmed up on history would; it
+is held only while it is on the list. A coin that leaves the list is sold
+at the next price after the ranking day's close. A held coin with no bar
+for 7 days (a halt or a delisting) is sold at its last close on the eighth
+day, and its models restart as Kestrel's do after a gap. Daily bars, filled
+at the next price after each close.
+
+**Run as a script,** since `trend_ensemble` cannot change its symbols
+during a run. Before it is trusted, it runs the fixed lists and must match
+Kestrel's backtests of them (`--bars-from-database`): daily returns
+correlated 0.99 or more and the return a year within 1 point, in each
+period. The fixed lists: the eleven of [Crypto on Kraken,
+2015–2021](#crypto-on-kraken-20152021-planned-nov-24-2026-run-nov-25) for A
+and B, and run 69's eleven (ADA, BNB, BTC, DOGE, ETH, LINK, LTC, NEAR, SOL,
+XRP, ZEC against USD) for C.
+
+**Bad bars:** every pair that enters the top 20 in any quarter is imported
+into the database as `kraken` `1d` bars, scanned with
+`scripts/scan_bad_bars.sh` and flagged by the rules of
+`scripts/bar_flags.sql` before any run. Bars flagged bad are left out of
+signals and fills.
+
+**Periods and costs:** **A**, 2015–2017; **B**, 2018–2021; **C**, Jan 1
+2022 – Sep 30 2026. Bars before each period are warm-up. 10 bps a side (5
+fee, 5 slippage) and 35 bps (30 and 5).
+
+**Benchmarks:** BTC and cash at the strategy's realized volatility in each
+period (judged); the fixed list's ensemble (reported); the quarter's 11
+coins held equally, at the strategy's volatility (reported).
+
+**Measures:** the return a year, Sharpe (daily, 365 days), worst fall,
+volatility, the share of each coin in the profit, the share of time in each
+coin, and how many of the quarter's coins were on the fixed list.
+
+**Pass:** the ensemble on the chosen list has a higher Sharpe than BTC and
+cash at its volatility in each of A, B and C, at 10 bps and at 35 bps; and
+still at 10 bps in each period with the coin that made it the most removed
+from the list (the next-ranked takes its place). A pass keeps the case
+for `trend_ensemble`, and a live list is then chosen by this rule. A fail
+means its results depend on the coins picked, and the plan to fund it is
+reconsidered.
+
+**Seen before:** the fixed lists over all three periods. No run has used a
+list chosen by a rule, or most of these coins.
+
+### Market intraday momentum on eight ETFs (planned Dec 12 2026)
+
+Does a day's return so far predict its last half hour? The 181-day check in
+[Intraday momentum](#intraday-momentum) was too short to say. Eight years
+of 1-minute bars are now stored.
+
+**References:** Gao, Han, Li and Zhou, "Market Intraday Momentum" (Journal
+of Financial Economics, 2018): the first half hour's return (from the
+previous close to 10:00) predicts the last half hour's (15:30–16:00) on
+SPY. Baltussen, Da, Lammers and Martens, "Hedging Demand and Market Intraday
+Momentum" (Journal of Financial Economics, 2021): the return from the
+previous close to 30 minutes before the close predicts the last half hour,
+across equity, bond and commodity futures.
+
+**Data:** venue `databento` (XNAS.ITCH, Nasdaq's own trades), 1-minute
+bars, regular hours, May 1 2018 – Oct 30 2026, for SPY, QQQ, IWM, DIA, XLK,
+SMH, GLD and TLT (about 2,130 sessions each). Sessions whose last bar is
+before 15:59 (half days) are left out, as is each symbol's first session.
+**H1** is May 2018 – Dec 2022 and **H2** Jan 2023 – Oct 2026, as in the
+Session VWAP test.
+
+**Prices:** a time's price is the close of the last bar at or before the
+minute before it (10:00 is the 09:59 bar's close), within 5 minutes;
+without one, the day is skipped for that symbol and counted. The previous
+close is the previous session's 15:59 bar.
+
+**Signals:** **S1** (Gao et al.): previous close to 10:00. **S2**
+(Baltussen et al.): previous close to 15:30.
+
+**Trade:** at 15:30, buy if the signal is above zero; sell at **E1**,
+15:55, when Kestrel's session-closing hook fires (judged), or at **E2**,
+16:00 (reported). Long and short on the signal's sign is reported too;
+live venues here do not short. Costs 1 bps a side (judged); 0 and 2 bps
+reported. Median recorded Schwab spreads are 0.40 bps on SPY and 1.6–2.3
+on sector ETFs, so 1 bps a side is about half the spread on most of these.
+
+**Measures:** the account gives each ETF an eighth of its capital: its
+daily return is the average of the eight (zero for one not traded), with t
+over days. Also each ETF's average a trade, t and trade count, by half and
+by group (SPY, QQQ, IWM, DIA; XLK, SMH; GLD, TLT); the gross average
+15:30–15:55 return on days the signal is above zero, beside the same on
+every day.
+
+**Pass:** for S1 or S2, long only, E1, at 1 bps: the account's average
+daily return above zero with t ≥ 2.24 (two signals, 5%, Bonferroni) over
+the whole period, and above zero in each of H1 and H2. A pass would need a
+time-of-day entry in Kestrel and goes to paper first.
+
+**Seen before:** SPY, QQQ and IWM's bars over these years, in the Session
+VWAP and noise-area tests, but not these signals. S1 on SPY and QQQ on 30m
+bars, Feb–Nov 2026: inside H2, and it is reported with and without those
+days.
+
+### A leveraged S&P fund held over SPY's 200-day average (planned Dec 12 2026)
+
+**Reference:** Gayed and Bilello, "Leverage for the Long Run" (2016
+Charles H. Dow Award): hold the S&P 500 at 2× or 3× daily leverage while it
+closes above its 200-day moving average, and T-bills otherwise; leverage
+hurts most in falling, choppy markets, which the rule mostly sits out.
+
+**Data:** SPY's Schwab daily bars (Jan 1999 – Nov 2026; price only, split-
+adjusted); SPY's dividends by ex-date, from State Street's distribution
+history (if it cannot be fetched, the annual yield spread over the days,
+as the Nov 28 check did, and noted); 3-month T-bill rates (FRED `DTB3`).
+SSO (from Jun 2006) and UPRO (from Jun 2009) daily bars from Schwab, to
+check the simulation.
+
+**The simulated fund:** day t's return is `L·r − (L − 1)·(b + s) − e`,
+with `r` SPY's return with dividends, `b` the T-bill rate for a day, `s`
+a financing spread and `e` the expense ratio (0.90% a year), all per day
+(252 a year). `s` is the one free number: picked from 0, 0.25, 0.50, 0.75
+and 1.00% a year as the one whose simulated 2× best matches SSO's actual
+return a year over Jul 2006 – Nov 2026, then fixed. The check: daily
+returns correlated 0.99 or more with SSO, and the return a year within 1
+point of SSO's and of UPRO's (3×, Jul 2009 – Nov 2026). Schwab's bars leave
+out the funds' own small distributions; that is noted, not adjusted.
+
+**The rule:** at each close, SPY (its price) above its 200-day simple
+average means hold the fund from the next day's close; below means T-bills
+from the next day's close. Switching costs 2 bps a side. Judged at 2×; 3×
+and 1× (SPY itself) are reported.
+
+**Periods:** **P1**, Jan 3 2000 – Dec 31 2015 (inside the paper's sample),
+and **P2**, Jan 4 2016 – Nov 30 2026 (after it). 1999 is warm-up.
+
+**Benchmark:** the same simulated 2× fund and T-bills in the fixed mix
+that matches the rule's realized volatility in that period, rebalanced
+daily: the fund held without timing, at the same risk. 2× timed runs
+hotter than plain SPY, so SPY alone would be no fair match.
+
+**Measures:** the return a year, Sharpe over T-bills (daily, 252 days),
+worst fall, volatility, time in the fund, switches a year, and the paired
+20-day block bootstrap p of the Sharpe difference over P1 and P2 together.
+
+**Pass:** at 2×, a higher Sharpe than the benchmark in each of P1 and P2,
+with a worst fall no deeper than the benchmark's in each. Every gain would
+be short-term for tax in a taxable account; that is noted, not modelled. A
+pass would need two changes in Kestrel (a signal from one symbol traded on
+another, and T-bill interest on idle cash) and goes to paper first.
+
+**Seen before:** SPY's daily bars, in many tests here; no rule on its
+200-day average, and no leveraged fund.
 
 ## Pre-registered tests
 
