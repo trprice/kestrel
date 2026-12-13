@@ -23,101 +23,10 @@ Unless a test says otherwise:
 
 ## Upcoming tests
 
-A new test is written here in full, with its data, settings and pass
-rules, and pushed before it runs; once it has run, its results are added
-and it moves to [Pre-registered tests](#pre-registered-tests).
-
-These come from a list of published ideas drawn up by Claude,
-reviewed by Gemini against the code and the stored data, and adjusted. Each
-is a script screen: nothing is built in Kestrel unless one passes. Each
-script reads downloaded or exported data with `python3 -I`, from its own
-directory.
-
-### Trend ensemble on a coin list chosen each quarter (planned Dec 12 2026)
-
-Every `trend_ensemble` result on crypto used a list of coins picked by
-hand: the large Kraken USD pairs of 2015–2018 for 2015–2021, and today's
-large Binance.US pairs (run 59's eleven) for 2022–2026. A list picked
-knowing which coins survived can flatter the strategy, and ZEC alone
-carried much of 2025–2026. Here the list is chosen by a rule, each quarter,
-from what was liquid on Kraken at the time, as a live run could have.
-
-**Reference:** Zarattini, Pagani and Barbon, the paper `trend_ensemble`
-follows, which picks its coins by trailing liquidity; this checks Kestrel's
-result, not a new idea.
-
-**Data:** Kraken's OHLCVT archive (the file already used, kept outside the
-repository), every daily file `<BASE>USD_1440.csv`: 760 of them, to Sep 30
-2026. Each row is time, open, high, low, close, volume in the base asset,
-trade count; imported with the daily import's checks.
-
-**Excluded from the list,** by name: fiat (AUD, EUR, GBP); stablecoins and
-fiat tokens (AUDX, AUSD, BRL1, DAI, EURC, EUROP, EURQ, EURR, EURT, MIM,
-MXNB, OUSD, PYUSD, QCAD, RLUSD, TGBP, TUSD, USAT, USD1, USDC, USDD, USDE,
-USDG, USDGO, USDPT, USDQ, USDR, USDS, USDSM, USDT, USDUC, UST); pairs quoted
-in PYUSD (ETHPY, XBTPY); wrapped and staked copies (WBTC, TBTC, CMETH,
-LSETH, LSSOL, METH, MSOL, JITOSOL); gold and commodity tokens (PAXG, XAUT,
-XU3O8). And by rule, for any other name, within each ranking window: a pair
-whose close is between 0.95 and 1.05 USD on 90% of its days (a stablecoin),
-or whose daily returns correlate above 0.98 with XBT, ETH or SOL (a wrapped
-or staked copy).
-
-**The list:** on the first day of each quarter (Jan, Apr, Jul, Oct), the
-eligible pairs ranked by their median daily dollar volume (close times
-volume) over the 90 days before. A pair needs 60 bars in those 90 days and
-90 bars in all (`vol_bars`). The top 11 are the list for the quarter,
-the same count as the paper runs; 20 is reported beside it, not judged.
-When fewer than 11 qualify (most of 2015–2016), the empty slots sit in
-cash.
-
-**The strategy:** `trend_ensemble` at the paper's defaults (`lookbacks =
-[5, 10, 20, 30, 60, 90, 150, 250, 360]`, `vol_bars = 90`, `target_vol =
-0.25`, `max_weight = 1`, `rebalance_threshold = 0.2`, `invest_fraction =
-0.95`), each of 11 slots taking `0.95 / 11` of equity as in Kestrel. A
-coin's models run on all its bars, as a run warmed up on history would; it
-is held only while it is on the list. A coin that leaves the list is sold
-at the next price after the ranking day's close. A held coin with no bar
-for 7 days (a halt or a delisting) is sold at its last close on the eighth
-day, and its models restart as Kestrel's do after a gap. Daily bars, filled
-at the next price after each close.
-
-**Run as a script,** since `trend_ensemble` cannot change its symbols
-during a run. Before it is trusted, it runs the fixed lists and must match
-Kestrel's backtests of them (`--bars-from-database`): daily returns
-correlated 0.99 or more and the return a year within 1 point, in each
-period. The fixed lists: the eleven of [Crypto on Kraken,
-2015–2021](#crypto-on-kraken-20152021-planned-nov-24-2026-run-nov-25) for A
-and B, and run 69's eleven (ADA, BNB, BTC, DOGE, ETH, LINK, LTC, NEAR, SOL,
-XRP, ZEC against USD) for C.
-
-**Bad bars:** every pair that enters the top 20 in any quarter is imported
-into the database as `kraken` `1d` bars, scanned with
-`scripts/scan_bad_bars.sh` and flagged by the rules of
-`scripts/bar_flags.sql` before any run. Bars flagged bad are left out of
-signals and fills.
-
-**Periods and costs:** **A**, 2015–2017; **B**, 2018–2021; **C**, Jan 1
-2022 – Sep 30 2026. Bars before each period are warm-up. 10 bps a side (5
-fee, 5 slippage) and 35 bps (30 and 5).
-
-**Benchmarks:** BTC and cash at the strategy's realized volatility in each
-period (judged); the fixed list's ensemble (reported); the quarter's 11
-coins held equally, at the strategy's volatility (reported).
-
-**Measures:** the return a year, Sharpe (daily, 365 days), worst fall,
-volatility, the share of each coin in the profit, the share of time in each
-coin, and how many of the quarter's coins were on the fixed list.
-
-**Pass:** the ensemble on the chosen list has a higher Sharpe than BTC and
-cash at its volatility in each of A, B and C, at 10 bps and at 35 bps; and
-still at 10 bps in each period with the coin that made it the most removed
-from the list (the next-ranked takes its place). A pass keeps the case
-for `trend_ensemble`, and a live list is then chosen by this rule. A fail
-means its results depend on the coins picked, and the plan to fund it is
-reconsidered.
-
-**Seen before:** the fixed lists over all three periods. No run has used a
-list chosen by a rule, or most of these coins.
+None planned (Dec 13 2026). A new test is written here in full, with its
+data, settings and pass rules, and pushed before it runs; once it has run,
+its results are added and it moves to [Pre-registered
+tests](#pre-registered-tests).
 
 ## Pre-registered tests
 
@@ -2639,6 +2548,152 @@ cash). Since P2's lead is within noise and the same timing works at 1×,
 neither is built yet: the evidence is that SPY's 200-day average cuts the
 worst falls, not that leverage adds return over the same risk.
 
+### Trend ensemble on a coin list chosen each quarter (planned Dec 12 2026, run Dec 13)
+
+From a list of published ideas drawn up by Claude and reviewed by Gemini;
+a script screen.
+
+Every `trend_ensemble` result on crypto used a list of coins picked by
+hand: the large Kraken USD pairs of 2015–2018 for 2015–2021, and today's
+large Binance.US pairs (run 59's eleven) for 2022–2026. A list picked
+knowing which coins survived can flatter the strategy, and ZEC alone
+carried much of 2025–2026. Here the list is chosen by a rule, each quarter,
+from what was liquid on Kraken at the time, as a live run could have.
+
+**Reference:** Zarattini, Pagani and Barbon, the paper `trend_ensemble`
+follows, which picks its coins by trailing liquidity; this checks Kestrel's
+result, not a new idea.
+
+**Data:** Kraken's OHLCVT archive (the file already used, kept outside the
+repository), every daily file `<BASE>USD_1440.csv`: 760 of them, to Sep 30
+2026. Each row is time, open, high, low, close, volume in the base asset,
+trade count; imported with the daily import's checks.
+
+**Excluded from the list,** by name: fiat (AUD, EUR, GBP); stablecoins and
+fiat tokens (AUDX, AUSD, BRL1, DAI, EURC, EUROP, EURQ, EURR, EURT, MIM,
+MXNB, OUSD, PYUSD, QCAD, RLUSD, TGBP, TUSD, USAT, USD1, USDC, USDD, USDE,
+USDG, USDGO, USDPT, USDQ, USDR, USDS, USDSM, USDT, USDUC, UST); pairs quoted
+in PYUSD (ETHPY, XBTPY); wrapped and staked copies (WBTC, TBTC, CMETH,
+LSETH, LSSOL, METH, MSOL, JITOSOL); gold and commodity tokens (PAXG, XAUT,
+XU3O8). And by rule, for any other name, within each ranking window: a pair
+whose close is between 0.95 and 1.05 USD on 90% of its days (a stablecoin),
+or whose daily returns correlate above 0.98 with XBT, ETH or SOL (a wrapped
+or staked copy).
+
+**The list:** on the first day of each quarter (Jan, Apr, Jul, Oct), the
+eligible pairs ranked by their median daily dollar volume (close times
+volume) over the 90 days before. A pair needs 60 bars in those 90 days and
+90 bars in all (`vol_bars`). The top 11 are the list for the quarter,
+the same count as the paper runs; 20 is reported beside it, not judged.
+When fewer than 11 qualify (most of 2015–2016), the empty slots sit in
+cash.
+
+**The strategy:** `trend_ensemble` at the paper's defaults (`lookbacks =
+[5, 10, 20, 30, 60, 90, 150, 250, 360]`, `vol_bars = 90`, `target_vol =
+0.25`, `max_weight = 1`, `rebalance_threshold = 0.2`, `invest_fraction =
+0.95`), each of 11 slots taking `0.95 / 11` of equity as in Kestrel. A
+coin's models run on all its bars, as a run warmed up on history would; it
+is held only while it is on the list. A coin that leaves the list is sold
+at the next price after the ranking day's close. A held coin with no bar
+for 7 days (a halt or a delisting) is sold at its last close on the eighth
+day, and its models restart as Kestrel's do after a gap. Daily bars, filled
+at the next price after each close.
+
+**Run as a script,** since `trend_ensemble` cannot change its symbols
+during a run. Before it is trusted, it runs the fixed lists and must match
+Kestrel's backtests of them (`--bars-from-database`): daily returns
+correlated 0.99 or more and the return a year within 1 point, in each
+period. The fixed lists: the eleven of [Crypto on Kraken,
+2015–2021](#crypto-on-kraken-20152021-planned-nov-24-2026-run-nov-25) for A
+and B, and run 69's eleven (ADA, BNB, BTC, DOGE, ETH, LINK, LTC, NEAR, SOL,
+XRP, ZEC against USD) for C.
+
+**Bad bars:** every pair that enters the top 20 in any quarter is imported
+into the database as `kraken` `1d` bars, scanned with
+`scripts/scan_bad_bars.sh` and flagged by the rules of
+`scripts/bar_flags.sql` before any run. Bars flagged bad are left out of
+signals and fills.
+
+**Periods and costs:** **A**, 2015–2017; **B**, 2018–2021; **C**, Jan 1
+2022 – Sep 30 2026. Bars before each period are warm-up. 10 bps a side (5
+fee, 5 slippage) and 35 bps (30 and 5).
+
+**Benchmarks:** BTC and cash at the strategy's realized volatility in each
+period (judged); the fixed list's ensemble (reported); the quarter's 11
+coins held equally, at the strategy's volatility (reported).
+
+**Measures:** the return a year, Sharpe (daily, 365 days), worst fall,
+volatility, the share of each coin in the profit, the share of time in each
+coin, and how many of the quarter's coins were on the fixed list.
+
+**Pass:** the ensemble on the chosen list has a higher Sharpe than BTC and
+cash at its volatility in each of A, B and C, at 10 bps and at 35 bps; and
+still at 10 bps in each period with the coin that made it the most removed
+from the list (the next-ranked takes its place). A pass keeps the case
+for `trend_ensemble`, and a live list is then chosen by this rule. A fail
+means its results depend on the coins picked, and the plan to fund it is
+reconsidered.
+
+**Seen before:** the fixed lists over all three periods. No run has used a
+list chosen by a rule, or most of these coins.
+
+**Found while running (Dec 13 2026):**
+- **The archive** has numbers in `2E+2` form (FLY) as well as `8.972e-05`;
+  both are read. 712 pairs remain after the named exclusions. The rules
+  caught three more stablecoins (CASH, FIDD, FRNT) and ANT in Apr 2024,
+  when it was redeemable for a fixed amount of ETH (correlation 0.992).
+- **80 pairs** make a top 20 in some quarter. Their daily bars were
+  imported (104,396 new; the 52,000 already stored matched the archive
+  exactly) and scanned: 43 wicks, most of them Oct 10 2025's market-wide
+  liquidation lows, and no bad bars. They are flagged in
+  `scripts/bar_flags.sql`, and the rescan finds nothing unflagged.
+- **The lists are thin in A:** 1 coin (BTC) in 2015, 4 at the start of
+  2017 and 8 by its end, every one of them on the fixed list. A coin needs
+  90 bars before it can be ranked, so ZEC and REP join a quarter later
+  than on the fixed list. B starts with 9 and has 11 from Jul 2018.
+- **C's fixed list** (run 69's eleven) has Kraken's BNB/USD only from Apr
+  2025, so BNB joins late there; the list was run as it stands.
+- **The replication passes:** on the fixed lists at 10 bps, the script's
+  daily returns correlate 0.9999, 0.9990 and 1.0000 with Kestrel's
+  backtests in A, B and C, and its return a year is within 0.00, +0.21 and
+  +0.03 points (A +56.3% in both, as in [Crypto on Kraken,
+  2015–2021](#crypto-on-kraken-20152021-planned-nov-24-2026-run-nov-25)).
+  Buys wait for the sells and fill at the same open, as Kestrel's daily
+  backtest does.
+
+**Results (Dec 13 2026).** One run, nothing changed after. Sharpe (daily,
+365 days), and in brackets the return a year and worst fall:
+
+| Period | Chosen list, 10 bps | 35 bps | BTC and cash, same volatility | Without the top coin (10 bps) | Fixed list (10 bps) | The 11 held equally, same volatility | Top 20 (reported) |
+|---|---|---|---|---|---|---|---|
+| A, 2015–2017 | **2.92** (+13.8%, −2.7%) | 2.85 | 2.04 (+9.4%, −3.3%) | 2.49 without BTC | 2.71 (+16.0%, −4.9%) | 2.50 | 2.92 |
+| B, 2018–2021 | **1.14** (+9.5%, −7.1%) | 1.05 | 0.79 (+6.4%, −13.8%) | 1.01 without ETH | 1.07 (+9.1%, −7.5%) | 0.63 | 1.13 |
+| C, 2022 – Sep 2026 | **0.65** (+4.3%, −10.5%) | 0.487 | 0.486 (+3.2%, −12.3%) | **0.46** without SOL | 0.99 (+7.0%, −7.1%) | 0.09 | 0.58 |
+
+**Fails,** on one condition: in C without SOL, its most profitable coin,
+the ensemble's Sharpe is 0.46 against 0.49 for BTC and cash. Every other
+condition passes, and at 35 bps C is level with BTC and cash (0.487
+against 0.486).
+- **The hand-picked list flattered 2022–2026:** Sharpe 0.99 and +7.0% a
+  year on run 69's eleven, 0.65 and +4.3% on the list a live run could have
+  chosen. ZEC, which carried 2025–2026, is on the chosen list only from
+  Jan 2026, after its late-2025 rise. The lists share 6–8 of their 11 coins with run 69's.
+- **2015–2021 holds up:** ahead of BTC and cash in A and B at both costs and
+  without the top coin, and a little ahead of the fixed lists (B 1.14
+  against 1.07), so those years were not flattered by the coins picked.
+- **It still beats holding the same coins:** in C the quarter's eleven held
+  equally at the same volatility made +0.4% a year (Sharpe 0.09), against
+  the ensemble's +4.3%. The trend rule adds something; what is gone since
+  2022 is most of its lead over BTC.
+- **Spread wider:** no coin made more than a quarter of C's profit (SOL
+  +5,234 USD, XRP +4,402, BTC +3,547, DOGE +3,391, ADA +3,380); LTC (−1,596),
+  DOT and FARTCOIN lost most.
+
+As the plan says, this reopens the plan to fund `trend_ensemble`: its
+2022–2026 edge over BTC and cash on a list chosen without hindsight is
+small (0.65 against 0.49), gone at Kraken's retail taker fee, and gone
+without one coin. Paper runs 59, 60 and 69 go on, as forward tests.
+
 ## Summary
 
 | Strategy | Market | Verdict |
@@ -2680,6 +2735,7 @@ worst falls, not that leverage adds return over the same risk.
 | 10-day breakout on Kraken's 1-hour fills, and on ADA, LINK, DOGE and SOL before 2022 (pre-registered) | Kraken A8 2015–2017 and 11 pairs 2018–2021, 1-hour fills | Passes: +2.04% (t = 3.17) and +0.62% (t = 2.21) a trade over drift, within 0.07 points of the daily walk; the unseen pairs +3.26% (t = 1.85, 239 trades), mostly DOGE; still fails at 35 bps in 2018–2021 |
 | Market intraday momentum (Gao et al., Baltussen et al.; pre-registered) | SPY, QQQ, IWM, DIA, XLK, SMH, GLD and TLT, 1m, May 2018 – Oct 2026 | Fails: long only, the eight-ETF account makes +0.02 (from 10:00) and +0.29 (from 15:30) bps a day before costs, t < 1, and −1.06 and −0.79 at 1 bps a side (t = −3.48, −2.57). Long and short from 15:30 worked in 2018–2022 (+2.58 bps a day to 16:00, t = 2.94) and has reversed since 2023 |
 | Leveraged S&P fund over SPY's 200-day average (Gayed and Bilello; pre-registered) | SPY daily with dividends and T-bills, a simulated 2× fund checked against SSO and UPRO, 2000–2015 and 2016–Nov 2026 | Passes as written, only just: Sharpe 0.224 against 0.163 and a −41% against −60% worst fall in 2000–2015, but 0.661 against 0.657 since 2016 (p = 0.37 over both). The same timing does as well at 1×: the edge is the 200-day average, not the leverage. Not built |
+| `trend_ensemble` on a coin list chosen each quarter (top 11 Kraken USD pairs by median dollar volume; pre-registered) | Kraken daily, 2015–2017, 2018–2021, 2022 – Sep 2026 | Fails: ahead of BTC and cash in all three periods (Sharpe 2.92, 1.14, 0.65 against 2.04, 0.79, 0.49), but in 2022–2026 only level at 35 bps and behind without SOL (0.46). The hand-picked list flattered 2022–2026 (0.99); 2015–2021 holds up |
 
 ## Market maker (ZEC/USDT)
 
