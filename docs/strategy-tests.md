@@ -23,10 +23,93 @@ Unless a test says otherwise:
 
 ## Upcoming tests
 
-None planned (Dec 13 2026). A new test is written here in full, with its
-data, settings and pass rules, and pushed before it runs; once it has run,
-its results are added and it moves to [Pre-registered
-tests](#pre-registered-tests).
+A new test is written here in full, with its data, settings and pass
+rules, and pushed before it runs; once it has run, its results are added
+and it moves to [Pre-registered tests](#pre-registered-tests).
+
+### The 200-day average on 16 ETFs, and a volatility-managed SPY (planned Dec 13 2026)
+
+A follow-up to [the leveraged S&P
+test](#a-leveraged-sp-fund-held-over-spys-200-day-average-planned-dec-12-2026-run-dec-13),
+which passed only just, with its gain in 2000–2002 and 2008. Two
+questions: does the same rule help on other equity and asset ETFs, and
+does sizing by recent volatility, the other published way to cut
+exposure in falls, do better on SPY? A script screen, reusing that test's
+script, T-bills and timing.
+
+**References:** Zakamulin (SSRN 2677212; *J. Asset Management* 2014): out
+of sample, moving-average timing beats holding mostly through severe bear
+markets, and only marginally after costs. Han, Yang and Zhou (*JFQA*
+2013): moving-average timing pays more on more volatile portfolios.
+Moreira and Muir, "Volatility-Managed Portfolios" (*J. Finance* 2017):
+market exposure scaled by the inverse of last month's realized variance
+raised the market's Sharpe by about a quarter; Cederburg et al. (*JFE*
+2020) found the gain in only about half of 103 portfolios.
+
+**Data:** Schwab daily closes, weekdays only (the stored flags are on
+highs and lows, not closes; closes are used as they are). Dividends by
+ex-date from Yahoo's dividend history, as for SPY; any fund for which it
+cannot be fetched is run on price alone and noted. 3-month T-bill rates
+(FRED `DTB3`), the last rate published before each day, 252 days a year.
+Data ends Nov 30 2026.
+
+**Periods:** **P1**, Jan 3 2000 – Dec 31 2015, and **P2**, Jan 4 2016 –
+Nov 30 2026, as before. A fund's P1 starts at its 202nd bar if that is
+later (IWM, EFA, TLT, EEM, GLD; and XLB, XLI, XLP, XLY if their bars start
+late).
+
+**Part A: SPY's rule on 16 other ETFs.**
+- **Funds:** QQQ, DIA, IWM; the nine original sector SPDRs (XLB, XLE,
+  XLF, XLI, XLK, XLP, XLU, XLV, XLY; XLB, XLI, XLP and XLY fetched from
+  Schwab for this test); EFA, EEM; TLT and GLD. SPY is left out (it was
+  the last test).
+- **The rule,** per fund, unchanged from SPY's: at each close, the fund
+  above its own 200-day simple average means hold it from the next day's
+  close, else T-bills from the next day's close; 2 bps a switch.
+- **Benchmark,** per fund and period: the fund and T-bills in the fixed
+  mix with the rule's realized volatility, rebalanced daily.
+- **Pooled:** each day, the average return of the funds running that day,
+  the rules against their benchmarks (both sides with the same funds).
+- **Pass:** the rule's Sharpe (over T-bills) above its benchmark's for at
+  least 9 of the 16 funds in P1 and in P2 separately; and pooled, a higher
+  Sharpe in each period, a worst fall no deeper in each, and the paired
+  20-day block bootstrap p ≤ 0.05 over P1 and P2 together (the share of
+  2,000 resamples in which the rule's Sharpe is at or below the
+  benchmark's).
+- **Reported, not judged:** the 18 single stocks with bars from 2015
+  (AAPL, AMD, AMZN, BA, DIS, F, GOOGL, INTC, KHC, META, MMM, MSFT, NKE,
+  NVDA, PFE, T, TSLA, VZ), in P2 from their 202nd bar, the same way; and
+  each fund's worst fall against its benchmark's.
+
+**Part B: a volatility-managed SPY.**
+- **The weight:** at the last close of each month, `w = min(1, (0.16 /
+  σ)²)`, with `σ` SPY's realized volatility over that month's last 21
+  daily returns (with dividends, the sample deviation × √252); 0.16 is
+  roughly SPY's long-run volatility, fixed here, not fitted. `w` of the
+  account goes into SPY from that close, the rest in T-bills; the two
+  drift until the next month's end. Trades cost 2 bps of the amount
+  traded.
+- **Judged (B1):** that rule alone, against SPY and T-bills in the fixed
+  mix with its realized volatility, per period.
+- **Pass:** a higher Sharpe than the benchmark in both P1 and P2, a worst
+  fall no deeper in each, and the bootstrap p ≤ 0.05 over both.
+- **Reported:** B2, the same with the cap at 2 instead of 1, borrowing
+  above 1 at T-bills plus 1.00% a year (the spread fitted to SSO in the
+  last test); B3, B1's weight only while SPY is above its 200-day average
+  (T-bills otherwise, the average checked each close as in Part A),
+  against its own benchmark and against the 200-day rule alone; and B1
+  with the weight `0.16 / σ` (volatility rather than variance).
+
+**Seen before:** the 200-day rule on SPY (Dec 13). GTAA-5 used a 10-month
+average on SPY, EFA, EEM, IEF and GLD, and lost to holding in 2023–2026.
+The trend ensemble ran on 13 ETFs (2003–2026). Volatility-targeted sizing
+was tested on the Turtle on 10 ETFs, not on SPY. The sector SPDRs other
+than XLE, XLF, XLK, XLU and XLV have not been used here.
+
+**If it passes:** Part A would back the rule as a way to cut falls on
+equity funds, for a paper run beside the SPY rule; Part B would go to
+Kestrel as a sizing option (monthly, from realized variance). T-bill
+interest on idle cash is needed in Kestrel for either.
 
 ## Pre-registered tests
 
