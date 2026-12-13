@@ -23,79 +23,10 @@ Unless a test says otherwise:
 
 ## Upcoming tests
 
-### Funding rates as a filter on `trend_ensemble` (planned Dec 13 2026)
-
-A perpetual future pays a funding rate between longs and shorts, set so
-its price stays near spot; when buyers crowd in with leverage, funding
-runs high, and crowded rallies are said to end in sharp falls. The
-ensemble buys rallies. Does it do better if it steps aside from a coin
-while that coin's funding is unusually high? A script screen, on spot;
-no perpetual is traded.
-
-**Data:**
-- **Prices and lists:** as in [Three crypto
-  tests](#three-crypto-tests-a-rebalanced-mix-interest-on-cash-and-weekly-reversal-planned-and-run-dec-13-2026):
-  Kraken's daily bars to Sep 30 2026, the bars flagged bad left out, and
-  the quarterly top-11 lists.
-- **Funding:** Binance's public archive of its USDT-margined perpetuals
-  (`data.binance.vision`, monthly files of every funding payment, mostly
-  each 8 hours), for each of the 41 coins on the lists from Apr 2020
-  (BTC as BTCUSDT, DOGE as DOGEUSDT; coins Binance lists in thousands,
-  such as PEPE, under their `1000` names). A downloaded file: read with
-  the untrusted-file handling. A coin with no Binance perpetual is never
-  filtered, and the share of held coin-days with funding is reported.
-
-**The signal:** at each daily close (00:00 UTC), a coin's average
-funding rate over the 7 days before it (payments stamped before the
-close). It is **high** when above the 90th percentile of the same
-7-day average at the coin's daily closes over the 365 days before; a coin
-needs 180 such values before it can be high.
-
-**The strategy:** `trend_ensemble` on the quarter's list, as in the
-quarterly-list test (the defaults, 11 slots, `0.95 / 11` each), with one
-change: while a coin's funding is high, its target weight is 0, so a
-holding is sold at the next open and no buy is made; when funding falls
-back, the models' count sets the weight again, as usual.
-
-**Periods:** **B'**, Apr 1 2020 – Dec 31 2021 (the archive's BTC history
-begins Sep 2019; the first six months build the percentile), and **C**,
-Jan 1 2022 – Sep 30 2026. Bars before each period are warm-up. 10 bps a
-side, and 35 bps reported.
-
-**Benchmark (judged):** the same ensemble without the filter, on the same
-list and costs. BTC and cash at the filtered strategy's volatility is
-reported.
-
-**Pass:** a higher Sharpe than the unfiltered ensemble in each of B' and C
-at 10 bps; a worst fall no deeper in each; and p ≤ 0.05 by the paired
-bootstrap (20-day blocks, 2,000 resamples, seed 20261213) over B' and C
-stacked. A pass would mean a funding feed is worth adding to Kestrel; the
-live feed would come from Kraken Futures, and would first be checked
-against Binance's.
-
-**Reported:**
-- **The idea itself:** over every coin-day with funding in B' and C, the
-  coin's next 7-day return less the quarter's 11 held equally, for days
-  when its funding is high against all other days; the t from the
-  non-overlapping Sundays only.
-- **A milder rule:** while funding is high, no buys, but holdings are
-  kept.
-- **An absolute line:** high when the 7-day average is above 0.03% per
-  8 hours (about 33% a year) instead of the percentile.
-- **How often** each coin is high, and the trades it changed.
-- **Kraken against Binance:** for BTC, ETH and SOL, the correlation of
-  the daily average funding (Kraken's hourly rates on its `PF_` linear
-  perpetuals, scaled to 8 hours) over the year both cover (Dec 10 2025 –
-  Sep 30 2026), and the share of days the 90th-percentile rule would
-  agree, judged on Binance's history for both.
-
-**Expected:** high funding mostly comes during strong rallies, which is
-when the ensemble earns its money; stepping aside may cut more gains than
-falls. A fail is more likely than a pass.
-
-**Seen before:** the ensemble's results on these lists. No funding data
-has been looked at, beyond two files fetched to check access (Binance's
-BTCUSDT for Jan 2020, and Kraken's BTC history list).
+None planned (Dec 13 2026). A new test is written here in full, with its
+data, settings and pass rules, and pushed before it runs; once it has run,
+its results are added and it moves to [Pre-registered
+tests](#pre-registered-tests).
 
 ## Pre-registered tests
 
@@ -3568,6 +3499,129 @@ and BTC and cash in both periods, p = 0.92.
   cash in both, as `momentum_rotation` was. Neither end of the week's
   ranking is worth trading; BTC held at the same risk beat both.
 
+### Funding rates as a filter on `trend_ensemble` (planned and run Dec 13 2026)
+
+A perpetual future pays a funding rate between longs and shorts, set so
+its price stays near spot; when buyers crowd in with leverage, funding
+runs high, and crowded rallies are said to end in sharp falls. The
+ensemble buys rallies. Does it do better if it steps aside from a coin
+while that coin's funding is unusually high? A script screen, on spot;
+no perpetual is traded.
+
+**Data:**
+- **Prices and lists:** as in [Three crypto
+  tests](#three-crypto-tests-a-rebalanced-mix-interest-on-cash-and-weekly-reversal-planned-and-run-dec-13-2026):
+  Kraken's daily bars to Sep 30 2026, the bars flagged bad left out, and
+  the quarterly top-11 lists.
+- **Funding:** Binance's public archive of its USDT-margined perpetuals
+  (`data.binance.vision`, monthly files of every funding payment, mostly
+  each 8 hours), for each of the 41 coins on the lists from Apr 2020
+  (BTC as BTCUSDT, DOGE as DOGEUSDT; coins Binance lists in thousands,
+  such as PEPE, under their `1000` names). A downloaded file: read with
+  the untrusted-file handling. A coin with no Binance perpetual is never
+  filtered, and the share of held coin-days with funding is reported.
+
+**The signal:** at each daily close (00:00 UTC), a coin's average
+funding rate over the 7 days before it (payments stamped before the
+close). It is **high** when above the 90th percentile of the same
+7-day average at the coin's daily closes over the 365 days before; a coin
+needs 180 such values before it can be high.
+
+**The strategy:** `trend_ensemble` on the quarter's list, as in the
+quarterly-list test (the defaults, 11 slots, `0.95 / 11` each), with one
+change: while a coin's funding is high, its target weight is 0, so a
+holding is sold at the next open and no buy is made; when funding falls
+back, the models' count sets the weight again, as usual.
+
+**Periods:** **B'**, Apr 1 2020 – Dec 31 2021 (the archive's BTC history
+begins Sep 2019; the first six months build the percentile), and **C**,
+Jan 1 2022 – Sep 30 2026. Bars before each period are warm-up. 10 bps a
+side, and 35 bps reported.
+
+**Benchmark (judged):** the same ensemble without the filter, on the same
+list and costs. BTC and cash at the filtered strategy's volatility is
+reported.
+
+**Pass:** a higher Sharpe than the unfiltered ensemble in each of B' and C
+at 10 bps; a worst fall no deeper in each; and p ≤ 0.05 by the paired
+bootstrap (20-day blocks, 2,000 resamples, seed 20261213) over B' and C
+stacked. A pass would mean a funding feed is worth adding to Kestrel; the
+live feed would come from Kraken Futures, and would first be checked
+against Binance's.
+
+**Reported:**
+- **The idea itself:** over every coin-day with funding in B' and C, the
+  coin's next 7-day return less the quarter's 11 held equally, for days
+  when its funding is high against all other days; the t from the
+  non-overlapping Sundays only.
+- **A milder rule:** while funding is high, no buys, but holdings are
+  kept.
+- **An absolute line:** high when the 7-day average is above 0.03% per
+  8 hours (about 33% a year) instead of the percentile.
+- **How often** each coin is high, and the trades it changed.
+- **Kraken against Binance:** for BTC, ETH and SOL, the correlation of
+  the daily average funding (Kraken's hourly rates on its `PF_` linear
+  perpetuals, scaled to 8 hours) over the year both cover (Dec 10 2025 –
+  Sep 30 2026), and the share of days the 90th-percentile rule would
+  agree, judged on Binance's history for both.
+
+**Expected:** high funding mostly comes during strong rallies, which is
+when the ensemble earns its money; stepping aside may cut more gains than
+falls. A fail is more likely than a pass.
+
+**Seen before:** the ensemble's results on these lists. No funding data
+has been looked at, beyond two files fetched to check access (Binance's
+BTCUSDT for Jan 2020, and Kraken's BTC history list).
+
+**Found while running (Dec 13 2026):**
+- **The archive's monthly files begin Jan 2020,** not Sep 2019, for
+  BTCUSDT and ETHUSDT (most others later: SOL Sep 2020, LUNA Jan 2021).
+  With 180 days needed for the percentile, the filter can act only from
+  about Jul 2020; B' keeps its plan's start, and in it 82% of the coin-days
+  the unfiltered ensemble held had a signal (99% in C).
+- **Funding intervals:** most payments are each 8 hours, but some coins
+  moved to 4, 2 or 1 hours; each payment is scaled to 8 hours before
+  averaging, so a change of interval does not move the percentile. A 7-day
+  average needs 10 payments.
+- **Kraken's** `relativeFundingRate` on `PF_` perpetuals is hourly, and is
+  multiplied by 8.
+
+**Results (Dec 13 2026).** One run, nothing changed after. Sharpe, and in
+brackets the return a year and worst fall:
+
+| Period | Filtered, 10 bps | Unfiltered, 10 bps | Filtered, 35 bps | Unfiltered, 35 bps | No buys while high | Absolute 0.03% line | BTC and cash at the filtered volatility |
+|---|---|---|---|---|---|---|---|
+| B', Apr 2020 – 2021 | 1.527 (+12.3%, −6.0%) | **1.742** (+18.5%, −6.0%) | 1.395 | 1.657 | 1.721 | 1.718 | 1.891 |
+| C, 2022 – Sep 2026 | **0.712** (+3.6%, −8.7%) | 0.653 (+4.3%, −10.5%) | 0.477 | 0.487 | 0.712 | 0.778 | 0.486 |
+
+**Fails:** behind the unfiltered ensemble in B' (1.527 against 1.742),
+ahead in C at 10 bps (0.712 against 0.653) but not at 35 bps, and p =
+0.58. Falls are no deeper in either period.
+- **The idea finds little:** a coin's next week, less the quarter's 11,
+  was −0.99% after high funding and +0.08% otherwise in B', but on the
+  non-overlapping Sundays the gap is not significant (t = −0.26, 100
+  high); in C, −0.30% against −0.05%, t = 0.17.
+- **It mostly trims the size:** coins were high on 10–13% of days, mostly
+  while their models were long (757 coin-days blocked in B', 1,743 in C).
+  The filter gave up gains in the 2020–2021 rally (XRP −1,799 USD, ADA
+  −1,685, BTC −1,541 against the unfiltered run), and in C it lowered
+  volatility (5.2% against 6.9%) more than return; its gain in C is the
+  shallower fall (−8.7% against −10.5%), with SOL its largest cost
+  (−2,929). Without SOL, C is 0.516 against 0.459.
+- **The variants agree:** keeping holdings while high is near the
+  unfiltered run in B' (1.721) and level with the filter in C (0.712); the
+  absolute line, blocking more in 2020–2021 and less since, is
+  ahead in C (0.778) and behind in B' (1.718).
+- **Kraken against Binance** (Dec 2025 – Sep 2026): daily funding
+  correlates 0.58–0.63 for BTC, ETH and SOL, and the rule agrees on 87–94%
+  of days, but Kraken's rates read high more often (ETH 53 days against
+  15). A live filter on Kraken's feed would not be the one tested.
+
+No funding feed is added to Kestrel. Of the crypto ideas listed with
+the [three crypto
+tests](#three-crypto-tests-a-rebalanced-mix-interest-on-cash-and-weekly-reversal-planned-and-run-dec-13-2026),
+only hour-of-day and day-of-week patterns are untested.
+
 ## Summary
 
 | Strategy | Market | Verdict |
@@ -3616,6 +3670,7 @@ and BTC and cash in both periods, p = 0.92.
 | Trend-following on futures (AQR's time-series momentum factor, long and short across stock index, bond, currency and commodity futures, less 1.5% a year; pre-registered) | AQR's monthly factor and Ken French's market, 2000–2015 and 2016–May 2026; 1985–1999 reported; DBMF, KMLM and CTA reported | Alone, fails: Sharpe 0.908 against 0.246 in 2000–2015, 0.019 against 0.846 since (about T-bills). As a 20% slice beside the market, passes: 0.445 against 0.246 and 0.883 against 0.846, shallower falls, p = 0.002; gained in each of the market's five worst quarters. Goes to step 2 (CME data) |
 | A managed-futures ETF beside SPY: 80% SPY and 20% DBMF, rebalanced monthly (pre-registered) | Schwab daily with distributions, Jun 2019 – 2022 and 2023 – Nov 2026 | Fails: ahead in 2019–2022 (Sharpe 0.652 against 0.546, from 2022), behind in 2023–2026 (0.931 against 0.952), falls slightly deeper in both, p = 0.14. DBMF tracked AQR's factor; one crisis in seven years is too few. An $800 account in whole shares does as well as the ideal mix |
 | Three crypto tests on Kraken's daily bars: 30% BTC, 20% ETH and 50% cash rebalanced at 5 points of drift; `trend_ensemble`'s cash earning T-bills less 1 point; the quarter's 11 coins' worst 3 of each week (pre-registered) | Kraken daily, 2016–2017, 2018–2021, 2022 – Sep 2026 | All fail. The mix beats BTC and cash in 2016–2021 with deeper falls and trails it since 2022 (0.378 against 0.486): ETH carried it. Interest adds +2.9 points a year to the ensemble in 2022–2026 but as much to BTC and cash; still behind without SOL (0.870 against 0.880). The worst 3 beat the 11 in under half the weeks and trail both benchmarks (p = 0.92) |
+| `trend_ensemble` stepping aside from a coin while its 7-day perpetual funding (Binance's archive) is above its trailing-year 90th percentile (pre-registered) | Kraken daily, quarterly lists, Apr 2020 – 2021 and 2022 – Sep 2026 | Fails: behind the unfiltered ensemble in 2020–2021 (Sharpe 1.527 against 1.742), ahead in 2022–2026 at 10 bps (0.712 against 0.653) but not at 35, p = 0.58. High funding does not predict a coin's next week (t = −0.26, 0.17). Kraken's funding agrees with Binance's on 87–94% of days. No feed added |
 
 ## Market maker (ZEC/USDT)
 
