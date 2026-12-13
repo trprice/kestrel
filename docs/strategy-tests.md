@@ -23,78 +23,10 @@ Unless a test says otherwise:
 
 ## Upcoming tests
 
-A new test is written here in full, with its data, settings and pass
-rules, and pushed before it runs; once it has run, its results are added
-and it moves to [Pre-registered tests](#pre-registered-tests).
-
-### Momentum and low volatility among large US stocks, from Ken French's portfolios (planned Dec 13 2026)
-
-A first, free screen of picking stocks from a broad universe (rather
-than timing one asset): do the two best-known price-only effects still
-pay among the largest US stocks, long only, after they were published?
-If neither does, no stock data is bought for a stock-level test. A
-script screen.
-
-**References:** Jegadeesh and Titman (*J. Finance* 1993): stocks with
-the highest returns over the past year, skipping the last month, keep
-outperforming for months. Ang, Hodrick, Xing and Zhang (*J. Finance*
-2006) and Baker, Bradley and Wurgler (*Financial Analysts Journal* 2011):
-low-volatility stocks earn as much as or more than high-volatility ones,
-at less risk. McLean and Pontiff (*J. Finance* 2016): published effects
-shrink after publication.
-
-**Data:** Ken French's Data Library (downloaded Dec 13 2026; built from
-CRSP to Oct 2026, so delisted stocks are in), monthly value-weighted
-returns:
-- **Momentum (M):** "BIG HiPRIOR" of the 25 portfolios on size and
-  prior return: the largest fifth of stocks by NYSE breakpoints (about
-  the 400–500 largest US stocks), and of them the fifth with the highest
-  return from 12 months to 2 months back; re-formed monthly.
-- **Low volatility (V):** "BIG LoVAR" of the 25 portfolios on size and
-  variance: the largest fifth, and of them the fifth with the lowest
-  variance of daily returns over the last 60 days; re-formed monthly.
-- **The market and T-bills:** `Mkt-RF` plus `RF`, and `RF`, from the
-  Fama–French factors file.
-
-**Costs:** M is cut by 0.5% a year and V by 0.3% a year, spread over the
-months. Large-cap momentum portfolios turn over very roughly 2–3 times a
-year each way, low variance less; at 5–10 bps a trade for large US
-stocks from Schwab (no commission, a few bps of spread), 0.5% and 0.3%
-leave room. The portfolios hold hundreds of stocks; a Kestrel account
-would hold 20–50 of them and track them only roughly.
-
-**Periods:** **P1**, Jan 2000 – Dec 2015, and **P2**, Jan 2016 – Oct
-2026, both after the effects were published (1993, 2006). 1963–1999 is
-reported.
-
-**Benchmark:** the market and T-bills in the fixed mix with the
-portfolio's realized volatility in that period, rebalanced monthly.
-
-**Measures:** the return a year, Sharpe over T-bills (monthly, × √12),
-worst fall (month-end to month-end), volatility, and a paired bootstrap
-of the Sharpe difference over P1 and P2 together (6-month blocks, 2,000
-resamples, the share at or below zero).
-
-**Pass,** for each of M and V: a higher Sharpe than its benchmark in
-both P1 and P2, a worst fall no deeper in each, and the bootstrap p ≤
-0.025 (Bonferroni over the two).
-
-**Reported:** each before costs; 1963–1999; the two half-and-half
-(rebalanced monthly) against its own benchmark; "BIG HiPRIOR" of the 6
-portfolios (the larger half of stocks, top 30% by prior return) and the
-lowest-variance fifth of all stocks ("Lo 20"); the equal-weighted
-versions; and momentum's worst months (2009 is known for a crash).
-
-**If M or V passes:** buy survivorship-free stock-level data (Norgate
-for prices; Sharadar if fundamentals follow) and pre-register a test on
-real stocks: the largest ~500 by dollar volume each month, 20–50 held,
-monthly rebalancing and real costs; fix `momentum_rotation`'s limits
-before Kestrel trades it. If neither passes, stop here.
-
-**Seen before:** Ken French's data, and cross-sectional stock picking,
-have not been used here. `momentum_rotation` ranked a few crypto pairs
-(Nov 2026) and the trend tests used 18 hand-picked stocks, both unlike
-this.
+None planned (Dec 13 2026). A new test is written here in full, with its
+data, settings and pass rules, and pushed before it runs; once it has run,
+its results are added and it moves to [Pre-registered
+tests](#pre-registered-tests).
 
 ## Pre-registered tests
 
@@ -3074,6 +3006,120 @@ No covered call or cash-secured put goes to paper. Options in Kestrel
 option strategy would need real option history (Databento's OPRA data),
 not a model priced from VIX.
 
+### Momentum and low volatility among large US stocks, from Ken French's portfolios (planned and run Dec 13 2026)
+
+A first, free screen of picking stocks from a broad universe (rather
+than timing one asset): do the two best-known price-only effects still
+pay among the largest US stocks, long only, after they were published?
+If neither does, no stock data is bought for a stock-level test. A
+script screen.
+
+**References:** Jegadeesh and Titman (*J. Finance* 1993): stocks with
+the highest returns over the past year, skipping the last month, keep
+outperforming for months. Ang, Hodrick, Xing and Zhang (*J. Finance*
+2006) and Baker, Bradley and Wurgler (*Financial Analysts Journal* 2011):
+low-volatility stocks earn as much as or more than high-volatility ones,
+at less risk. McLean and Pontiff (*J. Finance* 2016): published effects
+shrink after publication.
+
+**Data:** Ken French's Data Library (downloaded Dec 13 2026; built from
+CRSP to Oct 2026, so delisted stocks are in), monthly value-weighted
+returns:
+- **Momentum (M):** "BIG HiPRIOR" of the 25 portfolios on size and
+  prior return: the largest fifth of stocks by NYSE breakpoints (about
+  the 400–500 largest US stocks), and of them the fifth with the highest
+  return from 12 months to 2 months back; re-formed monthly.
+- **Low volatility (V):** "BIG LoVAR" of the 25 portfolios on size and
+  variance: the largest fifth, and of them the fifth with the lowest
+  variance of daily returns over the last 60 days; re-formed monthly.
+- **The market and T-bills:** `Mkt-RF` plus `RF`, and `RF`, from the
+  Fama–French factors file.
+
+**Costs:** M is cut by 0.5% a year and V by 0.3% a year, spread over the
+months. Large-cap momentum portfolios turn over very roughly 2–3 times a
+year each way, low variance less; at 5–10 bps a trade for large US
+stocks from Schwab (no commission, a few bps of spread), 0.5% and 0.3%
+leave room. The portfolios hold hundreds of stocks; a Kestrel account
+would hold 20–50 of them and track them only roughly.
+
+**Periods:** **P1**, Jan 2000 – Dec 2015, and **P2**, Jan 2016 – Oct
+2026, both after the effects were published (1993, 2006). 1963–1999 is
+reported.
+
+**Benchmark:** the market and T-bills in the fixed mix with the
+portfolio's realized volatility in that period, rebalanced monthly.
+
+**Measures:** the return a year, Sharpe over T-bills (monthly, × √12),
+worst fall (month-end to month-end), volatility, and a paired bootstrap
+of the Sharpe difference over P1 and P2 together (6-month blocks, 2,000
+resamples, the share at or below zero).
+
+**Pass,** for each of M and V: a higher Sharpe than its benchmark in
+both P1 and P2, a worst fall no deeper in each, and the bootstrap p ≤
+0.025 (Bonferroni over the two).
+
+**Reported:** each before costs; 1963–1999; the two half-and-half
+(rebalanced monthly) against its own benchmark; "BIG HiPRIOR" of the 6
+portfolios (the larger half of stocks, top 30% by prior return) and the
+lowest-variance fifth of all stocks ("Lo 20"); the equal-weighted
+versions; and momentum's worst months (2009 is known for a crash).
+
+**If M or V passes:** buy survivorship-free stock-level data (Norgate
+for prices; Sharadar if fundamentals follow) and pre-register a test on
+real stocks: the largest ~500 by dollar volume each month, 20–50 held,
+monthly rebalancing and real costs; fix `momentum_rotation`'s limits
+before Kestrel trades it. If neither passes, stop here.
+
+**Seen before:** Ken French's data, and cross-sectional stock picking,
+have not been used here. `momentum_rotation` ranked a few crypto pairs
+(Nov 2026) and the trend tests used 18 hand-picked stocks, both unlike
+this.
+
+**Found while running (Dec 13 2026):** the files run Jul 1926 (market),
+Jul 1927 (momentum) and Jul 1963 (variance) to Oct 2026, with no missing
+values in the columns used. The script's line for the half-and-half
+blend is labelled "before costs" but has both cuts in it.
+
+**Results (Dec 13 2026).** One run, nothing changed after.
+
+**Both fail.** Neither beat the market and T-bills at its volatility
+since 2016.
+
+| Less costs | P1 (2000–2015) Sharpe | P1 worst fall | P2 (2016–Oct 2026) Sharpe | P2 worst fall | p | 1963–1999 Sharpe |
+|---|---|---|---|---|---|---|
+| **M**, large-cap momentum (judged) | 0.246 | −50.6% | 0.707 | −26.2% | 0.63 | **0.592** |
+| its benchmark (1.09 and 1.16 of the market) | 0.246 | −53.7% | **0.814** | −28.5% | | 0.456 |
+| **V**, large-cap low volatility (judged) | **0.431** | −33.4% | 0.663 | −17.0% | 0.39 | 0.401 |
+| its benchmark (0.69 and 0.83 of the market) | 0.246 | −37.3% | **0.814** | −20.8% | | **0.456** |
+| M and V half and half | **0.357** | −42.4% | 0.796 | −16.8% | 0.23 | **0.555** |
+| the market itself | 0.246 | −50.3% | 0.814 | −24.8% | | 0.456 |
+
+- **Momentum's edge in large stocks is gone since publication.** It
+  beat the market at the same risk by a lot in 1963–1999 (Sharpe 0.592
+  against 0.456), was level in 2000–2015 after costs (0.2462 against
+  0.2462, a hair behind; 0.275 before costs) and behind since 2016 (0.707 against
+  0.814, and 0.734 before costs). It crashed as known: Mar–Dec 2009 +35.5%
+  against the market's +55.7%; its worst month was Nov 2000 (−19.6%
+  against −10.2%).
+- **Low volatility worked in 2000–2015 and not since.** It held well in
+  the 2000–2002 and 2008 falls (Sharpe 0.431 against 0.246, the same as
+  the 200-day rule's pattern) but lagged the 2016–2026 rally led by
+  volatile large technology stocks (0.663 against 0.814). Before 2000 it
+  was behind too.
+- **The wider versions (reported only):** the lowest-variance fifth of
+  all stocks, not just the largest, was ahead in both periods (0.473
+  against 0.246 and 0.924 against 0.814; p = 0.028), and the
+  equal-weighted large-cap low-variance portfolio in P1 (0.698 against
+  0.246, p = 0.058). Neither was judged, and choosing one now would be
+  picking the winner after the fact; a test of it would have to be
+  pre-registered on other data (e.g. the stock-level data this plan
+  would have bought). Momentum is behind since 2016 in every version.
+
+As planned, stock-level data is not bought for these two, and the
+cross-sectional screen stops here. Large-cap momentum and low volatility,
+the strongest price-only stock-picking effects in the research, have not
+beaten simply holding the market at the same risk in the last ten years.
+
 ## Summary
 
 | Strategy | Market | Verdict |
@@ -3118,6 +3164,7 @@ not a model priced from VIX.
 | `trend_ensemble` on a coin list chosen each quarter (top 11 Kraken USD pairs by median dollar volume; pre-registered) | Kraken daily, 2015–2017, 2018–2021, 2022 – Sep 2026 | Fails: ahead of BTC and cash in all three periods (Sharpe 2.92, 1.14, 0.65 against 2.04, 0.79, 0.49), but in 2022–2026 only level at 35 bps and behind without SOL (0.46). The hand-picked list flattered 2022–2026 (0.99); 2015–2021 holds up |
 | SPY's 200-day average on 16 other ETFs, and SPY sized by its recent volatility (Zakamulin; Moreira and Muir; pre-registered) | Schwab daily with dividends and T-bills, 2000–2015 and 2016–Nov 2026; 18 stocks reported | Fails: the 200-day rule beats its fund and T-bills at the same volatility on 9 of 16 ETFs in 2000–2015 and 3 of 16 since, and is behind pooled in both (p = 0.63); it helps only on deep, long falls (QQQ, XLF, XLK, TLT). Variance-scaled SPY is ahead in both periods (Sharpe 0.327 and 0.756 against 0.210 and 0.710) with shallower falls, but p = 0.16 |
 | Writing options on the S&P 500: Cboe's 30-delta covered call (BXMD) and cash-secured put (PUT), less 0.25% a year (pre-registered) | Cboe's indices against SPY with dividends and T-bills, 2000 (PUT 2007)–2015 and 2016–Nov 2026 | Fails: both ahead before 2016 (Sharpe 0.273 and 0.392 against 0.210 and 0.360) and well behind since (0.541 and 0.472 against 0.710), with deeper falls; collars and protective puts no better than holding less SPY. BXMD rebuilt from VIX is 6–9 points a year too high: VIX cannot price options for backtests |
+| Momentum and low volatility among large US stocks (Ken French's BIG HiPRIOR and BIG LoVAR, long only, less 0.5% and 0.3% a year; pre-registered) | CRSP-based portfolios, monthly, 2000–2015 and 2016–Oct 2026; 1963–1999 reported | Fails: momentum level with the market at the same volatility in 2000–2015 (0.246) and behind since (0.707 against 0.814), after beating it before 2000; low volatility ahead in 2000–2015 (0.431 against 0.246) and behind since (0.663). No stock-level data bought |
 
 ## Market maker (ZEC/USDT)
 
