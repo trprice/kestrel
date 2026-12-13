@@ -23,10 +23,74 @@ Unless a test says otherwise:
 
 ## Upcoming tests
 
-None planned (Dec 13 2026). A new test is written here in full, with its
-data, settings and pass rules, and pushed before it runs; once it has run,
-its results are added and it moves to [Pre-registered
-tests](#pre-registered-tests).
+A new test is written here in full, with its data, settings and pass
+rules, and pushed before it runs; once it has run, its results are added
+and it moves to [Pre-registered tests](#pre-registered-tests).
+
+### Trend-following on futures, from AQR's time-series momentum factor (planned Dec 13 2026)
+
+A first, free screen of futures before any futures data is bought or
+Kestrel is changed: does long-and-short trend-following across stock
+index, bond, currency and commodity futures still pay, on its own and as
+a slice beside the stock market? A script screen.
+
+**References:** Moskowitz, Ooi and Pedersen, "Time Series Momentum"
+(*J. Financial Economics* 2012): each future's own past-year return
+predicts its next month's, in 58 markets, long and short. Hurst, Ooi and
+Pedersen, "A Century of Evidence on Trend-Following Investing" (2017):
+the same back to 1880, with its best years in stock market crises.
+
+**Data:**
+- AQR's "Time Series Momentum: Factors, Monthly" (downloaded Dec 13
+  2026; Jan 1985 – May 2026): the monthly excess return over T-bills of
+  the long/short 12-month time-series momentum factor across all
+  markets (`TSMOM`), and by asset class (`TSMOM^EQ`, `^FI`, `^FX`,
+  `^CM`). It is a research portfolio: no trading costs, no fees, and AQR
+  rebuilds its whole history at each update.
+- The market and T-bills: `Mkt-RF` plus `RF`, and `RF`, from Ken
+  French's factors file (as in the last test).
+- Reported only: the managed-futures ETFs DBMF (from May 2019), KMLM (Dec
+  2020) and CTA (Mar 2022), from Schwab's daily closes with Yahoo's
+  distributions, after their fees.
+
+**The strategies, monthly:**
+- **T (alone):** T-bills plus the factor, less 1.5% a year spread over
+  the months: trading and rolling costs and the slippage of holding a few
+  contracts, or about a managed-futures ETF's fee and costs (DBMF's fee
+  is 0.85%).
+- **B (a slice):** 80% the market and 20% T, rebalanced monthly.
+
+**Periods:** **P1**, Jan 2000 – Dec 2015, and **P2**, Jan 2016 – May
+2026 (the file's end); 1985–1999 reported. P2 is after the paper.
+
+**Benchmark,** for each: the market and T-bills in the fixed mix with
+its realized volatility in that period.
+
+**Measures:** the return a year, Sharpe over T-bills (monthly, × √12),
+worst fall (month-end), volatility, correlation with the market, and the
+paired bootstrap of the Sharpe difference over P1 and P2 together
+(6-month blocks, 2,000 resamples).
+
+**Pass,** for each of T and B: a higher Sharpe than its benchmark in both
+P1 and P2, a worst fall no deeper in each, and the bootstrap p ≤ 0.025
+(Bonferroni over the two).
+
+**Reported:** T before costs and at 3% a year; the four asset classes
+alone; T's and the market's returns in the market's five worst
+quarters since 2000; B at 10% and 30%; the three ETFs against T over the
+same months and against the market at their volatility.
+
+**If T or B passes:** step 2, buying Databento's CME daily bars (2010
+on, with expired contracts) and pre-registering `trend_ensemble`, long
+and short, on 15–20 liquid futures with micro contracts, in whole
+contracts at a realistic account size, with Schwab's commissions and
+rolls; and checking whether Schwab's trading API takes futures orders.
+If neither passes, stop here.
+
+**Seen before:** none of this data. Trend rules here have run long-only
+on crypto, 13 ETFs and 18 stocks; the ETF results were ahead in 2003–2008
+and behind after. The 200-day and volatility tests used the same
+benchmark.
 
 ## Pre-registered tests
 
