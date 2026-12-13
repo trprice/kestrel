@@ -23,101 +23,10 @@ Unless a test says otherwise:
 
 ## Upcoming tests
 
-### Three crypto tests: a rebalanced mix, interest on cash, and weekly reversal (planned Dec 13 2026)
-
-Three crypto tests, run in this order. Each is a script screen on the
-data of [Trend ensemble on a coin list chosen each
-quarter](#trend-ensemble-on-a-coin-list-chosen-each-quarter-planned-dec-12-2026-run-dec-13):
-Kraken's daily bars of USD pairs (the OHLCVT archive, to Sep 30 2026),
-with the bars flagged bad left out, and that test's quarterly lists.
-
-**Common to all three:**
-- **Fills** at the next day's open after a signal at the close; **costs**
-  10 bps a side (5 fee, 5 slippage), and 35 bps (30 and 5) reported.
-- **Periods:** **A**, 2016–2017 (Test 1; ETH trades on Kraken from Aug
-  2015), **B**, 2018–2021, **C**, Jan 1 2022 – Sep 30 2026.
-- **Sharpe** from daily returns × √365, with cash earning nothing unless
-  a test says otherwise, as in the earlier crypto tests.
-- **BTC and cash at the same volatility:** BTC/USD scaled to the
-  strategy's realized volatility in the period, rebalanced daily.
-- **Bootstrap:** paired, 20-day blocks, 2,000 resamples, seed 20261213,
-  over the periods' daily returns stacked; p is the share of resamples in
-  which the strategy's Sharpe is not above the benchmark's.
-
-#### Test 1: a fixed BTC, ETH and cash mix, rebalanced when it drifts
-
-Every crypto timing rule has been judged against BTC and cash. A plain
-mix of BTC, ETH and cash with no timing has not been tested; if it does
-as well, it is the simpler thing to hold, and the bar a timing rule has
-to clear.
-
-- **The mix:** 30% BTC/USD, 20% ETH/USD, 50% cash, bought at the first
-  open of each period. At each close, if any of the three weights is
-  more than 5 points from its target, all three are traded back to target
-  at the next open.
-- **Pass:** a higher Sharpe than BTC and cash at the same volatility in
-  each of A, B and C at 10 bps; a worst fall no deeper in each; and p ≤
-  0.05.
-- **Reported:** 35 bps; rebalanced at each month's last close instead;
-  never rebalanced; 50% BTC and 50% cash on the same 5-point rule; and
-  `trend_ensemble` on the quarter's list (the earlier test's run), each
-  beside BTC and cash at its own volatility.
-- **Expected:** ETH's rise carries A; ETH has trailed BTC since 2022, so
-  C may fail.
-
-#### Test 2: `trend_ensemble` with its cash earning interest
-
-`trend_ensemble` keeps most of the account in cash (it ran at 5–8%
-volatility in the quarterly-list test), and that cash has earned
-nothing. Exchanges have paid interest on USD stablecoins (Kraken's USDC
-rewards, for one); whether Kraken pays it to US clients today is
-checked before any live use, not here.
-
-- **The rate:** the 3-month T-bill rate (FRED `DTB3`, the last value on
-  or before each day) less 1 point, not below 0, paid daily on the
-  account's cash at the rate ÷ 365.
-- **The strategy:** the quarterly-list test's run as it was (the chosen
-  top 11, 10 bps), with this interest on its cash.
-- **Judged in C only,** when such interest was on offer to US clients;
-  A and B reported.
-- **Benchmark:** BTC and cash at the same volatility, with its cash
-  earning the same rate.
-- **Pass:** a higher Sharpe than that benchmark in C at 10 bps, at 35
-  bps, and at 10 bps without SOL (the next-ranked coin in its place), the
-  three conditions the ensemble faced before, which it failed without
-  SOL (0.459 against 0.486).
-- **Reported:** the return a year with and without the interest; the
-  average share of the account in cash; Sharpe over the rate itself, for
-  both.
-- **Expected:** the interest adds a few points a year, but the benchmark
-  holds even more cash at the same volatility, so it gains as much or
-  more; the verdict is not expected to change.
-
-#### Test 3: short-term reversal: buy last week's three worst coins
-
-`momentum_rotation` bought the recent winners and failed. Studies of
-crypto disagree on whether the week's losers bounce back. This buys
-them.
-
-- **The rule:** at each Sunday close (UTC), rank the quarter's 11 coins
-  that have closes on that day and 7 days before by their 7-day return.
-  Hold the 3 worst, a third each of 95% of equity, from the next open to
-  the next Sunday's ranking; each week the holdings are traded back to
-  equal thirds, trading only the differences.
-- **Universe:** the quarterly lists of the earlier test, so no coin is
-  chosen knowing its future. A is left out: the lists hold 1 to 8 coins
-  before 2018.
-- **Benchmarks (judged):** the quarter's 11 coins held in equal parts,
-  traded back to equal weights at the same weekly times with the same
-  costs, scaled to the strategy's volatility; and BTC and cash at the
-  same volatility.
-- **Pass:** a higher Sharpe than both benchmarks in each of B and C at
-  10 bps; a worst fall no deeper than the equal-11's in each; and p ≤
-  0.05 against the equal-11.
-- **Reported:** 35 bps; the 3 best coins instead (weekly momentum); the
-  share of weeks the worst 3 beat the 11; the profit by coin.
-- **Expected:** weekly turnover is high, and reversal in crypto, where
-  found, is mostly over a day or two; a fail is more likely than a pass.
+None planned (Dec 13 2026). A new test is written here in full, with its
+data, settings and pass rules, and pushed before it runs; once it has run,
+its results are added and it moves to [Pre-registered
+tests](#pre-registered-tests).
 
 ## Pre-registered tests
 
@@ -3425,6 +3334,171 @@ few to judge it a hedge worth its cost. The AQR result (1985–2026, many
 crises) remains the evidence for the idea; this short test neither
 confirms nor rules it out for an account this size.
 
+### Three crypto tests: a rebalanced mix, interest on cash, and weekly reversal (planned and run Dec 13 2026)
+
+Three crypto tests, run in this order. Each is a script screen on the
+data of [Trend ensemble on a coin list chosen each
+quarter](#trend-ensemble-on-a-coin-list-chosen-each-quarter-planned-dec-12-2026-run-dec-13):
+Kraken's daily bars of USD pairs (the OHLCVT archive, to Sep 30 2026),
+with the bars flagged bad left out, and that test's quarterly lists.
+
+**Common to all three:**
+- **Fills** at the next day's open after a signal at the close; **costs**
+  10 bps a side (5 fee, 5 slippage), and 35 bps (30 and 5) reported.
+- **Periods:** **A**, 2016–2017 (Test 1; ETH trades on Kraken from Aug
+  2015), **B**, 2018–2021, **C**, Jan 1 2022 – Sep 30 2026.
+- **Sharpe** from daily returns × √365, with cash earning nothing unless
+  a test says otherwise, as in the earlier crypto tests.
+- **BTC and cash at the same volatility:** BTC/USD scaled to the
+  strategy's realized volatility in the period, rebalanced daily.
+- **Bootstrap:** paired, 20-day blocks, 2,000 resamples, seed 20261213,
+  over the periods' daily returns stacked; p is the share of resamples in
+  which the strategy's Sharpe is not above the benchmark's.
+
+#### Test 1: a fixed BTC, ETH and cash mix, rebalanced when it drifts
+
+Every crypto timing rule has been judged against BTC and cash. A plain
+mix of BTC, ETH and cash with no timing has not been tested; if it does
+as well, it is the simpler thing to hold, and the bar a timing rule has
+to clear.
+
+- **The mix:** 30% BTC/USD, 20% ETH/USD, 50% cash, bought at the first
+  open of each period. At each close, if any of the three weights is
+  more than 5 points from its target, all three are traded back to target
+  at the next open.
+- **Pass:** a higher Sharpe than BTC and cash at the same volatility in
+  each of A, B and C at 10 bps; a worst fall no deeper in each; and p ≤
+  0.05.
+- **Reported:** 35 bps; rebalanced at each month's last close instead;
+  never rebalanced; 50% BTC and 50% cash on the same 5-point rule; and
+  `trend_ensemble` on the quarter's list (the earlier test's run), each
+  beside BTC and cash at its own volatility.
+- **Expected:** ETH's rise carries A; ETH has trailed BTC since 2022, so
+  C may fail.
+
+#### Test 2: `trend_ensemble` with its cash earning interest
+
+`trend_ensemble` keeps most of the account in cash (it ran at 5–8%
+volatility in the quarterly-list test), and that cash has earned
+nothing. Exchanges have paid interest on USD stablecoins (Kraken's USDC
+rewards, for one); whether Kraken pays it to US clients today is
+checked before any live use, not here.
+
+- **The rate:** the 3-month T-bill rate (FRED `DTB3`, the last value on
+  or before each day) less 1 point, not below 0, paid daily on the
+  account's cash at the rate ÷ 365.
+- **The strategy:** the quarterly-list test's run as it was (the chosen
+  top 11, 10 bps), with this interest on its cash.
+- **Judged in C only,** when such interest was on offer to US clients;
+  A and B reported.
+- **Benchmark:** BTC and cash at the same volatility, with its cash
+  earning the same rate.
+- **Pass:** a higher Sharpe than that benchmark in C at 10 bps, at 35
+  bps, and at 10 bps without SOL (the next-ranked coin in its place), the
+  three conditions the ensemble faced before, which it failed without
+  SOL (0.459 against 0.486).
+- **Reported:** the return a year with and without the interest; the
+  average share of the account in cash; Sharpe over the rate itself, for
+  both.
+- **Expected:** the interest adds a few points a year, but the benchmark
+  holds even more cash at the same volatility, so it gains as much or
+  more; the verdict is not expected to change.
+
+#### Test 3: short-term reversal: buy last week's three worst coins
+
+`momentum_rotation` bought the recent winners and failed. Studies of
+crypto disagree on whether the week's losers bounce back. This buys
+them.
+
+- **The rule:** at each Sunday close (UTC), rank the quarter's 11 coins
+  that have closes on that day and 7 days before by their 7-day return.
+  Hold the 3 worst, a third each of 95% of equity, from the next open to
+  the next Sunday's ranking; each week the holdings are traded back to
+  equal thirds, trading only the differences.
+- **Universe:** the quarterly lists of the earlier test, so no coin is
+  chosen knowing its future. A is left out: the lists hold 1 to 8 coins
+  before 2018.
+- **Benchmarks (judged):** the quarter's 11 coins held in equal parts,
+  traded back to equal weights at the same weekly times with the same
+  costs, scaled to the strategy's volatility; and BTC and cash at the
+  same volatility.
+- **Pass:** a higher Sharpe than both benchmarks in each of B and C at
+  10 bps; a worst fall no deeper than the equal-11's in each; and p ≤
+  0.05 against the equal-11.
+- **Reported:** 35 bps; the 3 best coins instead (weekly momentum); the
+  share of weeks the worst 3 beat the 11; the profit by coin.
+- **Expected:** weekly turnover is high, and reversal in crypto, where
+  found, is mostly over a day or two; a fail is more likely than a pass.
+
+**Found while running (Dec 13 2026):** the 50% BTC and 50% cash mix on
+the 5-point rule lands on BTC and cash at the same volatility, as it
+should (Sharpe 2.737, 0.801 and 0.483 against 2.701, 0.792 and 0.486), a
+check on the mix's simulation. In Test 3 the three coins carry 83–100%
+volatility, so the benchmarks are scaled up to match (1.1–1.2× the 11,
+1.3–1.6× BTC, borrowed); Sharpe is unchanged by the scale.
+
+**Results (Dec 13 2026).** One run of each, nothing changed after.
+Sharpe, and in brackets the return a year and worst fall.
+
+**Test 1 fails:** ahead of BTC and cash in A and B, but with deeper
+falls in both, and behind in C.
+
+| Period | 30/20/50, 5-point rule | BTC and cash, same volatility | Monthly | Never rebalanced | `trend_ensemble`, chosen list |
+|---|---|---|---|---|---|
+| A, 2016–2017 | **3.914** (+325%, −23.2%) | 2.701 (+165%, −19.4%) | 3.654 | 2.937 | 2.921 (2015–2017) |
+| B, 2018–2021 | **0.923** (+34.5%, −58.5%) | 0.792 (+27.4%, −55.8%) | 0.898 | 0.762 | 1.140 |
+| C, 2022 – Sep 2026 | 0.378 (+6.9%, −40.1%) | **0.486** (+10.1%, −43.2%) | 0.396 | 0.258 | 0.653 |
+
+- p = 0.040 over the three, but the falls and C fail it. 35 bps changes
+  the Sharpe by 0.013 or less: it trades rarely.
+- **ETH is the whole story:** it carried A, added a little in B, and has
+  trailed BTC since 2022, so the mix is behind BTC alone in C.
+  Rebalancing helps against never rebalancing in B and C (0.923 against
+  0.762, 0.378 against 0.258); the 5-point rule and monthly are about
+  level.
+- **`trend_ensemble` has the higher Sharpe in B and C** (1.140 and 0.653
+  against 0.923 and 0.378), at a fifth to a quarter of the volatility. The mix is not
+  a better thing to hold, and as a bar for timing rules, BTC and cash
+  remains the harder one in C.
+
+**Test 2 fails,** on the same condition as before: without SOL, the
+ensemble with interest is behind BTC and cash whose cash earns the same
+(0.870 against 0.880).
+
+| C, 2022 – Sep 2026 | Ensemble with interest | Without interest | BTC and cash, cash earning the rate | Over the rate: ensemble, benchmark |
+|---|---|---|---|---|
+| 10 bps | **1.049** (+7.2%, −6.6%) | 0.653 (+4.3%) | 0.865 (+5.9%, −11.8%) | 0.611, 0.427 |
+| 35 bps | **0.883** (+6.0%, −8.0%) | 0.487 (+3.2%) | 0.865 (+5.9%, −11.8%) | 0.444, 0.427 |
+| 10 bps without SOL | 0.870 (+5.7%, −6.7%) | 0.459 (+2.9%) | **0.880** (+5.8%, −11.4%) | 0.417, 0.427 |
+
+- **The interest is real money:** +2.9 points a year in C (+4.3% to
+  +7.2%), with 92% of the account in cash on average (96% in A, 93% in
+  B; +0.0 and +0.6 points there, when T-bills paid little).
+- **It is not an edge:** BTC and cash at the same volatility holds about
+  87% cash and gains +2.7 points. The ensemble's lead over the rate is
+  what it was (0.611 against 0.427 at 10 bps), small at 35 bps and gone
+  without SOL.
+- If the ensemble is funded, its cash should earn interest. That is a
+  question about the account, not the strategy, and needs checking that
+  Kraken or Binance.US pays it to US clients.
+
+**Test 3 fails:** the week's worst three are behind the 11 held equally
+and BTC and cash in both periods, p = 0.92.
+
+| Period | Worst 3 | The 11 equally, same volatility | BTC and cash, same volatility | Best 3 (reported) |
+|---|---|---|---|---|
+| B, 2018–2021 | 0.500 (−0.5%, −91.0%) | 0.623 (+11.5%, −91.4%) | **0.792** (+31.8%, −89.8%) | 0.425 |
+| C, 2022 – Sep 2026 | −0.082 (−34.1%, −94.2%) | 0.137 (−20.9%, −84.3%) | **0.486** (+6.0%, −86.8%) | 0.364 |
+
+- **No bounce:** the worst three beat the 11 the next week in 48% and
+  46% of weeks. At 35 bps it is worse (0.318 and −0.307).
+- **It buys collapses:** in C, LUNA (−19,029 USD on 100,000), LINK
+  (−13,006) and AVAX (−12,231) lost most; PEPE (+5,572) made most.
+- **Weekly momentum,** the best three, is behind the 11 in B (0.425
+  against 0.623) and ahead in C (0.364 against 0.137), but behind BTC and
+  cash in both, as `momentum_rotation` was. Neither end of the week's
+  ranking is worth trading; BTC held at the same risk beat both.
+
 ## Summary
 
 | Strategy | Market | Verdict |
@@ -3472,6 +3546,7 @@ confirms nor rules it out for an account this size.
 | Momentum and low volatility among large US stocks (Ken French's BIG HiPRIOR and BIG LoVAR, long only, less 0.5% and 0.3% a year; pre-registered) | CRSP-based portfolios, monthly, 2000–2015 and 2016–Oct 2026; 1963–1999 reported | Fails: momentum level with the market at the same volatility in 2000–2015 (0.246) and behind since (0.707 against 0.814), after beating it before 2000; low volatility ahead in 2000–2015 (0.431 against 0.246) and behind since (0.663). No stock-level data bought |
 | Trend-following on futures (AQR's time-series momentum factor, long and short across stock index, bond, currency and commodity futures, less 1.5% a year; pre-registered) | AQR's monthly factor and Ken French's market, 2000–2015 and 2016–May 2026; 1985–1999 reported; DBMF, KMLM and CTA reported | Alone, fails: Sharpe 0.908 against 0.246 in 2000–2015, 0.019 against 0.846 since (about T-bills). As a 20% slice beside the market, passes: 0.445 against 0.246 and 0.883 against 0.846, shallower falls, p = 0.002; gained in each of the market's five worst quarters. Goes to step 2 (CME data) |
 | A managed-futures ETF beside SPY: 80% SPY and 20% DBMF, rebalanced monthly (pre-registered) | Schwab daily with distributions, Jun 2019 – 2022 and 2023 – Nov 2026 | Fails: ahead in 2019–2022 (Sharpe 0.652 against 0.546, from 2022), behind in 2023–2026 (0.931 against 0.952), falls slightly deeper in both, p = 0.14. DBMF tracked AQR's factor; one crisis in seven years is too few. An $800 account in whole shares does as well as the ideal mix |
+| Three crypto tests on Kraken's daily bars: 30% BTC, 20% ETH and 50% cash rebalanced at 5 points of drift; `trend_ensemble`'s cash earning T-bills less 1 point; the quarter's 11 coins' worst 3 of each week (pre-registered) | Kraken daily, 2016–2017, 2018–2021, 2022 – Sep 2026 | All fail. The mix beats BTC and cash in 2016–2021 with deeper falls and trails it since 2022 (0.378 against 0.486): ETH carried it. Interest adds +2.9 points a year to the ensemble in 2022–2026 but as much to BTC and cash; still behind without SOL (0.870 against 0.880). The worst 3 beat the 11 in under half the weeks and trail both benchmarks (p = 0.92) |
 
 ## Market maker (ZEC/USDT)
 
