@@ -23,10 +23,80 @@ Unless a test says otherwise:
 
 ## Upcoming tests
 
-None planned (Dec 13 2026). A new test is written here in full, with its
-data, settings and pass rules, and pushed before it runs; once it has run,
-its results are added and it moves to [Pre-registered
-tests](#pre-registered-tests).
+A new test is written here in full, with its data, settings and pass
+rules, and pushed before it runs; once it has run, its results are added
+and it moves to [Pre-registered tests](#pre-registered-tests).
+
+### Writing options on the S&P 500: covered calls and cash-secured puts (planned Dec 13 2026)
+
+Kestrel cannot trade options yet. Before it is built to, this asks
+whether the option strategies it could run first, on SPY, beat the
+S&P 500 held at the same risk, using Cboe's benchmark indices, which are
+built from real S&P 500 option prices. A script screen.
+
+**References:** Whaley, "Return and Risk of CBOE Buy Write Monthly Index"
+(*J. Derivatives* 2002): the buy-write index matched the S&P 500's return
+at about two-thirds of its volatility, 1988–2001. Israelov and Nielsen,
+"Covered Calls Uncovered" (*Financial Analysts Journal* 2015): a covered
+call is the index, a short volatility position and a short timing
+position; only the volatility part pays, through the gap between implied
+and realized volatility.
+
+**Data:** Cboe's daily closes of its option strategy indices (from
+`cdn.cboe.com`, downloaded Dec 13 2026, ended Nov 30 2026). Each is a
+total return including the S&P 500's dividends:
+- **BXMD:** the S&P 500 held, with a one-month 30-delta call sold each
+  month at the monthly expiry;
+- **PUT:** T-bills, with a one-month at-the-money put sold against them
+  each month (cash-secured);
+- **BXM:** the same as BXMD, at the money (file from Mar 2002);
+- **CLL:** a collar, the S&P 500 with a 95% put bought and a 110% call
+  sold quarterly (file from Aug 2008);
+- **PPUT:** the S&P 500 with a 95% one-month put bought each month.
+
+Also SPY's Schwab closes with Yahoo's dividends, and T-bills, as in the
+200-day tests, and Cboe's VIX closes.
+
+**Costs:** the indices trade at Cboe's settlement prices without costs.
+Each index's return is cut by 0.25% a year, spread evenly over its days.
+Each month's roll of one SPY contract (about $65,000 of SPY) is two
+trades at $0.65 each plus half of a $0.05 spread, about 0.12% a year; 0.25%
+leaves room for wider spreads and SPY's options being American. The
+collar and the protective put are not cut (they are reported only).
+
+**Periods:** **P1**, Jan 3 2000 – Dec 31 2015, and **P2**, Jan 4 2016 –
+Nov 30 2026; BXM and CLL from their files' first days.
+
+**Benchmark:** SPY with dividends and T-bills in the fixed mix that
+matches each index's realized volatility in that period, rebalanced
+daily; SPY's 0.09% fee makes it slightly harder for SPY to keep up.
+
+**Judged:** BXMD (a covered call, which Kestrel's first step would
+support) and PUT (a cash-secured put, which a later step would). For each:
+a Sharpe over T-bills (daily, 252 days) above its benchmark's in both P1
+and P2, a worst fall no deeper in each, and the paired 20-day block
+bootstrap p ≤ 0.025 over P1 and P2 together (Bonferroni over the two).
+
+**Reported:** BXM, CLL and PPUT the same way; PPUT and CLL beside the
+200-day rule on SPY (Dec 13), as other ways to cut the worst falls; the
+return a year, volatility and the years each was behind SPY held.
+
+**A check on a model (reported, with its own bar):** BXMD rebuilt from
+SPY and VIX: each month at the expiry close, sell a call at the strike
+with a Black–Scholes delta of 0.30, priced with VIX as the volatility,
+the T-bill rate and SPY's trailing dividend yield, marked each day the
+same way and settled at its expiry value. If it is within 1 point a year
+of BXMD (before costs) in each period with daily returns correlated 0.95
+or more, a VIX-priced model is good enough for backtests in Kestrel
+before real option history is bought; otherwise it is not, and the plan
+says so.
+
+**If BXMD passes:** a SPY covered call goes to paper once Kestrel has the
+first step of options (its issue); if only PUT passes, the cash-secured
+put waits for that step's own issue.
+
+**Seen before:** none of these indices, and no option strategy, has been
+tested here. SPY, its dividends and T-bills are the 200-day tests' data.
 
 ## Pre-registered tests
 
