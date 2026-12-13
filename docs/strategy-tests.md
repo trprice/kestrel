@@ -23,93 +23,10 @@ Unless a test says otherwise:
 
 ## Upcoming tests
 
-A new test is written here in full, with its data, settings and pass
-rules, and pushed before it runs; once it has run, its results are added
-and it moves to [Pre-registered tests](#pre-registered-tests).
-
-### The 200-day average on 16 ETFs, and a volatility-managed SPY (planned Dec 13 2026)
-
-A follow-up to [the leveraged S&P
-test](#a-leveraged-sp-fund-held-over-spys-200-day-average-planned-dec-12-2026-run-dec-13),
-which passed only just, with its gain in 2000–2002 and 2008. Two
-questions: does the same rule help on other equity and asset ETFs, and
-does sizing by recent volatility, the other published way to cut
-exposure in falls, do better on SPY? A script screen, reusing that test's
-script, T-bills and timing.
-
-**References:** Zakamulin (SSRN 2677212; *J. Asset Management* 2014): out
-of sample, moving-average timing beats holding mostly through severe bear
-markets, and only marginally after costs. Han, Yang and Zhou (*JFQA*
-2013): moving-average timing pays more on more volatile portfolios.
-Moreira and Muir, "Volatility-Managed Portfolios" (*J. Finance* 2017):
-market exposure scaled by the inverse of last month's realized variance
-raised the market's Sharpe by about a quarter; Cederburg et al. (*JFE*
-2020) found the gain in only about half of 103 portfolios.
-
-**Data:** Schwab daily closes, weekdays only (the stored flags are on
-highs and lows, not closes; closes are used as they are). Dividends by
-ex-date from Yahoo's dividend history, as for SPY; any fund for which it
-cannot be fetched is run on price alone and noted. 3-month T-bill rates
-(FRED `DTB3`), the last rate published before each day, 252 days a year.
-Data ends Nov 30 2026.
-
-**Periods:** **P1**, Jan 3 2000 – Dec 31 2015, and **P2**, Jan 4 2016 –
-Nov 30 2026, as before. A fund's P1 starts at its 202nd bar if that is
-later (IWM, EFA, TLT, EEM, GLD; and XLB, XLI, XLP, XLY if their bars start
-late).
-
-**Part A: SPY's rule on 16 other ETFs.**
-- **Funds:** QQQ, DIA, IWM; the nine original sector SPDRs (XLB, XLE,
-  XLF, XLI, XLK, XLP, XLU, XLV, XLY; XLB, XLI, XLP and XLY fetched from
-  Schwab for this test); EFA, EEM; TLT and GLD. SPY is left out (it was
-  the last test).
-- **The rule,** per fund, unchanged from SPY's: at each close, the fund
-  above its own 200-day simple average means hold it from the next day's
-  close, else T-bills from the next day's close; 2 bps a switch.
-- **Benchmark,** per fund and period: the fund and T-bills in the fixed
-  mix with the rule's realized volatility, rebalanced daily.
-- **Pooled:** each day, the average return of the funds running that day,
-  the rules against their benchmarks (both sides with the same funds).
-- **Pass:** the rule's Sharpe (over T-bills) above its benchmark's for at
-  least 9 of the 16 funds in P1 and in P2 separately; and pooled, a higher
-  Sharpe in each period, a worst fall no deeper in each, and the paired
-  20-day block bootstrap p ≤ 0.05 over P1 and P2 together (the share of
-  2,000 resamples in which the rule's Sharpe is at or below the
-  benchmark's).
-- **Reported, not judged:** the 18 single stocks with bars from 2015
-  (AAPL, AMD, AMZN, BA, DIS, F, GOOGL, INTC, KHC, META, MMM, MSFT, NKE,
-  NVDA, PFE, T, TSLA, VZ), in P2 from their 202nd bar, the same way; and
-  each fund's worst fall against its benchmark's.
-
-**Part B: a volatility-managed SPY.**
-- **The weight:** at the last close of each month, `w = min(1, (0.16 /
-  σ)²)`, with `σ` SPY's realized volatility over that month's last 21
-  daily returns (with dividends, the sample deviation × √252); 0.16 is
-  roughly SPY's long-run volatility, fixed here, not fitted. `w` of the
-  account goes into SPY from that close, the rest in T-bills; the two
-  drift until the next month's end. Trades cost 2 bps of the amount
-  traded.
-- **Judged (B1):** that rule alone, against SPY and T-bills in the fixed
-  mix with its realized volatility, per period.
-- **Pass:** a higher Sharpe than the benchmark in both P1 and P2, a worst
-  fall no deeper in each, and the bootstrap p ≤ 0.05 over both.
-- **Reported:** B2, the same with the cap at 2 instead of 1, borrowing
-  above 1 at T-bills plus 1.00% a year (the spread fitted to SSO in the
-  last test); B3, B1's weight only while SPY is above its 200-day average
-  (T-bills otherwise, the average checked each close as in Part A),
-  against its own benchmark and against the 200-day rule alone; and B1
-  with the weight `0.16 / σ` (volatility rather than variance).
-
-**Seen before:** the 200-day rule on SPY (Dec 13). GTAA-5 used a 10-month
-average on SPY, EFA, EEM, IEF and GLD, and lost to holding in 2023–2026.
-The trend ensemble ran on 13 ETFs (2003–2026). Volatility-targeted sizing
-was tested on the Turtle on 10 ETFs, not on SPY. The sector SPDRs other
-than XLE, XLF, XLK, XLU and XLV have not been used here.
-
-**If it passes:** Part A would back the rule as a way to cut falls on
-equity funds, for a paper run beside the SPY rule; Part B would go to
-Kestrel as a sizing option (monthly, from realized variance). T-bill
-interest on idle cash is needed in Kestrel for either.
+None planned (Dec 13 2026). A new test is written here in full, with its
+data, settings and pass rules, and pushed before it runs; once it has run,
+its results are added and it moves to [Pre-registered
+tests](#pre-registered-tests).
 
 ## Pre-registered tests
 
@@ -2777,6 +2694,183 @@ As the plan says, this reopens the plan to fund `trend_ensemble`: its
 small (0.65 against 0.49), gone at Kraken's retail taker fee, and gone
 without one coin. Paper runs 59, 60 and 69 go on, as forward tests.
 
+### The 200-day average on 16 ETFs, and a volatility-managed SPY (planned and run Dec 13 2026)
+
+A follow-up to [the leveraged S&P
+test](#a-leveraged-sp-fund-held-over-spys-200-day-average-planned-dec-12-2026-run-dec-13),
+which passed only just, with its gain in 2000–2002 and 2008. Two
+questions: does the same rule help on other equity and asset ETFs, and
+does sizing by recent volatility, the other published way to cut
+exposure in falls, do better on SPY? A script screen, reusing that test's
+script, T-bills and timing.
+
+**References:** Zakamulin (SSRN 2677212; *J. Asset Management* 2014): out
+of sample, moving-average timing beats holding mostly through severe bear
+markets, and only marginally after costs. Han, Yang and Zhou (*JFQA*
+2013): moving-average timing pays more on more volatile portfolios.
+Moreira and Muir, "Volatility-Managed Portfolios" (*J. Finance* 2017):
+market exposure scaled by the inverse of last month's realized variance
+raised the market's Sharpe by about a quarter; Cederburg et al. (*JFE*
+2020) found the gain in only about half of 103 portfolios.
+
+**Data:** Schwab daily closes, weekdays only (the stored flags are on
+highs and lows, not closes; closes are used as they are). Dividends by
+ex-date from Yahoo's dividend history, as for SPY; any fund for which it
+cannot be fetched is run on price alone and noted. 3-month T-bill rates
+(FRED `DTB3`), the last rate published before each day, 252 days a year.
+Data ends Nov 30 2026.
+
+**Periods:** **P1**, Jan 3 2000 – Dec 31 2015, and **P2**, Jan 4 2016 –
+Nov 30 2026, as before. A fund's P1 starts at its 202nd bar if that is
+later (IWM, EFA, TLT, EEM, GLD; and XLB, XLI, XLP, XLY if their bars start
+late).
+
+**Part A: SPY's rule on 16 other ETFs.**
+- **Funds:** QQQ, DIA, IWM; the nine original sector SPDRs (XLB, XLE,
+  XLF, XLI, XLK, XLP, XLU, XLV, XLY; XLB, XLI, XLP and XLY fetched from
+  Schwab for this test); EFA, EEM; TLT and GLD. SPY is left out (it was
+  the last test).
+- **The rule,** per fund, unchanged from SPY's: at each close, the fund
+  above its own 200-day simple average means hold it from the next day's
+  close, else T-bills from the next day's close; 2 bps a switch.
+- **Benchmark,** per fund and period: the fund and T-bills in the fixed
+  mix with the rule's realized volatility, rebalanced daily.
+- **Pooled:** each day, the average return of the funds running that day,
+  the rules against their benchmarks (both sides with the same funds).
+- **Pass:** the rule's Sharpe (over T-bills) above its benchmark's for at
+  least 9 of the 16 funds in P1 and in P2 separately; and pooled, a higher
+  Sharpe in each period, a worst fall no deeper in each, and the paired
+  20-day block bootstrap p ≤ 0.05 over P1 and P2 together (the share of
+  2,000 resamples in which the rule's Sharpe is at or below the
+  benchmark's).
+- **Reported, not judged:** the 18 single stocks with bars from 2015
+  (AAPL, AMD, AMZN, BA, DIS, F, GOOGL, INTC, KHC, META, MMM, MSFT, NKE,
+  NVDA, PFE, T, TSLA, VZ), in P2 from their 202nd bar, the same way; and
+  each fund's worst fall against its benchmark's.
+
+**Part B: a volatility-managed SPY.**
+- **The weight:** at the last close of each month, `w = min(1, (0.16 /
+  σ)²)`, with `σ` SPY's realized volatility over that month's last 21
+  daily returns (with dividends, the sample deviation × √252); 0.16 is
+  roughly SPY's long-run volatility, fixed here, not fitted. `w` of the
+  account goes into SPY from that close, the rest in T-bills; the two
+  drift until the next month's end. Trades cost 2 bps of the amount
+  traded.
+- **Judged (B1):** that rule alone, against SPY and T-bills in the fixed
+  mix with its realized volatility, per period.
+- **Pass:** a higher Sharpe than the benchmark in both P1 and P2, a worst
+  fall no deeper in each, and the bootstrap p ≤ 0.05 over both.
+- **Reported:** B2, the same with the cap at 2 instead of 1, borrowing
+  above 1 at T-bills plus 1.00% a year (the spread fitted to SSO in the
+  last test); B3, B1's weight only while SPY is above its 200-day average
+  (T-bills otherwise, the average checked each close as in Part A),
+  against its own benchmark and against the 200-day rule alone; and B1
+  with the weight `0.16 / σ` (volatility rather than variance).
+
+**Seen before:** the 200-day rule on SPY (Dec 13). GTAA-5 used a 10-month
+average on SPY, EFA, EEM, IEF and GLD, and lost to holding in 2023–2026.
+The trend ensemble ran on 13 ETFs (2003–2026). Volatility-targeted sizing
+was tested on the Turtle on 10 ETFs, not on SPY. The sector SPDRs other
+than XLE, XLF, XLK, XLU and XLV have not been used here.
+
+**If it passes:** Part A would back the rule as a way to cut falls on
+equity funds, for a paper run beside the SPY rule; Part B would go to
+Kestrel as a sizing option (monthly, from realized variance). T-bill
+interest on idle cash is needed in Kestrel for either.
+
+**Found while running (Dec 13 2026):**
+- **XLF's close on Mar 16 2000** is a bad print: 22.84, +31% on the day
+  and −18% the next, when SPY rose 4.7%. It is dropped by a rule written
+  while running (a close more than 20% from both neighbours, the moves
+  into and out of it over 15% and of opposite sign), which finds nothing
+  else in the 35 series. It is added to `scripts/bar_flags.sql` as bad.
+- **XLB, XLI, XLP and XLY** come from Schwab from Feb 1999; the fetch
+  flagged their weekend bars and a few with impossible highs or lows,
+  which are left out or not used (closes only).
+- **Dividends:** Yahoo had all 34; GLD, AMD, AMZN and TSLA pay none.
+  Yahoo's history goes back further than the stocks' Schwab bars; those
+  dividends fall before any return is measured and are not used.
+- **The pooled account** averages the rules and the benchmarks fund by
+  fund, so its two sides are not matched in volatility: the rules'
+  average is calmer (9.2% against 10.6% in P1). The Sharpe test is
+  unaffected; its worst falls are reported, not compared like for like.
+- **SPY run through the same code** gives the Dec 13 1× numbers (0.273
+  against 0.210, 0.722 against 0.710).
+
+**Results (Dec 13 2026).** One run, nothing changed after.
+
+**Part A: fails.** The rule beat its benchmark (Sharpe over T-bills, the
+fund and T-bills at the same volatility) on 9 of 16 funds in P1, the
+least that passes, and on 3 of 16 in P2. Pooled, it is behind in both
+periods (P1 0.328 against 0.347, P2 0.637 against 0.705; p = 0.63).
+
+| Fund | P1 rule | P1 bench | P2 rule | P2 bench |
+|---|---|---|---|---|
+| QQQ | **0.299** | 0.152 | **0.783** | 0.765 |
+| DIA | 0.018 | **0.258** | 0.505 | **0.634** |
+| IWM | 0.251 | **0.374** | 0.316 | **0.427** |
+| XLB | 0.022 | **0.275** | 0.166 | **0.474** |
+| XLE | **0.459** | 0.340 | 0.186 | **0.449** |
+| XLF | **0.221** | 0.169 | 0.535 | **0.541** |
+| XLI | **0.298** | 0.280 | 0.456 | **0.600** |
+| XLK | **0.103** | 0.058 | **0.851** | 0.820 |
+| XLP | 0.316 | **0.436** | 0.128 | **0.463** |
+| XLU | 0.226 | **0.337** | 0.207 | **0.477** |
+| XLV | 0.057 | **0.364** | 0.183 | **0.562** |
+| XLY | **0.344** | 0.343 | 0.411 | **0.524** |
+| EFA | **0.491** | 0.313 | 0.191 | **0.407** |
+| EEM | **0.320** | 0.319 | 0.290 | **0.367** |
+| TLT | 0.217 | **0.401** | **−0.055** | −0.137 |
+| GLD | **0.451** | 0.439 | 0.501 | **0.599** |
+| Pooled | 0.328 | **0.347** | 0.637 | **0.705** |
+
+- **It wins where the fund had a deep, long fall:** QQQ (−83% held,
+  2000–2002), XLK, XLF (−83%, 2008), EFA, XLE in 2000–2015, and TLT in
+  2022. In both periods its worst fall is shallower than its benchmark's
+  on 13 of 16 funds in P1 and 9 in P2. Where falls were short or shallow
+  (staples, health care, utilities, the Dow, materials) it whipsaws, 9–12
+  switches a year, and gives up a quarter or more of the Sharpe.
+- **Since 2016 it helps only the funds that trended up hard (QQQ, XLK)
+  or fell for years (TLT).** SPY's narrow P2 lead (0.722 against 0.710)
+  is the exception, not the rule.
+- **Stocks (reported, P2 from Feb 2016):** ahead on 6 of 18 (NVDA, MSFT,
+  META, MMM, BA, T), behind on 12; TSLA 0.378 against 0.849 and VZ
+  −0.316 against 0.225. Pooled, the rules' average is calmer than the
+  benchmarks' and ahead on Sharpe (1.124 against 1.031, p = 0.25): the
+  cash it sits in when single stocks fall lowers the average's risk.
+
+**Part B: fails, on significance.** The variance-scaled SPY (B1) beat
+SPY and T-bills at its volatility in both periods, with shallower falls,
+but not by enough (p = 0.16; the plan asks 0.05).
+
+| SPY sized by recent volatility | P1 Sharpe | P1 fall | P2 Sharpe | P2 fall | p |
+|---|---|---|---|---|---|
+| B1: `min(1, (0.16/σ)²)`, monthly (judged) | **0.327** | −34.1% | **0.756** | −21.6% | 0.16 |
+| its benchmark (0.65 and 0.72 of SPY) | 0.210 | −39.0% | 0.710 | −25.1% | |
+| B2: capped at 2, borrowing | 0.340 | −39.6% | 0.701 | −29.1% | 0.23 |
+| its benchmark (0.96 and 1.16 of SPY) | 0.210 | −53.3% | 0.702 | −38.3% | |
+| B3: B1 above the 200-day average only | 0.357 | −14.8% | 0.732 | −16.3% | 0.26 |
+| its benchmark (0.49 and 0.61 of SPY) | 0.210 | −30.3% | 0.710 | −21.4% | |
+| the 200-day rule alone (1×) | 0.273 | −21.5% | 0.722 | −21.0% | 0.38 |
+| B1 with `0.16/σ` | 0.297 | −39.5% | 0.726 | −26.4% | 0.15 |
+
+- **Sizing by variance did better than the 200-day rule** on SPY: a
+  higher Sharpe in both periods (0.327 against 0.273, 0.756 against
+  0.722) with fewer trades (monthly). Both come from the same falls, and
+  neither is significant alone.
+- **Together (B3)** they give the shallowest falls of anything here
+  (−14.8% and −16.3%, against −30% and −21% for SPY at the same
+  volatility), but at about 0.5–0.6 of SPY's risk, and the Sharpe gain
+  (p = 0.26) is no more certain than either alone.
+- **Borrowing to lift it (B2)** adds nothing since 2016 (0.701 against
+  0.702), as leverage added nothing in the last test.
+
+No paper run and nothing to build: the 200-day rule does not generalise
+beyond funds with deep, long falls, and volatility sizing on SPY is
+consistently ahead but within noise. If either is ever revisited, B1 and
+B3 are the ones to watch, and they need T-bill interest on idle cash in
+Kestrel first.
+
 ## Summary
 
 | Strategy | Market | Verdict |
@@ -2819,6 +2913,7 @@ without one coin. Paper runs 59, 60 and 69 go on, as forward tests.
 | Market intraday momentum (Gao et al., Baltussen et al.; pre-registered) | SPY, QQQ, IWM, DIA, XLK, SMH, GLD and TLT, 1m, May 2018 – Oct 2026 | Fails: long only, the eight-ETF account makes +0.02 (from 10:00) and +0.29 (from 15:30) bps a day before costs, t < 1, and −1.06 and −0.79 at 1 bps a side (t = −3.48, −2.57). Long and short from 15:30 worked in 2018–2022 (+2.58 bps a day to 16:00, t = 2.94) and has reversed since 2023 |
 | Leveraged S&P fund over SPY's 200-day average (Gayed and Bilello; pre-registered) | SPY daily with dividends and T-bills, a simulated 2× fund checked against SSO and UPRO, 2000–2015 and 2016–Nov 2026 | Passes as written, only just: Sharpe 0.224 against 0.163 and a −41% against −60% worst fall in 2000–2015, but 0.661 against 0.657 since 2016 (p = 0.37 over both). The same timing does as well at 1×: the edge is the 200-day average, not the leverage. Not built |
 | `trend_ensemble` on a coin list chosen each quarter (top 11 Kraken USD pairs by median dollar volume; pre-registered) | Kraken daily, 2015–2017, 2018–2021, 2022 – Sep 2026 | Fails: ahead of BTC and cash in all three periods (Sharpe 2.92, 1.14, 0.65 against 2.04, 0.79, 0.49), but in 2022–2026 only level at 35 bps and behind without SOL (0.46). The hand-picked list flattered 2022–2026 (0.99); 2015–2021 holds up |
+| SPY's 200-day average on 16 other ETFs, and SPY sized by its recent volatility (Zakamulin; Moreira and Muir; pre-registered) | Schwab daily with dividends and T-bills, 2000–2015 and 2016–Nov 2026; 18 stocks reported | Fails: the 200-day rule beats its fund and T-bills at the same volatility on 9 of 16 ETFs in 2000–2015 and 3 of 16 since, and is behind pooled in both (p = 0.63); it helps only on deep, long falls (QQQ, XLF, XLK, TLT). Variance-scaled SPY is ahead in both periods (Sharpe 0.327 and 0.756 against 0.210 and 0.710) with shallower falls, but p = 0.16 |
 
 ## Market maker (ZEC/USDT)
 

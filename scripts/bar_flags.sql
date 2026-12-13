@@ -439,7 +439,12 @@ INSERT INTO bar_flags (venue, symbol, timeframe, start_time, end_time, kind, rea
 ('schwab', 'UPRO', '1d', '2006-03-29 00:00:00+00', '2009-06-25 00:00:00+00', 'bad',
  'another fund under the ticker before ProShares UltraPro S&P500 launched on Jun 25 2009'),
 ('schwab', 'UPRO', '1d', '2006-03-30 00:00:00+00', '2009-06-25 00:00:00+00', 'missing',
- 'trading days with no bar before ProShares UltraPro S&P500 launched on Jun 25 2009, on which SPY has bars')
+ 'trading days with no bar before ProShares UltraPro S&P500 launched on Jun 25 2009, on which SPY has bars'),
+-- XLF's Mar 16 2000 close (22.84, +31%, then -18% the next day while SPY rose
+-- 4.7%) is a bad print, found Dec 13 2026 in the 200-day test on 16 ETFs; the
+-- scan's 2x rule does not reach it.
+('schwab', 'XLF', '1d', '2000-03-16 00:00:00+00', '2000-03-17 00:00:00+00', 'bad',
+ 'close 22.84, +31% then -18% the next day, when SPY rose 4.7%: a bad print')
 ON CONFLICT (venue, symbol, timeframe, start_time) DO UPDATE SET
     end_time = EXCLUDED.end_time, kind = EXCLUDED.kind,
     reason = EXCLUDED.reason, flagged_at = now()
