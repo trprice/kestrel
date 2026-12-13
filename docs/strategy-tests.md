@@ -23,80 +23,10 @@ Unless a test says otherwise:
 
 ## Upcoming tests
 
-A new test is written here in full, with its data, settings and pass
-rules, and pushed before it runs; once it has run, its results are added
-and it moves to [Pre-registered tests](#pre-registered-tests).
-
-### Writing options on the S&P 500: covered calls and cash-secured puts (planned Dec 13 2026)
-
-Kestrel cannot trade options yet. Before it is built to, this asks
-whether the option strategies it could run first, on SPY, beat the
-S&P 500 held at the same risk, using Cboe's benchmark indices, which are
-built from real S&P 500 option prices. A script screen.
-
-**References:** Whaley, "Return and Risk of CBOE Buy Write Monthly Index"
-(*J. Derivatives* 2002): the buy-write index matched the S&P 500's return
-at about two-thirds of its volatility, 1988–2001. Israelov and Nielsen,
-"Covered Calls Uncovered" (*Financial Analysts Journal* 2015): a covered
-call is the index, a short volatility position and a short timing
-position; only the volatility part pays, through the gap between implied
-and realized volatility.
-
-**Data:** Cboe's daily closes of its option strategy indices (from
-`cdn.cboe.com`, downloaded Dec 13 2026, ended Nov 30 2026). Each is a
-total return including the S&P 500's dividends:
-- **BXMD:** the S&P 500 held, with a one-month 30-delta call sold each
-  month at the monthly expiry;
-- **PUT:** T-bills, with a one-month at-the-money put sold against them
-  each month (cash-secured);
-- **BXM:** the same as BXMD, at the money (file from Mar 2002);
-- **CLL:** a collar, the S&P 500 with a 95% put bought and a 110% call
-  sold quarterly (file from Aug 2008);
-- **PPUT:** the S&P 500 with a 95% one-month put bought each month.
-
-Also SPY's Schwab closes with Yahoo's dividends, and T-bills, as in the
-200-day tests, and Cboe's VIX closes.
-
-**Costs:** the indices trade at Cboe's settlement prices without costs.
-Each index's return is cut by 0.25% a year, spread evenly over its days.
-Each month's roll of one SPY contract (about $65,000 of SPY) is two
-trades at $0.65 each plus half of a $0.05 spread, about 0.12% a year; 0.25%
-leaves room for wider spreads and SPY's options being American. The
-collar and the protective put are not cut (they are reported only).
-
-**Periods:** **P1**, Jan 3 2000 – Dec 31 2015, and **P2**, Jan 4 2016 –
-Nov 30 2026; BXM and CLL from their files' first days.
-
-**Benchmark:** SPY with dividends and T-bills in the fixed mix that
-matches each index's realized volatility in that period, rebalanced
-daily; SPY's 0.09% fee makes it slightly harder for SPY to keep up.
-
-**Judged:** BXMD (a covered call, which Kestrel's first step would
-support) and PUT (a cash-secured put, which a later step would). For each:
-a Sharpe over T-bills (daily, 252 days) above its benchmark's in both P1
-and P2, a worst fall no deeper in each, and the paired 20-day block
-bootstrap p ≤ 0.025 over P1 and P2 together (Bonferroni over the two).
-
-**Reported:** BXM, CLL and PPUT the same way; PPUT and CLL beside the
-200-day rule on SPY (Dec 13), as other ways to cut the worst falls; the
-return a year, volatility and the years each was behind SPY held.
-
-**A check on a model (reported, with its own bar):** BXMD rebuilt from
-SPY and VIX: each month at the expiry close, sell a call at the strike
-with a Black–Scholes delta of 0.30, priced with VIX as the volatility,
-the T-bill rate and SPY's trailing dividend yield, marked each day the
-same way and settled at its expiry value. If it is within 1 point a year
-of BXMD (before costs) in each period with daily returns correlated 0.95
-or more, a VIX-priced model is good enough for backtests in Kestrel
-before real option history is bought; otherwise it is not, and the plan
-says so.
-
-**If BXMD passes:** a SPY covered call goes to paper once Kestrel has the
-first step of options (its issue); if only PUT passes, the cash-secured
-put waits for that step's own issue.
-
-**Seen before:** none of these indices, and no option strategy, has been
-tested here. SPY, its dividends and T-bills are the 200-day tests' data.
+None planned (Dec 13 2026). A new test is written here in full, with its
+data, settings and pass rules, and pushed before it runs; once it has run,
+its results are added and it moves to [Pre-registered
+tests](#pre-registered-tests).
 
 ## Pre-registered tests
 
@@ -2941,6 +2871,141 @@ consistently ahead but within noise. If either is ever revisited, B1 and
 B3 are the ones to watch, and they need T-bill interest on idle cash in
 Kestrel first.
 
+### Writing options on the S&P 500: covered calls and cash-secured puts (planned and run Dec 13 2026)
+
+Kestrel cannot trade options yet. Before it is built to, this asks
+whether the option strategies it could run first, on SPY, beat the
+S&P 500 held at the same risk, using Cboe's benchmark indices, which are
+built from real S&P 500 option prices. A script screen.
+
+**References:** Whaley, "Return and Risk of CBOE Buy Write Monthly Index"
+(*J. Derivatives* 2002): the buy-write index matched the S&P 500's return
+at about two-thirds of its volatility, 1988–2001. Israelov and Nielsen,
+"Covered Calls Uncovered" (*Financial Analysts Journal* 2015): a covered
+call is the index, a short volatility position and a short timing
+position; only the volatility part pays, through the gap between implied
+and realized volatility.
+
+**Data:** Cboe's daily closes of its option strategy indices (from
+`cdn.cboe.com`, downloaded Dec 13 2026, ended Nov 30 2026). Each is a
+total return including the S&P 500's dividends:
+- **BXMD:** the S&P 500 held, with a one-month 30-delta call sold each
+  month at the monthly expiry;
+- **PUT:** T-bills, with a one-month at-the-money put sold against them
+  each month (cash-secured);
+- **BXM:** the same as BXMD, at the money (file from Mar 2002);
+- **CLL:** a collar, the S&P 500 with a 95% put bought and a 110% call
+  sold quarterly (file from Aug 2008);
+- **PPUT:** the S&P 500 with a 95% one-month put bought each month.
+
+Also SPY's Schwab closes with Yahoo's dividends, and T-bills, as in the
+200-day tests, and Cboe's VIX closes.
+
+**Costs:** the indices trade at Cboe's settlement prices without costs.
+Each index's return is cut by 0.25% a year, spread evenly over its days.
+Each month's roll of one SPY contract (about $65,000 of SPY) is two
+trades at $0.65 each plus half of a $0.05 spread, about 0.12% a year; 0.25%
+leaves room for wider spreads and SPY's options being American. The
+collar and the protective put are not cut (they are reported only).
+
+**Periods:** **P1**, Jan 3 2000 – Dec 31 2015, and **P2**, Jan 4 2016 –
+Nov 30 2026; BXM and CLL from their files' first days.
+
+**Benchmark:** SPY with dividends and T-bills in the fixed mix that
+matches each index's realized volatility in that period, rebalanced
+daily; SPY's 0.09% fee makes it slightly harder for SPY to keep up.
+
+**Judged:** BXMD (a covered call, which Kestrel's first step would
+support) and PUT (a cash-secured put, which a later step would). For each:
+a Sharpe over T-bills (daily, 252 days) above its benchmark's in both P1
+and P2, a worst fall no deeper in each, and the paired 20-day block
+bootstrap p ≤ 0.025 over P1 and P2 together (Bonferroni over the two).
+
+**Reported:** BXM, CLL and PPUT the same way; PPUT and CLL beside the
+200-day rule on SPY (Dec 13), as other ways to cut the worst falls; the
+return a year, volatility and the years each was behind SPY held.
+
+**A check on a model (reported, with its own bar):** BXMD rebuilt from
+SPY and VIX: each month at the expiry close, sell a call at the strike
+with a Black–Scholes delta of 0.30, priced with VIX as the volatility,
+the T-bill rate and SPY's trailing dividend yield, marked each day the
+same way and settled at its expiry value. If it is within 1 point a year
+of BXMD (before costs) in each period with daily returns correlated 0.95
+or more, a VIX-priced model is good enough for backtests in Kestrel
+before real option history is bought; otherwise it is not, and the plan
+says so.
+
+**If BXMD passes:** a SPY covered call goes to paper once Kestrel has the
+first step of options (its issue); if only PUT passes, the cash-secured
+put waits for that step's own issue.
+
+**Seen before:** none of these indices, and no option strategy, has been
+tested here. SPY, its dividends and T-bills are the 200-day tests' data.
+
+**Found while running (Dec 13 2026):**
+- **Daily history is shorter than the files.** PUT's file has daily
+  closes only from Jan 3 2007 (before that, seven scattered closes,
+  1991–2004), and CLL's has gaps of more than 5 trading days until Jul
+  2013. Each index is used from the end of its last such gap: PUT's P1 is
+  Jan 2007 – Dec 2015, and CLL's runs from Jul 2013. A first run that
+  carried the scattered closes forward gave PUT a meaningless P1; it is
+  not reported. BXMD, BXM and PPUT are daily throughout; their three
+  missing days (Dec 3 2018, Jul 5 2019, Oct 16 2020) carry the last close.
+- **CLL's rules** (put and call tenors and strikes) could not be
+  confirmed from Cboe's pages; the description above is from memory and
+  may be wrong in its details. CLL is reported only.
+- **The model check** had no VIX close for Dec 31 1999 and uses Dec
+  30's, before P1. Two bugs in the script's expiry calendar (months
+  outside the data wrapped to its last day) crashed it before it scored;
+  both were fixed without changing the index results.
+
+**Results (Dec 13 2026).** One run of the scoring, nothing changed after.
+
+**Both judged strategies fail.** Each was ahead of SPY and T-bills at
+its volatility before 2016 and well behind since.
+
+| Less 0.25% a year | P1 Sharpe | P1 worst fall | P2 Sharpe | P2 worst fall | p | Years behind SPY held |
+|---|---|---|---|---|---|---|
+| **BXMD**, 30-delta covered call (judged) | **0.273** | −47.2% | 0.541 | −32.3% | 0.69 | 16 of 26 |
+| its benchmark (0.85 of SPY) | 0.210 | −48.8% | **0.710** | −29.2% | | |
+| **PUT**, cash-secured put (judged; P1 from 2007) | **0.392** | −37.2% | 0.472 | −28.9% | 0.85 | 13 of 19 |
+| its benchmark (0.70 and 0.71 of SPY) | 0.360 | −41.5% | **0.710** | −24.7% | | |
+| BXM, at-the-money covered call (from 2002) | 0.301 | −40.3% | 0.411 | −30.3% | 0.96 | 18 of 23 |
+| its benchmark | **0.342** | −42.5% | **0.710** | −25.4% | | |
+| CLL, collar, not cut (from Jul 2013) | 0.748 | −9.2% | 0.692 | −17.2% | 0.66 | 10 of 12 |
+| its benchmark | **0.950** | −8.8% | **0.710** | −23.9% | | |
+| PPUT, 95% protective put, not cut | 0.104 | −42.0% | **0.732** | −22.1% | 0.77 | 21 of 26 |
+| its benchmark | **0.210** | −42.7% | 0.710 | −25.1% | | |
+| The 200-day rule on SPY (Dec 13) | **0.273** | −21.5% | **0.722** | −21.0% | 0.38 | 17 of 26 |
+| its benchmark | 0.210 | −33.2% | 0.710 | −23.2% | | |
+
+- **Selling options paid until about 2015 and not since.** In
+  2016–2026 the covered call made +9.8% a year against SPY's +14.3%, and
+  at the same volatility it was still behind by 2.8 points a year, with a
+  deeper worst fall. A steady, rising market with sharp short falls
+  (2018, 2020, 2022, 2025) is the worst case for a short call: it caps
+  the rallies and keeps most of the falls.
+- **Buying protection did not pay either.** The protective put and the
+  collar cut the worst falls against SPY held, but only about as much as
+  holding less SPY (PPUT a little ahead since 2016, 0.732 against 0.710,
+  behind before), and they gave up 2–4 points a year against SPY held.
+  The 200-day rule beat both as a way to cut falls.
+
+**The model check fails:** BXMD rebuilt from SPY and VIX made +11.7% a
+year in P1 and +18.8% in P2, against BXMD's +5.3% and +10.1% before
+costs, 6.4 and 8.7 points too high, though its daily returns correlated
+0.97 and 0.99. VIX prices a one-month 30-delta call too richly: VIX
+measures the whole option smile, which the expensive downside puts lift,
+while out-of-the-money calls trade at lower implied volatility. A
+VIX-priced model would make any option-selling strategy look far better
+than it is, so it cannot stand in for real option prices in Kestrel's
+backtests.
+
+No covered call or cash-secured put goes to paper. Options in Kestrel
+(#91–#94) have no strategy waiting for them; a backtest of any other
+option strategy would need real option history (Databento's OPRA data),
+not a model priced from VIX.
+
 ## Summary
 
 | Strategy | Market | Verdict |
@@ -2984,6 +3049,7 @@ Kestrel first.
 | Leveraged S&P fund over SPY's 200-day average (Gayed and Bilello; pre-registered) | SPY daily with dividends and T-bills, a simulated 2× fund checked against SSO and UPRO, 2000–2015 and 2016–Nov 2026 | Passes as written, only just: Sharpe 0.224 against 0.163 and a −41% against −60% worst fall in 2000–2015, but 0.661 against 0.657 since 2016 (p = 0.37 over both). The same timing does as well at 1×: the edge is the 200-day average, not the leverage. Not built |
 | `trend_ensemble` on a coin list chosen each quarter (top 11 Kraken USD pairs by median dollar volume; pre-registered) | Kraken daily, 2015–2017, 2018–2021, 2022 – Sep 2026 | Fails: ahead of BTC and cash in all three periods (Sharpe 2.92, 1.14, 0.65 against 2.04, 0.79, 0.49), but in 2022–2026 only level at 35 bps and behind without SOL (0.46). The hand-picked list flattered 2022–2026 (0.99); 2015–2021 holds up |
 | SPY's 200-day average on 16 other ETFs, and SPY sized by its recent volatility (Zakamulin; Moreira and Muir; pre-registered) | Schwab daily with dividends and T-bills, 2000–2015 and 2016–Nov 2026; 18 stocks reported | Fails: the 200-day rule beats its fund and T-bills at the same volatility on 9 of 16 ETFs in 2000–2015 and 3 of 16 since, and is behind pooled in both (p = 0.63); it helps only on deep, long falls (QQQ, XLF, XLK, TLT). Variance-scaled SPY is ahead in both periods (Sharpe 0.327 and 0.756 against 0.210 and 0.710) with shallower falls, but p = 0.16 |
+| Writing options on the S&P 500: Cboe's 30-delta covered call (BXMD) and cash-secured put (PUT), less 0.25% a year (pre-registered) | Cboe's indices against SPY with dividends and T-bills, 2000 (PUT 2007)–2015 and 2016–Nov 2026 | Fails: both ahead before 2016 (Sharpe 0.273 and 0.392 against 0.210 and 0.360) and well behind since (0.541 and 0.472 against 0.710), with deeper falls; collars and protective puts no better than holding less SPY. BXMD rebuilt from VIX is 6–9 points a year too high: VIX cannot price options for backtests |
 
 ## Market maker (ZEC/USDT)
 
