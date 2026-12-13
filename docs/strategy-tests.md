@@ -23,10 +23,79 @@ Unless a test says otherwise:
 
 ## Upcoming tests
 
-None planned (Dec 13 2026). A new test is written here in full, with its
-data, settings and pass rules, and pushed before it runs; once it has run,
-its results are added and it moves to [Pre-registered
-tests](#pre-registered-tests).
+### Funding rates as a filter on `trend_ensemble` (planned Dec 13 2026)
+
+A perpetual future pays a funding rate between longs and shorts, set so
+its price stays near spot; when buyers crowd in with leverage, funding
+runs high, and crowded rallies are said to end in sharp falls. The
+ensemble buys rallies. Does it do better if it steps aside from a coin
+while that coin's funding is unusually high? A script screen, on spot;
+no perpetual is traded.
+
+**Data:**
+- **Prices and lists:** as in [Three crypto
+  tests](#three-crypto-tests-a-rebalanced-mix-interest-on-cash-and-weekly-reversal-planned-and-run-dec-13-2026):
+  Kraken's daily bars to Sep 30 2026, the bars flagged bad left out, and
+  the quarterly top-11 lists.
+- **Funding:** Binance's public archive of its USDT-margined perpetuals
+  (`data.binance.vision`, monthly files of every funding payment, mostly
+  each 8 hours), for each of the 41 coins on the lists from Apr 2020
+  (BTC as BTCUSDT, DOGE as DOGEUSDT; coins Binance lists in thousands,
+  such as PEPE, under their `1000` names). A downloaded file: read with
+  the untrusted-file handling. A coin with no Binance perpetual is never
+  filtered, and the share of held coin-days with funding is reported.
+
+**The signal:** at each daily close (00:00 UTC), a coin's average
+funding rate over the 7 days before it (payments stamped before the
+close). It is **high** when above the 90th percentile of the same
+7-day average at the coin's daily closes over the 365 days before; a coin
+needs 180 such values before it can be high.
+
+**The strategy:** `trend_ensemble` on the quarter's list, as in the
+quarterly-list test (the defaults, 11 slots, `0.95 / 11` each), with one
+change: while a coin's funding is high, its target weight is 0, so a
+holding is sold at the next open and no buy is made; when funding falls
+back, the models' count sets the weight again, as usual.
+
+**Periods:** **B'**, Apr 1 2020 – Dec 31 2021 (the archive's BTC history
+begins Sep 2019; the first six months build the percentile), and **C**,
+Jan 1 2022 – Sep 30 2026. Bars before each period are warm-up. 10 bps a
+side, and 35 bps reported.
+
+**Benchmark (judged):** the same ensemble without the filter, on the same
+list and costs. BTC and cash at the filtered strategy's volatility is
+reported.
+
+**Pass:** a higher Sharpe than the unfiltered ensemble in each of B' and C
+at 10 bps; a worst fall no deeper in each; and p ≤ 0.05 by the paired
+bootstrap (20-day blocks, 2,000 resamples, seed 20261213) over B' and C
+stacked. A pass would mean a funding feed is worth adding to Kestrel; the
+live feed would come from Kraken Futures, and would first be checked
+against Binance's.
+
+**Reported:**
+- **The idea itself:** over every coin-day with funding in B' and C, the
+  coin's next 7-day return less the quarter's 11 held equally, for days
+  when its funding is high against all other days; the t from the
+  non-overlapping Sundays only.
+- **A milder rule:** while funding is high, no buys, but holdings are
+  kept.
+- **An absolute line:** high when the 7-day average is above 0.03% per
+  8 hours (about 33% a year) instead of the percentile.
+- **How often** each coin is high, and the trades it changed.
+- **Kraken against Binance:** for BTC, ETH and SOL, the correlation of
+  the daily average funding (Kraken's hourly rates on its `PF_` linear
+  perpetuals, scaled to 8 hours) over the year both cover (Dec 10 2025 –
+  Sep 30 2026), and the share of days the 90th-percentile rule would
+  agree, judged on Binance's history for both.
+
+**Expected:** high funding mostly comes during strong rallies, which is
+when the ensemble earns its money; stepping aside may cut more gains than
+falls. A fail is more likely than a pass.
+
+**Seen before:** the ensemble's results on these lists. No funding data
+has been looked at, beyond two files fetched to check access (Binance's
+BTCUSDT for Jan 2020, and Kraken's BTC history list).
 
 ## Pre-registered tests
 
