@@ -3221,9 +3221,9 @@ Valley Bank's failure, against its bond shorts).
   and 0.004). But since 2016 the lead is small, 0.04 in Sharpe, and it
   comes from the negative correlation of a strategy earning about
   T-bills, not from its return: B made 12.9% a year against the
-  market's 15.3% at higher volatility.
-- **Real funds after fees (reported):** DBMF, which copies the managed-
-  futures industry's positions, beat the factor over its 84 months
+  market's 15.3%, at 12.2% volatility against 15.9%.
+- **Real funds after fees (reported):** DBMF, which aims to copy the
+  managed-futures industry's positions, beat the factor over its 84 months
   (Sharpe 0.598 against 0.171, correlation 0.60) but trailed the market
   at the same risk (0.848). KMLM (0.200 against 0.735) and CTA (0.453
   against 0.655) trailed too. Held alone, none of the three beat the
