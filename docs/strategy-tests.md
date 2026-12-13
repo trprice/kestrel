@@ -23,10 +23,78 @@ Unless a test says otherwise:
 
 ## Upcoming tests
 
-None planned (Dec 13 2026). A new test is written here in full, with its
-data, settings and pass rules, and pushed before it runs; once it has run,
-its results are added and it moves to [Pre-registered
-tests](#pre-registered-tests).
+A new test is written here in full, with its data, settings and pass
+rules, and pushed before it runs; once it has run, its results are added
+and it moves to [Pre-registered tests](#pre-registered-tests).
+
+### Momentum and low volatility among large US stocks, from Ken French's portfolios (planned Dec 13 2026)
+
+A first, free screen of picking stocks from a broad universe (rather
+than timing one asset): do the two best-known price-only effects still
+pay among the largest US stocks, long only, after they were published?
+If neither does, no stock data is bought for a stock-level test. A
+script screen.
+
+**References:** Jegadeesh and Titman (*J. Finance* 1993): stocks with
+the highest returns over the past year, skipping the last month, keep
+outperforming for months. Ang, Hodrick, Xing and Zhang (*J. Finance*
+2006) and Baker, Bradley and Wurgler (*Financial Analysts Journal* 2011):
+low-volatility stocks earn as much as or more than high-volatility ones,
+at less risk. McLean and Pontiff (*J. Finance* 2016): published effects
+shrink after publication.
+
+**Data:** Ken French's Data Library (downloaded Dec 13 2026; built from
+CRSP to Oct 2026, so delisted stocks are in), monthly value-weighted
+returns:
+- **Momentum (M):** "BIG HiPRIOR" of the 25 portfolios on size and
+  prior return: the largest fifth of stocks by NYSE breakpoints (about
+  the 400–500 largest US stocks), and of them the fifth with the highest
+  return from 12 months to 2 months back; re-formed monthly.
+- **Low volatility (V):** "BIG LoVAR" of the 25 portfolios on size and
+  variance: the largest fifth, and of them the fifth with the lowest
+  variance of daily returns over the last 60 days; re-formed monthly.
+- **The market and T-bills:** `Mkt-RF` plus `RF`, and `RF`, from the
+  Fama–French factors file.
+
+**Costs:** M is cut by 0.5% a year and V by 0.3% a year, spread over the
+months. Large-cap momentum portfolios turn over very roughly 2–3 times a
+year each way, low variance less; at 5–10 bps a trade for large US
+stocks from Schwab (no commission, a few bps of spread), 0.5% and 0.3%
+leave room. The portfolios hold hundreds of stocks; a Kestrel account
+would hold 20–50 of them and track them only roughly.
+
+**Periods:** **P1**, Jan 2000 – Dec 2015, and **P2**, Jan 2016 – Oct
+2026, both after the effects were published (1993, 2006). 1963–1999 is
+reported.
+
+**Benchmark:** the market and T-bills in the fixed mix with the
+portfolio's realized volatility in that period, rebalanced monthly.
+
+**Measures:** the return a year, Sharpe over T-bills (monthly, × √12),
+worst fall (month-end to month-end), volatility, and a paired bootstrap
+of the Sharpe difference over P1 and P2 together (6-month blocks, 2,000
+resamples, the share at or below zero).
+
+**Pass,** for each of M and V: a higher Sharpe than its benchmark in
+both P1 and P2, a worst fall no deeper in each, and the bootstrap p ≤
+0.025 (Bonferroni over the two).
+
+**Reported:** each before costs; 1963–1999; the two half-and-half
+(rebalanced monthly) against its own benchmark; "BIG HiPRIOR" of the 6
+portfolios (the larger half of stocks, top 30% by prior return) and the
+lowest-variance fifth of all stocks ("Lo 20"); the equal-weighted
+versions; and momentum's worst months (2009 is known for a crash).
+
+**If M or V passes:** buy survivorship-free stock-level data (Norgate
+for prices; Sharadar if fundamentals follow) and pre-register a test on
+real stocks: the largest ~500 by dollar volume each month, 20–50 held,
+monthly rebalancing and real costs; fix `momentum_rotation`'s limits
+before Kestrel trades it. If neither passes, stop here.
+
+**Seen before:** Ken French's data, and cross-sectional stock picking,
+have not been used here. `momentum_rotation` ranked a few crypto pairs
+(Nov 2026) and the trend tests used 18 hand-picked stocks, both unlike
+this.
 
 ## Pre-registered tests
 
