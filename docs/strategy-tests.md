@@ -119,56 +119,6 @@ reconsidered.
 **Seen before:** the fixed lists over all three periods. No run has used a
 list chosen by a rule, or most of these coins.
 
-### A leveraged S&P fund held over SPY's 200-day average (planned Dec 12 2026)
-
-**Reference:** Gayed and Bilello, "Leverage for the Long Run" (2016
-Charles H. Dow Award): hold the S&P 500 at 2× or 3× daily leverage while it
-closes above its 200-day moving average, and T-bills otherwise; leverage
-hurts most in falling, choppy markets, which the rule mostly sits out.
-
-**Data:** SPY's Schwab daily bars (Jan 1999 – Nov 2026; price only, split-
-adjusted); SPY's dividends by ex-date, from State Street's distribution
-history (if it cannot be fetched, the annual yield spread over the days,
-as the Nov 28 check did, and noted); 3-month T-bill rates (FRED `DTB3`).
-SSO (from Jun 2006) and UPRO (from Jun 2009) daily bars from Schwab, to
-check the simulation.
-
-**The simulated fund:** day t's return is `L·r − (L − 1)·(b + s) − e`,
-with `r` SPY's return with dividends, `b` the T-bill rate for a day, `s`
-a financing spread and `e` the expense ratio (0.90% a year), all per day
-(252 a year). `s` is the one free number: picked from 0, 0.25, 0.50, 0.75
-and 1.00% a year as the one whose simulated 2× best matches SSO's actual
-return a year over Jul 2006 – Nov 2026, then fixed. The check: daily
-returns correlated 0.99 or more with SSO, and the return a year within 1
-point of SSO's and of UPRO's (3×, Jul 2009 – Nov 2026). Schwab's bars leave
-out the funds' own small distributions; that is noted, not adjusted.
-
-**The rule:** at each close, SPY (its price) above its 200-day simple
-average means hold the fund from the next day's close; below means T-bills
-from the next day's close. Switching costs 2 bps a side. Judged at 2×; 3×
-and 1× (SPY itself) are reported.
-
-**Periods:** **P1**, Jan 3 2000 – Dec 31 2015 (inside the paper's sample),
-and **P2**, Jan 4 2016 – Nov 30 2026 (after it). 1999 is warm-up.
-
-**Benchmark:** the same simulated 2× fund and T-bills in the fixed mix
-that matches the rule's realized volatility in that period, rebalanced
-daily: the fund held without timing, at the same risk. 2× timed runs
-hotter than plain SPY, so SPY alone would be no fair match.
-
-**Measures:** the return a year, Sharpe over T-bills (daily, 252 days),
-worst fall, volatility, time in the fund, switches a year, and the paired
-20-day block bootstrap p of the Sharpe difference over P1 and P2 together.
-
-**Pass:** at 2×, a higher Sharpe than the benchmark in each of P1 and P2,
-with a worst fall no deeper than the benchmark's in each. Every gain would
-be short-term for tax in a taxable account; that is noted, not modelled. A
-pass would need two changes in Kestrel (a signal from one symbol traded on
-another, and T-bill interest on idle cash) and goes to paper first.
-
-**Seen before:** SPY's daily bars, in many tests here; no rule on its
-200-day average, and no leveraged fund.
-
 ## Pre-registered tests
 
 Each test below was written down and pushed before it ran, and each has
@@ -2583,6 +2533,112 @@ neither is significant:
 
 Not built, so Kestrel needs no time-of-day entry for it.
 
+### A leveraged S&P fund held over SPY's 200-day average (planned Dec 12 2026, run Dec 13)
+
+From a list of published ideas drawn up by Claude and reviewed by Gemini;
+a script screen.
+
+**Reference:** Gayed and Bilello, "Leverage for the Long Run" (2016
+Charles H. Dow Award): hold the S&P 500 at 2× or 3× daily leverage while it
+closes above its 200-day moving average, and T-bills otherwise; leverage
+hurts most in falling, choppy markets, which the rule mostly sits out.
+
+**Data:** SPY's Schwab daily bars (Jan 1999 – Nov 2026; price only, split-
+adjusted); SPY's dividends by ex-date, from State Street's distribution
+history (if it cannot be fetched, the annual yield spread over the days,
+as the Nov 28 check did, and noted); 3-month T-bill rates (FRED `DTB3`).
+SSO (from Jun 2006) and UPRO (from Jun 2009) daily bars from Schwab, to
+check the simulation.
+
+**The simulated fund:** day t's return is `L·r − (L − 1)·(b + s) − e`,
+with `r` SPY's return with dividends, `b` the T-bill rate for a day, `s`
+a financing spread and `e` the expense ratio (0.90% a year), all per day
+(252 a year). `s` is the one free number: picked from 0, 0.25, 0.50, 0.75
+and 1.00% a year as the one whose simulated 2× best matches SSO's actual
+return a year over Jul 2006 – Nov 2026, then fixed. The check: daily
+returns correlated 0.99 or more with SSO, and the return a year within 1
+point of SSO's and of UPRO's (3×, Jul 2009 – Nov 2026). Schwab's bars leave
+out the funds' own small distributions; that is noted, not adjusted.
+
+**The rule:** at each close, SPY (its price) above its 200-day simple
+average means hold the fund from the next day's close; below means T-bills
+from the next day's close. Switching costs 2 bps a side. Judged at 2×; 3×
+and 1× (SPY itself) are reported.
+
+**Periods:** **P1**, Jan 3 2000 – Dec 31 2015 (inside the paper's sample),
+and **P2**, Jan 4 2016 – Nov 30 2026 (after it). 1999 is warm-up.
+
+**Benchmark:** the same simulated 2× fund and T-bills in the fixed mix
+that matches the rule's realized volatility in that period, rebalanced
+daily: the fund held without timing, at the same risk. 2× timed runs
+hotter than plain SPY, so SPY alone would be no fair match.
+
+**Measures:** the return a year, Sharpe over T-bills (daily, 252 days),
+worst fall, volatility, time in the fund, switches a year, and the paired
+20-day block bootstrap p of the Sharpe difference over P1 and P2 together.
+
+**Pass:** at 2×, a higher Sharpe than the benchmark in each of P1 and P2,
+with a worst fall no deeper than the benchmark's in each. Every gain would
+be short-term for tax in a taxable account; that is noted, not modelled. A
+pass would need two changes in Kestrel (a signal from one symbol traded on
+another, and T-bill interest on idle cash) and goes to paper first.
+
+**Seen before:** SPY's daily bars, in many tests here; no rule on its
+200-day average, and no leveraged fund.
+
+**Found while running (Dec 13 2026):**
+- **Dividends:** State Street's distribution file was not at its address
+  (404), so SPY's ex-dates and amounts (112, Mar 1999 – Sep 2026) come
+  from Yahoo's dividend history instead. The fallback, each year's
+  dividends spread over its days, is reported beside it.
+- **UPRO's bars before Jun 25 2009** are another fund that used the ticker
+  (a 172× jump that day); only Jul 2009 on is used, as planned. Schwab's
+  fetch flagged a few bars dated on weekends; they are left out.
+- **Switching** is charged 2 bps once a switch: the fund is bought or
+  sold, and T-bills are modelled as the rate, not a trade.
+- **The bootstrap p** is the share of 2,000 resamples in which the rule's
+  Sharpe is at or below the benchmark's.
+
+**Results (Dec 13 2026).** One run, nothing changed after.
+
+**The simulated fund:** `s` = 1.00% a year, the top of the five values
+(simulated 2× +14.40% a year against SSO's +13.69%; at 0.75%, +1.00
+point). The check passes: daily returns correlated 0.990 with SSO and
+0.992 with UPRO; the return a year +0.71 points from SSO's and −0.54 from
+UPRO's (+30.03% against +30.57%). SSO's own distributions, missing from
+Schwab's bars, would narrow the SSO gap.
+
+| 2× (judged) | Return a year | Sharpe over T-bills | Worst fall | Volatility |
+|---|---|---|---|---|
+| P1 (2000–2015): the rule, 65% of days in the fund, 7.9 switches a year | +4.29% | 0.224 | −41.4% | 22.1% |
+| P1: benchmark, 0.546 of the fund and T-bills | +2.91% | 0.163 | −59.5% | 22.1% |
+| P1: the fund held | +0.10% | 0.16 | −88.8% | 40.5% |
+| P2 (2016–Nov 2026): the rule, 82% in the fund, 5.7 switches a year | +16.25% | 0.661 | −40.1% | 23.5% |
+| P2: benchmark, 0.660 of the fund and T-bills | +16.14% | 0.657 | −42.7% | 23.5% |
+| P2: the fund held | +21.27% | 0.66 | −58.8% | 35.6% |
+
+**Passes as written, but only just in P2.** A higher Sharpe and a
+shallower fall than the benchmark in both periods. But in P2 the Sharpe
+lead is 0.005 and the fall 2.6 points, and over both periods the lead
+(+0.037) is not significant (p = 0.37). With dividends spread evenly it
+still passes (P2 0.660 against 0.655).
+- **The edge is the timing, not the leverage.** At 1× (SPY or T-bills)
+  the rule leads its benchmark by the same amount (P1 0.273 against
+  0.210, P2 0.722 against 0.710; p = 0.37); at 3× too (0.225 against
+  0.162, 0.662 against 0.656). Leverage only scales the risk.
+- **Its value is in the falls:** −41% against −60% in P1 (2000–2002,
+  2008) at the same volatility, a few points in P2. Since 2016, it gave
+  back in whipsaws most of what it saved.
+- **Against plain SPY:** the 2× rule made +16.25% a year in P2 against
+  SPY's +14.29% (dividends in), at 23.5% volatility against 17.8% and a
+  −40.1% worst fall against −33.7%.
+
+The plan says a pass goes to paper first, after two changes in Kestrel (a
+signal from one symbol traded on another, and T-bill interest on idle
+cash). Since P2's lead is within noise and the same timing works at 1×,
+neither is built yet: the evidence is that SPY's 200-day average cuts the
+worst falls, not that leverage adds return over the same risk.
+
 ## Summary
 
 | Strategy | Market | Verdict |
@@ -2623,6 +2679,7 @@ Not built, so Kestrel needs no time-of-day entry for it.
 | `trend_ensemble` and the 10-day breakout as a 50/50 blend (pre-registered) | Kraken A8 and B, Binance.US 2022–2026, daily | Fails: ahead of the ensemble at the same volatility in 2015–2017, behind it in 2018–2021 (Sharpe 1.02 against 1.05), and a deeper fall in 2022–2026 (−11.6% against −9.7%) despite a better Sharpe (1.20 against 0.93); stacked t = 0.47. A higher `target_vol` on the ensemble does as well |
 | 10-day breakout on Kraken's 1-hour fills, and on ADA, LINK, DOGE and SOL before 2022 (pre-registered) | Kraken A8 2015–2017 and 11 pairs 2018–2021, 1-hour fills | Passes: +2.04% (t = 3.17) and +0.62% (t = 2.21) a trade over drift, within 0.07 points of the daily walk; the unseen pairs +3.26% (t = 1.85, 239 trades), mostly DOGE; still fails at 35 bps in 2018–2021 |
 | Market intraday momentum (Gao et al., Baltussen et al.; pre-registered) | SPY, QQQ, IWM, DIA, XLK, SMH, GLD and TLT, 1m, May 2018 – Oct 2026 | Fails: long only, the eight-ETF account makes +0.02 (from 10:00) and +0.29 (from 15:30) bps a day before costs, t < 1, and −1.06 and −0.79 at 1 bps a side (t = −3.48, −2.57). Long and short from 15:30 worked in 2018–2022 (+2.58 bps a day to 16:00, t = 2.94) and has reversed since 2023 |
+| Leveraged S&P fund over SPY's 200-day average (Gayed and Bilello; pre-registered) | SPY daily with dividends and T-bills, a simulated 2× fund checked against SSO and UPRO, 2000–2015 and 2016–Nov 2026 | Passes as written, only just: Sharpe 0.224 against 0.163 and a −41% against −60% worst fall in 2000–2015, but 0.661 against 0.657 since 2016 (p = 0.37 over both). The same timing does as well at 1×: the edge is the 200-day average, not the leverage. Not built |
 
 ## Market maker (ZEC/USDT)
 
