@@ -23,63 +23,10 @@ Unless a test says otherwise:
 
 ## Upcoming tests
 
-A new test is written here in full, with its data, settings and pass
-rules, and pushed before it runs; once it has run, its results are added
-and it moves to [Pre-registered tests](#pre-registered-tests).
-
-### A managed-futures ETF beside SPY: 80% SPY and 20% DBMF (planned Dec 13 2026)
-
-The futures trend slice passed on AQR's factor, but trading futures
-needs a slice of tens of thousands of dollars (micro contracts of $6,000
-to $52,000 each), against an account of about $800. A managed-futures
-ETF holds the futures for you and trades in whole shares in a cash
-account, which Kestrel can do now. Does the same 20% slice work with a
-real fund, after its fees? A script screen.
-
-**Data:** Schwab daily closes (weekdays) and Yahoo's distributions for
-SPY and DBMF (iMGP DBi Managed Futures Strategy ETF, from May 8 2019; it
-copies the managed-futures industry's positions from their returns);
-T-bills (FRED `DTB3`), as in the earlier tests. KMLM (from Dec 2 2020)
-and SPYM (an S&P 500 ETF at about a tenth of SPY's price) are reported
-only.
-
-**The strategy:** 80% SPY and 20% DBMF, bought at the close of Jun 3
-2019 and rebalanced to 80/20 at each month's last close; between, the
-two drift. Trades cost 2 bps of the amount traded (no commission at
-Schwab).
-
-**Periods:** **H1**, Jun 2019 – Dec 2022, and **H2**, Jan 2023 – Nov 30
-2026; and the whole of it. About 7.5 years in all: a short test.
-
-**Benchmark:** SPY and T-bills in the fixed mix with the portfolio's
-realized volatility in each period, rebalanced daily (as in the 200-day
-tests).
-
-**Measures:** the return a year, Sharpe over T-bills (daily, 252 days),
-worst fall, volatility; DBMF's correlation with SPY; the paired 20-day
-block bootstrap of the Sharpe difference over the whole period (2,000
-resamples).
-
-**Pass:** a higher Sharpe than the benchmark in both H1 and H2, a worst
-fall no deeper in each, and the bootstrap p ≤ 0.05 over the whole.
-
-**Reported:** 90/10 and 70/30; KMLM in DBMF's place, from Jan 2021;
-DBMF alone against SPY and T-bills at its volatility; the AQR factor
-slice from the last test over the same months (to May 2026); and the
-plan as an $800 account would hold it: whole shares of SPYM and DBMF,
-cash left over earning nothing, rebalanced monthly only when a whole
-share can move.
-
-**If it passes:** a paper run of 80/20 SPYM and DBMF in Kestrel, which
-needs monthly rebalancing between two ETFs (`momentum_rotation` holds
-the top-ranked symbols, not fixed weights), so a small fixed-weight
-strategy first. If it fails: no managed-futures slice at this account
-size.
-
-**Seen before:** the last test showed DBMF alone, monthly, Jun 2019 –
-May 2026 (Sharpe 0.598, behind SPY and T-bills at its volatility at
-0.848), and its correlation with the AQR factor (0.60). The 80/20 blend
-with SPY has not been run.
+None planned (Dec 13 2026). A new test is written here in full, with its
+data, settings and pass rules, and pushed before it runs; once it has run,
+its results are added and it moves to [Pre-registered
+tests](#pre-registered-tests).
 
 ## Pre-registered tests
 
@@ -3290,6 +3237,103 @@ takes futures orders. The case for it is diversification in stock
 market crises, not return: on its own, trend-following earned about
 T-bills for ten years.
 
+### A managed-futures ETF beside SPY: 80% SPY and 20% DBMF (planned and run Dec 13 2026)
+
+The futures trend slice passed on AQR's factor, but trading futures
+needs a slice of tens of thousands of dollars (micro contracts of $6,000
+to $52,000 each), against an account of about $800. A managed-futures
+ETF holds the futures for you and trades in whole shares in a cash
+account, which Kestrel can do now. Does the same 20% slice work with a
+real fund, after its fees? A script screen.
+
+**Data:** Schwab daily closes (weekdays) and Yahoo's distributions for
+SPY and DBMF (iMGP DBi Managed Futures Strategy ETF, from May 8 2019; it
+copies the managed-futures industry's positions from their returns);
+T-bills (FRED `DTB3`), as in the earlier tests. KMLM (from Dec 2 2020)
+and SPYM (an S&P 500 ETF at about a tenth of SPY's price) are reported
+only.
+
+**The strategy:** 80% SPY and 20% DBMF, bought at the close of Jun 3
+2019 and rebalanced to 80/20 at each month's last close; between, the
+two drift. Trades cost 2 bps of the amount traded (no commission at
+Schwab).
+
+**Periods:** **H1**, Jun 2019 – Dec 2022, and **H2**, Jan 2023 – Nov 30
+2026; and the whole of it. About 7.5 years in all: a short test.
+
+**Benchmark:** SPY and T-bills in the fixed mix with the portfolio's
+realized volatility in each period, rebalanced daily (as in the 200-day
+tests).
+
+**Measures:** the return a year, Sharpe over T-bills (daily, 252 days),
+worst fall, volatility; DBMF's correlation with SPY; the paired 20-day
+block bootstrap of the Sharpe difference over the whole period (2,000
+resamples).
+
+**Pass:** a higher Sharpe than the benchmark in both H1 and H2, a worst
+fall no deeper in each, and the bootstrap p ≤ 0.05 over the whole.
+
+**Reported:** 90/10 and 70/30; KMLM in DBMF's place, from Jan 2021;
+DBMF alone against SPY and T-bills at its volatility; the AQR factor
+slice from the last test over the same months (to May 2026); and the
+plan as an $800 account would hold it: whole shares of SPYM and DBMF,
+cash left over earning nothing, rebalanced monthly only when a whole
+share can move.
+
+**If it passes:** a paper run of 80/20 SPYM and DBMF in Kestrel, which
+needs monthly rebalancing between two ETFs (`momentum_rotation` holds
+the top-ranked symbols, not fixed weights), so a small fixed-weight
+strategy first. If it fails: no managed-futures slice at this account
+size.
+
+**Seen before:** the last test showed DBMF alone, monthly, Jun 2019 –
+May 2026 (Sharpe 0.598, behind SPY and T-bills at its volatility at
+0.848), and its correlation with the AQR factor (0.60). The 80/20 blend
+with SPY has not been run.
+
+**Found while running (Dec 13 2026):** no missing bars or suspect moves
+in the four funds (SPY's and SPYM's daily moves over 8% are Mar 2020 and
+Apr 9 2025). The reported $800 account crashed on a leftover name in the
+script; fixed and rerun, with every judged and reported line before it
+unchanged.
+
+**Results (Dec 13 2026).** One run, nothing changed after.
+
+| | H1 (Jun 2019 – 2022) Sharpe | H1 worst fall | H2 (2023 – Nov 2026) Sharpe | H2 worst fall | Whole Sharpe | p |
+|---|---|---|---|---|---|---|
+| **80% SPY, 20% DBMF** (judged) | **0.652** | −28.5% | 0.931 | −16.5% | **0.759** | 0.14 |
+| its benchmark (0.81 and 0.85 of SPY) | 0.546 | −28.1% | **0.952** | −16.1% | 0.700 | |
+| 70/30 | **0.717** | −25.9% | 0.904 | −15.3% | **0.787** | 0.15 |
+| 90/10 | **0.595** | −31.1% | 0.945 | −17.6% | **0.729** | 0.12 |
+| DBMF alone | **0.846** | −11.8% | 0.218 | −15.6% | 0.546 | 0.63 |
+| SPY held | 0.546 | | 0.952 | | 0.700 (+15.7% a year) | |
+
+**Fails:** ahead in 2019–2022 (on 2022, when DBMF made money as stocks
+and bonds fell), behind in 2023–2026 (0.931 against 0.952), with worst
+falls a few tenths of a point deeper than the benchmark's in both halves
+and p = 0.14 over the whole. 70/30 and 90/10 are the same shape.
+- **DBMF did its job in 2022 and little since:** Sharpe 0.846 alone in
+  2019–2022, 0.218 in 2023–2026 (+6.5% a year against SPY's ~18%). Its
+  daily correlation with SPY was +0.18, not negative: less of a hedge
+  than AQR's factor (−0.28 monthly since 2016).
+- **The fund tracked the idea well:** over the same months (Jul 2019 –
+  May 2026, monthly), the 80/20 with DBMF had a Sharpe of 0.951 against
+  0.873 with AQR's factor less 1.5%. The fund is not the problem; the
+  last four years are.
+- **KMLM in its place** (from Jan 2021, which includes 2022): 0.689
+  against 0.643, and DBMF over the same days 0.720; the same 2022 story.
+- **An $800 account in whole shares** of SPYM and DBMF would have done
+  about as well as the ideal mix (Sharpe 0.750 against 0.759; cash about
+  3% of the account), ending at about $2,180 from $800: whole shares are
+  not the obstacle at this size.
+
+No paper run. As with AQR's factor since 2016, a managed-futures slice
+helped in the one bad year for stocks and bonds together (2022) and cost
+a little in the rest; at seven and a half years, that is one crisis, too
+few to judge it a hedge worth its cost. The AQR result (1985–2026, many
+crises) remains the evidence for the idea; this short test neither
+confirms nor rules it out for an account this size.
+
 ## Summary
 
 | Strategy | Market | Verdict |
@@ -3336,6 +3380,7 @@ T-bills for ten years.
 | Writing options on the S&P 500: Cboe's 30-delta covered call (BXMD) and cash-secured put (PUT), less 0.25% a year (pre-registered) | Cboe's indices against SPY with dividends and T-bills, 2000 (PUT 2007)–2015 and 2016–Nov 2026 | Fails: both ahead before 2016 (Sharpe 0.273 and 0.392 against 0.210 and 0.360) and well behind since (0.541 and 0.472 against 0.710), with deeper falls; collars and protective puts no better than holding less SPY. BXMD rebuilt from VIX is 6–9 points a year too high: VIX cannot price options for backtests |
 | Momentum and low volatility among large US stocks (Ken French's BIG HiPRIOR and BIG LoVAR, long only, less 0.5% and 0.3% a year; pre-registered) | CRSP-based portfolios, monthly, 2000–2015 and 2016–Oct 2026; 1963–1999 reported | Fails: momentum level with the market at the same volatility in 2000–2015 (0.246) and behind since (0.707 against 0.814), after beating it before 2000; low volatility ahead in 2000–2015 (0.431 against 0.246) and behind since (0.663). No stock-level data bought |
 | Trend-following on futures (AQR's time-series momentum factor, long and short across stock index, bond, currency and commodity futures, less 1.5% a year; pre-registered) | AQR's monthly factor and Ken French's market, 2000–2015 and 2016–May 2026; 1985–1999 reported; DBMF, KMLM and CTA reported | Alone, fails: Sharpe 0.908 against 0.246 in 2000–2015, 0.019 against 0.846 since (about T-bills). As a 20% slice beside the market, passes: 0.445 against 0.246 and 0.883 against 0.846, shallower falls, p = 0.002; gained in each of the market's five worst quarters. Goes to step 2 (CME data) |
+| A managed-futures ETF beside SPY: 80% SPY and 20% DBMF, rebalanced monthly (pre-registered) | Schwab daily with distributions, Jun 2019 – 2022 and 2023 – Nov 2026 | Fails: ahead in 2019–2022 (Sharpe 0.652 against 0.546, from 2022), behind in 2023–2026 (0.931 against 0.952), falls slightly deeper in both, p = 0.14. DBMF tracked AQR's factor; one crisis in seven years is too few. An $800 account in whole shares does as well as the ideal mix |
 
 ## Market maker (ZEC/USDT)
 
