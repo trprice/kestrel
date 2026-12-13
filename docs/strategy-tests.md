@@ -23,74 +23,10 @@ Unless a test says otherwise:
 
 ## Upcoming tests
 
-A new test is written here in full, with its data, settings and pass
-rules, and pushed before it runs; once it has run, its results are added
-and it moves to [Pre-registered tests](#pre-registered-tests).
-
-### Trend-following on futures, from AQR's time-series momentum factor (planned Dec 13 2026)
-
-A first, free screen of futures before any futures data is bought or
-Kestrel is changed: does long-and-short trend-following across stock
-index, bond, currency and commodity futures still pay, on its own and as
-a slice beside the stock market? A script screen.
-
-**References:** Moskowitz, Ooi and Pedersen, "Time Series Momentum"
-(*J. Financial Economics* 2012): each future's own past-year return
-predicts its next month's, in 58 markets, long and short. Hurst, Ooi and
-Pedersen, "A Century of Evidence on Trend-Following Investing" (2017):
-the same back to 1880, with its best years in stock market crises.
-
-**Data:**
-- AQR's "Time Series Momentum: Factors, Monthly" (downloaded Dec 13
-  2026; Jan 1985 – May 2026): the monthly excess return over T-bills of
-  the long/short 12-month time-series momentum factor across all
-  markets (`TSMOM`), and by asset class (`TSMOM^EQ`, `^FI`, `^FX`,
-  `^CM`). It is a research portfolio: no trading costs, no fees, and AQR
-  rebuilds its whole history at each update.
-- The market and T-bills: `Mkt-RF` plus `RF`, and `RF`, from Ken
-  French's factors file (as in the last test).
-- Reported only: the managed-futures ETFs DBMF (from May 2019), KMLM (Dec
-  2020) and CTA (Mar 2022), from Schwab's daily closes with Yahoo's
-  distributions, after their fees.
-
-**The strategies, monthly:**
-- **T (alone):** T-bills plus the factor, less 1.5% a year spread over
-  the months: trading and rolling costs and the slippage of holding a few
-  contracts, or about a managed-futures ETF's fee and costs (DBMF's fee
-  is 0.85%).
-- **B (a slice):** 80% the market and 20% T, rebalanced monthly.
-
-**Periods:** **P1**, Jan 2000 – Dec 2015, and **P2**, Jan 2016 – May
-2026 (the file's end); 1985–1999 reported. P2 is after the paper.
-
-**Benchmark,** for each: the market and T-bills in the fixed mix with
-its realized volatility in that period.
-
-**Measures:** the return a year, Sharpe over T-bills (monthly, × √12),
-worst fall (month-end), volatility, correlation with the market, and the
-paired bootstrap of the Sharpe difference over P1 and P2 together
-(6-month blocks, 2,000 resamples).
-
-**Pass,** for each of T and B: a higher Sharpe than its benchmark in both
-P1 and P2, a worst fall no deeper in each, and the bootstrap p ≤ 0.025
-(Bonferroni over the two).
-
-**Reported:** T before costs and at 3% a year; the four asset classes
-alone; T's and the market's returns in the market's five worst
-quarters since 2000; B at 10% and 30%; the three ETFs against T over the
-same months and against the market at their volatility.
-
-**If T or B passes:** step 2, buying Databento's CME daily bars (2010
-on, with expired contracts) and pre-registering `trend_ensemble`, long
-and short, on 15–20 liquid futures with micro contracts, in whole
-contracts at a realistic account size, with Schwab's commissions and
-rolls; and checking whether Schwab's trading API takes futures orders.
-If neither passes, stop here.
-
-**Seen before:** none of this data. Trend rules here have run long-only
-on crypto, 13 ETFs and 18 stocks; the ETF results were ahead in 2003–2008
-and behind after. The 200-day and volatility tests used the same
-benchmark.
+None planned (Dec 13 2026). A new test is written here in full, with its
+data, settings and pass rules, and pushed before it runs; once it has run,
+its results are added and it moves to [Pre-registered
+tests](#pre-registered-tests).
 
 ## Pre-registered tests
 
@@ -3184,6 +3120,123 @@ cross-sectional screen stops here. Large-cap momentum and low volatility,
 the strongest price-only stock-picking effects in the research, have not
 beaten simply holding the market at the same risk in the last ten years.
 
+### Trend-following on futures, from AQR's time-series momentum factor (planned and run Dec 13 2026)
+
+A first, free screen of futures before any futures data is bought or
+Kestrel is changed: does long-and-short trend-following across stock
+index, bond, currency and commodity futures still pay, on its own and as
+a slice beside the stock market? A script screen.
+
+**References:** Moskowitz, Ooi and Pedersen, "Time Series Momentum"
+(*J. Financial Economics* 2012): each future's own past-year return
+predicts its next month's, in 58 markets, long and short. Hurst, Ooi and
+Pedersen, "A Century of Evidence on Trend-Following Investing" (2017):
+the same back to 1880, with its best years in stock market crises.
+
+**Data:**
+- AQR's "Time Series Momentum: Factors, Monthly" (downloaded Dec 13
+  2026; Jan 1985 – May 2026): the monthly excess return over T-bills of
+  the long/short 12-month time-series momentum factor across all
+  markets (`TSMOM`), and by asset class (`TSMOM^EQ`, `^FI`, `^FX`,
+  `^CM`). It is a research portfolio: no trading costs, no fees, and AQR
+  rebuilds its whole history at each update.
+- The market and T-bills: `Mkt-RF` plus `RF`, and `RF`, from Ken
+  French's factors file (as in the last test).
+- Reported only: the managed-futures ETFs DBMF (from May 2019), KMLM (Dec
+  2020) and CTA (Mar 2022), from Schwab's daily closes with Yahoo's
+  distributions, after their fees.
+
+**The strategies, monthly:**
+- **T (alone):** T-bills plus the factor, less 1.5% a year spread over
+  the months: trading and rolling costs and the slippage of holding a few
+  contracts, or about a managed-futures ETF's fee and costs (DBMF's fee
+  is 0.85%).
+- **B (a slice):** 80% the market and 20% T, rebalanced monthly.
+
+**Periods:** **P1**, Jan 2000 – Dec 2015, and **P2**, Jan 2016 – May
+2026 (the file's end); 1985–1999 reported. P2 is after the paper.
+
+**Benchmark,** for each: the market and T-bills in the fixed mix with
+its realized volatility in that period.
+
+**Measures:** the return a year, Sharpe over T-bills (monthly, × √12),
+worst fall (month-end), volatility, correlation with the market, and the
+paired bootstrap of the Sharpe difference over P1 and P2 together
+(6-month blocks, 2,000 resamples).
+
+**Pass,** for each of T and B: a higher Sharpe than its benchmark in both
+P1 and P2, a worst fall no deeper in each, and the bootstrap p ≤ 0.025
+(Bonferroni over the two).
+
+**Reported:** T before costs and at 3% a year; the four asset classes
+alone; T's and the market's returns in the market's five worst
+quarters since 2000; B at 10% and 30%; the three ETFs against T over the
+same months and against the market at their volatility.
+
+**If T or B passes:** step 2, buying Databento's CME daily bars (2010
+on, with expired contracts) and pre-registering `trend_ensemble`, long
+and short, on 15–20 liquid futures with micro contracts, in whole
+contracts at a realistic account size, with Schwab's commissions and
+rolls; and checking whether Schwab's trading API takes futures orders.
+If neither passes, stop here.
+
+**Seen before:** none of this data. Trend rules here have run long-only
+on crypto, 13 ETFs and 18 stocks; the ETF results were ahead in 2003–2008
+and behind after. The 200-day and volatility tests used the same
+benchmark.
+
+**Found while running (Dec 13 2026):** AQR's file ends in May 2026, so
+P2 is Jan 2016 – May 2026 (125 months). The ETFs' Schwab bars needed a
+fetch (DBMF, KMLM and CTA, stored); CTA's −11.7% on Mar 13 2023 is real
+(no distribution that day, no reversal; the bond rally after Silicon
+Valley Bank's failure, against its bond shorts).
+
+**Results (Dec 13 2026).** One run, nothing changed after.
+
+| | P1 (2000–2015) Sharpe | P1 worst fall | P2 (2016–May 2026) Sharpe | P2 worst fall | p | 1985–1999 Sharpe |
+|---|---|---|---|---|---|---|
+| **T**, trend-following alone, less 1.5% a year (judged) | **0.908** | −17.5% | 0.019 | −30.3% | 0.42 | **1.490** |
+| its benchmark (0.84 and 0.81 of the market) | 0.246 | −43.8% | **0.846** | −20.2% | | 0.839 |
+| **B**, 80% market and 20% T (judged) | **0.445** | −38.9% | **0.883** | −15.1% | **0.002** | **1.050** |
+| its benchmark (0.78 and 0.77 of the market) | 0.246 | −41.4% | 0.846 | −19.3% | | 0.839 |
+| the market itself | 0.246 | −50.3% | 0.846 | −24.8% | | |
+
+**T fails; B passes.**
+- **Trend-following alone stopped paying after 2015.** It made +13.5% a
+  year in 2000–2015 after costs (+24% in 1985–1999) and +1.6% a year in
+  2016–May 2026, about the T-bill rate; before costs +3.1%, at 3% a year
+  of costs +0.1%. Every asset class went the same way (P2 Sharpe: stock
+  indices −0.08, bonds 0.21, currencies −0.11, commodities −0.07). This
+  is the published "lost decade" of managed futures, and the paper's
+  results (2012) did not hold after it.
+- **It still did its other job:** in each of the market's five worst
+  quarters since 2000 it gained: 2008 Q4 +24.6% (market −22.2%), 2020
+  Q1 +12.3% (−20.2%), 2022 Q2 +4.9% (−17.2%), 2002 Q3 +15.7%, 2001 Q3
+  +14.3%. Its correlation with the market was −0.22 in P1 and −0.28 in
+  P2.
+- **So a slice of it helped beside the market,** in both periods: B's
+  Sharpe 0.445 against 0.246 and 0.883 against 0.846, with shallower
+  worst falls (−38.9% against −41.4%, −15.1% against −19.3%), p = 0.002.
+  At 10% and 30% the same (P2 0.866 and 0.887 against 0.846; p = 0.001
+  and 0.004). But since 2016 the lead is small, 0.04 in Sharpe, and it
+  comes from the negative correlation of a strategy earning about
+  T-bills, not from its return: B made 12.9% a year against the
+  market's 15.3% at higher volatility.
+- **Real funds after fees (reported):** DBMF, which copies the managed-
+  futures industry's positions, beat the factor over its 84 months
+  (Sharpe 0.598 against 0.171, correlation 0.60) but trailed the market
+  at the same risk (0.848). KMLM (0.200 against 0.735) and CTA (0.453
+  against 0.655) trailed too. Held alone, none of the three beat the
+  market at the same volatility.
+
+As planned, a B pass goes to step 2: buying Databento's CME daily bars
+and pre-registering `trend_ensemble` long and short on 15–20 liquid
+futures, in whole micro contracts at a realistic account size, judged as
+a slice beside the market; and checking whether Schwab's trading API
+takes futures orders. The case for it is diversification in stock
+market crises, not return: on its own, trend-following earned about
+T-bills for ten years.
+
 ## Summary
 
 | Strategy | Market | Verdict |
@@ -3229,6 +3282,7 @@ beaten simply holding the market at the same risk in the last ten years.
 | SPY's 200-day average on 16 other ETFs, and SPY sized by its recent volatility (Zakamulin; Moreira and Muir; pre-registered) | Schwab daily with dividends and T-bills, 2000–2015 and 2016–Nov 2026; 18 stocks reported | Fails: the 200-day rule beats its fund and T-bills at the same volatility on 9 of 16 ETFs in 2000–2015 and 3 of 16 since, and is behind pooled in both (p = 0.63); it helps only on deep, long falls (QQQ, XLF, XLK, TLT). Variance-scaled SPY is ahead in both periods (Sharpe 0.327 and 0.756 against 0.210 and 0.710) with shallower falls, but p = 0.16 |
 | Writing options on the S&P 500: Cboe's 30-delta covered call (BXMD) and cash-secured put (PUT), less 0.25% a year (pre-registered) | Cboe's indices against SPY with dividends and T-bills, 2000 (PUT 2007)–2015 and 2016–Nov 2026 | Fails: both ahead before 2016 (Sharpe 0.273 and 0.392 against 0.210 and 0.360) and well behind since (0.541 and 0.472 against 0.710), with deeper falls; collars and protective puts no better than holding less SPY. BXMD rebuilt from VIX is 6–9 points a year too high: VIX cannot price options for backtests |
 | Momentum and low volatility among large US stocks (Ken French's BIG HiPRIOR and BIG LoVAR, long only, less 0.5% and 0.3% a year; pre-registered) | CRSP-based portfolios, monthly, 2000–2015 and 2016–Oct 2026; 1963–1999 reported | Fails: momentum level with the market at the same volatility in 2000–2015 (0.246) and behind since (0.707 against 0.814), after beating it before 2000; low volatility ahead in 2000–2015 (0.431 against 0.246) and behind since (0.663). No stock-level data bought |
+| Trend-following on futures (AQR's time-series momentum factor, long and short across stock index, bond, currency and commodity futures, less 1.5% a year; pre-registered) | AQR's monthly factor and Ken French's market, 2000–2015 and 2016–May 2026; 1985–1999 reported; DBMF, KMLM and CTA reported | Alone, fails: Sharpe 0.908 against 0.246 in 2000–2015, 0.019 against 0.846 since (about T-bills). As a 20% slice beside the market, passes: 0.445 against 0.246 and 0.883 against 0.846, shallower falls, p = 0.002; gained in each of the market's five worst quarters. Goes to step 2 (CME data) |
 
 ## Market maker (ZEC/USDT)
 
