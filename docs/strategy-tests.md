@@ -23,10 +23,52 @@ Unless a test says otherwise:
 
 ## Upcoming tests
 
-None planned (Dec 14 2026). A new test is written here in full, with its
-data, settings and pass rules, and pushed before it runs; once it has run,
-its results are added and it moves to [Pre-registered
-tests](#pre-registered-tests).
+### The posted BTC Donchian breakout on 4-hour bars (planned Dec 14 2026)
+
+A follow-up post by the same author says the strategy ran on BTC/USD
+4-hour bars with 0.1% slippage; the [daily
+reproduction](#reproducing-a-posted-btc-donchian-breakout-planned-and-run-dec-14-2026)
+assumed daily bars. It also calls V1's entries "multi-concept SMC" and
+describes a V2 ("a simpler trend-following rule", worst fall about 45%,
+about 60% with shorts) without its rules, so only the first post's rules
+can be tested. This reruns them on 4-hour bars. A script screen.
+
+**Data:** Kraken BTC/USD 1-hour bars from the database (Oct 2013 – Sep 30
+2026; no bars flagged in 2015–2026), grouped into 4-hour bars starting at
+00:00, 04:00, … 20:00 UTC: the first hour's open, the highest high, the
+lowest low, the last hour's close. Kraken's archive has no bar for an
+hour with no trades; a 4-hour bar is built from the hours it has, and a
+4-hour span with none is skipped.
+
+**The rules:** those of the daily reproduction, with every count in
+4-hour bars: entry when the close is above the highest high of the 20
+bars before it and above the 200-bar EMA of closes; exit when the close is
+below the lowest low of the 10 bars before it or more than 8% below the
+highest close since entry; Wilder ATR of 14 bars; the breaker's pause 20
+bars. Fills at the next bar's open. 100% equity, and ATR 2% risk over 2
+ATR, at most all the cash. 10 bps a side (the post's 0.1% slippage).
+$10,000 at the Jan 1 2020 00:00 open, to the Jun 15 2026 20:00 close.
+
+**Measures:** equity at each day's last 4-hour close (00:00 UTC), so
+Sharpe (daily returns × √365), the worst fall at daily closes and the
+benchmark are as in the daily test. The worst fall at 4-hour closes is
+reported.
+
+**Reproduces, and edge:** the same tests as the daily reproduction: the
+CAGR within 5 points of 33.22% and 32.76% and the worst fall within 5
+points of −29.05% and −25.88%; against BTC and cash at the same
+volatility in H1 (2020–2022) and H2 (2023 – Jun 15 2026), ahead in both
+with a worst fall no deeper in each, and p ≤ 0.025 for each version.
+
+**Reported:** 0 and 35 bps; entry and stop during the bar; no breaker,
+and a 120-bar (20-day) pause; the EMA as an exit; 1 ATR; trades, share
+won, average trade and time in the market; 2016–2019, and Jun 16 – Sep
+30 2026 (the hourly data's end).
+
+**Expected:** a 4-hour ATR is about 1% of BTC's price, so 2% risk over
+2 ATR asks for about all the cash: the ATR version should land near the
+100% version, as the post's two did. The faster channel means more
+trades, so costs and fills matter more than on daily bars.
 
 ## Pre-registered tests
 
