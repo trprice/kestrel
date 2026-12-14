@@ -23,10 +23,68 @@ Unless a test says otherwise:
 
 ## Upcoming tests
 
-None planned (Dec 14 2026). A new test is written here in full, with its
-data, settings and pass rules, and pushed before it runs; once it has run,
-its results are added and it moves to [Pre-registered
-tests](#pre-registered-tests).
+### The posted Donchian breakout on 4-hour bars, on a coin list chosen each quarter (planned Dec 14 2026)
+
+The [4-hour
+reproduction](#the-posted-btc-donchian-breakout-on-4-hour-bars-planned-and-run-dec-14-2026)
+was ahead of BTC and cash at the same volatility in both halves of
+2020–2026, and in 2016–2019, but not significantly, and on BTC alone.
+The rules were the post's, but 2016–2019 was seen only after they were
+chosen. Do the same rules work on the other coins a live run would have
+traded? The list is chosen by rule each quarter, so collapsed coins
+count. A script screen.
+
+**Data:**
+- **Lists:** the quarterly top 11 of [Trend ensemble on a coin list
+  chosen each
+  quarter](#trend-ensemble-on-a-coin-list-chosen-each-quarter-planned-dec-12-2026-run-dec-13)
+  (Kraken USD pairs by median daily dollar volume over the 90 days
+  before each quarter, stablecoins and wrapped coins excluded): 43 coins,
+  BTC included, from Jan 2016.
+- **Bars:** Kraken's hourly bars, grouped into 4-hour bars as in the
+  reproduction. 15 pairs are stored; the others' `_60.csv` files are
+  imported from the archive in `kraken_data/` with the daily import's
+  checks (seven fields, whole-hour timestamps, plain decimals; read with
+  `python3 -I`), then `scripts/scan_bad_bars.sh`, with flags by the rules
+  of `scripts/bar_flags.sql`, before any run. Bars flagged bad are left
+  out.
+
+**The strategy:** the post's rules on each coin's own 4-hour bars, as in
+the reproduction (entry above the 20-bar high and the 200-bar EMA; exit
+below the 10-bar low or 8% under the highest close since entry; fills at
+the next 4-hour open), in 11 slots: an entry spends 1/11 of the account's
+equity at the signal close, or the cash left if less. A coin is entered
+only while on the quarter's list, and one that leaves it is sold at the
+first open after the quarter starts. A coin needs 200 4-hour bars before
+it can be entered. A held coin with no bar for 7 days is sold at its last
+close. No circuit breaker (it changed BTC's Sharpe by 0.02) and no ATR
+sizing (on 4-hour bars it held nearly all of each slot). Empty slots,
+most of 2016–2017, sit in cash.
+
+**Periods:** **A**, Jan 2016 – Dec 2019, and **B**, Jan 2020 – Sep 30
+2026 (the hourly data's end). Earlier bars are warm-up. 10 bps a side,
+and 35 bps reported. Equity at each day's last 4-hour close; Sharpe from
+daily returns × √365.
+
+**Benchmarks (judged):** BTC and cash at the strategy's volatility; and
+the quarter's 11 held equally, rebalanced daily, at its volatility.
+
+**Pass:** a higher Sharpe than both benchmarks in each of A and B at 10
+bps; a worst fall no deeper than BTC and cash's in each; still ahead of
+BTC and cash in each with the coin that made it the most removed from the
+list (the next-ranked takes its place); and p ≤ 0.05 against BTC and
+cash over A and B (paired bootstrap, 20-day blocks, 2,000 resamples,
+seed 20261213).
+
+**Reported:** 35 bps; the profit and trades by coin; each coin's slot
+against holding that slot's coin; ETH alone at 100% of the account, as
+BTC was run, against ETH and cash at the same volatility; the seven coins
+paper-traded on Binance.US with BTC (BTC, ETH, SOL, XRP, ADA, ZEC, DOGE)
+as a fixed list; the BTC-only result over the same periods; and the
+`trend_ensemble` on the same lists (that test's result).
+
+**Seen before:** the rules on BTC 2016–2026; the quarterly lists. Not run
+on any other coin.
 
 ## Pre-registered tests
 
