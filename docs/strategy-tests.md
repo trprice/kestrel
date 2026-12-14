@@ -3848,8 +3848,8 @@ needed. In H2 the 100% version is only level (1.104 against 1.083).
   version is ahead in both halves where the daily one fell behind in H2,
   at five times the trades.
 
-The post's V1 numbers stand up on its own rules and are a little ahead of
-BTC and cash at the same risk in every period from 2016, but not by
+The post's V1 numbers stand up on its own rules and are ahead of BTC and
+cash at the same risk in each period from 2016 to Jun 2026, but not by
 enough to rule out luck over 2020–2026, and only at low costs. It is the
 closest any BTC breakout has come here; unlike the 10-day breakout and
 the Turtle, it has not been tested on other coins.
