@@ -3920,7 +3920,7 @@ on any other coin.
 **Found while running (Dec 14 2026):**
 - **Import:** 31 pairs were not stored as hourly bars (the top 12 of each
   quarter, so the next-ranked coin is there too): 1,163,701 bars, none
-  stored before. The scan found 25 wicks, 19 of them Oct 10 2025's
+  stored before. The scan found 24 wicks, 15 of them Oct 10 2025's
   liquidation lows, and BCH's first bar (Aug 1 2017, open and high
   600,000 against a close of 175), flagged bad rather than as the wick
   the scan called it. All are in `scripts/bar_flags.sql`; the rescan finds
