@@ -23,74 +23,10 @@ Unless a test says otherwise:
 
 ## Upcoming tests
 
-### Reproducing a posted BTC Donchian breakout (planned Dec 14 2026)
-
-A post shared by the user (Dec 14 2026) reports a BTC Donchian breakout
-in Python, Jan 2020 – Jun 15 2026, from $10,000:
-- **100% equity:** $63,705 (+537.05%), CAGR 33.22%, worst fall −29.05%.
-- **ATR 2% risk:** $62,277 (+522.77%), CAGR 32.76%, worst fall −25.88%.
-- **BTC held:** about $92,952 (+829.52%). On Kraken's daily bars BTC
-  went from 7,168.3 (Jan 1 2020 open) to 66,284.3 (Jun 15 close),
-  +824.7%, so the data agree.
-
-Its rules as posted: a 20-period Donchian entry and 10-period exit, a
-200 EMA trend filter, Wilder ATR sizing, an 8% trailing stop and a 15%
-equity circuit breaker. The post does not give the bar size, fills,
-costs, the ATR period or stop multiple, or what the breaker does. Each
-gap is filled below with the most common reading, and the readings most
-likely to matter are reported beside it. A script screen.
-
-**Data:** Kraken BTC/USD daily bars from the database (Oct 2013 – Dec
-2026; no bars flagged bad in 2019–2026). Earlier bars warm up the EMA and
-channels.
-
-**The base rules (judged):**
-- **Daily bars,** UTC. Long only; cash earns nothing.
-- **Entry:** at the close, if the close is above the highest high of the
-  20 bars before it and above the 200-day EMA of closes (seeded with the
-  first close), buy at the next open.
-- **Exit,** whichever comes first, checked at each close and sold at the
-  next open: the close is below the lowest low of the 10 bars before it;
-  or the close is more than 8% below the highest close since entry. The
-  EMA is not an exit.
-- **100% equity:** each entry spends all the cash.
-- **ATR 2% risk:** units = 2% of equity ÷ (2 × ATR), ATR Wilder's of 14
-  bars at the signal close; at most all the cash.
-- **Circuit breaker:** if equity at a close is 15% or more below its
-  highest close so far, any position is sold at the next open and no entry
-  is taken for 20 bars; then the high mark resets to that day's equity.
-- **Costs:** 10 bps a side (5 fee, 5 slippage).
-- **Start:** $10,000 in cash at the Jan 1 2020 open; the first entry is
-  the first signal at or after the Jan 1 close. Ends at the Jun 15 2026
-  close, a holding valued at that close.
-
-**Reproduces** if the base 100% version's CAGR is within 5 points of
-33.22% and its worst fall within 5 points of −29.05%, and the same for
-the ATR version (32.76%, −25.88%).
-
-**Edge (judged):** Sharpe (daily returns × √365) against BTC and cash at
-the same volatility, rebalanced daily, in **H1** Jan 2020 – Dec 2022 and
-**H2** Jan 2023 – Jun 15 2026, for each version. **Passes** if it is
-ahead in both halves with a worst fall no deeper in each, and p ≤ 0.05
-over the whole (paired bootstrap, 20-day blocks, 2,000 resamples, seed
-20261213). Two versions are judged, so each needs p ≤ 0.025.
-
-**Reported, not judged:**
-- 0 and 35 bps a side.
-- Entry at the 20-day high during the bar (a stop order; filled at the
-  open if it gaps above), and the trailing stop during the bar at 8%
-  below the highest high (filled at the open if it gaps below).
-- No circuit breaker; a 60-bar pause instead of 20.
-- The EMA as an exit too.
-- ATR sizing at 1 × ATR, and at the 8% stop (2% ÷ 8% = 25% of equity).
-- The trade count, share won, average trade, and time in the market.
-- Before the post's window, Jan 2016 – Dec 2019, and after it, Jun 16 –
-  Dec 8 2026, against BTC and cash at the same volatility.
-
-**Seen before:** the 20/10 Turtle with a 2 ATR stop on Kraken BTC
-2016–2026 ([Turtle breakout screen](#turtle-breakout-screen); likely edge,
-t = 2.33), paper-trading as run 61. This version's 200 EMA filter, 8%
-stop and breaker have not been run.
+None planned (Dec 14 2026). A new test is written here in full, with its
+data, settings and pass rules, and pushed before it runs; once it has run,
+its results are added and it moves to [Pre-registered
+tests](#pre-registered-tests).
 
 ## Pre-registered tests
 
@@ -3686,6 +3622,133 @@ the [three crypto
 tests](#three-crypto-tests-a-rebalanced-mix-interest-on-cash-and-weekly-reversal-planned-and-run-dec-13-2026),
 only hour-of-day and day-of-week patterns are untested.
 
+### Reproducing a posted BTC Donchian breakout (planned and run Dec 14 2026)
+
+A post shared by the user (Dec 14 2026) reports a BTC Donchian breakout
+in Python, Jan 2020 – Jun 15 2026, from $10,000:
+- **100% equity:** $63,705 (+537.05%), CAGR 33.22%, worst fall −29.05%.
+- **ATR 2% risk:** $62,277 (+522.77%), CAGR 32.76%, worst fall −25.88%.
+- **BTC held:** about $92,952 (+829.52%). On Kraken's daily bars BTC
+  went from 7,168.3 (Jan 1 2020 open) to 66,284.3 (Jun 15 close),
+  +824.7%, so the data agree.
+
+Its rules as posted: a 20-period Donchian entry and 10-period exit, a
+200 EMA trend filter, Wilder ATR sizing, an 8% trailing stop and a 15%
+equity circuit breaker. The post does not give the bar size, fills,
+costs, the ATR period or stop multiple, or what the breaker does. Each
+gap is filled below with the most common reading, and the readings most
+likely to matter are reported beside it. A script screen.
+
+**Data:** Kraken BTC/USD daily bars from the database (Oct 2013 – Dec
+2026; no bars flagged bad in 2019–2026). Earlier bars warm up the EMA and
+channels.
+
+**The base rules (judged):**
+- **Daily bars,** UTC. Long only; cash earns nothing.
+- **Entry:** at the close, if the close is above the highest high of the
+  20 bars before it and above the 200-day EMA of closes (seeded with the
+  first close), buy at the next open.
+- **Exit,** whichever comes first, checked at each close and sold at the
+  next open: the close is below the lowest low of the 10 bars before it;
+  or the close is more than 8% below the highest close since entry. The
+  EMA is not an exit.
+- **100% equity:** each entry spends all the cash.
+- **ATR 2% risk:** units = 2% of equity ÷ (2 × ATR), ATR Wilder's of 14
+  bars at the signal close; at most all the cash.
+- **Circuit breaker:** if equity at a close is 15% or more below its
+  highest close so far, any position is sold at the next open and no entry
+  is taken for 20 bars; then the high mark resets to that day's equity.
+- **Costs:** 10 bps a side (5 fee, 5 slippage).
+- **Start:** $10,000 in cash at the Jan 1 2020 open; the first entry is
+  the first signal at or after the Jan 1 close. Ends at the Jun 15 2026
+  close, a holding valued at that close.
+
+**Reproduces** if the base 100% version's CAGR is within 5 points of
+33.22% and its worst fall within 5 points of −29.05%, and the same for
+the ATR version (32.76%, −25.88%).
+
+**Edge (judged):** Sharpe (daily returns × √365) against BTC and cash at
+the same volatility, rebalanced daily, in **H1** Jan 2020 – Dec 2022 and
+**H2** Jan 2023 – Jun 15 2026, for each version. **Passes** if it is
+ahead in both halves with a worst fall no deeper in each, and p ≤ 0.05
+over the whole (paired bootstrap, 20-day blocks, 2,000 resamples, seed
+20261213). Two versions are judged, so each needs p ≤ 0.025.
+
+**Reported, not judged:**
+- 0 and 35 bps a side.
+- Entry at the 20-day high during the bar (a stop order; filled at the
+  open if it gaps above), and the trailing stop during the bar at 8%
+  below the highest high (filled at the open if it gaps below).
+- No circuit breaker; a 60-bar pause instead of 20.
+- The EMA as an exit too.
+- ATR sizing at 1 × ATR, and at the 8% stop (2% ÷ 8% = 25% of equity).
+- The trade count, share won, average trade, and time in the market.
+- Before the post's window, Jan 2016 – Dec 2019, and after it, Jun 16 –
+  Dec 8 2026, against BTC and cash at the same volatility.
+
+**Seen before:** the 20/10 Turtle with a 2 ATR stop on Kraken BTC
+2016–2026 ([Turtle breakout screen](#turtle-breakout-screen); likely edge,
+t = 2.33), paper-trading as run 61. This version's 200 EMA filter, 8%
+stop and breaker have not been run.
+
+**Found while running (Dec 14 2026):** H1 and H2 are cut from one run
+over the whole window, so H2 starts with H1's position and equity. The
+breaker never trips on the ATR version (its worst fall is under 15%).
+
+**Results (Dec 14 2026).** One run, nothing changed after. From $10,000,
+Jan 1 2020 – Jun 15 2026, 10 bps a side:
+
+| | Final | CAGR | Worst fall | Sharpe | Trades, won | In the market |
+|---|---|---|---|---|---|---|
+| Post, 100% equity | $63,705 | 33.22% | −29.05% | | | |
+| **Here, 100% equity** | $50,539 | 28.54% | −44.13% | 0.997 | 31, 42% | 28% of days |
+| Post, ATR 2% risk | $62,277 | 32.76% | −25.88% | | | |
+| **Here, ATR 2% risk** | $18,036 | 9.57% | −11.77% | 0.987 | 33, 42% | 32% |
+| BTC and cash at the 100% version's volatility (0.48 BTC) | | | −47.4% | 0.875 | | |
+
+**Does not reproduce:** the 100% version's CAGR is within 5 points
+(28.54% against 33.22%) but its worst fall is 15 points deeper (−44.13%
+against −29.05%). The ATR version makes a third of the post's return at
+under half its fall: with 2% at risk over 2 ATR, it holds about a fifth
+to a third of the account. No reported reading comes close to the post's
+ATR result; it must have held nearly the whole account, as noted on
+reading the post.
+
+**No edge (fails):**
+
+| Half | 100% equity | BTC and cash, same volatility | ATR 2% | BTC and cash, same volatility |
+|---|---|---|---|---|
+| H1, 2020–2022 | **1.019** (−38.6%) | 0.757 (−43.7%) | **1.253** (−8.4%) | 0.757 (−15.7%) |
+| H2, 2023 – Jun 2026 | 0.983 (−24.8%) | **1.083** (−32.3%) | 0.740 (−10.3%) | **1.083** (−12.3%) |
+
+Both are ahead in 2020–2022, when stepping aside from the 2022 fall paid,
+and behind since; p = 0.37 and 0.38 over the whole. Falls are shallower
+than the benchmark's in each half.
+
+**Reported:**
+- **Fills matter most:** entering at the 20-day high and stopping at 8%
+  below the high during the bar (59 trades, 37% won) makes $23,708 and a
+  Sharpe of 0.634, against 0.997 at the next open. A daily 8% stop is
+  inside BTC's daily range, so stops during the bar cut many trades that
+  the close would have kept.
+- **Costs** move little (31 trades): 0.998 at 0 bps, 0.926 at 35.
+- **The breaker** barely matters on the 100% version (0.961 without it);
+  a 60-bar pause cuts the worst fall to −31.6% but also the return
+  (CAGR 22.8%, Sharpe 0.881). The EMA as an exit too: 0.959. 1 ATR: CAGR
+  14.5%, fall −25.5%, Sharpe 0.874; sized at the 8% stop (25%): 0.941.
+- **Before the window,** 2016–2019: Sharpe 1.980 (100%) and 1.888 (ATR)
+  against 1.302 for BTC and cash, falls of −26.4% and −8.3% against
+  −54.1% and −21.7%. **After it,** Jun 16 – Dec 8 2026: −2.7% and −0.7%,
+  2 trades, while BTC and cash at the same volatility fell (Sharpe
+  −1.191).
+
+The breakout itself behaves as the earlier [Turtle breakout
+screen](#turtle-breakout-screen) found on BTC: strong before 2020, ahead
+through the 2022 fall, behind BTC and cash since 2023. The post's
+numbers depend on settings it does not give; its comparison with BTC
+held at full size, rather than at the same risk, makes the drawdown
+look like an edge.
+
 ## Summary
 
 | Strategy | Market | Verdict |
@@ -3735,6 +3798,7 @@ only hour-of-day and day-of-week patterns are untested.
 | A managed-futures ETF beside SPY: 80% SPY and 20% DBMF, rebalanced monthly (pre-registered) | Schwab daily with distributions, Jun 2019 – 2022 and 2023 – Nov 2026 | Fails: ahead in 2019–2022 (Sharpe 0.652 against 0.546, from 2022), behind in 2023–2026 (0.931 against 0.952), falls slightly deeper in both, p = 0.14. DBMF tracked AQR's factor; one crisis in seven years is too few. An $800 account in whole shares does as well as the ideal mix |
 | Three crypto tests on Kraken's daily bars: 30% BTC, 20% ETH and 50% cash rebalanced at 5 points of drift; `trend_ensemble`'s cash earning T-bills less 1 point; the quarter's 11 coins' worst 3 of each week (pre-registered) | Kraken daily, 2016–2017, 2018–2021, 2022 – Sep 2026 | All fail. The mix beats BTC and cash in 2016–2021 with deeper falls and trails it since 2022 (0.378 against 0.486): ETH carried it. Interest adds +2.9 points a year to the ensemble in 2022–2026 but as much to BTC and cash; still behind without SOL (0.870 against 0.880). The worst 3 beat the 11 in under half the weeks and trail both benchmarks (p = 0.92) |
 | `trend_ensemble` stepping aside from a coin while its 7-day perpetual funding (Binance's archive) is above its trailing-year 90th percentile (pre-registered) | Kraken daily, quarterly lists, Apr 2020 – 2021 and 2022 – Sep 2026 | Fails: behind the unfiltered ensemble in 2020–2021 (Sharpe 1.527 against 1.742), ahead in 2022–2026 at 10 bps (0.712 against 0.653) but not at 35, p = 0.58. High funding does not predict a coin's next week (t = −0.26, 0.17). Kraken's funding agrees with Binance's on 87–94% of days. No feed added |
+| A posted BTC Donchian breakout (20/10, 200 EMA filter, 8% trailing stop, ATR 2% sizing, 15% breaker), reproduced with common readings of its missing settings (pre-registered) | Kraken daily BTC/USD, Jan 2020 – Jun 15 2026; 2016–2019 and to Dec 8 2026 reported | Does not reproduce: CAGR 28.5% with a −44.1% fall (post 33.2%, −29.1%); the ATR version 9.6% (post 32.8%). Fails against BTC and cash at the same volatility: ahead in 2020–2022 (1.019 against 0.757), behind since (0.983 against 1.083), p = 0.37. Fills during the bar cut the Sharpe to 0.634 |
 
 ## Market maker (ZEC/USDT)
 
