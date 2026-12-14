@@ -23,67 +23,10 @@ Unless a test says otherwise:
 
 ## Upcoming tests
 
-### The 10-day breakout on a coin list chosen each quarter (planned Dec 14 2026)
-
-From a review by Gemini of the tests, checked by Claude.
-
-The 10-day breakout held a day (paper runs 62–68) passed on Kraken's
-eleven large pairs of 2015–2021 and on seven Binance.US pairs picked in
-2026 for 2022–2026. Both lists were picked knowing which coins survived.
-On the quarterly lists, `trend_ensemble`'s 2022–2026 Sharpe fell from 0.99
-to 0.65 and the 4-hour Donchian's from about 2.1 and 1.5 (the seven
-paper coins) to 1.7 and 1.1. The breakout has not had that check. A
-Kestrel backtest per coin, measured by a script.
-
-**Lists:** the quarterly top 11 of [Trend ensemble on a coin list chosen
-each
-quarter](#trend-ensemble-on-a-coin-list-chosen-each-quarter-planned-dec-12-2026-run-dec-13),
-and the 12th for the run without the top coin. 46 coins from Jan 2015.
-
-**Runs:** Kestrel's `breakout` at runs 62–68's settings (`timeframe =
-"1d"`, `setup = "range"`, `range_bars = 10`, `entry = "stop"`, `confirm =
-"none"`, `arm_bars = 1`, `max_hold_bars = 1`, `target_multiple = 0`,
-`trend_sma = 0`, `stop_buffer_bps = 10`), one backtest per coin and
-period over the whole period, from `--bars-from-database` with
-`--fill-timeframe 1h`, a fixed `quantity` worth about 1,000 USD at the
-coin's first close in the period, on a 10,000,000 USD account, as in [the
-breakout on Kraken's hourly
-bars](#the-trend-ensemble-and-the-10-day-breakout-together-and-the-breakout-on-krakens-hourly-bars-planned-and-run-dec-11-2026).
-A trade counts only if its entry is on a day its coin is on the
-quarter's list. Bars flagged bad are left out, as a backtest does; trades
-across a gap of more than 7 days or filled on a flagged bar are left out
-and listed.
-
-**Periods and costs:** **A**, 2015–2017 (lists of 1 to 8 coins); **B**,
-2018–2021; **C**, Jan 1 2022 – Sep 30 2026 (the hourly bars' end). 10
-bps a side (5 fee, 5 slippage); 35 bps (30 and 5) and, in C, Binance.US's
-7 (2 and 5) reported.
-
-**Measures:**
-- **Per trade:** each trade's return from its fills, less drift (its
-  coin's average daily close-to-close return over the days it is on the
-  list in the period, times the days held), pooled; t from the average
-  per entry day, so trades on the same day count once.
-- **One account:** 11 slots; each entry spends 1/11 of the account's
-  value at the previous day's close, or the cash left if less; positions
-  valued at each day's close; Sharpe from daily returns × √365.
-
-**Benchmark:** BTC and cash at the account's volatility, rebalanced
-daily.
-
-**Pass:** in each of A, B and C at 10 bps: above drift with t ≥ 2; the
-account's Sharpe above BTC and cash's; and in C, the account still ahead
-with the coin that made it the most removed from the lists (the
-next-ranked takes its place). A fail means runs 62–68 rest on coins
-picked with hindsight, and they are reconsidered.
-
-**Reported:** 35 bps; C at 7 bps; the profit and trades by coin; the
-account's worst fall and BTC and cash's; the earlier fixed-list results
-beside them (Kraken A8 and B on 1-hour fills, Binance.US 2022–2026).
-
-**Seen before:** the breakout on the fixed lists in all three periods,
-and on ADA, LINK, DOGE and SOL before 2022. Not run on the other coins
-of the quarterly lists.
+None planned (Dec 14 2026). A new test is written here in full, with its
+data, settings and pass rules, and pushed before it runs; once it has run,
+its results are added and it moves to [Pre-registered
+tests](#pre-registered-tests).
 
 ## Pre-registered tests
 
@@ -4023,6 +3966,123 @@ far more trades and only at low costs. The breakout's edge on the
 quarter's coins is not significant and depends on XRP in 2020–2026;
 BTC alone does as well. No paper run.
 
+### The 10-day breakout on a coin list chosen each quarter (planned and run Dec 14 2026)
+
+From a review by Gemini of the tests, checked by Claude.
+
+The 10-day breakout held a day (paper runs 62–68) passed on Kraken's
+eleven large pairs of 2015–2021 and on seven Binance.US pairs picked in
+2026 for 2022–2026. Both lists were picked knowing which coins survived.
+On the quarterly lists, `trend_ensemble`'s 2022–2026 Sharpe fell from 0.99
+to 0.65 and the 4-hour Donchian's from about 2.1 and 1.5 (the seven
+paper coins) to 1.7 and 1.1. The breakout has not had that check. A
+Kestrel backtest per coin, measured by a script.
+
+**Lists:** the quarterly top 11 of [Trend ensemble on a coin list chosen
+each
+quarter](#trend-ensemble-on-a-coin-list-chosen-each-quarter-planned-dec-12-2026-run-dec-13),
+and the 12th for the run without the top coin. 46 coins from Jan 2015.
+
+**Runs:** Kestrel's `breakout` at runs 62–68's settings (`timeframe =
+"1d"`, `setup = "range"`, `range_bars = 10`, `entry = "stop"`, `confirm =
+"none"`, `arm_bars = 1`, `max_hold_bars = 1`, `target_multiple = 0`,
+`trend_sma = 0`, `stop_buffer_bps = 10`), one backtest per coin and
+period over the whole period, from `--bars-from-database` with
+`--fill-timeframe 1h`, a fixed `quantity` worth about 1,000 USD at the
+coin's first close in the period, on a 10,000,000 USD account, as in [the
+breakout on Kraken's hourly
+bars](#the-trend-ensemble-and-the-10-day-breakout-together-and-the-breakout-on-krakens-hourly-bars-planned-and-run-dec-11-2026).
+A trade counts only if its entry is on a day its coin is on the
+quarter's list. Bars flagged bad are left out, as a backtest does; trades
+across a gap of more than 7 days or filled on a flagged bar are left out
+and listed.
+
+**Periods and costs:** **A**, 2015–2017 (lists of 1 to 8 coins); **B**,
+2018–2021; **C**, Jan 1 2022 – Sep 30 2026 (the hourly bars' end). 10
+bps a side (5 fee, 5 slippage); 35 bps (30 and 5) and, in C, Binance.US's
+7 (2 and 5) reported.
+
+**Measures:**
+- **Per trade:** each trade's return from its fills, less drift (its
+  coin's average daily close-to-close return over the days it is on the
+  list in the period, times the days held), pooled; t from the average
+  per entry day, so trades on the same day count once.
+- **One account:** 11 slots; each entry spends 1/11 of the account's
+  value at the previous day's close, or the cash left if less; positions
+  valued at each day's close; Sharpe from daily returns × √365.
+
+**Benchmark:** BTC and cash at the account's volatility, rebalanced
+daily.
+
+**Pass:** in each of A, B and C at 10 bps: above drift with t ≥ 2; the
+account's Sharpe above BTC and cash's; and in C, the account still ahead
+with the coin that made it the most removed from the lists (the
+next-ranked takes its place). A fail means runs 62–68 rest on coins
+picked with hindsight, and they are reconsidered.
+
+**Reported:** 35 bps; C at 7 bps; the profit and trades by coin; the
+account's worst fall and BTC and cash's; the earlier fixed-list results
+beside them (Kraken A8 and B on 1-hour fills, Binance.US 2022–2026).
+
+**Seen before:** the breakout on the fixed lists in all three periods,
+and on ADA, LINK, DOGE and SOL before 2022. Not run on the other coins
+of the quarterly lists.
+
+**Found while running (Dec 14 2026):**
+- **177 backtests** (46 coins over their periods, at 10 and 35 bps, and
+  C at 7), all with every daily bar walked on 1-hour fills. 4 trades in B
+  were filled on flagged bars and are left out.
+- **The pipeline reproduces the Dec 11 result:** all of the fixed eleven's
+  B trades, over drift for the whole period, give 1,275 trades, +0.61% a
+  trade, t = 2.19 (Dec 11: 1,276, +0.62%, t = 2.21).
+- **The pre-registered t changes the average, not only the t.** Averaging
+  each entry day first weighs a day with one entry as much as a day with
+  ten. On the same 1,275 trades it gives −0.57% (t = −1.68) against
+  +0.61% a trade. The breakout earns on days when many coins break out
+  together and loses on days when one does alone (below). The usual
+  estimate, the average a trade with its t clustered by entry day, is
+  reported beside the pre-registered one; the verdict is the same on
+  both.
+
+**Results (Dec 14 2026).** One run, nothing changed after. 10 bps unless
+marked:
+
+| Period | Trades (entry days) | Over drift, day-averaged (pre-registered) | Over drift a trade, clustered t (reported) | Account Sharpe | BTC and cash, same volatility | Account at 35 bps |
+|---|---|---|---|---|---|---|
+| A, 2015–2017 | 365 (261) | **+1.63% (t 2.39)** | +2.13% (t 2.58) | **2.577** (fall −6.8%) | 2.043 (−11.9%) | 2.255 |
+| B, 2018–2021 | 1,281 (548) | +0.23% (t 0.66) | +0.87% (t 2.10) | **1.380** (−17.2%) | 0.792 (−38.9%) | 0.830 |
+| C, 2022 – Sep 2026 | 1,469 (649) | −0.37% (t −1.55) | +0.42% (t 1.62) | **0.762** (−20.8%) | 0.486 (−29.6%) | −0.027 |
+| C without SOL | | | +0.30% (t 1.17) | **0.532** | 0.486 | |
+| C at 7 bps | | −0.31% (t −1.30) | +0.48% (t 1.85) | 0.856 | 0.486 | |
+
+**Fails:** the timing edge is not there in B or C as pre-registered, and
+not in C as usually measured. The account is ahead of BTC and cash in
+every period at 10 bps, and in C without SOL, so those conditions pass.
+- **What earns it is the market, not the breakout:** the account holds
+  coins about half the time, in 11 slots, and the coins on the lists rose
+  over the days they were listed (drift of +1.42%, +0.49% and +0.15% over
+  each trade's days held, on average). Its lead over BTC and cash comes
+  from holding listed coins at a lower volatility, not from when it buys
+  them.
+- **Days with many breakouts carry it:** entries on days with four or
+  more made +5.35%, +1.67% and +1.57% a trade over drift in A, B and C;
+  days with a single entry +1.43%, −0.21% and −1.12%. Since 2018 a coin
+  breaking out alone has lost. This was seen in the results, not planned.
+- **Costs:** at 35 bps the account is level with BTC and cash in B (0.830
+  against 0.792) and loses money in C (−2.0% a year). At Binance.US's 7
+  bps, C is 0.856.
+- **Spread:** in C, SOL, ADA, ZEC and XRP made most; ENA, FARTCOIN, DOT
+  and XMR lost most. In B, XRP, DOGE and ADA; DASH and KSM lost.
+- **Against the fixed lists:** Kraken A8 on 1-hour fills was +2.04% a
+  trade (t 3.17) and B +0.62% (t 2.21); Binance.US 2022–2026 one account
+  1.13 against 0.46. On the quarter's lists: +2.13%, +0.87% and +0.42%
+  a trade, and 0.762 against 0.486 in C.
+
+As the plan says, runs 62–68 rest on a timing edge that is not
+significant on coins chosen without hindsight since 2018, and that
+appears only on days when many coins break out at once. They go on as a
+forward test; they are not a reason to fund the breakout.
+
 ## Summary
 
 | Strategy | Market | Verdict |
@@ -4075,6 +4135,7 @@ BTC alone does as well. No paper run.
 | A posted BTC Donchian breakout (20/10, 200 EMA filter, 8% trailing stop, ATR 2% sizing, 15% breaker), reproduced with common readings of its missing settings (pre-registered) | Kraken daily BTC/USD, Jan 2020 – Jun 15 2026; 2016–2019 and to Dec 8 2026 reported | Does not reproduce: CAGR 28.5% with a −44.1% fall (post 33.2%, −29.1%); the ATR version 9.6% (post 32.8%). Fails against BTC and cash at the same volatility: ahead in 2020–2022 (1.019 against 0.757), behind since (0.983 against 1.083), p = 0.37. Fills during the bar cut the Sharpe to 0.634 |
 | The same posted Donchian breakout on 4-hour bars (the follow-up post's bar size; pre-registered) | Kraken BTC/USD 4-hour bars from hourly, Jan 2020 – Jun 15 2026; 2016–2019 and to Sep 30 2026 reported | Reproduces: CAGR 36.8% with a −32.0% fall (post 33.2%, −29.1%), the ATR version 28.9%, −23.4% (post 32.8%, −25.9%). Edge fails on p only: ahead of BTC and cash at the same volatility in both halves (1.150 and 1.104 against 0.757 and 1.083) with shallower falls, p = 0.25 and 0.16. About 23 trades a year: at 35 bps it falls behind (0.709); 2016–2019 Sharpe 2.07 against 1.30 |
 | The same 4-hour Donchian rules on the quarterly top-11 Kraken lists, 11 slots (pre-registered) | Kraken 4-hour bars from hourly, 2016–2019 and 2020 – Sep 2026 | Fails: ahead of BTC and cash and the 11 held equally in both (Sharpe 1.693 and 1.098 against 1.302 and 0.910), shallower falls, but just behind without XRP in 2020–2026 (0.894) and p = 0.21. About 260 trades a year: behind at 35 bps. BTC alone does as well; the seven paper coins, picked with hindsight, 2.136 and 1.528 |
+| The 10-day breakout held a day (runs 62–68's settings) on the quarterly top-11 Kraken lists, 1-hour fills (pre-registered) | Kraken 2015–2017, 2018–2021, 2022 – Sep 2026 | Fails: over drift +1.63% (t 2.39), +0.23% (t 0.66) and −0.37% (t −1.55) a trade averaged by entry day; a trade with clustered t, +2.13%, +0.87% (2.10) and +0.42% (1.62). The 11-slot account beats BTC and cash in each (2.58, 1.38, 0.76 against 2.04, 0.79, 0.49), from holding the listed coins, not from timing; days with many breakouts carry it, lone breakouts lose since 2018. Runs 62–68 stay a forward test |
 
 ## Market maker (ZEC/USDT)
 
