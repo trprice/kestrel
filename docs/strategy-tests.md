@@ -23,10 +23,67 @@ Unless a test says otherwise:
 
 ## Upcoming tests
 
-None planned (Dec 14 2026). A new test is written here in full, with its
-data, settings and pass rules, and pushed before it runs; once it has run,
-its results are added and it moves to [Pre-registered
-tests](#pre-registered-tests).
+### The 10-day breakout on a coin list chosen each quarter (planned Dec 14 2026)
+
+From a review by Gemini of the tests, checked by Claude.
+
+The 10-day breakout held a day (paper runs 62–68) passed on Kraken's
+eleven large pairs of 2015–2021 and on seven Binance.US pairs picked in
+2026 for 2022–2026. Both lists were picked knowing which coins survived.
+On the quarterly lists, `trend_ensemble`'s 2022–2026 Sharpe fell from 0.99
+to 0.65 and the 4-hour Donchian's from about 2.1 and 1.5 (the seven
+paper coins) to 1.7 and 1.1. The breakout has not had that check. A
+Kestrel backtest per coin, measured by a script.
+
+**Lists:** the quarterly top 11 of [Trend ensemble on a coin list chosen
+each
+quarter](#trend-ensemble-on-a-coin-list-chosen-each-quarter-planned-dec-12-2026-run-dec-13),
+and the 12th for the run without the top coin. 46 coins from Jan 2015.
+
+**Runs:** Kestrel's `breakout` at runs 62–68's settings (`timeframe =
+"1d"`, `setup = "range"`, `range_bars = 10`, `entry = "stop"`, `confirm =
+"none"`, `arm_bars = 1`, `max_hold_bars = 1`, `target_multiple = 0`,
+`trend_sma = 0`, `stop_buffer_bps = 10`), one backtest per coin and
+period over the whole period, from `--bars-from-database` with
+`--fill-timeframe 1h`, a fixed `quantity` worth about 1,000 USD at the
+coin's first close in the period, on a 10,000,000 USD account, as in [the
+breakout on Kraken's hourly
+bars](#the-trend-ensemble-and-the-10-day-breakout-together-and-the-breakout-on-krakens-hourly-bars-planned-and-run-dec-11-2026).
+A trade counts only if its entry is on a day its coin is on the
+quarter's list. Bars flagged bad are left out, as a backtest does; trades
+across a gap of more than 7 days or filled on a flagged bar are left out
+and listed.
+
+**Periods and costs:** **A**, 2015–2017 (lists of 1 to 8 coins); **B**,
+2018–2021; **C**, Jan 1 2022 – Sep 30 2026 (the hourly bars' end). 10
+bps a side (5 fee, 5 slippage); 35 bps (30 and 5) and, in C, Binance.US's
+7 (2 and 5) reported.
+
+**Measures:**
+- **Per trade:** each trade's return from its fills, less drift (its
+  coin's average daily close-to-close return over the days it is on the
+  list in the period, times the days held), pooled; t from the average
+  per entry day, so trades on the same day count once.
+- **One account:** 11 slots; each entry spends 1/11 of the account's
+  value at the previous day's close, or the cash left if less; positions
+  valued at each day's close; Sharpe from daily returns × √365.
+
+**Benchmark:** BTC and cash at the account's volatility, rebalanced
+daily.
+
+**Pass:** in each of A, B and C at 10 bps: above drift with t ≥ 2; the
+account's Sharpe above BTC and cash's; and in C, the account still ahead
+with the coin that made it the most removed from the lists (the
+next-ranked takes its place). A fail means runs 62–68 rest on coins
+picked with hindsight, and they are reconsidered.
+
+**Reported:** 35 bps; C at 7 bps; the profit and trades by coin; the
+account's worst fall and BTC and cash's; the earlier fixed-list results
+beside them (Kraken A8 and B on 1-hour fills, Binance.US 2022–2026).
+
+**Seen before:** the breakout on the fixed lists in all three periods,
+and on ADA, LINK, DOGE and SOL before 2022. Not run on the other coins
+of the quarterly lists.
 
 ## Pre-registered tests
 
