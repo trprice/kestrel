@@ -23,63 +23,10 @@ Unless a test says otherwise:
 
 ## Upcoming tests
 
-### 80% SPY and 20% crypto `trend_ensemble` on the quarterly lists (planned Dec 14 2026)
-
-From a review by Gemini of the tests, checked by Claude.
-
-80% of the market and 20% futures trend passed as a portfolio (p =
-0.002) though the trend alone did not, because it gained when the market
-fell. The account here is too small for futures. Crypto `trend_ensemble`
-runs on spot in a cash account, but beside SPY it has been checked only
-on 2022–2026 with the hand-picked Binance.US list (80/20 Sharpe 0.67
-against SPY's 0.59, p = 0.10; [Crypto `trend_ensemble` beside
-SPY](#trend-ensemble-in-kestrel)). This checks it over 2015–2026 on the
-lists chosen each quarter. A script screen.
-
-**Data:**
-- **The ensemble:** the daily equity of `trend_ensemble` at the paper's
-  defaults on the quarterly top-11 Kraken lists, one run from Jan 1 2015
-  to Sep 30 2026, as in [Trend ensemble on a coin list chosen each
-  quarter](#trend-ensemble-on-a-coin-list-chosen-each-quarter-planned-dec-12-2026-run-dec-13)
-  (10 bps a side, cash earning nothing, the script checked there against
-  Kestrel). On an SPY day its value is its close that UTC day, three hours
-  after SPY's.
-- **SPY:** Schwab daily closes with Yahoo's dividends; T-bills (FRED
-  `DTB3`), as in the earlier SPY tests.
-
-**The portfolio:** 80% SPY and 20% the ensemble, bought at the close of
-Jan 2 2015 and reset to 80/20 at each month's last SPY close; between,
-the two drift. Trades cost 2 bps of the SPY traded and 10 bps of the
-ensemble traded.
-
-**Periods:** **H1**, Jan 2015 – Dec 2020, and **H2**, Jan 2021 – Sep 30
-2026; and the whole.
-
-**Benchmark:** SPY and T-bills at the portfolio's volatility, rebalanced
-daily. Sharpe over T-bills from daily returns × √252.
-
-**Pass:** a higher Sharpe than the benchmark in H1 and in H2, a worst
-fall no deeper in each, and p ≤ 0.05 over the whole (paired bootstrap,
-20-day blocks, 2,000 resamples, seed 20261213).
-
-**Reported:**
-- 90/10 and 70/30.
-- The ensemble at `target_vol = 0.5` (twice the default), and with its
-  cash earning T-bills less 1 point (from Jan 2022, when such interest
-  was on offer; nothing before). Not judged: neither is the run being
-  paper-traded.
-- The ensemble's correlation with SPY, its return in SPY's five worst
-  quarters, and its share of the portfolio's volatility.
-- From Jun 2019, 70% SPY, 15% DBMF and 15% the ensemble, against SPY and
-  T-bills at its volatility.
-
-**Expected:** the ensemble runs at 5–8% volatility, so a 20% slice adds
-about 1–2 points of crypto volatility and a little return; unlike futures
-trend it was not short in falls, so it may not help in SPY's worst
-quarters.
-
-**Seen before:** the ensemble on these lists, and the 2022–2026 check on
-the Binance.US run. The mix over 2015–2021 has not been computed.
+None planned (Dec 14 2026). A new test is written here in full, with its
+data, settings and pass rules, and pushed before it runs; once it has run,
+its results are added and it moves to [Pre-registered
+tests](#pre-registered-tests).
 
 ## Pre-registered tests
 
@@ -4136,6 +4083,104 @@ significant on coins chosen without hindsight since 2018, and that
 appears only on days when many coins break out at once. They go on as a
 forward test; they are not a reason to fund the breakout.
 
+### 80% SPY and 20% crypto `trend_ensemble` on the quarterly lists (planned and run Dec 14 2026)
+
+From a review by Gemini of the tests, checked by Claude.
+
+80% of the market and 20% futures trend passed as a portfolio (p =
+0.002) though the trend alone did not, because it gained when the market
+fell. The account here is too small for futures. Crypto `trend_ensemble`
+runs on spot in a cash account, but beside SPY it has been checked only
+on 2022–2026 with the hand-picked Binance.US list (80/20 Sharpe 0.67
+against SPY's 0.59, p = 0.10; [Crypto `trend_ensemble` beside
+SPY](#trend-ensemble-in-kestrel)). This checks it over 2015–2026 on the
+lists chosen each quarter. A script screen.
+
+**Data:**
+- **The ensemble:** the daily equity of `trend_ensemble` at the paper's
+  defaults on the quarterly top-11 Kraken lists, one run from Jan 1 2015
+  to Sep 30 2026, as in [Trend ensemble on a coin list chosen each
+  quarter](#trend-ensemble-on-a-coin-list-chosen-each-quarter-planned-dec-12-2026-run-dec-13)
+  (10 bps a side, cash earning nothing, the script checked there against
+  Kestrel). On an SPY day its value is its close that UTC day, three hours
+  after SPY's.
+- **SPY:** Schwab daily closes with Yahoo's dividends; T-bills (FRED
+  `DTB3`), as in the earlier SPY tests.
+
+**The portfolio:** 80% SPY and 20% the ensemble, bought at the close of
+Jan 2 2015 and reset to 80/20 at each month's last SPY close; between,
+the two drift. Trades cost 2 bps of the SPY traded and 10 bps of the
+ensemble traded.
+
+**Periods:** **H1**, Jan 2015 – Dec 2020, and **H2**, Jan 2021 – Sep 30
+2026; and the whole.
+
+**Benchmark:** SPY and T-bills at the portfolio's volatility, rebalanced
+daily. Sharpe over T-bills from daily returns × √252.
+
+**Pass:** a higher Sharpe than the benchmark in H1 and in H2, a worst
+fall no deeper in each, and p ≤ 0.05 over the whole (paired bootstrap,
+20-day blocks, 2,000 resamples, seed 20261213).
+
+**Reported:**
+- 90/10 and 70/30.
+- The ensemble at `target_vol = 0.5` (twice the default), and with its
+  cash earning T-bills less 1 point (from Jan 2022, when such interest
+  was on offer; nothing before). Not judged: neither is the run being
+  paper-traded.
+- The ensemble's correlation with SPY, its return in SPY's five worst
+  quarters, and its share of the portfolio's volatility.
+- From Jun 2019, 70% SPY, 15% DBMF and 15% the ensemble, against SPY and
+  T-bills at its volatility.
+
+**Expected:** the ensemble runs at 5–8% volatility, so a 20% slice adds
+about 1–2 points of crypto volatility and a little return; unlike futures
+trend it was not short in falls, so it may not help in SPY's worst
+quarters.
+
+**Seen before:** the ensemble on these lists, and the 2022–2026 check on
+the Binance.US run. The mix over 2015–2021 has not been computed.
+
+**Results (Dec 14 2026).** One run, nothing changed after. Sharpe over
+T-bills, and in brackets the return a year and worst fall:
+
+| Period | 80% SPY, 20% ensemble | SPY and T-bills, same volatility (0.80–0.82 SPY) | SPY alone |
+|---|---|---|---|
+| H1, 2015–2020 | **0.739** (+11.3%, −28.4%) | 0.619 (+9.4%, **−27.7%**) | 0.619 (+11.2%, −33.7%) |
+| H2, 2021 – Sep 2026 | **0.737** (+13.2%, −20.5%) | 0.714 (+12.9%, **−20.1%**) | 0.714 (+14.8%, −24.5%) |
+| Whole | **0.737** (+12.2%, −28.4%), p = 0.021 | 0.663 (+11.1%, −27.9%) | 0.663 |
+
+**Fails,** on the worst fall alone: −28.4% against −27.7% in H1 and
+−20.5% against −20.1% in H2. The Sharpe is ahead in both halves and p =
+0.021 over the whole, so those conditions pass.
+- **Why the falls are a little deeper:** in a market fall the
+  benchmark's 18–20% of T-bills earns interest and is rebalanced daily;
+  the slice's ensemble is mostly cash earning nothing, reset monthly. It
+  held up in SPY's worst quarters (2020 Q1 +4.1% while SPY fell 19.4%;
+  2022 Q2 −2.4%, SPY −16.1%; 2018 Q4 −0.8%, SPY −14.0%), but at 7%
+  volatility in a 20% slice that moves the portfolio by under a point.
+- **The ensemble alone** on SPY days: Sharpe 1.507 in H1 and 0.394 in
+  H2 (+10.8% and +6.2% a year, worst fall −10.6%). Daily correlation with
+  SPY +0.13; it makes 2.2% of the 80/20's variance.
+- **Reported mixes** (Sharpe in H1 and H2; worst fall against the
+  benchmark's):
+
+| Mix | H1 | H2 | Whole, p | Falls |
+|---|---|---|---|---|
+| 90/10 | 0.673 | 0.725 | 0.697, 0.018 | −31.0% / −22.5% against −30.7% / −22.3% |
+| 70/30 | 0.820 | 0.747 | 0.785, 0.023 | −25.7% / −18.5% against −24.7% / −18.0% |
+| 80/20, `target_vol = 0.5` | 0.859 | 0.794 | 0.828, 0.007 | −29.4% / −21.1% against −28.2% / −20.9% |
+| 80/20, cash interest from 2022 | 0.739 | 0.769 | 0.753, 0.006 | −28.4% / −20.4% against −27.7% / −20.1% |
+| 70% SPY, 15% DBMF, 15% ensemble (Jun 2019 –) | 0.686 | 1.088 (bench 1.099) | 0.836, 0.079 | slightly deeper |
+| 80% SPY, 20% DBMF (same months) | 0.652 | 1.084 (bench 1.099) | 0.813, 0.124 | slightly deeper |
+
+Every mix has the higher Sharpe in both halves (bar the DBMF mixes in
+2023–2026) and a worst fall a few tenths deeper. A crypto slice of this
+ensemble is a small, steady addition beside SPY: a Sharpe 0.02–0.12
+higher, a little more return at the same volatility, falls no shallower.
+It is not the crisis hedge that futures trend was. No paper run is
+started for it; run 59 and 69 already forward-test the ensemble.
+
 ## Summary
 
 | Strategy | Market | Verdict |
@@ -4189,6 +4234,7 @@ forward test; they are not a reason to fund the breakout.
 | The same posted Donchian breakout on 4-hour bars (the follow-up post's bar size; pre-registered) | Kraken BTC/USD 4-hour bars from hourly, Jan 2020 – Jun 15 2026; 2016–2019 and to Sep 30 2026 reported | Reproduces: CAGR 36.8% with a −32.0% fall (post 33.2%, −29.1%), the ATR version 28.9%, −23.4% (post 32.8%, −25.9%). Edge fails on p only: ahead of BTC and cash at the same volatility in both halves (1.150 and 1.104 against 0.757 and 1.083) with shallower falls, p = 0.25 and 0.16. About 23 trades a year: at 35 bps it falls behind (0.709); 2016–2019 Sharpe 2.07 against 1.30 |
 | The same 4-hour Donchian rules on the quarterly top-11 Kraken lists, 11 slots (pre-registered) | Kraken 4-hour bars from hourly, 2016–2019 and 2020 – Sep 2026 | Fails: ahead of BTC and cash and the 11 held equally in both (Sharpe 1.693 and 1.098 against 1.302 and 0.910), shallower falls, but just behind without XRP in 2020–2026 (0.894) and p = 0.21. About 260 trades a year: behind at 35 bps. BTC alone does as well; the seven paper coins, picked with hindsight, 2.136 and 1.528 |
 | The 10-day breakout held a day (runs 62–68's settings) on the quarterly top-11 Kraken lists, 1-hour fills (pre-registered) | Kraken 2015–2017, 2018–2021, 2022 – Sep 2026 | Fails: over drift +1.63% (t 2.39), +0.23% (t 0.66) and −0.37% (t −1.55) a trade averaged by entry day; a trade with clustered t, +2.13%, +0.87% (2.10) and +0.42% (1.62). The 11-slot account beats BTC and cash in each (2.58, 1.38, 0.76 against 2.04, 0.79, 0.49), from holding the listed coins, not from timing; days with many breakouts carry it, lone breakouts lose since 2018. Runs 62–68 stay a forward test |
+| 80% SPY and 20% crypto `trend_ensemble` on the quarterly lists, reset monthly (pre-registered) | SPY with dividends and T-bills, Kraken ensemble, 2015–2020 and 2021 – Sep 2026 | Fails on the worst fall alone: Sharpe 0.739 and 0.737 against 0.619 and 0.714 for SPY and T-bills at the same volatility, p = 0.021, but falls of −28.4% and −20.5% against −27.7% and −20.1%. The ensemble gained or held in SPY's worst quarters but makes 2.2% of the variance; 70/30 and `target_vol = 0.5` show the same pattern |
 
 ## Market maker (ZEC/USDT)
 
