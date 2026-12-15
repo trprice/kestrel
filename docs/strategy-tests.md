@@ -109,6 +109,78 @@ not use.
 and ETFs. Not seen: the four regions' returns, and any breakout trade on
 coins ranked 12 to 20.
 
+### End-of-month buying of long Treasuries, and RSI(2) when the VIX is high (planned Dec 15 2026)
+
+Two published effects, each judged on years after its paper. A batch of two
+of its own, so each needs **p ≤ 0.025** (one-sided). Script screens; a pass
+earns a paper run, not money. Written down and pushed before any run.
+
+#### Test C: long Treasuries over the last days of each month
+
+Hartley and Schwarz, "Predictable End-of-Month Treasury Returns" (working
+paper, 2019): Treasury notes' returns over repo cluster in the last few
+trading days of the month, in 1990–2018, which they tie to predictable
+month-end buying (insurers' net purchases are largest at month-end).
+Checked from the paper's front page and secondary summaries
+([Wharton PDF](https://rodneywhitecenter.wharton.upenn.edu/wp-content/uploads/2019/12/17-19.Schwarz.pdf),
+[CXO Advisory](https://www.cxoadvisory.com/bonds/term-premium-end-of-month-effect/));
+the size claims passed on to us (all the excess return in five days, a
+Sharpe near 1) are not checked and not used. Their sample ends in 2018, so
+**2019 on is judged**.
+
+- **Data:** TLT's Schwab daily bars (Aug 2002 – Nov 2026, flagged bars out),
+  its distributions from Yahoo (already stored; each added on its ex-date),
+  and FRED's 3-month T-bill (DTB3), earned a day at rate/360 on calendar days.
+- **The rule:** hold TLT from the close of the sixth-to-last trading day of
+  each month to the close of the last (its last five daily returns), in
+  T-bills otherwise. Trading days are TLT's own bars; the month's last days
+  are known in advance from the exchange calendar. 2 bps a side.
+- **Measure:** each month's window, TLT's total return less T-bills over
+  the same days.
+- **Pass (P2, Jan 2019 – Nov 2026, about 95 months):** the windows' average
+  excess above 0 with t ≥ 1.96 (months taken as independent), **and** the
+  rule's Sharpe over T-bills (daily × √252) above TLT and T-bills in the
+  fixed mix with the rule's realized volatility, rebalanced daily.
+- **Reported:** P1 (Aug 2002 – 2018, inside the paper's sample); each year;
+  the window at three and seven days; entering at the open of the
+  fifth-to-last day and leaving at the next month's first open (what a
+  daily Kestrel backtest would fill); the average excess a day inside the
+  window against outside it; worst fall; IEF (2018 on, stored) beside TLT.
+
+#### Test D: RSI(2) only when the VIX is high
+
+Nagel, "Evaporating Liquidity" (*Review of Financial Studies* 2012):
+short-term reversal is pay for providing liquidity, and it is larger when
+the VIX is high. Our RSI(2) results point both ways: its edge on ETFs was
+there before 2016 and gone since, but its worst years (2008, 2018, 2022)
+were high-VIX years. Nagel's sample ends in 2010, so 2011 on is his
+out-of-sample.
+
+- **Data:** the 13 ETFs of [Connors RSI(2) on ETFs before
+  2016](#connors-rsi2-on-etfs-before-2016-planned-and-run-dec-10-2026)
+  (Schwab daily, flagged bars out) and Cboe's VIX closes (stored, from
+  1990).
+- **The rule:** Test 3's baseline exactly (RSI(2) ≤ 10 above the 200-day
+  average, buy the next open; sell the next open after a close at or over
+  the 5-day average or an RSI(2) of 90; 5 bps a side), taking a signal only
+  if the VIX closed at **20 or above** on the signal day. The VIX closes at
+  4:15 pm, before the next open, so nothing is seen early.
+- **Measure:** each trade over drift (its ETF's average daily
+  close-to-close return in the period × days held), the average a trade
+  with its t clustered by entry day; trades with a gap over 7 days left out
+  as before.
+- **Periods:** **P1**, 2000–2015; **P2**, 2016 – Nov 2026.
+- **Pass:** in each of P1 and P2, the high-VIX trades above drift with
+  clustered t ≥ 1.96, **and** above the low-VIX trades (VIX under 20) on
+  average. Under 100 high-VIX trades in a period: untested, not failed.
+- **Reported:** the difference high − low with its clustered t; thresholds
+  25 and 30; VIX thirds; each year; 2011 on alone; the 35 stocks of the
+  daily stock-setup tests (2016–2026) at the same rule.
+
+**Seen before:** TLT's prices in passing (ETF tests) but never by day of
+month; the RSI(2) trades on these ETFs (Dec 10 and Dec 15), never split by
+the VIX.
+
 ## Pre-registered tests
 
 Each test below was written down and pushed before it ran, and each has
