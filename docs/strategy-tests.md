@@ -23,7 +23,70 @@ Unless a test says otherwise:
 
 ## Upcoming tests
 
-None planned (Dec 15 2026). A new test is written here in full, with its data, settings and pass rules, and pushed before it runs; once it has run, its results are added and it moves to [Pre-registered tests](#pre-registered-tests).
+### Opening-range breakout on stocks in play (planned Dec 15 2026)
+
+Zarattini, Barbon and Aziz, "A Profitable Day Trading Strategy For The
+U.S. Equity Market" (SSRN 4729284, Feb 2024), trade a 5-minute
+opening-range breakout on the 20 US stocks each day with the highest
+opening volume against their own recent opening volume ("stocks in
+play"). Over 2016–2023 they report 41.6% a year, Sharpe 2.81, net of a
+$0.0035-a-share commission and no other cost. Trades with relative volume
+of at least 100% made +0.08R on average, at 30 times or more +0.38R (R:
+the stop distance; their Figure 4). This tests the rule on Databento's
+data, with costs. A test run alone, no others pending: **one-sided
+p ≤ 0.05** (t ≥ 1.645).
+
+- **Data:** Databento's Nasdaq feed (XNAS.ITCH), every symbol, May 2018 –
+  Nov 2026: daily bars ($31) first, for the power check; 1-minute bars
+  only if it passes (about $80–135 more, a separate purchase). The feed
+  has Nasdaq's own trades only, so its opens, volumes and ranges differ
+  from the consolidated tape's; the volume filter is scaled to it (below).
+  Symbols are not split into stocks and ETFs (that needs the $243
+  definitions); funds meeting the filters stay in.
+- **The rule, as the paper's:** each day, symbols with an opening price
+  over $5, a 14-day average volume of at least 1,000,000 shares
+  (consolidated) and a 14-day ATR over $0.50; of those whose first 5
+  minutes' volume is at least their 14-day average for the same 5 minutes,
+  the 20 highest by that ratio. Up in the first 5 minutes: a buy stop at
+  their high; down: a sell stop at their low; unchanged: no trade. A stop
+  loss at 10% of the ATR from the fill; otherwise out at the close. Fills
+  at the stop level, or at the next bar's open if it gaps through.
+- **Volume scaling:** the 1,000,000-share filter becomes 1,000,000 × the
+  median ratio of Nasdaq to consolidated daily volume over the stored
+  Schwab stocks (AAPL, AMD and the rest, whose Schwab volumes are
+  consolidated), May 2018 – Nov 2026. A count, set before anything else.
+- **Costs:** 5 bps of price a side, entry and exit (Schwab charges no
+  commission; this stands for spread and slippage on a stop order a few
+  minutes after the open); 2 and 10 bps reported.
+- **Measure:** each trade's net result in R (dollars over the stop
+  distance), averaged a trade, with its t clustered by day. Reported: the
+  paper's portfolio (1% of equity risked a trade, at most 4 times
+  leverage), its Sharpe, and longs and shorts apart.
+- **Periods:** pooled May 2018 – Nov 2026 (judged). Reported: May 2018 –
+  2023, inside the paper's sample, and 2024 – Nov 2026, after it.
+- **Power check, from the daily bars only, before any minute bar is
+  bought.** Counts and price behaviour only:
+  - **Candidates:** each day, the 20 symbols passing the price, volume and
+    ATR filters with the highest whole-day volume against their 14-day
+    average (a stand-in for the opening ratio, which needs minute bars).
+  - **Expected effect:** +0.08R (the paper's smaller figure, already net
+    of its commission) less the candidates' average round-trip cost in R,
+    2 × 5 bps × price / (0.1 × ATR).
+  - **Standard error:** n = 20 a day × trading days × 0.5 (half the
+    orders assumed to fill); the spread of a trade's R taken as the
+    standard deviation of max(−1, ±(close − open) / (0.1 × ATR)) over the
+    candidates; the day's trades assumed to move together as much as the
+    candidates' open-to-close returns did (their average pairwise
+    correlation, ρ), so SE = sd × √(1 + 19 × 0.5 × ρ) / √n. Mixing longs
+    and shorts would lower ρ; this is the cautious side.
+  - If (1.645 + 0.84) × SE is over the expected effect, or the expected
+    effect is not above zero, the test stops there, untested, and no
+    minute data is bought.
+- **Pass:** pooled trades above zero in R with clustered t ≥ 1.645, and
+  neither period with an estimate below zero at t ≤ −1.
+
+**Seen before:** nothing of this rule or these data; the paper's sample
+overlaps May 2018 – 2023.
 
 ## Pre-registered tests
 
