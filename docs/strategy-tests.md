@@ -23,101 +23,7 @@ Unless a test says otherwise:
 
 ## Upcoming tests
 
-### RSI(2) when the VIX is high, on ETFs not yet used (planned Dec 15 2026)
-
-[RSI(2) when the VIX is
-high](#end-of-month-buying-of-long-treasuries-and-rsi2-when-the-vix-is-high-planned-and-run-dec-15-2026)
-passed on the 13 ETFs in 2000–2015 (+0.49% a trade over drift, t 2.66),
-fell short since (+0.33%, t 1.91), and beat its low-VIX trades in both;
-30 other stored symbols made +0.69% (t 2.94) at high VIX, reported only.
-This tests it on ETFs never used with RSI(2), under the rules above.
-It follows up a lead from a batch of four, so it is the fifth test
-counted against that lead: **one-sided p ≤ 0.01** (t ≥ 2.33).
-
-The high-VIX signal is market-wide, so these funds will mostly enter on
-the days the 13 ETFs did, and what the market did next drives much of
-the result. A pass is weaker evidence than it would be on new dates.
-For that reason the US size and style funds, which largely repeat SPY,
-QQQ and IWM, are reported but not judged.
-
-- **Data:** Schwab daily bars, fetched with `bars --store` (REST, safe
-  beside the recorder) and scanned for bad prints as before (`bad` bars
-  left out, `wick` bars cut to the body). Dividends from Yahoo's history,
-  as for SPY and TLT. The VIX is the CLOSE column of Cboe's
-  `VIX_History.csv` (cdn.cboe.com, downloaded Dec 13 2026).
-  - **Judged:** every iShares single-country fund listed by the end of
-    2000: EWA, EWC, EWD, EWG, EWH, EWI, EWJ, EWK, EWL, EWM, EWN, EWO,
-    EWP, EWQ, EWS, EWT, EWU, EWW, EWY, EWZ; and the four sector SPDRs
-    stored but never run with RSI(2): XLB, XLI, XLP, XLY (used only in
-    the 200-day test).
-  - **Reported only:** the US size and style funds IJR, IVE, IVW, IWB,
-    IWD, IWF, IWN, IWO, IWP, IWR, IWS, IYR, MDY. IJH is left out: it holds
-    the same S&P 400 as MDY.
-  - Days with zero volume are treated as missing: no signal is read
-    from them, and an entry or exit due on one moves to the next day
-    with volume.
-  - A fund whose bars start after 2000 joins from its 201st bar; one
-    Schwab does not serve is left out and listed. All of these funds
-    still trade; a fund of the same kind that closed since 2000 would be
-    missing. No iShares country fund of that age is known to have
-    closed, so the bias should be small.
-- **Dividends:** the bars carry splits but not dividends, and the
-  country funds pay large ones (often 2–5% at once, mostly in June and
-  December). An ex-date drop could make a false RSI(2) signal and book
-  the payout as a loss. So the closes have dividends added back on their
-  ex-dates (a total-return series), and RSI(2), the 200-day average, the
-  5-day average and the drift are computed from it. A trade is credited
-  a dividend whose ex-date falls after its entry day and on or before its
-  exit day. Kestrel's live RSI uses raw closes, so it would need the same
-  adjustment before this ran live.
-- **The rule:** Test D's high-VIX rule exactly (RSI(2) ≤ 10 above the
-  200-day average with the VIX closing at 20 or above on the signal day;
-  buy the next open, sell the next open after a close at or over the
-  5-day average or an RSI(2) of 90), each gate run as its own rule.
-- **Costs:** 10 bps a side on the country funds, which trade far less
-  than the ETFs measured at the open (XLK and XLV already had 8–9 bps
-  full spreads in the first minute); 5 bps a side on the sector SPDRs.
-- **Measure:** each trade over drift (its fund's average daily
-  close-to-close total return over its own span in the period × days
-  held), the average a trade with its t clustered by entry day; trades
-  across a gap over 7 days left out.
-- **Periods:** pooled Jan 2000 – Nov 2026 (judged); P1 2000–2015 and P2
-  2016 – Nov 2026 reported.
-- **Power check, before any trade's return is computed.** It uses only
-  counts and the funds' unconditional price behaviour, nothing that
-  depends on the signal.
-  - **Expected effect:** the 13 ETFs since 2016 made +0.33% net of 5 bps
-    a side, about +0.43% before costs. The expected effect is +0.43%
-    less twice the trade-weighted average cost a side of the judged
-    funds' high-VIX trades (counted, not measured). It is not raised for
-    the country funds' higher volatility, though a bounce may scale with
-    it; that would make the check easier to pass.
-  - **Standard error:** on the 13 ETFs, 2000 – Nov 2026, the high-VIX
-    trades' clustered error was 0.128% (890 trades, 398 entry days). It
-    is scaled to the judged funds by the ratio of
-    σ × √(Σ m(1 + (m − 1)ρ)) / n, new over old, where m is the trades on
-    each entry day, n the trades, σ the funds' average standard deviation
-    of daily close-to-close total returns, and ρ their average pairwise
-    correlation of those returns, both taken over the days of 2000 – Nov
-    2026 when the VIX closed at 20 or above (funds move together more in
-    selloffs, when this rule trades). Higher
-    volatility raises the error; more funds a day that move less
-    together lower it.
-  - If (2.33 + 0.84) × that error is over the expected effect, the test
-    stops there, untested, and nothing else is computed.
-- **Pass:** pooled high-VIX trades on the judged funds above drift with
-  clustered t ≥ 2.33; above the low-VIX rule's trades on average; and
-  neither P1 nor P2 with a high-VIX estimate below zero at t ≤ −1.
-- **Reported:** high − low with its clustered t; the trades whose entry
-  day was not a high-VIX entry day for any of the 13 ETFs (the only
-  truly unseen part); the country funds and the sector SPDRs apart; the
-  US size and style funds; costs of 5 and 20 bps a side; signals on raw
-  closes; thresholds 25 and 30; each year; the baseline's own trades
-  split by the signal day's VIX.
-
-**Seen before:** RSI(2) at high VIX on the 13 ETFs and the 30 other
-stored symbols, and so most of the entry days. Not seen: any of these
-funds with RSI(2), or any bar of the 33 not yet stored.
+None planned (Dec 15 2026). A new test is written here in full, with its data, settings and pass rules, and pushed before it runs; once it has run, its results are added and it moves to [Pre-registered tests](#pre-registered-tests).
 
 ## Pre-registered tests
 
@@ -4790,6 +4696,143 @@ unseen data: RSI(2) on these symbols in 2016–2026 was the closest of the
 [daily stock setups](#summary), and SPYM tracks SPY. It is a lead for a
 test on symbols not yet used, not a result.
 
+### RSI(2) when the VIX is high, on ETFs not yet used (planned and run Dec 15 2026)
+
+[RSI(2) when the VIX is
+high](#end-of-month-buying-of-long-treasuries-and-rsi2-when-the-vix-is-high-planned-and-run-dec-15-2026)
+passed on the 13 ETFs in 2000–2015 (+0.49% a trade over drift, t 2.66),
+fell short since (+0.33%, t 1.91), and beat its low-VIX trades in both;
+30 other stored symbols made +0.69% (t 2.94) at high VIX, reported only.
+This tests it on ETFs never used with RSI(2), under the rules above.
+It follows up a lead from a batch of four, so it is the fifth test
+counted against that lead: **one-sided p ≤ 0.01** (t ≥ 2.33).
+
+The high-VIX signal is market-wide, so these funds will mostly enter on
+the days the 13 ETFs did, and what the market did next drives much of
+the result. A pass is weaker evidence than it would be on new dates.
+For that reason the US size and style funds, which largely repeat SPY,
+QQQ and IWM, are reported but not judged.
+
+- **Data:** Schwab daily bars, fetched with `bars --store` (REST, safe
+  beside the recorder) and scanned for bad prints as before (`bad` bars
+  left out, `wick` bars cut to the body). Dividends from Yahoo's history,
+  as for SPY and TLT. The VIX is the CLOSE column of Cboe's
+  `VIX_History.csv` (cdn.cboe.com, downloaded Dec 13 2026).
+  - **Judged:** every iShares single-country fund listed by the end of
+    2000: EWA, EWC, EWD, EWG, EWH, EWI, EWJ, EWK, EWL, EWM, EWN, EWO,
+    EWP, EWQ, EWS, EWT, EWU, EWW, EWY, EWZ; and the four sector SPDRs
+    stored but never run with RSI(2): XLB, XLI, XLP, XLY (used only in
+    the 200-day test).
+  - **Reported only:** the US size and style funds IJR, IVE, IVW, IWB,
+    IWD, IWF, IWN, IWO, IWP, IWR, IWS, IYR, MDY. IJH is left out: it holds
+    the same S&P 400 as MDY.
+  - Days with zero volume are treated as missing: no signal is read
+    from them, and an entry or exit due on one moves to the next day
+    with volume.
+  - A fund whose bars start after 2000 joins from its 201st bar; one
+    Schwab does not serve is left out and listed. All of these funds
+    still trade; a fund of the same kind that closed since 2000 would be
+    missing. No iShares country fund of that age is known to have
+    closed, so the bias should be small.
+- **Dividends:** the bars carry splits but not dividends, and the
+  country funds pay large ones (often 2–5% at once, mostly in June and
+  December). An ex-date drop could make a false RSI(2) signal and book
+  the payout as a loss. So the closes have dividends added back on their
+  ex-dates (a total-return series), and RSI(2), the 200-day average, the
+  5-day average and the drift are computed from it. A trade is credited
+  a dividend whose ex-date falls after its entry day and on or before its
+  exit day. Kestrel's live RSI uses raw closes, so it would need the same
+  adjustment before this ran live.
+- **The rule:** Test D's high-VIX rule exactly (RSI(2) ≤ 10 above the
+  200-day average with the VIX closing at 20 or above on the signal day;
+  buy the next open, sell the next open after a close at or over the
+  5-day average or an RSI(2) of 90), each gate run as its own rule.
+- **Costs:** 10 bps a side on the country funds, which trade far less
+  than the ETFs measured at the open (XLK and XLV already had 8–9 bps
+  full spreads in the first minute); 5 bps a side on the sector SPDRs.
+- **Measure:** each trade over drift (its fund's average daily
+  close-to-close total return over its own span in the period × days
+  held), the average a trade with its t clustered by entry day; trades
+  across a gap over 7 days left out.
+- **Periods:** pooled Jan 2000 – Nov 2026 (judged); P1 2000–2015 and P2
+  2016 – Nov 2026 reported.
+- **Power check, before any trade's return is computed.** It uses only
+  counts and the funds' unconditional price behaviour, nothing that
+  depends on the signal.
+  - **Expected effect:** the 13 ETFs since 2016 made +0.33% net of 5 bps
+    a side, about +0.43% before costs. The expected effect is +0.43%
+    less twice the trade-weighted average cost a side of the judged
+    funds' high-VIX trades (counted, not measured). It is not raised for
+    the country funds' higher volatility, though a bounce may scale with
+    it; that would make the check easier to pass.
+  - **Standard error:** on the 13 ETFs, 2000 – Nov 2026, the high-VIX
+    trades' clustered error was 0.128% (890 trades, 398 entry days). It
+    is scaled to the judged funds by the ratio of
+    σ × √(Σ m(1 + (m − 1)ρ)) / n, new over old, where m is the trades on
+    each entry day, n the trades, σ the funds' average standard deviation
+    of daily close-to-close total returns, and ρ their average pairwise
+    correlation of those returns, both taken over the days of 2000 – Nov
+    2026 when the VIX closed at 20 or above (funds move together more in
+    selloffs, when this rule trades). Higher
+    volatility raises the error; more funds a day that move less
+    together lower it.
+  - If (2.33 + 0.84) × that error is over the expected effect, the test
+    stops there, untested, and nothing else is computed.
+- **Pass:** pooled high-VIX trades on the judged funds above drift with
+  clustered t ≥ 2.33; above the low-VIX rule's trades on average; and
+  neither P1 nor P2 with a high-VIX estimate below zero at t ≤ −1.
+- **Reported:** high − low with its clustered t; the trades whose entry
+  day was not a high-VIX entry day for any of the 13 ETFs (the only
+  truly unseen part); the country funds and the sector SPDRs apart; the
+  US size and style funds; costs of 5 and 20 bps a side; signals on raw
+  closes; thresholds 25 and 30; each year; the baseline's own trades
+  split by the signal day's VIX.
+
+**Seen before:** RSI(2) at high VIX on the 13 ETFs and the 30 other
+stored symbols, and so most of the entry days. Not seen: any of these
+funds with RSI(2), or any bar of the 33 not yet stored.
+
+**Found while running:**
+- **Schwab's history subtracts some distributions as a flat dollar
+  amount.** For nine of the funds compared with Yahoo's daily closes,
+  every Schwab price before a late-December payout is lower by a fixed
+  sum, which often matches that payout to the cent (EWJ $3.061 before Dec
+  16 2025, EWG $0.247 before Dec 30 2021, XLV $0.666 before Dec 30 2019).
+  A flat subtraction, unlike a ratio, overstates every earlier daily
+  move. Over 2000 to each change it overstated them by a median of 33%
+  on EWM (up to 160%; $9.60 before Dec 21 2015), 6.6% on EWJ, 6.3% on
+  XLE (up to 22%), 3.1% on IVW, 2.1% on XLV, 1.0% on EWG, 0.7% on EEM
+  and 0.5% on EWW and EWZ. EEM, XLE and XLV are among the 13 ETFs, so
+  every earlier test on them used slightly stretched prices before 2020;
+  for those three the stretch is small next to the effects tested, but
+  it has not been rerun. The other 41 funds match Yahoo within a cent on
+  all but a few days. For this test the offsets were added back (the
+  median Yahoo − Schwab difference over the 41 shared days around each
+  day, where it is at least 1.5 cents) before the dividends were added.
+- No fund had a zero-volume day. Schwab served all 33 from 1999 or
+  from their launch (2000; IWP, IWR and IWS in 2001).
+
+**Results (Dec 15 2026): stopped at the power check, untested.** Only
+counts and the funds' price behaviour on days the VIX closed at 20 or
+above were computed; no trade's return was.
+
+| | 13 ETFs (Test D) | 24 judged funds |
+|---|---|---|
+| High-VIX trades, 2000 – Nov 2026 | 890 | 1,649 (1,277 in country funds) |
+| Entry days | 398 | 537 (265 shared with the 13) |
+| Daily standard deviation, VIX ≥ 20 | 1.96% | 2.16% |
+| Average pairwise correlation, VIX ≥ 20 | 0.48 | 0.67 |
+| Clustered standard error a trade | 0.128% (measured) | 0.146% (scaled) |
+
+The smallest effect the test could detect is (2.33 + 0.84) × 0.146% =
+0.464% a trade; the expected effect is 0.43% less twice the average
+cost (8.9 bps a side) = 0.253%. It would fail even at p ≤ 0.05 alone
+(0.363%). Nearly twice the trades give a larger error than the 13 ETFs
+had: they bunch onto fewer days per trade, and in selloffs the country
+funds move together more (0.67) than the 13 did with TLT and GLD among
+them (0.48). More funds on the same dates cannot test this rule; only
+new dates can.
+
 ## Summary
 
 | Strategy | Market | Verdict |
@@ -4847,6 +4890,7 @@ test on symbols not yet used, not a result.
 | Three variations judged as a batch (p ≤ 0.017 each): `trend_ensemble` on 4-hour bars; a BTC trend gate on the altcoins; RSI(2) entered by a limit 0.5 ATR below the close (pre-registered) | Kraken quarterly lists 2015 – Sep 2026; 13 ETFs 2000 – Nov 2026 | All fail. 4-hour: ahead in 2015–2021, behind in 2022–2026 (0.570 against 0.653), 6× the fills, far behind at 35 bps, p = 0.32. Gate: almost no change (behind in C, p = 0.59). Limit: twice the edge a trade before 2016 (+0.50%, t 4.04) but 41% filled, less a signal; not significant since 2016 |
 | Volatility-managed markets outside the US; breakout breadth (pre-registered, one family of four at p ≤ 0.0125) | French Europe, Japan, Asia Pacific ex Japan 1990 – Oct 2026; Kraken coins ranked 12–20, 2019 – Sep 2026 | Both fail. Volatility management: ahead 2000–2015, behind 1990s and since 2016 (0.370 against 0.502), p = 0.58. Breadth: measured from the close, crowded −0.40% against lone −0.33%; from the stop fill +0.62% against −0.71%, so the Dec 14 lead was the entry day |
 | End-of-month TLT; RSI(2) when the VIX ≥ 20 (same family) | TLT 2002 – Nov 2026; 13 ETFs 2000 – Nov 2026 | Both fail on t. TLT's last five days +0.28% a month over T-bills since 2019 (t 1.60; 3.37 before). High-VIX RSI(2) +0.49% (t 2.66) in 2000–2015, +0.33% (t 1.91) since; beats low-VIX in both. The 30 stocks and ETFs outside the 13 at high VIX +0.69% (t 2.94), reported only and not unseen |
+| RSI(2) when the VIX ≥ 20 on 20 iShares country funds and XLB, XLI, XLP, XLY (pre-registered, p ≤ 0.01) | Schwab daily with dividends, 2000 – Nov 2026 | Stopped at the power check, untested: it could detect 0.46% a trade against 0.25% expected, because the high-VIX entries fall on the same days and the funds move together in selloffs. Found Schwab's history subtracting some distributions as a flat amount (EWM, EWJ, XLE most) |
 
 ## Market maker (ZEC/USDT)
 
