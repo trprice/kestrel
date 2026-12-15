@@ -4809,6 +4809,10 @@ funds with RSI(2), or any bar of the 33 not yet stored.
   all but a few days. For this test the offsets were added back (the
   median Yahoo − Schwab difference over the 41 shared days around each
   day, where it is at least 1.5 cents) before the dividends were added.
+  A scan of all 85 stored Schwab daily series afterwards found the same
+  offsets on F ($0.18 before Feb 15 2024) and PFE ($0.03 before Nov 17
+  2020), and no others; see
+  [#95](https://github.com/trprice/kestrel/issues/95).
 - No fund had a zero-volume day. Schwab served all 33 from 1999 or
   from their launch (2000; IWP, IWR and IWS in 2001).
 
