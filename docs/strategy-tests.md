@@ -36,36 +36,44 @@ at the same volatility in 2000–2015 and 2016–2026, with shallower falls,
 but one market was too little to tell (p = 0.16; [The 200-day average on
 16 ETFs, and a volatility-managed
 SPY](#the-200-day-average-on-16-etfs-and-a-volatility-managed-spy-planned-and-run-dec-13-2026)).
-This runs the same rule on four markets it has not seen.
+This runs the same rule on three markets it has not seen.
 
 - **Data:** Ken French's Data Library, the daily three-factor files of
-  **Developed ex US, Europe, Japan** and **Asia Pacific ex Japan**, Jul
-  1990 to their latest month: each market's return in US dollars is
-  `Mkt-RF + RF`, and `RF` is the US one-month T-bill. Downloaded at run
-  time, read with the untrusted-file handling (`python3 -I`, scripts kept
-  apart). A day a file has no return is left out of that market.
+  **Europe, Japan** and **Asia Pacific ex Japan**, Jul 1990 to their
+  latest month: each market's return in US dollars is `Mkt-RF + RF`, and
+  `RF` is the US one-month T-bill. These three do not overlap; Developed
+  ex US is mostly the same stocks, so it is reported, not pooled.
+  Downloaded at run time, read with the untrusted-file handling
+  (`python3 -I`, scripts kept apart). A day a file has no return, or a
+  missing-value code (−99.99 or −999), is left out of that market.
 - **The rule (B1 as before, unchanged):** at each month's last close,
   `w = min(1, (0.16 / σ)²)`, `σ` the market's realized volatility over that
   month's last 21 daily returns (sample deviation × √252); `w` in the
   market, the rest in T-bills, drifting to the next month's end. 2 bps of
   the amount traded, and 0.10% a year off the market part for a fund's
   fees (SCHF, VEA, VGK, EWJ and VPL cost 0.03–0.50%).
-- **Benchmark:** each market and T-bills at the rule's realized
-  volatility in each period, rebalanced daily.
-- **Pooled:** each day, the equal-weighted average of the four markets'
-  rule returns, against the average of their benchmarks.
+- **Pooled:** each day, the equal-weighted average of the three
+  markets' rule returns.
+- **Benchmark:** the equal-weighted average of the three markets'
+  returns and T-bills, mixed at the pooled rule's realized volatility in
+  each period, rebalanced daily (matched on the pooled series, since an
+  average of separately matched benchmarks need not have the pooled
+  rule's volatility).
 - **Periods:** **P0**, Jul 1990 – Dec 1999; **P1**, 2000–2015; **P2**,
   2016 to the files' end.
 - **Pass:** the pooled rule's Sharpe over T-bills (daily × √252) above the
   pooled benchmark's in each of P0, P1 and P2; its worst fall no deeper in
   each; and p ≤ 0.025 over the whole (paired bootstrap of the pooled daily
-  excess returns, 20-day blocks so the four markets are resampled on the
+  excess returns, 20-day blocks so the three markets are resampled on the
   same dates, 2,000 resamples, seed 20261213).
-- **Reported:** each market alone; the weight `0.16 / σ` (volatility, not
+- **Reported:** each market alone, against its own matched benchmark;
+  Developed ex US alone; the weight `0.16 / σ` (volatility, not
   variance); the cap at 2 (borrowing at T-bills + 1%); the target set to
   each market's own average volatility to date instead of 0.16; SPY's B1
   (seen) beside them; EFA's Schwab closes with Yahoo's dividends against
-  the Developed ex US file from 2001, as a check that a fund tracks it.
+  the Developed ex US file from 2001, as a check that a fund tracks it;
+  and B1 run on EFA's own New York closes, since Tokyo and Europe close
+  hours before a US investor can trade.
 
 #### Test B: breakout breadth
 
@@ -74,40 +82,62 @@ lists](#the-10-day-breakout-on-a-coin-list-chosen-each-quarter-planned-and-run-d
 trades entered on days with four or more entries beat drift by +1.6% to
 +5.4% in every period, and lone entries lost since 2018. Seen in those
 results, not planned; this tests it on coins and stocks those trades did
-not use.
+not use. Those trades enter intraday on a stop and their return includes
+the rest of the entry day, while the count of entries is known only at
+that day's close: a day that kept rising pulls more coins through their
+highs and also adds to the first coin's gain. Part or all of the gap may
+be that. This test measures only from the entry day's close.
 
 - **The breakout:** runs 62–68's settings, one Kestrel backtest per
   symbol (`--bars-from-database`, a fixed quantity worth about 1,000 USD,
   10 bps a side on crypto and 5 bps on stocks; the daily bar walked for
   fills).
-- **The signal:** a trade is **crowded** if, on its entry day, at least
-  a third of the universe's symbols that had a bar entered too; otherwise
-  **lone**. The universe each day is that day's list (crypto) or the
-  symbols with a bar (stocks).
+- **The signal:** on each day, `n` is the number of the universe's
+  symbols with a bar that day and `k` the number of them with an entry,
+  the trade itself counted. A trade is **crowded** if `3 × k ≥ n`;
+  otherwise **lone**. The universe each day is that day's list (crypto)
+  or the symbols with a bar (stocks). `k` is known at the entry day's
+  close.
 - **Data, judged:** Kraken's coins **ranked 12 to 20** in each quarter's
   ranking (the same rule as the top 11), Jan 2019 – Sep 30 2026: daily
   bars already stored and scanned; no trade of theirs has been counted in
-  any test.
+  any test. The 2019 lists rank only 15 to 17 coins, so those quarters
+  have 4 to 6 coins (`n` is what is on the list).
 - **Data, reported:** the 43 Schwab stocks and ETFs of [The 10-day
   breakout and its volume filter on
   stocks](#the-10-day-breakout-and-its-volume-filter-on-stocks-planned-and-run-dec-10-2026),
   2016 – Nov 2026, and its 13 ETFs, 2000–2015.
-- **Measures:** each trade over drift (its symbol's average daily
-  close-to-close return over the period times the days held), crowded and
-  lone pooled separately; the average a trade with its t clustered by
-  entry day; the difference crowded − lone with its clustered t.
+- **Measures:** each trade from its entry day's close to its exit fill
+  (less the exit's cost and the entry's), over drift (its symbol's
+  average daily close-to-close return over the days it is on the list in
+  the period, or over the period for stocks, times the days from the
+  entry day's close to the exit), crowded and lone pooled separately; the
+  average a trade with its t clustered by entry day; the difference
+  crowded − lone with its clustered t. A trade that exits at or before
+  its entry day's close is left out.
 - **Pass (ranks 12–20):** crowded trades above drift with clustered t ≥
   1.96 (one-sided p ≤ 0.025), and above lone trades with clustered t ≥
   1.96 for the difference. Under 100 crowded trades: untested, not
   failed.
 - **Reported:** thresholds of a quarter and a half; 35 bps; each year;
-  for the ranks 12–20, a 9-slot account trading only crowded entries,
-  against BTC and cash at its volatility, and its daily correlation with
-  `trend_ensemble` on the top 11.
+  the same trades measured from the stop fill (as the earlier result
+  was), to show how much the entry day carries; for the ranks 12–20, a
+  9-slot account buying each crowded day's entering coins at the next
+  open and selling with the trade's exit, against BTC and cash at its
+  volatility, and its daily correlation with `trend_ensemble` on the top
+  11.
 
 **Seen before:** SPY's B1; the breakout on the top 11 and on these stocks
-and ETFs. Not seen: the four regions' returns, and any breakout trade on
+and ETFs. Not seen: the three regions' returns, and any breakout trade on
 coins ranked 12 to 20.
+
+**Changed before running (Dec 15 2026):** after a review of this plan,
+and before any of it ran: Test A pools Europe, Japan and Asia Pacific ex
+Japan, not Developed ex US as a fourth (it holds mostly the same stocks),
+matches the benchmark on the pooled series, and adds B1 on EFA's own
+closes. Test B measures from the entry day's close (the count of entries
+is not known until then), states the crowded count exactly, takes drift
+over the days on the list, and notes the 2019 lists' shorter ranks.
 
 ### End-of-month buying of long Treasuries, and RSI(2) when the VIX is high (planned Dec 15 2026)
 
