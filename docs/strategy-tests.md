@@ -4068,6 +4068,12 @@ every period at 10 bps, and in C without SOL, so those conditions pass.
   more made +5.35%, +1.67% and +1.57% a trade over drift in A, B and C;
   days with a single entry +1.43%, −0.21% and −1.12%. Since 2018 a coin
   breaking out alone has lost. This was seen in the results, not planned.
+  **Later (Dec 15):** this is measured from the stop fill, while the
+  count of entries is known only at the day's close. Tested on coins
+  ranked 12–20 from the close, crowded and lone trades did the same; from
+  the fill, the pattern reappeared. It is an artifact of the entry day
+  ([breakout
+  breadth](#volatility-managed-markets-outside-the-us-and-breakout-breadth-planned-and-run-dec-15-2026)).
 - **Costs:** at 35 bps the account is level with BTC and cash in B (0.830
   against 0.792) and loses money in C (−2.0% a year). At Binance.US's 7
   bps, C is 0.856.
@@ -4656,12 +4662,15 @@ the high-VIX trades since 2016 fall short of t = 2.24. Reported: 2011 on
 +0.351% (1.92); VIX ≥ 30, 63 trades in P2, +1.37% (3.03); without the
 200-day filter P2's high-VIX trades make nothing (+0.003%), so the filter
 helps; the 43 stocks and ETFs in 2016–2026, high VIX +0.554% (2.99)
-against −0.040%. Bad years for the high-VIX trades: 2008 (−1.50%), 2011
-(−0.73%), 2022 (−0.75%).
+against −0.040%. Those 43 include the 13 judged ETFs; the 30 others
+alone, +0.692% (2.94, 633 trades) against −0.016%. Bad years for the
+high-VIX trades: 2008 (−1.50%), 2011 (−0.73%), 2022 (−0.75%).
 
-No paper runs. Test D is the nearest miss of the four; the stocks'
-+0.55% (t 2.99) is reported only and was not judged, so it is a lead
-for a test on data not yet used, not a result.
+No paper runs. Test D is the nearest miss of the four. The 30 others'
++0.69% (t 2.94) is reported only and was not judged, and it is not
+unseen data: RSI(2) on these symbols in 2016–2026 was the closest of the
+[daily stock setups](#summary), and SPYM tracks SPY. It is a lead for a
+test on symbols not yet used, not a result.
 
 ## Summary
 
@@ -4715,11 +4724,11 @@ for a test on data not yet used, not a result.
 | A posted BTC Donchian breakout (20/10, 200 EMA filter, 8% trailing stop, ATR 2% sizing, 15% breaker), reproduced with common readings of its missing settings (pre-registered) | Kraken daily BTC/USD, Jan 2020 – Jun 15 2026; 2016–2019 and to Dec 8 2026 reported | Does not reproduce: CAGR 28.5% with a −44.1% fall (post 33.2%, −29.1%); the ATR version 9.6% (post 32.8%). Fails against BTC and cash at the same volatility: ahead in 2020–2022 (1.019 against 0.757), behind since (0.983 against 1.083), p = 0.37. Fills during the bar cut the Sharpe to 0.634 |
 | The same posted Donchian breakout on 4-hour bars (the follow-up post's bar size; pre-registered) | Kraken BTC/USD 4-hour bars from hourly, Jan 2020 – Jun 15 2026; 2016–2019 and to Sep 30 2026 reported | Reproduces: CAGR 36.8% with a −32.0% fall (post 33.2%, −29.1%), the ATR version 28.9%, −23.4% (post 32.8%, −25.9%). Edge fails on p only: ahead of BTC and cash at the same volatility in both halves (1.150 and 1.104 against 0.757 and 1.083) with shallower falls, p = 0.25 and 0.16. About 23 trades a year: at 35 bps it falls behind (0.709); 2016–2019 Sharpe 2.07 against 1.30 |
 | The same 4-hour Donchian rules on the quarterly top-11 Kraken lists, 11 slots (pre-registered) | Kraken 4-hour bars from hourly, 2016–2019 and 2020 – Sep 2026 | Fails: ahead of BTC and cash and the 11 held equally in both (Sharpe 1.693 and 1.098 against 1.302 and 0.910), shallower falls, but just behind without XRP in 2020–2026 (0.894) and p = 0.21. About 260 trades a year: behind at 35 bps. BTC alone does as well; the seven paper coins, picked with hindsight, 2.136 and 1.528 |
-| The 10-day breakout held a day (runs 62–68's settings) on the quarterly top-11 Kraken lists, 1-hour fills (pre-registered) | Kraken 2015–2017, 2018–2021, 2022 – Sep 2026 | Fails: over drift +1.63% (t 2.39), +0.23% (t 0.66) and −0.37% (t −1.55) a trade averaged by entry day; a trade with clustered t, +2.13%, +0.87% (2.10) and +0.42% (1.62). The 11-slot account beats BTC and cash in each (2.58, 1.38, 0.76 against 2.04, 0.79, 0.49), from holding the listed coins, not from timing; days with many breakouts carry it, lone breakouts lose since 2018. Runs 62–68 stay a forward test |
+| The 10-day breakout held a day (runs 62–68's settings) on the quarterly top-11 Kraken lists, 1-hour fills (pre-registered) | Kraken 2015–2017, 2018–2021, 2022 – Sep 2026 | Fails: over drift +1.63% (t 2.39), +0.23% (t 0.66) and −0.37% (t −1.55) a trade averaged by entry day; a trade with clustered t, +2.13%, +0.87% (2.10) and +0.42% (1.62). The 11-slot account beats BTC and cash in each (2.58, 1.38, 0.76 against 2.04, 0.79, 0.49), from holding the listed coins, not from timing; days with many breakouts seemed to carry it, but that was the entry day itself (Dec 15). Runs 62–68 stay a forward test |
 | 80% SPY and 20% crypto `trend_ensemble` on the quarterly lists, reset monthly (pre-registered) | SPY with dividends and T-bills, Kraken ensemble, 2015–2020 and 2021 – Sep 2026 | Fails on the worst fall alone: Sharpe 0.739 and 0.737 against 0.619 and 0.714 for SPY and T-bills at the same volatility, p = 0.021, but falls of −28.4% and −20.5% against −27.7% and −20.1%. The ensemble gained or held in SPY's worst quarters but makes 2.2% of the variance; 70/30 and `target_vol = 0.5` show the same pattern |
 | Three variations judged as a batch (p ≤ 0.017 each): `trend_ensemble` on 4-hour bars; a BTC trend gate on the altcoins; RSI(2) entered by a limit 0.5 ATR below the close (pre-registered) | Kraken quarterly lists 2015 – Sep 2026; 13 ETFs 2000 – Nov 2026 | All fail. 4-hour: ahead in 2015–2021, behind in 2022–2026 (0.570 against 0.653), 6× the fills, far behind at 35 bps, p = 0.32. Gate: almost no change (behind in C, p = 0.59). Limit: twice the edge a trade before 2016 (+0.50%, t 4.04) but 41% filled, less a signal; not significant since 2016 |
 | Volatility-managed markets outside the US; breakout breadth (pre-registered, one family of four at p ≤ 0.0125) | French Europe, Japan, Asia Pacific ex Japan 1990 – Oct 2026; Kraken coins ranked 12–20, 2019 – Sep 2026 | Both fail. Volatility management: ahead 2000–2015, behind 1990s and since 2016 (0.370 against 0.502), p = 0.58. Breadth: measured from the close, crowded −0.40% against lone −0.33%; from the stop fill +0.62% against −0.71%, so the Dec 14 lead was the entry day |
-| End-of-month TLT; RSI(2) when the VIX ≥ 20 (same family) | TLT 2002 – Nov 2026; 13 ETFs 2000 – Nov 2026 | Both fail on t. TLT's last five days +0.28% a month over T-bills since 2019 (t 1.60; 3.37 before). High-VIX RSI(2) +0.49% (t 2.66) in 2000–2015, +0.33% (t 1.91) since; beats low-VIX in both. Stocks at high VIX +0.55% (t 2.99), reported only |
+| End-of-month TLT; RSI(2) when the VIX ≥ 20 (same family) | TLT 2002 – Nov 2026; 13 ETFs 2000 – Nov 2026 | Both fail on t. TLT's last five days +0.28% a month over T-bills since 2019 (t 1.60; 3.37 before). High-VIX RSI(2) +0.49% (t 2.66) in 2000–2015, +0.33% (t 1.91) since; beats low-VIX in both. The 30 stocks and ETFs outside the 13 at high VIX +0.69% (t 2.94), reported only and not unseen |
 
 ## Market maker (ZEC/USDT)
 
