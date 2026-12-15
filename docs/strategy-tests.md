@@ -4298,11 +4298,10 @@ helped the BTC breakout does not help the ensemble.
 
 **Test 2, the BTC gate, fails.** Shut on 11%, 22% and 19% of days in A,
 B and C, it changes almost nothing: Sharpe 2.922, 1.148 and 0.632 against
-2.921, 1.140 and 0.653 ungated; behind in C, p = 0.59. The ensemble's own
-models already leave most altcoins when BTC turns down, so the gate
-rarely binds; in C it cost a little (SOL's and DOGE's rises while BTC's
-models were flat). Without SOL the gated C is 0.456 against BTC and
-cash's 0.486.
+2.921, 1.140 and 0.653 ungated; behind in C, p = 0.59. So small a change
+suggests the altcoins' own models are mostly flat already when BTC's
+are (not checked coin by coin). Without SOL the gated C is 0.456 against
+BTC and cash's 0.486.
 
 **Test 3, limit entries for RSI(2), fails.** Over drift a trade
 (clustered t), and over drift per signal:
