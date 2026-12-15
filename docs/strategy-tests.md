@@ -23,10 +23,91 @@ Unless a test says otherwise:
 
 ## Upcoming tests
 
-None planned (Dec 15 2026). A new test is written here in full, with its
-data, settings and pass rules, and pushed before it runs; once it has run,
-its results are added and it moves to [Pre-registered
-tests](#pre-registered-tests).
+### Volatility-managed markets outside the US, and breakout breadth (planned Dec 15 2026)
+
+Two leads from earlier results, each tested on data that did not produce
+it. Judged as a batch of two, so each needs **p ≤ 0.025**. Script screens;
+a pass earns a paper run, not money.
+
+#### Test A: volatility-managed stock markets outside the US
+
+A volatility-managed SPY (Moreira and Muir) was ahead of SPY and T-bills
+at the same volatility in 2000–2015 and 2016–2026, with shallower falls,
+but one market was too little to tell (p = 0.16; [The 200-day average on
+16 ETFs, and a volatility-managed
+SPY](#the-200-day-average-on-16-etfs-and-a-volatility-managed-spy-planned-and-run-dec-13-2026)).
+This runs the same rule on four markets it has not seen.
+
+- **Data:** Ken French's Data Library, the daily three-factor files of
+  **Developed ex US, Europe, Japan** and **Asia Pacific ex Japan**, Jul
+  1990 to their latest month: each market's return in US dollars is
+  `Mkt-RF + RF`, and `RF` is the US one-month T-bill. Downloaded at run
+  time, read with the untrusted-file handling (`python3 -I`, scripts kept
+  apart). A day a file has no return is left out of that market.
+- **The rule (B1 as before, unchanged):** at each month's last close,
+  `w = min(1, (0.16 / σ)²)`, `σ` the market's realized volatility over that
+  month's last 21 daily returns (sample deviation × √252); `w` in the
+  market, the rest in T-bills, drifting to the next month's end. 2 bps of
+  the amount traded, and 0.10% a year off the market part for a fund's
+  fees (SCHF, VEA, VGK, EWJ and VPL cost 0.03–0.50%).
+- **Benchmark:** each market and T-bills at the rule's realized
+  volatility in each period, rebalanced daily.
+- **Pooled:** each day, the equal-weighted average of the four markets'
+  rule returns, against the average of their benchmarks.
+- **Periods:** **P0**, Jul 1990 – Dec 1999; **P1**, 2000–2015; **P2**,
+  2016 to the files' end.
+- **Pass:** the pooled rule's Sharpe over T-bills (daily × √252) above the
+  pooled benchmark's in each of P0, P1 and P2; its worst fall no deeper in
+  each; and p ≤ 0.025 over the whole (paired bootstrap of the pooled daily
+  excess returns, 20-day blocks so the four markets are resampled on the
+  same dates, 2,000 resamples, seed 20261213).
+- **Reported:** each market alone; the weight `0.16 / σ` (volatility, not
+  variance); the cap at 2 (borrowing at T-bills + 1%); the target set to
+  each market's own average volatility to date instead of 0.16; SPY's B1
+  (seen) beside them; EFA's Schwab closes with Yahoo's dividends against
+  the Developed ex US file from 2001, as a check that a fund tracks it.
+
+#### Test B: breakout breadth
+
+In [the 10-day breakout on the quarterly
+lists](#the-10-day-breakout-on-a-coin-list-chosen-each-quarter-planned-and-run-dec-14-2026),
+trades entered on days with four or more entries beat drift by +1.6% to
++5.4% in every period, and lone entries lost since 2018. Seen in those
+results, not planned; this tests it on coins and stocks those trades did
+not use.
+
+- **The breakout:** runs 62–68's settings, one Kestrel backtest per
+  symbol (`--bars-from-database`, a fixed quantity worth about 1,000 USD,
+  10 bps a side on crypto and 5 bps on stocks; the daily bar walked for
+  fills).
+- **The signal:** a trade is **crowded** if, on its entry day, at least
+  a third of the universe's symbols that had a bar entered too; otherwise
+  **lone**. The universe each day is that day's list (crypto) or the
+  symbols with a bar (stocks).
+- **Data, judged:** Kraken's coins **ranked 12 to 20** in each quarter's
+  ranking (the same rule as the top 11), Jan 2019 – Sep 30 2026: daily
+  bars already stored and scanned; no trade of theirs has been counted in
+  any test.
+- **Data, reported:** the 43 Schwab stocks and ETFs of [The 10-day
+  breakout and its volume filter on
+  stocks](#the-10-day-breakout-and-its-volume-filter-on-stocks-planned-and-run-dec-10-2026),
+  2016 – Nov 2026, and its 13 ETFs, 2000–2015.
+- **Measures:** each trade over drift (its symbol's average daily
+  close-to-close return over the period times the days held), crowded and
+  lone pooled separately; the average a trade with its t clustered by
+  entry day; the difference crowded − lone with its clustered t.
+- **Pass (ranks 12–20):** crowded trades above drift with clustered t ≥
+  1.96 (one-sided p ≤ 0.025), and above lone trades with clustered t ≥
+  1.96 for the difference. Under 100 crowded trades: untested, not
+  failed.
+- **Reported:** thresholds of a quarter and a half; 35 bps; each year;
+  for the ranks 12–20, a 9-slot account trading only crowded entries,
+  against BTC and cash at its volatility, and its daily correlation with
+  `trend_ensemble` on the top 11.
+
+**Seen before:** SPY's B1; the breakout on the top 11 and on these stocks
+and ETFs. Not seen: the four regions' returns, and any breakout trade on
+coins ranked 12 to 20.
 
 ## Pre-registered tests
 
