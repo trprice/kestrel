@@ -23,15 +23,85 @@ Unless a test says otherwise:
 
 ## Upcoming tests
 
-None planned (Dec 15 2026). A new test is written here in full, with its
-data, settings and pass rules, and pushed before it runs; once it has run,
-its results are added and it moves to [Pre-registered
-tests](#pre-registered-tests).
+### RSI(2) when the VIX is high, on ETFs not yet used (planned Dec 15 2026)
+
+[RSI(2) when the VIX is
+high](#end-of-month-buying-of-long-treasuries-and-rsi2-when-the-vix-is-high-planned-and-run-dec-15-2026)
+passed on the 13 ETFs in 2000–2015 (+0.49% a trade over drift, t 2.66),
+fell short since (+0.33%, t 1.91), and beat its low-VIX trades in both;
+30 other stored symbols made +0.69% (t 2.94) at high VIX, reported only.
+This tests it on ETFs never used with RSI(2), under the rules above. A
+test run alone: **one-sided p ≤ 0.05**.
+
+- **Data:** Schwab daily bars, fetched with `bars --store` (REST, safe
+  beside the recorder) and scanned for bad prints as before (`bad` bars
+  left out, `wick` bars cut to the body):
+  - iShares country funds: EWA, EWC, EWD, EWG, EWH, EWI, EWJ, EWL, EWM,
+    EWN, EWP, EWQ, EWS, EWT, EWU, EWW, EWY, EWZ. Their markets close
+    before New York, so their closes are partly stale; noted, not
+    corrected.
+  - US size and style funds: IJH, IJR, IVE, IVW, IWB, IWD, IWF, IWN, IWO,
+    IWP, IWR, IWS, IYR, MDY.
+  - The four sector SPDRs stored but never run with RSI(2): XLB, XLI,
+    XLP, XLY (used only in the 200-day test).
+  - A fund whose bars start after 2000 joins from its 201st bar; one
+    Schwab does not serve is left out and listed.
+- **The rule:** Test D's high-VIX rule exactly (RSI(2) ≤ 10 above the
+  200-day average with the VIX closing at 20 or above on the signal day;
+  buy the next open, sell the next open after a close at or over the
+  5-day average or an RSI(2) of 90; 5 bps a side), each gate run as its
+  own rule. The VIX from Cboe's stored closes.
+- **Measure:** each trade over drift (its fund's average daily
+  close-to-close return over the period × days held), the average a
+  trade with its t clustered by entry day; trades across a gap over 7
+  days left out.
+- **Periods:** pooled Jan 2000 – Nov 2026 (judged); P1 2000–2015 and P2
+  2016 – Nov 2026 reported.
+- **Power check, before any return is computed:** the expected effect is
+  +0.33% a trade (the 13 ETFs since 2016, the smallest estimate). On the
+  13 ETFs, 2000 – Nov 2026, the high-VIX trades' clustered standard error
+  was 0.128% over 398 entry days. The new data's error is estimated as
+  0.128% × √(398 / its entry days) from a count of its high-VIX entry
+  days. If (1.645 + 0.84) × that is over 0.33%, the test stops there,
+  untested, and nothing else is computed.
+- **Pass:** pooled high-VIX trades above drift with clustered t ≥ 1.645;
+  above the low-VIX rule's trades on average; and neither P1 nor P2 with
+  a high-VIX estimate below zero at t ≤ −1.
+- **Reported:** high − low with its clustered t; the country funds and
+  the US funds apart; thresholds 25 and 30; each year; the baseline's own
+  trades split by the signal day's VIX.
+
+**Seen before:** RSI(2) at high VIX on the 13 ETFs and the 30 other
+stored symbols. Not seen: any of these funds with RSI(2), or any bar of
+the 32 not yet stored.
 
 ## Pre-registered tests
 
 Each test below was written down and pushed before it ran, and each has
 run: its results follow its plan. Oldest first.
+
+**Rules for tests planned from Dec 15 2026.** Earlier tests were judged
+by the rules written for them; the [leveraged S&P
+fund](#a-leveraged-sp-fund-held-over-spys-200-day-average-planned-dec-12-2026-run-dec-13),
+for one, passed with p = 0.37 because its rule had no significance
+condition.
+- **A significance threshold in every pass rule.** One-sided p ≤ 0.05
+  for a test run alone, divided by the number of tests pending at the
+  same time (Bonferroni). Sharpe, fall or period conditions may be added
+  to it, never put in its place.
+- **A power check before the run.** The plan states the effect it
+  expects (the published one, or an earlier result's, the smaller if
+  several) and estimates the smallest effect the test could detect:
+  (z of the threshold + 0.84) × its standard error, for 80% power, the
+  error taken from comparable data already used. If that is larger than
+  the expected effect, the test is not run as a backtest: it gets more
+  data, or becomes a forward (paper) test. A check that needs the new
+  data uses only counts (signals, trades, days), never returns.
+- **Periods judged pooled.** Each period is reported; a period fails the
+  test only if it is clearly against it (its estimate below zero with
+  t ≤ −1), not for being narrowly behind.
+- **Reported-only results stay leads.** A side result is promoted only by
+  a test of its own on data it has not touched.
 
 ### Crypto on Kraken, 2015–2021 (planned Nov 24 2026, run Nov 25)
 
