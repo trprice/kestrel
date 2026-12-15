@@ -23,231 +23,10 @@ Unless a test says otherwise:
 
 ## Upcoming tests
 
-### Volatility-managed markets outside the US, and breakout breadth (planned Dec 15 2026)
-
-Two leads from earlier results, each tested on data that did not produce
-it. Judged with the two tests below it (C and D) as one family of four,
-pending together, so each needs **p ≤ 0.0125** (one-sided; t ≥ 2.24).
-Script screens; a pass earns a paper run, not money.
-
-#### Test A: volatility-managed stock markets outside the US
-
-A volatility-managed SPY (Moreira and Muir) was ahead of SPY and T-bills
-at the same volatility in 2000–2015 and 2016–2026, with shallower falls,
-but one market was too little to tell (p = 0.16; [The 200-day average on
-16 ETFs, and a volatility-managed
-SPY](#the-200-day-average-on-16-etfs-and-a-volatility-managed-spy-planned-and-run-dec-13-2026)).
-This runs the same rule on three markets it has not seen.
-
-- **Data:** Ken French's Data Library, the daily three-factor files of
-  **Europe, Japan** and **Asia Pacific ex Japan**, Jul 1990 to their
-  latest month: each market's return in US dollars is `Mkt-RF + RF`, and
-  `RF` is the US one-month T-bill. These three do not overlap; Developed
-  ex US is mostly the same stocks, so it is reported, not pooled.
-  Downloaded at run time, read with the untrusted-file handling
-  (`python3 -I`, scripts kept apart). A day a file has no return, or a
-  missing-value code (−99.99 or −999), is left out of that market.
-- **The rule (B1 as before, unchanged):** at each month's last close,
-  `w = min(1, (0.16 / σ)²)`, `σ` the market's realized volatility over that
-  month's last 21 daily returns (sample deviation × √252); `w` in the
-  market, the rest in T-bills, drifting to the next month's end. 2 bps of
-  the amount traded, and 0.10% a year off the market part for a fund's
-  fees (SCHF, VEA, VGK, EWJ and VPL cost 0.03–0.50%).
-- **Pooled:** each day, the equal-weighted average of the three
-  markets' rule returns.
-- **Benchmark:** the equal-weighted average of the three markets'
-  returns and T-bills, mixed at the pooled rule's realized volatility in
-  each period, rebalanced daily (matched on the pooled series, since an
-  average of separately matched benchmarks need not have the pooled
-  rule's volatility).
-- **Periods:** **P0**, Jul 1990 – Dec 1999; **P1**, 2000–2015; **P2**,
-  2016 to the files' end.
-- **Pass:** the pooled rule's Sharpe over T-bills (daily × √252) above the
-  pooled benchmark's in each of P0, P1 and P2; its worst fall no deeper in
-  each; and p ≤ 0.0125 over the whole (paired bootstrap of the pooled daily
-  excess returns, 20-day blocks so the three markets are resampled on the
-  same dates, 2,000 resamples, seed 20261213).
-- **Reported:** each market alone, against its own matched benchmark;
-  Developed ex US alone; the weight `0.16 / σ` (volatility, not
-  variance); the cap at 2 (borrowing at T-bills + 1%); the target set to
-  each market's own average volatility to date instead of 0.16; SPY's B1
-  (seen) beside them; EFA's Schwab closes with Yahoo's dividends against
-  the Developed ex US file from 2001, as a check that a fund tracks it;
-  and B1 run on EFA's own New York closes, since Tokyo and Europe close
-  hours before a US investor can trade.
-
-#### Test B: breakout breadth
-
-In [the 10-day breakout on the quarterly
-lists](#the-10-day-breakout-on-a-coin-list-chosen-each-quarter-planned-and-run-dec-14-2026),
-trades entered on days with four or more entries beat drift by +1.6% to
-+5.4% in every period, and lone entries lost since 2018. Seen in those
-results, not planned; this tests it on coins and stocks those trades did
-not use. Those trades enter intraday on a stop and their return includes
-the rest of the entry day, while the count of entries is known only at
-that day's close: a day that kept rising pulls more coins through their
-highs and also adds to the first coin's gain. Part or all of the gap may
-be that. This test measures only from the entry day's close.
-
-- **The breakout:** runs 62–68's settings, one Kestrel backtest per
-  symbol (`--bars-from-database`, a fixed quantity worth about 1,000 USD,
-  10 bps a side on crypto and 5 bps on stocks; the daily bar walked for
-  fills).
-- **The signal:** on each day, `n` is the number of the universe's
-  symbols with a bar that day and `k` the number of them with an entry,
-  the trade itself counted. A trade is **crowded** if `3 × k ≥ n`;
-  otherwise **lone**. The universe each day is that day's list (crypto)
-  or the symbols with a bar (stocks). `k` is known at the entry day's
-  close.
-- **Data, judged:** Kraken's coins **ranked 12 to 20** in each quarter's
-  ranking (the same rule as the top 11), Jan 2019 – Sep 30 2026: daily
-  bars already stored and scanned; no trade of theirs has been counted in
-  any test. The 2019 lists rank only 15 to 17 coins, so those quarters
-  have 4 to 6 coins (`n` is what is on the list).
-- **Data, reported:** the 43 Schwab stocks and ETFs of [The 10-day
-  breakout and its volume filter on
-  stocks](#the-10-day-breakout-and-its-volume-filter-on-stocks-planned-and-run-dec-10-2026),
-  2016 – Nov 2026, and its 13 ETFs, 2000–2015.
-- **Measures:** each crypto trade from its entry day's close to its exit
-  fill; each stock trade from the next day's open (a stock's `k` is known
-  at 4 pm, and the next fill is the open). The entry is charged the same
-  cost as an entry fill; the exit fill's price as Kestrel records it
-  already includes its slippage, so only its fee is taken off. Over drift:
-  its symbol's average daily close-to-close return over the days it is on
-  the list in the period (over the period for stocks), times the days
-  from the measured entry to the exit. Crowded and lone pooled
-  separately; the average a trade with its t clustered by entry day; the
-  difference crowded − lone with its clustered t.
-- **Left out:** a trade that exits inside its entry bar (a fill stamped
-  before the entry bar's close time; Kestrel stamps a daily bar's close at
-  the next bar's open, so an exit at the next day's open or in its first
-  leg is kept); for stocks, one that exits on its entry date; and a trade
-  whose bars have a gap over 7 days (EOS, GNO, REP and XLM have 178-day
-  gaps and ICX a 91-day gap in the stored daily bars).
-- **Pass (ranks 12–20):** crowded trades above drift with clustered t ≥
-  2.24 (one-sided p ≤ 0.0125), and above lone trades with clustered t ≥
-  2.24 for the difference. Under 100 crowded trades: untested, not
-  failed.
-- **Reported:** thresholds of a quarter and a half; 35 bps; each year;
-  the same trades measured from the stop fill (as the earlier result
-  was), to show how much the entry day carries; for the ranks 12–20, a
-  9-slot account buying each crowded day's entering coins at the next
-  open and selling with the trade's exit, against BTC and cash at its
-  volatility, and its daily correlation with `trend_ensemble` on the top
-  11.
-
-**Seen before:** SPY's B1; the breakout on the top 11 and on these stocks
-and ETFs. Not seen: the three regions' returns, and any breakout trade on
-coins ranked 12 to 20.
-
-**Changed before running (Dec 15 2026):** after a review of this plan,
-and before any of it ran: Test A pools Europe, Japan and Asia Pacific ex
-Japan, not Developed ex US as a fourth (it holds mostly the same stocks),
-matches the benchmark on the pooled series, and adds B1 on EFA's own
-closes. Test B measures from the entry day's close (the count of entries
-is not known until then), states the crowded count exactly, takes drift
-over the days on the list, and notes the 2019 lists' shorter ranks.
-
-### End-of-month buying of long Treasuries, and RSI(2) when the VIX is high (planned Dec 15 2026)
-
-Two published effects, each judged on years after its paper. Judged with
-Tests A and B above as one family of four, so each needs **p ≤ 0.0125**
-(one-sided; t ≥ 2.24). Script screens; a pass earns a paper run, not
-money. Written down and pushed before any run.
-
-#### Test C: long Treasuries over the last days of each month
-
-Hartley and Schwarz, "Predictable End-of-Month Treasury Returns" (working
-paper, 2019): Treasury notes' returns over repo cluster in the last few
-trading days of the month, in 1990–2018, which they tie to predictable
-month-end buying (insurers' net purchases are largest at month-end).
-Checked from the paper's front page and secondary summaries
-([Wharton PDF](https://rodneywhitecenter.wharton.upenn.edu/wp-content/uploads/2019/12/17-19.Schwarz.pdf),
-[CXO Advisory](https://www.cxoadvisory.com/bonds/term-premium-end-of-month-effect/));
-the size claims passed on to us (all the excess return in five days, a
-Sharpe near 1) are not checked and not used. Their sample ends in 2018, so
-**2019 on is judged**.
-
-- **Data:** TLT's Schwab daily closes (Aug 2002 – Nov 2026). Only closes
-  are used, so a bar flagged for a bad high or low keeps its close (Nov 20
-  2012, whose low is above its close); the Saturday Jan 6 2007 bar is
-  dropped. No TLT bar is flagged in 2019–2026. Its distributions from
-  Yahoo (already stored): a holding from date `a` to date `b` gets each
-  one with `a < ex-date ≤ b`. FRED's 3-month T-bill (DTB3): each day earns
-  the calendar days since the last bar × rate / 360, at the last rate
-  published on or before the previous bar's date.
-- **The rule:** hold TLT from the close of the sixth-to-last trading day of
-  each month to the close of the last (its last five daily returns), in
-  T-bills otherwise. Trading days are TLT's own bars; the month's last days
-  are known in advance from the exchange calendar. 2 bps a side.
-- **Measure:** each month's window, TLT's total return less T-bills over
-  the same days, less the round trip's 4 bps.
-- **Pass (P2, Jan 2019 – Nov 2026, about 95 months):** the windows' average
-  excess above 0 with t ≥ 2.24 (months taken as independent), **and** the
-  rule's Sharpe over T-bills (daily × √252) above TLT and T-bills in the
-  fixed mix with the rule's realized volatility, rebalanced daily.
-- **Reported:** P1 (Aug 2002 – 2018, inside the paper's sample); each year;
-  the window at three and seven days; entering at the open of the
-  fifth-to-last day and leaving at the next month's first open (what a
-  daily Kestrel backtest would fill; it holds over the first-of-month
-  ex-date, so it gets that distribution by the rule above); the average
-  excess a day inside the window against outside it; worst fall; IEF
-  (2018 on, stored) beside TLT. The window is counted on TLT's actual
-  bars; in P1 (reported only) that sees Hurricane Sandy's unscheduled
-  closure (Oct 29–30 2012) in advance, which is noted, not corrected.
-
-#### Test D: RSI(2) only when the VIX is high
-
-Nagel, "Evaporating Liquidity" (*Review of Financial Studies* 2012):
-short-term reversal is pay for providing liquidity, and it is larger when
-the VIX is high. Our RSI(2) results point both ways: its edge on ETFs was
-there before 2016 and gone since, but its worst years (2008, 2018, 2022)
-were high-VIX years. Nagel's sample ends in 2010, so 2011 on is his
-out-of-sample.
-
-- **Data:** the 13 ETFs of [Connors RSI(2) on ETFs before
-  2016](#connors-rsi2-on-etfs-before-2016-planned-and-run-dec-10-2026)
-  (Schwab daily; bars flagged bad left out and bars flagged wick cut to
-  their body, as Kestrel does and as Test 3's baseline was checked, so
-  EFA's Sep 29 2008 bar is kept) and Cboe's VIX closes (stored, from
-  1990).
-- **The rule:** Test 3's baseline exactly (RSI(2) ≤ 10 above the 200-day
-  average, buy the next open; sell the next open after a close at or over
-  the 5-day average or an RSI(2) of 90; 5 bps a side), taking a signal only
-  if the VIX closed at **20 or above** on the signal day. The VIX closes at
-  4:15 pm, before the next open, so nothing is seen early. The high-VIX
-  trades are this gated rule run as its own state machine (what would be
-  traded): a skipped signal leaves it flat, so it can enter a day the
-  baseline was already holding. The **low-VIX trades** are the same rule
-  gated the other way (VIX under 20), also run on its own.
-- **Measure:** each trade over drift (its ETF's average daily
-  close-to-close return in the period × days held), the average a trade
-  with its t clustered by entry day; trades with a gap over 7 days left out
-  as before.
-- **Periods:** **P1**, 2000–2015; **P2**, 2016 – Nov 2026.
-- **Pass:** in each of P1 and P2, the high-VIX trades above drift with
-  clustered t ≥ 2.24, **and** above the low-VIX trades on average. Under
-  100 high-VIX trades in a period: untested, not failed.
-- **Reported:** the difference high − low with its clustered t; the
-  baseline's own trades split by the signal day's VIX; thresholds 25 and
-  30; VIX thirds; each year; 2011 on alone; the rule without the 200-day
-  filter (VIX is mostly high after a fall below it); the 35 stocks of the
-  daily stock-setup tests (2016–2026) at the same rule.
-
-**Seen before:** TLT's prices in passing (ETF tests) but never by day of
-month; the RSI(2) trades on these ETFs (Dec 10 and Dec 15), never split by
-the VIX.
-
-**Changed before running (Dec 15 2026):** after a second review, and
-before any test ran: one family of four with Tests A and B (p ≤ 0.0125
-each, from two batches at 0.025); Test C's data rules (closes kept for
-bars flagged only for a high or low, distributions by ex-date, the
-T-bill rate lagged a day), costs inside the measure, and the Sandy note;
-Test D's high- and low-VIX rules each run as their own state machine,
-the flag handling stated, and the 200-day filter dropped as a report.
-Test B: same family threshold, exits inside the entry bar defined by
-Kestrel's timestamps, the exit's slippage not taken twice, the 7-day gap
-rule, and stocks measured from the next open.
+None planned (Dec 15 2026). A new test is written here in full, with its
+data, settings and pass rules, and pushed before it runs; once it has run,
+its results are added and it moves to [Pre-registered
+tests](#pre-registered-tests).
 
 ## Pre-registered tests
 
@@ -4546,6 +4325,344 @@ Changing the clock, adding a gate or entering on a limit does not
 revive any of the three: each works where the rule already worked
 (2015–2021 crypto, pre-2016 ETFs) and not since. No paper runs.
 
+### Volatility-managed markets outside the US, and breakout breadth (planned and run Dec 15 2026)
+
+Two leads from earlier results, each tested on data that did not produce
+it. Judged with the two tests below it (C and D) as one family of four,
+pending together, so each needs **p ≤ 0.0125** (one-sided; t ≥ 2.24).
+Script screens; a pass earns a paper run, not money.
+
+#### Test A: volatility-managed stock markets outside the US
+
+A volatility-managed SPY (Moreira and Muir) was ahead of SPY and T-bills
+at the same volatility in 2000–2015 and 2016–2026, with shallower falls,
+but one market was too little to tell (p = 0.16; [The 200-day average on
+16 ETFs, and a volatility-managed
+SPY](#the-200-day-average-on-16-etfs-and-a-volatility-managed-spy-planned-and-run-dec-13-2026)).
+This runs the same rule on three markets it has not seen.
+
+- **Data:** Ken French's Data Library, the daily three-factor files of
+  **Europe, Japan** and **Asia Pacific ex Japan**, Jul 1990 to their
+  latest month: each market's return in US dollars is `Mkt-RF + RF`, and
+  `RF` is the US one-month T-bill. These three do not overlap; Developed
+  ex US is mostly the same stocks, so it is reported, not pooled.
+  Downloaded at run time, read with the untrusted-file handling
+  (`python3 -I`, scripts kept apart). A day a file has no return, or a
+  missing-value code (−99.99 or −999), is left out of that market.
+- **The rule (B1 as before, unchanged):** at each month's last close,
+  `w = min(1, (0.16 / σ)²)`, `σ` the market's realized volatility over that
+  month's last 21 daily returns (sample deviation × √252); `w` in the
+  market, the rest in T-bills, drifting to the next month's end. 2 bps of
+  the amount traded, and 0.10% a year off the market part for a fund's
+  fees (SCHF, VEA, VGK, EWJ and VPL cost 0.03–0.50%).
+- **Pooled:** each day, the equal-weighted average of the three
+  markets' rule returns.
+- **Benchmark:** the equal-weighted average of the three markets'
+  returns and T-bills, mixed at the pooled rule's realized volatility in
+  each period, rebalanced daily (matched on the pooled series, since an
+  average of separately matched benchmarks need not have the pooled
+  rule's volatility).
+- **Periods:** **P0**, Jul 1990 – Dec 1999; **P1**, 2000–2015; **P2**,
+  2016 to the files' end.
+- **Pass:** the pooled rule's Sharpe over T-bills (daily × √252) above the
+  pooled benchmark's in each of P0, P1 and P2; its worst fall no deeper in
+  each; and p ≤ 0.0125 over the whole (paired bootstrap of the pooled daily
+  excess returns, 20-day blocks so the three markets are resampled on the
+  same dates, 2,000 resamples, seed 20261213).
+- **Reported:** each market alone, against its own matched benchmark;
+  Developed ex US alone; the weight `0.16 / σ` (volatility, not
+  variance); the cap at 2 (borrowing at T-bills + 1%); the target set to
+  each market's own average volatility to date instead of 0.16; SPY's B1
+  (seen) beside them; EFA's Schwab closes with Yahoo's dividends against
+  the Developed ex US file from 2001, as a check that a fund tracks it;
+  and B1 run on EFA's own New York closes, since Tokyo and Europe close
+  hours before a US investor can trade.
+
+#### Test B: breakout breadth
+
+In [the 10-day breakout on the quarterly
+lists](#the-10-day-breakout-on-a-coin-list-chosen-each-quarter-planned-and-run-dec-14-2026),
+trades entered on days with four or more entries beat drift by +1.6% to
++5.4% in every period, and lone entries lost since 2018. Seen in those
+results, not planned; this tests it on coins and stocks those trades did
+not use. Those trades enter intraday on a stop and their return includes
+the rest of the entry day, while the count of entries is known only at
+that day's close: a day that kept rising pulls more coins through their
+highs and also adds to the first coin's gain. Part or all of the gap may
+be that. This test measures only from the entry day's close.
+
+- **The breakout:** runs 62–68's settings, one Kestrel backtest per
+  symbol (`--bars-from-database`, a fixed quantity worth about 1,000 USD,
+  10 bps a side on crypto and 5 bps on stocks; the daily bar walked for
+  fills).
+- **The signal:** on each day, `n` is the number of the universe's
+  symbols with a bar that day and `k` the number of them with an entry,
+  the trade itself counted. A trade is **crowded** if `3 × k ≥ n`;
+  otherwise **lone**. The universe each day is that day's list (crypto)
+  or the symbols with a bar (stocks). `k` is known at the entry day's
+  close.
+- **Data, judged:** Kraken's coins **ranked 12 to 20** in each quarter's
+  ranking (the same rule as the top 11), Jan 2019 – Sep 30 2026: daily
+  bars already stored and scanned; no trade of theirs has been counted in
+  any test. The 2019 lists rank only 15 to 17 coins, so those quarters
+  have 4 to 6 coins (`n` is what is on the list).
+- **Data, reported:** the 43 Schwab stocks and ETFs of [The 10-day
+  breakout and its volume filter on
+  stocks](#the-10-day-breakout-and-its-volume-filter-on-stocks-planned-and-run-dec-10-2026),
+  2016 – Nov 2026, and its 13 ETFs, 2000–2015.
+- **Measures:** each crypto trade from its entry day's close to its exit
+  fill; each stock trade from the next day's open (a stock's `k` is known
+  at 4 pm, and the next fill is the open). The entry is charged the same
+  cost as an entry fill; the exit fill's price as Kestrel records it
+  already includes its slippage, so only its fee is taken off. Over drift:
+  its symbol's average daily close-to-close return over the days it is on
+  the list in the period (over the period for stocks), times the days
+  from the measured entry to the exit. Crowded and lone pooled
+  separately; the average a trade with its t clustered by entry day; the
+  difference crowded − lone with its clustered t.
+- **Left out:** a trade that exits inside its entry bar (a fill stamped
+  before the entry bar's close time; Kestrel stamps a daily bar's close at
+  the next bar's open, so an exit at the next day's open or in its first
+  leg is kept); for stocks, one that exits on its entry date; and a trade
+  whose bars have a gap over 7 days (EOS, GNO, REP and XLM have 178-day
+  gaps and ICX a 91-day gap in the stored daily bars).
+- **Pass (ranks 12–20):** crowded trades above drift with clustered t ≥
+  2.24 (one-sided p ≤ 0.0125), and above lone trades with clustered t ≥
+  2.24 for the difference. Under 100 crowded trades: untested, not
+  failed.
+- **Reported:** thresholds of a quarter and a half; 35 bps; each year;
+  the same trades measured from the stop fill (as the earlier result
+  was), to show how much the entry day carries; for the ranks 12–20, a
+  9-slot account buying each crowded day's entering coins at the next
+  open and selling with the trade's exit, against BTC and cash at its
+  volatility, and its daily correlation with `trend_ensemble` on the top
+  11.
+
+**Seen before:** SPY's B1; the breakout on the top 11 and on these stocks
+and ETFs. Not seen: the three regions' returns, and any breakout trade on
+coins ranked 12 to 20.
+
+**Changed before running (Dec 15 2026):** after a review of this plan,
+and before any of it ran: Test A pools Europe, Japan and Asia Pacific ex
+Japan, not Developed ex US as a fourth (it holds mostly the same stocks),
+matches the benchmark on the pooled series, and adds B1 on EFA's own
+closes. Test B measures from the entry day's close (the count of entries
+is not known until then), states the crowded count exactly, takes drift
+over the days on the list, and notes the 2019 lists' shorter ranks.
+
+**Found while running (Dec 15 2026):**
+- **Test A:** Ken French's files run to Oct 30 2026 (9,480 days each, no
+  missing-value codes in the market column). EFA, from Schwab's closes and
+  Yahoo's dividends, tracks Developed ex US closely (monthly correlation
+  0.984, Sep 2001 – Oct 2026) but earned 6.49% a year against the index's
+  7.58%; fund costs and taxes withheld on dividends are the likely cause,
+  not checked.
+- **Test B:** FLOW and LUNA made no trades at about 1,000 USD: Kraken's
+  current minimum order sizes (350 FLOW, 100,000 LUNA) refused every
+  entry. Both were rerun above the minimum (400 FLOW; 110,000 LUNA on a
+  larger paper balance); a trade's return does not depend on its size.
+  Ten trades that exited inside their entry bar are left out; none crossed
+  a gap of over 7 days. The stock and ETF trades are the stop-entry (S)
+  runs of the Dec 10 test, the same settings, reused.
+
+**Results (Dec 15 2026).** One run of each, nothing changed after. Both
+fail.
+
+**Test A, volatility management outside the US, fails.** Sharpe over
+T-bills, the pooled rule against the three markets and T-bills at its
+volatility, and worst falls:
+
+| Period | Rule | Benchmark | Rule's fall | Benchmark's fall |
+|---|---|---|---|---|
+| P0, Jul 1990 – 1999 | 0.359 | **0.361** | −19.6% | −22.1% |
+| P1, 2000–2015 | **0.308** | 0.254 | −37.1% | −41.9% |
+| P2, 2016 – Oct 2026 | 0.370 | **0.502** | −29.3% | −27.9% |
+
+p = 0.58. It helped in 2000–2015, the years of two long crashes, and cut
+falls there, but not in the 1990s and clearly not since 2016. Alone: Europe
+behind in P2 (0.315 against 0.435); Japan behind in P0 and P2; Asia
+Pacific ex Japan ahead in P0 and P1, behind in P2; Developed ex US
+behind in all three. Volatility rather than variance, a cap at 2, or each
+market's own average volatility as the target: all behind in P2. B1 on
+EFA's own New York closes: ahead in 2001–2015 (0.403 against 0.264),
+behind since (0.350 against 0.430). SPY's result (ahead in both halves,
+p = 0.16) does not carry to other markets after 2015.
+
+**Test B, breakout breadth, fails, and the earlier lead was the entry
+day.** Ranks 12 to 20, Jan 2019 – Sep 2026, 10 bps, over drift a trade
+(t clustered by entry day):
+
+| Measured from | Crowded (a third or more entering) | Lone | Crowded − lone |
+|---|---|---|---|
+| The entry day's close (judged) | −0.40% (−0.94), 688 trades | −0.33% (−1.42), 979 trades | −0.07% (−0.15) |
+| The stop fill (as the Dec 14 result) | +0.62% (1.21) | −0.71% (−2.23) | **+1.34% (2.20)** |
+
+Measured from the stop fill, the same trades show the Dec 14 pattern;
+measured from when the count is known, it is gone. The gap between
+crowded and lone was the rest of the entry day: a day that kept rising
+both pulled more coins through their highs and added to the first coin's
+gain. At a quarter or a half, at 35 bps, and in 2016–2026 stocks (−0.17%
+against −0.11%) and 2000–2015 ETFs (−0.21% against −0.15%), crowded is
+no better than lone. A 9-slot account buying crowded entries at the next
+open: Sharpe −0.19 (fall −40.5%) against 0.96 for BTC and cash.
+
+No paper runs. The breadth finding in [the 10-day breakout on the
+quarterly
+lists](#the-10-day-breakout-on-a-coin-list-chosen-each-quarter-planned-and-run-dec-14-2026)
+should be read as an artifact of measuring from the fill.
+
+### End-of-month buying of long Treasuries, and RSI(2) when the VIX is high (planned and run Dec 15 2026)
+
+Two published effects, each judged on years after its paper. Judged with
+Tests A and B above as one family of four, so each needs **p ≤ 0.0125**
+(one-sided; t ≥ 2.24). Script screens; a pass earns a paper run, not
+money. Written down and pushed before any run.
+
+#### Test C: long Treasuries over the last days of each month
+
+Hartley and Schwarz, "Predictable End-of-Month Treasury Returns" (working
+paper, 2019): Treasury notes' returns over repo cluster in the last few
+trading days of the month, in 1990–2018, which they tie to predictable
+month-end buying (insurers' net purchases are largest at month-end).
+Checked from the paper's front page and secondary summaries
+([Wharton PDF](https://rodneywhitecenter.wharton.upenn.edu/wp-content/uploads/2019/12/17-19.Schwarz.pdf),
+[CXO Advisory](https://www.cxoadvisory.com/bonds/term-premium-end-of-month-effect/));
+the size claims passed on to us (all the excess return in five days, a
+Sharpe near 1) are not checked and not used. Their sample ends in 2018, so
+**2019 on is judged**.
+
+- **Data:** TLT's Schwab daily closes (Aug 2002 – Nov 2026). Only closes
+  are used, so a bar flagged for a bad high or low keeps its close (Nov 20
+  2012, whose low is above its close); the Saturday Jan 6 2007 bar is
+  dropped. No TLT bar is flagged in 2019–2026. Its distributions from
+  Yahoo (already stored): a holding from date `a` to date `b` gets each
+  one with `a < ex-date ≤ b`. FRED's 3-month T-bill (DTB3): each day earns
+  the calendar days since the last bar × rate / 360, at the last rate
+  published on or before the previous bar's date.
+- **The rule:** hold TLT from the close of the sixth-to-last trading day of
+  each month to the close of the last (its last five daily returns), in
+  T-bills otherwise. Trading days are TLT's own bars; the month's last days
+  are known in advance from the exchange calendar. 2 bps a side.
+- **Measure:** each month's window, TLT's total return less T-bills over
+  the same days, less the round trip's 4 bps.
+- **Pass (P2, Jan 2019 – Nov 2026, about 95 months):** the windows' average
+  excess above 0 with t ≥ 2.24 (months taken as independent), **and** the
+  rule's Sharpe over T-bills (daily × √252) above TLT and T-bills in the
+  fixed mix with the rule's realized volatility, rebalanced daily.
+- **Reported:** P1 (Aug 2002 – 2018, inside the paper's sample); each year;
+  the window at three and seven days; entering at the open of the
+  fifth-to-last day and leaving at the next month's first open (what a
+  daily Kestrel backtest would fill; it holds over the first-of-month
+  ex-date, so it gets that distribution by the rule above); the average
+  excess a day inside the window against outside it; worst fall; IEF
+  (2018 on, stored) beside TLT. The window is counted on TLT's actual
+  bars; in P1 (reported only) that sees Hurricane Sandy's unscheduled
+  closure (Oct 29–30 2012) in advance, which is noted, not corrected.
+
+#### Test D: RSI(2) only when the VIX is high
+
+Nagel, "Evaporating Liquidity" (*Review of Financial Studies* 2012):
+short-term reversal is pay for providing liquidity, and it is larger when
+the VIX is high. Our RSI(2) results point both ways: its edge on ETFs was
+there before 2016 and gone since, but its worst years (2008, 2018, 2022)
+were high-VIX years. Nagel's sample ends in 2010, so 2011 on is his
+out-of-sample.
+
+- **Data:** the 13 ETFs of [Connors RSI(2) on ETFs before
+  2016](#connors-rsi2-on-etfs-before-2016-planned-and-run-dec-10-2026)
+  (Schwab daily; bars flagged bad left out and bars flagged wick cut to
+  their body, as Kestrel does and as Test 3's baseline was checked, so
+  EFA's Sep 29 2008 bar is kept) and Cboe's VIX closes (stored, from
+  1990).
+- **The rule:** Test 3's baseline exactly (RSI(2) ≤ 10 above the 200-day
+  average, buy the next open; sell the next open after a close at or over
+  the 5-day average or an RSI(2) of 90; 5 bps a side), taking a signal only
+  if the VIX closed at **20 or above** on the signal day. The VIX closes at
+  4:15 pm, before the next open, so nothing is seen early. The high-VIX
+  trades are this gated rule run as its own state machine (what would be
+  traded): a skipped signal leaves it flat, so it can enter a day the
+  baseline was already holding. The **low-VIX trades** are the same rule
+  gated the other way (VIX under 20), also run on its own.
+- **Measure:** each trade over drift (its ETF's average daily
+  close-to-close return in the period × days held), the average a trade
+  with its t clustered by entry day; trades with a gap over 7 days left out
+  as before.
+- **Periods:** **P1**, 2000–2015; **P2**, 2016 – Nov 2026.
+- **Pass:** in each of P1 and P2, the high-VIX trades above drift with
+  clustered t ≥ 2.24, **and** above the low-VIX trades on average. Under
+  100 high-VIX trades in a period: untested, not failed.
+- **Reported:** the difference high − low with its clustered t; the
+  baseline's own trades split by the signal day's VIX; thresholds 25 and
+  30; VIX thirds; each year; 2011 on alone; the rule without the 200-day
+  filter (VIX is mostly high after a fall below it); the 35 stocks of the
+  daily stock-setup tests (2016–2026) at the same rule.
+
+**Seen before:** TLT's prices in passing (ETF tests) but never by day of
+month; the RSI(2) trades on these ETFs (Dec 10 and Dec 15), never split by
+the VIX.
+
+**Changed before running (Dec 15 2026):** after a second review, and
+before any test ran: one family of four with Tests A and B (p ≤ 0.0125
+each, from two batches at 0.025); Test C's data rules (closes kept for
+bars flagged only for a high or low, distributions by ex-date, the
+T-bill rate lagged a day), costs inside the measure, and the Sandy note;
+Test D's high- and low-VIX rules each run as their own state machine,
+the flag handling stated, and the 200-day filter dropped as a report.
+Test B: same family threshold, exits inside the entry bar defined by
+Kestrel's timestamps, the exit's slippage not taken twice, the 7-day gap
+rule, and stocks measured from the next open.
+
+**Found while running (Dec 15 2026):**
+- **Test C:** IEF's bars are stored but its distributions were not;
+  they were fetched from Yahoo for the IEF report.
+- **Test D:** the ungated baseline reproduces Test 3's validation (594,
+  704 and 1,009 trades). The doc does not list the 35 stocks by name, so
+  the report uses the 43 stored stocks and ETFs, which include them.
+
+**Results (Dec 15 2026).** One run of each, nothing changed after. Both
+fail, each on its t.
+
+**Test C, TLT over the last five trading days, fails.** 2019 – Nov 2026,
+95 months: the window beat T-bills by +0.28% a month after costs, but
+with t = 1.60 (51 months up). The rule's Sharpe was ahead of TLT and
+T-bills at its volatility (0.501 against −0.232), the second condition
+met. A day inside the window made +6.5 bps over T-bills, outside −4.0
+bps.
+
+| | Window over T-bills a month (t) | Notes |
+|---|---|---|
+| TLT 2019 – Nov 2026 (judged) | +0.279% (1.60) | Sharpe 0.501 against −0.232 |
+| TLT Aug 2002 – 2018 | +0.368% (3.37) | inside the paper's sample |
+| IEF 2019 – Nov 2026 | +0.187% (2.38) | reported only |
+| TLT, last 3 / 7 days, 2019 on | +0.173% (1.27) / +0.419% (1.84) | |
+| TLT open to open (Kestrel's fills), 2019 on | +0.168% (1.03) | |
+
+The average is positive in every version and was strong before 2019,
+but 95 months since are not enough to tell it from chance at this bar.
+The windows' yearly sums: 2019 +9.4%, 2022 −0.6%, 2023 −1.2%, 2025
++10.3%, 2026 (11 months) −2.7%.
+
+**Test D, RSI(2) when the VIX is 20 or above, fails in 2016–2026.** Over
+drift a trade (t clustered by entry day), each gate run as its own rule:
+
+| Period | VIX ≥ 20 | VIX < 20 | High − low |
+|---|---|---|---|
+| P1, 2000–2015 | **+0.487% (2.66)**, 495 trades | +0.167% (1.99), 890 | +0.320% (1.59) |
+| P2, 2016 – Nov 2026 | +0.333% (1.91), 395 trades | −0.082% (−0.84), 719 | +0.415% (2.08) |
+
+High-VIX trades beat low-VIX trades in both periods, as Nagel's account
+predicts, and the low-VIX trades carry none of the edge since 2016. But
+the high-VIX trades since 2016 fall short of t = 2.24. Reported: 2011 on
++0.351% (1.92); VIX ≥ 30, 63 trades in P2, +1.37% (3.03); without the
+200-day filter P2's high-VIX trades make nothing (+0.003%), so the filter
+helps; the 43 stocks and ETFs in 2016–2026, high VIX +0.554% (2.99)
+against −0.040%. Bad years for the high-VIX trades: 2008 (−1.50%), 2011
+(−0.73%), 2022 (−0.75%).
+
+No paper runs. Test D is the nearest miss of the four; the stocks'
++0.55% (t 2.99) is reported only and was not judged, so it is a lead
+for a test on data not yet used, not a result.
+
 ## Summary
 
 | Strategy | Market | Verdict |
@@ -4601,6 +4718,8 @@ revive any of the three: each works where the rule already worked
 | The 10-day breakout held a day (runs 62–68's settings) on the quarterly top-11 Kraken lists, 1-hour fills (pre-registered) | Kraken 2015–2017, 2018–2021, 2022 – Sep 2026 | Fails: over drift +1.63% (t 2.39), +0.23% (t 0.66) and −0.37% (t −1.55) a trade averaged by entry day; a trade with clustered t, +2.13%, +0.87% (2.10) and +0.42% (1.62). The 11-slot account beats BTC and cash in each (2.58, 1.38, 0.76 against 2.04, 0.79, 0.49), from holding the listed coins, not from timing; days with many breakouts carry it, lone breakouts lose since 2018. Runs 62–68 stay a forward test |
 | 80% SPY and 20% crypto `trend_ensemble` on the quarterly lists, reset monthly (pre-registered) | SPY with dividends and T-bills, Kraken ensemble, 2015–2020 and 2021 – Sep 2026 | Fails on the worst fall alone: Sharpe 0.739 and 0.737 against 0.619 and 0.714 for SPY and T-bills at the same volatility, p = 0.021, but falls of −28.4% and −20.5% against −27.7% and −20.1%. The ensemble gained or held in SPY's worst quarters but makes 2.2% of the variance; 70/30 and `target_vol = 0.5` show the same pattern |
 | Three variations judged as a batch (p ≤ 0.017 each): `trend_ensemble` on 4-hour bars; a BTC trend gate on the altcoins; RSI(2) entered by a limit 0.5 ATR below the close (pre-registered) | Kraken quarterly lists 2015 – Sep 2026; 13 ETFs 2000 – Nov 2026 | All fail. 4-hour: ahead in 2015–2021, behind in 2022–2026 (0.570 against 0.653), 6× the fills, far behind at 35 bps, p = 0.32. Gate: almost no change (behind in C, p = 0.59). Limit: twice the edge a trade before 2016 (+0.50%, t 4.04) but 41% filled, less a signal; not significant since 2016 |
+| Volatility-managed markets outside the US; breakout breadth (pre-registered, one family of four at p ≤ 0.0125) | French Europe, Japan, Asia Pacific ex Japan 1990 – Oct 2026; Kraken coins ranked 12–20, 2019 – Sep 2026 | Both fail. Volatility management: ahead 2000–2015, behind 1990s and since 2016 (0.370 against 0.502), p = 0.58. Breadth: measured from the close, crowded −0.40% against lone −0.33%; from the stop fill +0.62% against −0.71%, so the Dec 14 lead was the entry day |
+| End-of-month TLT; RSI(2) when the VIX ≥ 20 (same family) | TLT 2002 – Nov 2026; 13 ETFs 2000 – Nov 2026 | Both fail on t. TLT's last five days +0.28% a month over T-bills since 2019 (t 1.60; 3.37 before). High-VIX RSI(2) +0.49% (t 2.66) in 2000–2015, +0.33% (t 1.91) since; beats low-VIX in both. Stocks at high VIX +0.55% (t 2.99), reported only |
 
 ## Market maker (ZEC/USDT)
 
