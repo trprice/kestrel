@@ -23,112 +23,7 @@ Unless a test says otherwise:
 
 ## Upcoming tests
 
-### Connors RSI(2) on BTC and ETH, daily and 4-hour (planned Dec 15 2026)
-
-Connors RSI(2) with the 200-day filter is the one mean-reversion rule
-that has come close on stocks and ETFs ([Daily stock setups against
-holding](#daily-stock-setups-against-holding), [on ETFs before
-2016](#connors-rsi2-on-etfs-before-2016-planned-and-run-dec-10-2026)).
-It has never been run on crypto bars longer than a minute: the only
-crypto mean-reversion runs are `eth_mr` on 1-minute bars (paper runs 74
-and 76, losing) and the RSI(14) band example on BTC/USDT hourly (−2.27%,
-not a test). This asks whether the rule works on BTC and ETH over days
-or 4-hour spans. A script screen; a pass earns a paper run, not money.
-
-**Family:** a follow-up of the RSI(2) lead, since its expected effect
-comes from the stock and ETF results. It is counted with every
-pre-registered test that bore on that rule and the batches they ran in:
-[ETFs before 2016](#connors-rsi2-on-etfs-before-2016-planned-and-run-dec-10-2026)
-(1), the batch with [limit
-entries](#three-structural-variations-a-4-hour-trend_ensemble-a-btc-gate-on-altcoins-and-limit-entries-for-rsi2-planned-and-run-dec-15-2026)
-(3), the batch with [the high-VIX
-rule](#end-of-month-buying-of-long-treasuries-and-rsi2-when-the-vix-is-high-planned-and-run-dec-15-2026)
-(4), [the new
-ETFs](#rsi2-when-the-vix-is-high-on-etfs-not-yet-used-planned-and-run-dec-15-2026)
-(1) and these two versions: eleven, so each version needs **one-sided
-p ≤ 0.0045** (t ≥ 2.61).
-
-**Prior:** weak. Crypto's own results run the other way at these
-horizons: the 10-day breakout passed on Kraken in 2015–2021, and buying
-the week's three worst coins failed (p = 0.92). The stock figure is also
-the best of many daily setups tried.
-
-- **Data:** Kraken BTC/USD and ETH/USD from the database, bad bars out
-  and wicks clamped (`bar_flags`). **Daily:** Kraken's daily bars (UTC
-  days). **4-hour:** Kraken's 1-hour bars grouped into 4-hour bars from
-  00:00 UTC, as in [the 4-hour Donchian
-  test](#the-posted-btc-donchian-breakout-on-4-hour-bars-planned-and-run-dec-14-2026):
-  a 4-hour bar is built from the hours it has, and a span with none is
-  skipped. Earlier bars warm up the averages.
-- **Periods:** **A** Jan 2016 – Dec 2017, **B** Jan 2018 – Dec 2021,
-  **C** Jan 2022 – Sep 30 2026 (the hourly bars end there; the daily
-  version ends there too). Judged pooled, as the rules require; each
-  reported.
-- **The rule, `mean_reversion`'s Connors settings, counted in bars:**
-  RSI(2) (Wilder's) at 10 or under at a close above the 200-bar average;
-  buy at the next bar's open; sell at the next open after a close at or
-  above the 5-bar average or at an RSI(2) of 90 or more. No stop and no
-  holding limit, as on stocks. One position a coin; the coins trade
-  independently. A signal after a gap of more than 3 days (daily) or 12
-  hours (4-hour) in a coin's bars is skipped, and a trade held across
-  such a gap is left out.
-- **The 4-hour version is a different rule, not Connors's on a faster
-  clock:** its 200 bars are a trend filter of about 33 days and its 5
-  bars an exit average of 20 hours. A result there says nothing about
-  the daily rule.
-- **Starts:** BTC from Jan 2016; ETH once its 200-day average is ready
-  (about late Feb 2016) on daily bars, from Jan 2016 on 4-hour bars.
-- **Costs, judged at the venue where each coin would trade:** Binance.US
-  from Jan 15 2027, market orders at its VIP 1 taker rate: **BTC 2.5 bps
-  a side, ETH 40 bps a side**. A pass that needs a cost no venue offers
-  earns nothing. Reported: 10 bps a side on both (the earlier crypto
-  tests' cost) and 80 bps (the Kraken account's taker).
-- **Measure:** each trade's net return over drift (the coin's average
-  close-to-close return a bar in that period times the bars held),
-  averaged a trade over both coins, with t clustered by entry day (the
-  calendar day of the entry, for both versions).
-- **Power check, before any trade is simulated.** Counts and price
-  behaviour only:
-  - **Expected effect:** the smaller of the earlier RSI(2) results over
-    drift, +0.14% a trade on 35 stocks (2016–2026) and +0.20% on 13 ETFs
-    (2008–2015), each divided by its own symbols' average daily
-    volatility (standard deviation of daily close-to-close returns over
-    the same years) to put it in units of volatility; that number times
-    BTC and ETH's average volatility a bar in A–C (daily, or 4-hour for
-    that version); less 10 bps for the extra cost of a round trip (those
-    results paid 5 bps a side), with each coin's own cost above in place
-    of 10 bps: nothing taken off for BTC (its 2.5 bps a side is under
-    the 5 those results paid; the saving is not added), 70 bps for ETH. A reversal is a share of
-    the move, so it is scaled to the bars' volatility; the unscaled
-    figure, which is smaller, is reported.
-  - **Standard error:** n is the number of signals over A–C, counted from
-    closes alone (RSI, averages, gaps); each trade's spread is the coin's
-    volatility a bar, measured over the 20 bars before each signal (the
-    rule enters after falls, when volatility runs high; prices before the
-    entry only), times √(the average bars held), the holding period
-    counted from the exit rule's closes; the day's trades assumed to move
-    together as much as BTC and ETH's daily returns do (their
-    correlation, ρ), so SE = sd × √(Σ m(1 + (m − 1)ρ)) / n over entry days
-    with m trades each.
-  - The expected effect and the error are each computed for the two
-    coins pooled, trades weighted by count.
-  - If (2.61 + 0.84) × SE is over the expected effect, or the expected
-    effect is not above zero, that version stops there, untested.
-  - **Expected to stop:** at about 4% a day for crypto against 2% for
-    stocks, the daily version's effect is near +0.28% before costs, and
-    a trade's spread near 8%; passing would need thousands of trades
-    against perhaps 150. The check is run all the same, since it costs
-    nothing and records why.
-- **Pass (each version):** pooled trades over drift above zero with
-  clustered t ≥ 2.61, and no period with an estimate below zero at
-  t ≤ −1.
-- **Reported:** each coin and each period; the version without the
-  200-bar filter; the share of bars in the market; the same rules on
-  Binance.US's daily BTC/USDT and ETH/USDT bars, 2022 – Sep 30 2026.
-
-**Seen before:** Kraken's BTC and ETH bars in every crypto trend and
-breakout test; RSI(2)'s results on stocks and ETFs. Not run: RSI(2) on
-any crypto bar longer than a minute.
+None planned (Dec 15 2026). A new test is written here in full, with its data, settings and pass rules, and pushed before it runs; once it has run, its results are added and it moves to [Pre-registered tests](#pre-registered-tests).
 
 ## Pre-registered tests
 
@@ -5052,6 +4947,163 @@ cost of 0.27R; candidates at 30 times may differ), still under the
 cost beyond about a basis point of commission; the paper's numbers
 themselves were not tested.
 
+### Connors RSI(2) on BTC and ETH, daily and 4-hour (planned and run Dec 15 2026)
+
+Connors RSI(2) with the 200-day filter is the one mean-reversion rule
+that has come close on stocks and ETFs ([Daily stock setups against
+holding](#daily-stock-setups-against-holding), [on ETFs before
+2016](#connors-rsi2-on-etfs-before-2016-planned-and-run-dec-10-2026)).
+It has never been run on crypto bars longer than a minute: the only
+crypto mean-reversion runs are `eth_mr` on 1-minute bars (paper runs 74
+and 76, losing) and the RSI(14) band example on BTC/USDT hourly (−2.27%,
+not a test). This asks whether the rule works on BTC and ETH over days
+or 4-hour spans. A script screen; a pass earns a paper run, not money.
+
+**Family:** a follow-up of the RSI(2) lead, since its expected effect
+comes from the stock and ETF results. It is counted with every
+pre-registered test that bore on that rule and the batches they ran in:
+[ETFs before 2016](#connors-rsi2-on-etfs-before-2016-planned-and-run-dec-10-2026)
+(1), the batch with [limit
+entries](#three-structural-variations-a-4-hour-trend_ensemble-a-btc-gate-on-altcoins-and-limit-entries-for-rsi2-planned-and-run-dec-15-2026)
+(3), the batch with [the high-VIX
+rule](#end-of-month-buying-of-long-treasuries-and-rsi2-when-the-vix-is-high-planned-and-run-dec-15-2026)
+(4), [the new
+ETFs](#rsi2-when-the-vix-is-high-on-etfs-not-yet-used-planned-and-run-dec-15-2026)
+(1) and these two versions: eleven, so each version needs **one-sided
+p ≤ 0.0045** (t ≥ 2.61).
+
+**Prior:** weak. Crypto's own results run the other way at these
+horizons: the 10-day breakout passed on Kraken in 2015–2021, and buying
+the week's three worst coins failed (p = 0.92). The stock figure is also
+the best of many daily setups tried.
+
+- **Data:** Kraken BTC/USD and ETH/USD from the database, bad bars out
+  and wicks clamped (`bar_flags`). **Daily:** Kraken's daily bars (UTC
+  days). **4-hour:** Kraken's 1-hour bars grouped into 4-hour bars from
+  00:00 UTC, as in [the 4-hour Donchian
+  test](#the-posted-btc-donchian-breakout-on-4-hour-bars-planned-and-run-dec-14-2026):
+  a 4-hour bar is built from the hours it has, and a span with none is
+  skipped. Earlier bars warm up the averages.
+- **Periods:** **A** Jan 2016 – Dec 2017, **B** Jan 2018 – Dec 2021,
+  **C** Jan 2022 – Sep 30 2026 (the hourly bars end there; the daily
+  version ends there too). Judged pooled, as the rules require; each
+  reported.
+- **The rule, `mean_reversion`'s Connors settings, counted in bars:**
+  RSI(2) (Wilder's) at 10 or under at a close above the 200-bar average;
+  buy at the next bar's open; sell at the next open after a close at or
+  above the 5-bar average or at an RSI(2) of 90 or more. No stop and no
+  holding limit, as on stocks. One position a coin; the coins trade
+  independently. A signal after a gap of more than 3 days (daily) or 12
+  hours (4-hour) in a coin's bars is skipped, and a trade held across
+  such a gap is left out.
+- **The 4-hour version is a different rule, not Connors's on a faster
+  clock:** its 200 bars are a trend filter of about 33 days and its 5
+  bars an exit average of 20 hours. A result there says nothing about
+  the daily rule.
+- **Starts:** BTC from Jan 2016; ETH once its 200-day average is ready
+  (about late Feb 2016) on daily bars, from Jan 2016 on 4-hour bars.
+- **Costs, judged at the venue where each coin would trade:** Binance.US
+  from Jan 15 2027, market orders at its VIP 1 taker rate: **BTC 2.5 bps
+  a side, ETH 40 bps a side**. A pass that needs a cost no venue offers
+  earns nothing. Reported: 10 bps a side on both (the earlier crypto
+  tests' cost) and 80 bps (the Kraken account's taker).
+- **Measure:** each trade's net return over drift (the coin's average
+  close-to-close return a bar in that period times the bars held),
+  averaged a trade over both coins, with t clustered by entry day (the
+  calendar day of the entry, for both versions).
+- **Power check, before any trade is simulated.** Counts and price
+  behaviour only:
+  - **Expected effect:** the smaller of the earlier RSI(2) results over
+    drift, +0.14% a trade on 35 stocks (2016–2026) and +0.20% on 13 ETFs
+    (2008–2015), each divided by its own symbols' average daily
+    volatility (standard deviation of daily close-to-close returns over
+    the same years) to put it in units of volatility; that number times
+    BTC and ETH's average volatility a bar in A–C (daily, or 4-hour for
+    that version); less 10 bps for the extra cost of a round trip (those
+    results paid 5 bps a side), with each coin's own cost above in place
+    of 10 bps: nothing taken off for BTC (its 2.5 bps a side is under
+    the 5 those results paid; the saving is not added), 70 bps for ETH. A reversal is a share of
+    the move, so it is scaled to the bars' volatility; the unscaled
+    figure, which is smaller, is reported.
+  - **Standard error:** n is the number of signals over A–C, counted from
+    closes alone (RSI, averages, gaps); each trade's spread is the coin's
+    volatility a bar, measured over the 20 bars before each signal (the
+    rule enters after falls, when volatility runs high; prices before the
+    entry only), times √(the average bars held), the holding period
+    counted from the exit rule's closes; the day's trades assumed to move
+    together as much as BTC and ETH's daily returns do (their
+    correlation, ρ), so SE = sd × √(Σ m(1 + (m − 1)ρ)) / n over entry days
+    with m trades each.
+  - The expected effect and the error are each computed for the two
+    coins pooled, trades weighted by count.
+  - If (2.61 + 0.84) × SE is over the expected effect, or the expected
+    effect is not above zero, that version stops there, untested.
+  - **Expected to stop:** at about 4% a day for crypto against 2% for
+    stocks, the daily version's effect is near +0.28% before costs, and
+    a trade's spread near 8%; passing would need thousands of trades
+    against perhaps 150. The check is run all the same, since it costs
+    nothing and records why.
+- **Pass (each version):** pooled trades over drift above zero with
+  clustered t ≥ 2.61, and no period with an estimate below zero at
+  t ≤ −1.
+- **Reported:** each coin and each period; the version without the
+  200-bar filter; the share of bars in the market; the same rules on
+  Binance.US's daily BTC/USDT and ETH/USDT bars, 2022 – Sep 30 2026.
+
+**Seen before:** Kraken's BTC and ETH bars in every crypto trend and
+breakout test; RSI(2)'s results on stocks and ETFs. Not run: RSI(2) on
+any crypto bar longer than a minute.
+
+**Found while running (Dec 15 2026):**
+- **The 35 symbols** are the 43 stored stocks and ETFs less the 8 added
+  for later tests (BIL, COIN, DKI, IBIT, IEF, PLTR, SHY, SPYM). Their
+  volatility, and the 13 ETFs', is from Yahoo's daily closes
+  (split-adjusted), which avoids Schwab's flat-dollar offsets
+  ([#95](https://github.com/trprice/kestrel/issues/95)).
+- **Volatility before signals is not higher** than on ordinary bars:
+  0.99× and 1.00× on daily bars, 0.90× and 0.98× on 4-hour bars (BTC,
+  ETH). The 200-bar filter takes signals only in uptrends, which are
+  calmer; the dips it buys are short. The change made after review did
+  not move the error.
+- **Gaps:** no signal fell after one; one ETH 4-hour trade crossed one
+  and is left out.
+- Bars held are counted from closes alone: in at the open after the
+  signal, out at the open after the exit close. A signal while a coin is
+  held is ignored.
+
+**Results (Dec 15 2026): both versions stop at the power check,
+untested.** No trade return was computed. Script: `power.py` (counts,
+closes and volatility only).
+
+The earlier results in units of volatility: +0.14% on the 35 symbols
+(daily volatility 1.79%) is 0.078 of a day's move; +0.20% on the 13 ETFs
+(1.56%) is 0.129. The smaller, 0.078, is used. BTC and ETH's daily
+returns correlate at 0.64.
+
+| Version | Coin | Volatility a bar | Trades | Held (bars) | Expected a trade | Unscaled |
+|---|---|---|---|---|---|---|
+| Daily | BTC | 3.49% | 97 | 3.7 | +0.27% | +0.14% |
+| Daily | ETH | 5.05% | 91 | 3.8 | −0.31% (less 70 bps) | −0.56% |
+| 4-hour | BTC | 1.42% | 524 | 4.2 | +0.11% | +0.14% |
+| 4-hour | ETH | 2.06% | 514 | 4.3 | −0.54% (less 70 bps) | −0.56% |
+
+| Version | Trades (entry days) | Spread a trade | SE | Expected, pooled | Could detect |
+|---|---|---|---|---|---|
+| Daily | 188 (165) | 8.32% | 0.652% | **−0.01%** | 2.25% |
+| 4-hour | 1,038 (805) | 3.47% | 0.122% | **−0.21%** | 0.42% |
+
+- **ETH's cost alone stops both:** 40 bps a side is more than the scaled
+  effect on any of its bars, so the pooled expectation is at or below
+  zero.
+- **BTC alone (reported only) would stop too:** about +0.27% expected
+  against about 2.3% detectable on daily bars (97 trades), and +0.11%
+  against about 0.40% on 4-hour bars. On daily bars it would need about
+  7,000 trades; two coins over ten years give under 200.
+- Closed. RSI(2) on crypto at these bars cannot be judged from Kraken's
+  history of one or two coins; a wider list would add coins that move
+  together on the same days, as the [new ETFs](#rsi2-when-the-vix-is-high-on-etfs-not-yet-used-planned-and-run-dec-15-2026)
+  did. No paper run.
+
 ## Summary
 
 | Strategy | Market | Verdict |
@@ -5111,6 +5163,7 @@ themselves were not tested.
 | End-of-month TLT; RSI(2) when the VIX ≥ 20 (same family) | TLT 2002 – Nov 2026; 13 ETFs 2000 – Nov 2026 | Both fail on t. TLT's last five days +0.28% a month over T-bills since 2019 (t 1.60; 3.37 before). High-VIX RSI(2) +0.49% (t 2.66) in 2000–2015, +0.33% (t 1.91) since; beats low-VIX in both. The 30 stocks and ETFs outside the 13 at high VIX +0.69% (t 2.94), reported only and not unseen |
 | RSI(2) when the VIX ≥ 20 on 20 iShares country funds and XLB, XLI, XLP, XLY (pre-registered, p ≤ 0.01) | Schwab daily with dividends, 2000 – Nov 2026 | Stopped at the power check, untested: it could detect 0.46% a trade against 0.25% expected, because the high-VIX entries fall on the same days and the funds move together in selloffs. Found Schwab's history subtracting some distributions as a flat amount (EWM, EWJ, XLE most) |
 | 5-minute opening-range breakout on the day's 20 stocks in play (Zarattini, Barbon and Aziz 2024; pre-registered, p ≤ 0.05) | Databento Nasdaq daily bars, every symbol, May 2018 – Nov 2026 | Stopped at the power check, untested: with the stop at 10% of the ATR, 5 bps a side costs 0.27R a trade against the paper's +0.08R (expected −0.19R; −0.03R at 2 bps). No minute data bought |
+| Connors RSI(2) on BTC and ETH, daily and 4-hour bars, each coin at its Binance.US taker cost (pre-registered, a follow-up of the RSI(2) lead, p ≤ 0.0045) | Kraken BTC/USD and ETH/USD, 2016 – Sep 2026 | Stopped at the power check, untested: ETH's 40 bps a side is more than the volatility-scaled effect, so the pooled expectation is −0.01% (daily) and −0.21% (4-hour) a trade. BTC alone would expect +0.27% against 2.3% detectable (97 trades) and +0.11% against 0.40%. Volatility before signals is no higher than usual |
 
 ## Market maker (ZEC/USDT)
 
