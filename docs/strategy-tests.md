@@ -26,8 +26,9 @@ Unless a test says otherwise:
 ### Volatility-managed markets outside the US, and breakout breadth (planned Dec 15 2026)
 
 Two leads from earlier results, each tested on data that did not produce
-it. Judged as a batch of two, so each needs **p ≤ 0.025**. Script screens;
-a pass earns a paper run, not money.
+it. Judged with the two tests below it (C and D) as one family of four,
+pending together, so each needs **p ≤ 0.0125** (one-sided; t ≥ 2.24).
+Script screens; a pass earns a paper run, not money.
 
 #### Test A: volatility-managed stock markets outside the US
 
@@ -63,7 +64,7 @@ This runs the same rule on three markets it has not seen.
   2016 to the files' end.
 - **Pass:** the pooled rule's Sharpe over T-bills (daily × √252) above the
   pooled benchmark's in each of P0, P1 and P2; its worst fall no deeper in
-  each; and p ≤ 0.025 over the whole (paired bootstrap of the pooled daily
+  each; and p ≤ 0.0125 over the whole (paired bootstrap of the pooled daily
   excess returns, 20-day blocks so the three markets are resampled on the
   same dates, 2,000 resamples, seed 20261213).
 - **Reported:** each market alone, against its own matched benchmark;
@@ -107,17 +108,25 @@ be that. This test measures only from the entry day's close.
   breakout and its volume filter on
   stocks](#the-10-day-breakout-and-its-volume-filter-on-stocks-planned-and-run-dec-10-2026),
   2016 – Nov 2026, and its 13 ETFs, 2000–2015.
-- **Measures:** each trade from its entry day's close to its exit fill
-  (less the exit's cost and the entry's), over drift (its symbol's
-  average daily close-to-close return over the days it is on the list in
-  the period, or over the period for stocks, times the days from the
-  entry day's close to the exit), crowded and lone pooled separately; the
-  average a trade with its t clustered by entry day; the difference
-  crowded − lone with its clustered t. A trade that exits at or before
-  its entry day's close is left out.
+- **Measures:** each crypto trade from its entry day's close to its exit
+  fill; each stock trade from the next day's open (a stock's `k` is known
+  at 4 pm, and the next fill is the open). The entry is charged the same
+  cost as an entry fill; the exit fill's price as Kestrel records it
+  already includes its slippage, so only its fee is taken off. Over drift:
+  its symbol's average daily close-to-close return over the days it is on
+  the list in the period (over the period for stocks), times the days
+  from the measured entry to the exit. Crowded and lone pooled
+  separately; the average a trade with its t clustered by entry day; the
+  difference crowded − lone with its clustered t.
+- **Left out:** a trade that exits inside its entry bar (a fill stamped
+  before the entry bar's close time; Kestrel stamps a daily bar's close at
+  the next bar's open, so an exit at the next day's open or in its first
+  leg is kept); for stocks, one that exits on its entry date; and a trade
+  whose bars have a gap over 7 days (EOS, GNO, REP and XLM have 178-day
+  gaps and ICX a 91-day gap in the stored daily bars).
 - **Pass (ranks 12–20):** crowded trades above drift with clustered t ≥
-  1.96 (one-sided p ≤ 0.025), and above lone trades with clustered t ≥
-  1.96 for the difference. Under 100 crowded trades: untested, not
+  2.24 (one-sided p ≤ 0.0125), and above lone trades with clustered t ≥
+  2.24 for the difference. Under 100 crowded trades: untested, not
   failed.
 - **Reported:** thresholds of a quarter and a half; 35 bps; each year;
   the same trades measured from the stop fill (as the earlier result
@@ -141,9 +150,10 @@ over the days on the list, and notes the 2019 lists' shorter ranks.
 
 ### End-of-month buying of long Treasuries, and RSI(2) when the VIX is high (planned Dec 15 2026)
 
-Two published effects, each judged on years after its paper. A batch of two
-of its own, so each needs **p ≤ 0.025** (one-sided). Script screens; a pass
-earns a paper run, not money. Written down and pushed before any run.
+Two published effects, each judged on years after its paper. Judged with
+Tests A and B above as one family of four, so each needs **p ≤ 0.0125**
+(one-sided; t ≥ 2.24). Script screens; a pass earns a paper run, not
+money. Written down and pushed before any run.
 
 #### Test C: long Treasuries over the last days of each month
 
@@ -158,24 +168,33 @@ the size claims passed on to us (all the excess return in five days, a
 Sharpe near 1) are not checked and not used. Their sample ends in 2018, so
 **2019 on is judged**.
 
-- **Data:** TLT's Schwab daily bars (Aug 2002 – Nov 2026, flagged bars out),
-  its distributions from Yahoo (already stored; each added on its ex-date),
-  and FRED's 3-month T-bill (DTB3), earned a day at rate/360 on calendar days.
+- **Data:** TLT's Schwab daily closes (Aug 2002 – Nov 2026). Only closes
+  are used, so a bar flagged for a bad high or low keeps its close (Nov 20
+  2012, whose low is above its close); the Saturday Jan 6 2007 bar is
+  dropped. No TLT bar is flagged in 2019–2026. Its distributions from
+  Yahoo (already stored): a holding from date `a` to date `b` gets each
+  one with `a < ex-date ≤ b`. FRED's 3-month T-bill (DTB3): each day earns
+  the calendar days since the last bar × rate / 360, at the last rate
+  published on or before the previous bar's date.
 - **The rule:** hold TLT from the close of the sixth-to-last trading day of
   each month to the close of the last (its last five daily returns), in
   T-bills otherwise. Trading days are TLT's own bars; the month's last days
   are known in advance from the exchange calendar. 2 bps a side.
 - **Measure:** each month's window, TLT's total return less T-bills over
-  the same days.
+  the same days, less the round trip's 4 bps.
 - **Pass (P2, Jan 2019 – Nov 2026, about 95 months):** the windows' average
-  excess above 0 with t ≥ 1.96 (months taken as independent), **and** the
+  excess above 0 with t ≥ 2.24 (months taken as independent), **and** the
   rule's Sharpe over T-bills (daily × √252) above TLT and T-bills in the
   fixed mix with the rule's realized volatility, rebalanced daily.
 - **Reported:** P1 (Aug 2002 – 2018, inside the paper's sample); each year;
   the window at three and seven days; entering at the open of the
   fifth-to-last day and leaving at the next month's first open (what a
-  daily Kestrel backtest would fill); the average excess a day inside the
-  window against outside it; worst fall; IEF (2018 on, stored) beside TLT.
+  daily Kestrel backtest would fill; it holds over the first-of-month
+  ex-date, so it gets that distribution by the rule above); the average
+  excess a day inside the window against outside it; worst fall; IEF
+  (2018 on, stored) beside TLT. The window is counted on TLT's actual
+  bars; in P1 (reported only) that sees Hurricane Sandy's unscheduled
+  closure (Oct 29–30 2012) in advance, which is noted, not corrected.
 
 #### Test D: RSI(2) only when the VIX is high
 
@@ -188,28 +207,47 @@ out-of-sample.
 
 - **Data:** the 13 ETFs of [Connors RSI(2) on ETFs before
   2016](#connors-rsi2-on-etfs-before-2016-planned-and-run-dec-10-2026)
-  (Schwab daily, flagged bars out) and Cboe's VIX closes (stored, from
+  (Schwab daily; bars flagged bad left out and bars flagged wick cut to
+  their body, as Kestrel does and as Test 3's baseline was checked, so
+  EFA's Sep 29 2008 bar is kept) and Cboe's VIX closes (stored, from
   1990).
 - **The rule:** Test 3's baseline exactly (RSI(2) ≤ 10 above the 200-day
   average, buy the next open; sell the next open after a close at or over
   the 5-day average or an RSI(2) of 90; 5 bps a side), taking a signal only
   if the VIX closed at **20 or above** on the signal day. The VIX closes at
-  4:15 pm, before the next open, so nothing is seen early.
+  4:15 pm, before the next open, so nothing is seen early. The high-VIX
+  trades are this gated rule run as its own state machine (what would be
+  traded): a skipped signal leaves it flat, so it can enter a day the
+  baseline was already holding. The **low-VIX trades** are the same rule
+  gated the other way (VIX under 20), also run on its own.
 - **Measure:** each trade over drift (its ETF's average daily
   close-to-close return in the period × days held), the average a trade
   with its t clustered by entry day; trades with a gap over 7 days left out
   as before.
 - **Periods:** **P1**, 2000–2015; **P2**, 2016 – Nov 2026.
 - **Pass:** in each of P1 and P2, the high-VIX trades above drift with
-  clustered t ≥ 1.96, **and** above the low-VIX trades (VIX under 20) on
-  average. Under 100 high-VIX trades in a period: untested, not failed.
-- **Reported:** the difference high − low with its clustered t; thresholds
-  25 and 30; VIX thirds; each year; 2011 on alone; the 35 stocks of the
+  clustered t ≥ 2.24, **and** above the low-VIX trades on average. Under
+  100 high-VIX trades in a period: untested, not failed.
+- **Reported:** the difference high − low with its clustered t; the
+  baseline's own trades split by the signal day's VIX; thresholds 25 and
+  30; VIX thirds; each year; 2011 on alone; the rule without the 200-day
+  filter (VIX is mostly high after a fall below it); the 35 stocks of the
   daily stock-setup tests (2016–2026) at the same rule.
 
 **Seen before:** TLT's prices in passing (ETF tests) but never by day of
 month; the RSI(2) trades on these ETFs (Dec 10 and Dec 15), never split by
 the VIX.
+
+**Changed before running (Dec 15 2026):** after a second review, and
+before any test ran: one family of four with Tests A and B (p ≤ 0.0125
+each, from two batches at 0.025); Test C's data rules (closes kept for
+bars flagged only for a high or low, distributions by ex-date, the
+T-bill rate lagged a day), costs inside the measure, and the Sandy note;
+Test D's high- and low-VIX rules each run as their own state machine,
+the flag handling stated, and the 200-day filter dropped as a report.
+Test B: same family threshold, exits inside the entry bar defined by
+Kestrel's timestamps, the exit's slippage not taken twice, the 7-day gap
+rule, and stocks measured from the next open.
 
 ## Pre-registered tests
 
