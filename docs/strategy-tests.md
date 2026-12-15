@@ -53,6 +53,9 @@ QQQ and IWM, are reported but not judged.
   - **Reported only:** the US size and style funds IJR, IVE, IVW, IWB,
     IWD, IWF, IWN, IWO, IWP, IWR, IWS, IYR, MDY. IJH is left out: it holds
     the same S&P 400 as MDY.
+  - Days with zero volume are treated as missing: no signal is read
+    from them, and an entry or exit due on one moves to the next day
+    with volume.
   - A fund whose bars start after 2000 joins from its 201st bar; one
     Schwab does not serve is left out and listed. All of these funds
     still trade; a fund of the same kind that closed since 2000 would be
@@ -86,14 +89,18 @@ QQQ and IWM, are reported but not judged.
   - **Expected effect:** the 13 ETFs since 2016 made +0.33% net of 5 bps
     a side, about +0.43% before costs. The expected effect is +0.43%
     less twice the trade-weighted average cost a side of the judged
-    funds' high-VIX trades (counted, not measured).
+    funds' high-VIX trades (counted, not measured). It is not raised for
+    the country funds' higher volatility, though a bounce may scale with
+    it; that would make the check easier to pass.
   - **Standard error:** on the 13 ETFs, 2000 – Nov 2026, the high-VIX
     trades' clustered error was 0.128% (890 trades, 398 entry days). It
     is scaled to the judged funds by the ratio of
     σ × √(Σ m(1 + (m − 1)ρ)) / n, new over old, where m is the trades on
     each entry day, n the trades, σ the funds' average standard deviation
-    of daily close-to-close total returns over 2000 – Nov 2026, and ρ
-    their average pairwise correlation of those returns. Higher
+    of daily close-to-close total returns, and ρ their average pairwise
+    correlation of those returns, both taken over the days of 2000 – Nov
+    2026 when the VIX closed at 20 or above (funds move together more in
+    selloffs, when this rule trades). Higher
     volatility raises the error; more funds a day that move less
     together lower it.
   - If (2.33 + 0.84) × that error is over the expected effect, the test
