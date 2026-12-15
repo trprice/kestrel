@@ -33,11 +33,25 @@ It has never been run on crypto bars longer than a minute: the only
 crypto mean-reversion runs are `eth_mr` on 1-minute bars (paper runs 74
 and 76, losing) and the RSI(14) band example on BTC/USDT hourly (−2.27%,
 not a test). This asks whether the rule works on BTC and ETH over days
-or 4-hour spans. Two versions are judged, and no other test is pending,
-so each needs **one-sided p ≤ 0.025** (0.05 over two; t ≥ 1.96). It is
-not a follow-up of a lead: the RSI(2) results on stocks and ETFs failed
-or stayed reported-only, and none of them used crypto. A pass earns a
-paper run, not money. A script screen.
+or 4-hour spans. A script screen; a pass earns a paper run, not money.
+
+**Family:** a follow-up of the RSI(2) lead, since its expected effect
+comes from the stock and ETF results. It is counted with every
+pre-registered test that bore on that rule and the batches they ran in:
+[ETFs before 2016](#connors-rsi2-on-etfs-before-2016-planned-and-run-dec-10-2026)
+(1), the batch with [limit
+entries](#three-structural-variations-a-4-hour-trend_ensemble-a-btc-gate-on-altcoins-and-limit-entries-for-rsi2-planned-and-run-dec-15-2026)
+(3), the batch with [the high-VIX
+rule](#end-of-month-buying-of-long-treasuries-and-rsi2-when-the-vix-is-high-planned-and-run-dec-15-2026)
+(4), [the new
+ETFs](#rsi2-when-the-vix-is-high-on-etfs-not-yet-used-planned-and-run-dec-15-2026)
+(1) and these two versions: eleven, so each version needs **one-sided
+p ≤ 0.0045** (t ≥ 2.61).
+
+**Prior:** weak. Crypto's own results run the other way at these
+horizons: the 10-day breakout passed on Kraken in 2015–2021, and buying
+the week's three worst coins failed (p = 0.92). The stock figure is also
+the best of many daily setups tried.
 
 - **Data:** Kraken BTC/USD and ETH/USD from the database, bad bars out
   and wicks clamped (`bar_flags`). **Daily:** Kraken's daily bars (UTC
@@ -54,13 +68,21 @@ paper run, not money. A script screen.
   RSI(2) (Wilder's) at 10 or under at a close above the 200-bar average;
   buy at the next bar's open; sell at the next open after a close at or
   above the 5-bar average or at an RSI(2) of 90 or more. No stop and no
-  holding limit, as on stocks. On 4-hour bars the 200 bars are about 33
-  days and the 5 bars 20 hours. One position a coin; the coins trade
+  holding limit, as on stocks. One position a coin; the coins trade
   independently. A signal after a gap of more than 3 days (daily) or 12
-  hours (4-hour) in a coin's bars is skipped.
-- **Costs:** 10 bps a side, entry and exit, as in the earlier crypto
-  tests. Reported: 2.5 bps (Binance.US BTC taker from Jan 15 2027), 40
-  bps (its ETH taker then) and 80 bps (the Kraken account's taker).
+  hours (4-hour) in a coin's bars is skipped, and a trade held across
+  such a gap is left out.
+- **The 4-hour version is a different rule, not Connors's on a faster
+  clock:** its 200 bars are a trend filter of about 33 days and its 5
+  bars an exit average of 20 hours. A result there says nothing about
+  the daily rule.
+- **Starts:** BTC from Jan 2016; ETH once its 200-day average is ready
+  (about late Feb 2016) on daily bars, from Jan 2016 on 4-hour bars.
+- **Costs, judged at the venue where each coin would trade:** Binance.US
+  from Jan 15 2027, market orders at its VIP 1 taker rate: **BTC 2.5 bps
+  a side, ETH 40 bps a side**. A pass that needs a cost no venue offers
+  earns nothing. Reported: 10 bps a side on both (the earlier crypto
+  tests' cost) and 80 bps (the Kraken account's taker).
 - **Measure:** each trade's net return over drift (the coin's average
   close-to-close return a bar in that period times the bars held),
   averaged a trade over both coins, with t clustered by entry day (the
@@ -74,20 +96,31 @@ paper run, not money. A script screen.
     the same years) to put it in units of volatility; that number times
     BTC and ETH's average volatility a bar in A–C (daily, or 4-hour for
     that version); less 10 bps for the extra cost of a round trip (those
-    results paid 5 bps a side). A reversal is a share of the move, so it
-    is scaled to the bars' volatility; the unscaled figure, which is
-    smaller, is reported.
+    results paid 5 bps a side), with each coin's own cost above in place
+    of 10 bps: nothing taken off for BTC (its 2.5 bps a side is under
+    the 5 those results paid; the saving is not added), 70 bps for ETH. A reversal is a share of
+    the move, so it is scaled to the bars' volatility; the unscaled
+    figure, which is smaller, is reported.
   - **Standard error:** n is the number of signals over A–C, counted from
     closes alone (RSI, averages, gaps); each trade's spread is the coin's
-    volatility a bar times √(the average bars held), the holding period
+    volatility a bar, measured over the 20 bars before each signal (the
+    rule enters after falls, when volatility runs high; prices before the
+    entry only), times √(the average bars held), the holding period
     counted from the exit rule's closes; the day's trades assumed to move
     together as much as BTC and ETH's daily returns do (their
     correlation, ρ), so SE = sd × √(Σ m(1 + (m − 1)ρ)) / n over entry days
     with m trades each.
-  - If (1.96 + 0.84) × SE is over the expected effect, or the expected
+  - The expected effect and the error are each computed for the two
+    coins pooled, trades weighted by count.
+  - If (2.61 + 0.84) × SE is over the expected effect, or the expected
     effect is not above zero, that version stops there, untested.
+  - **Expected to stop:** at about 4% a day for crypto against 2% for
+    stocks, the daily version's effect is near +0.28% before costs, and
+    a trade's spread near 8%; passing would need thousands of trades
+    against perhaps 150. The check is run all the same, since it costs
+    nothing and records why.
 - **Pass (each version):** pooled trades over drift above zero with
-  clustered t ≥ 1.96, and no period with an estimate below zero at
+  clustered t ≥ 2.61, and no period with an estimate below zero at
   t ≤ −1.
 - **Reported:** each coin and each period; the version without the
   200-bar filter; the share of bars in the market; the same rules on
@@ -5013,7 +5046,8 @@ stop sits at 10% of the ATR, about 0.4% of the price for a typical
 candidate, so 5 bps a side costs about a quarter of the risk on every
 trade, three times the paper's +0.08R; even 2 bps a side takes all of
 it. Starting from the paper's best figure instead (+0.38R, relative
-volume of 30 times or more) leaves +0.19R at 5 bps, still under the
+volume of 30 times or more) leaves about +0.11R at 5 bps (the average
+cost of 0.27R; candidates at 30 times may differ), still under the
 0.32R the test could detect. The paper's result rests on its having no
 cost beyond about a basis point of commission; the paper's numbers
 themselves were not tested.
