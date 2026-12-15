@@ -23,70 +23,7 @@ Unless a test says otherwise:
 
 ## Upcoming tests
 
-### Opening-range breakout on stocks in play (planned Dec 15 2026)
-
-Zarattini, Barbon and Aziz, "A Profitable Day Trading Strategy For The
-U.S. Equity Market" (SSRN 4729284, Feb 2024), trade a 5-minute
-opening-range breakout on the 20 US stocks each day with the highest
-opening volume against their own recent opening volume ("stocks in
-play"). Over 2016–2023 they report 41.6% a year, Sharpe 2.81, net of a
-$0.0035-a-share commission and no other cost. Trades with relative volume
-of at least 100% made +0.08R on average, at 30 times or more +0.38R (R:
-the stop distance; their Figure 4). This tests the rule on Databento's
-data, with costs. A test run alone, no others pending: **one-sided
-p ≤ 0.05** (t ≥ 1.645).
-
-- **Data:** Databento's Nasdaq feed (XNAS.ITCH), every symbol, May 2018 –
-  Nov 2026: daily bars ($31) first, for the power check; 1-minute bars
-  only if it passes (about $80–135 more, a separate purchase). The feed
-  has Nasdaq's own trades only, so its opens, volumes and ranges differ
-  from the consolidated tape's; the volume filter is scaled to it (below).
-  Symbols are not split into stocks and ETFs (that needs the $243
-  definitions); funds meeting the filters stay in.
-- **The rule, as the paper's:** each day, symbols with an opening price
-  over $5, a 14-day average volume of at least 1,000,000 shares
-  (consolidated) and a 14-day ATR over $0.50; of those whose first 5
-  minutes' volume is at least their 14-day average for the same 5 minutes,
-  the 20 highest by that ratio. Up in the first 5 minutes: a buy stop at
-  their high; down: a sell stop at their low; unchanged: no trade. A stop
-  loss at 10% of the ATR from the fill; otherwise out at the close. Fills
-  at the stop level, or at the next bar's open if it gaps through.
-- **Volume scaling:** the 1,000,000-share filter becomes 1,000,000 × the
-  median ratio of Nasdaq to consolidated daily volume over the stored
-  Schwab stocks (AAPL, AMD and the rest, whose Schwab volumes are
-  consolidated), May 2018 – Nov 2026. A count, set before anything else.
-- **Costs:** 5 bps of price a side, entry and exit (Schwab charges no
-  commission; this stands for spread and slippage on a stop order a few
-  minutes after the open); 2 and 10 bps reported.
-- **Measure:** each trade's net result in R (dollars over the stop
-  distance), averaged a trade, with its t clustered by day. Reported: the
-  paper's portfolio (1% of equity risked a trade, at most 4 times
-  leverage), its Sharpe, and longs and shorts apart.
-- **Periods:** pooled May 2018 – Nov 2026 (judged). Reported: May 2018 –
-  2023, inside the paper's sample, and 2024 – Nov 2026, after it.
-- **Power check, from the daily bars only, before any minute bar is
-  bought.** Counts and price behaviour only:
-  - **Candidates:** each day, the 20 symbols passing the price, volume and
-    ATR filters with the highest whole-day volume against their 14-day
-    average (a stand-in for the opening ratio, which needs minute bars).
-  - **Expected effect:** +0.08R (the paper's smaller figure, already net
-    of its commission) less the candidates' average round-trip cost in R,
-    2 × 5 bps × price / (0.1 × ATR).
-  - **Standard error:** n = 20 a day × trading days × 0.5 (half the
-    orders assumed to fill); the spread of a trade's R taken as the
-    standard deviation of max(−1, ±(close − open) / (0.1 × ATR)) over the
-    candidates; the day's trades assumed to move together as much as the
-    candidates' open-to-close returns did (their average pairwise
-    correlation, ρ), so SE = sd × √(1 + 19 × 0.5 × ρ) / √n. Mixing longs
-    and shorts would lower ρ; this is the cautious side.
-  - If (1.645 + 0.84) × SE is over the expected effect, or the expected
-    effect is not above zero, the test stops there, untested, and no
-    minute data is bought.
-- **Pass:** pooled trades above zero in R with clustered t ≥ 1.645, and
-  neither period with an estimate below zero at t ≤ −1.
-
-**Seen before:** nothing of this rule or these data; the paper's sample
-overlaps May 2018 – 2023.
+None planned (Dec 15 2026). A new test is written here in full, with its data, settings and pass rules, and pushed before it runs; once it has run, its results are added and it moves to [Pre-registered tests](#pre-registered-tests).
 
 ## Pre-registered tests
 
@@ -4900,6 +4837,115 @@ funds move together more (0.67) than the 13 did with TLT and GLD among
 them (0.48). More funds on the same dates cannot test this rule; only
 new dates can.
 
+### Opening-range breakout on stocks in play (planned and run Dec 15 2026)
+
+Zarattini, Barbon and Aziz, "A Profitable Day Trading Strategy For The
+U.S. Equity Market" (SSRN 4729284, Feb 2024), trade a 5-minute
+opening-range breakout on the 20 US stocks each day with the highest
+opening volume against their own recent opening volume ("stocks in
+play"). Over 2016–2023 they report 41.6% a year, Sharpe 2.81, net of a
+$0.0035-a-share commission and no other cost. Trades with relative volume
+of at least 100% made +0.08R on average, at 30 times or more +0.38R (R:
+the stop distance; their Figure 4). This tests the rule on Databento's
+data, with costs. A test run alone, no others pending: **one-sided
+p ≤ 0.05** (t ≥ 1.645).
+
+- **Data:** Databento's Nasdaq feed (XNAS.ITCH), every symbol, May 2018 –
+  Nov 2026: daily bars ($31) first, for the power check; 1-minute bars
+  only if it passes (about $80–135 more, a separate purchase). The feed
+  has Nasdaq's own trades only, so its opens, volumes and ranges differ
+  from the consolidated tape's; the volume filter is scaled to it (below).
+  Symbols are not split into stocks and ETFs (that needs the $243
+  definitions); funds meeting the filters stay in.
+- **The rule, as the paper's:** each day, symbols with an opening price
+  over $5, a 14-day average volume of at least 1,000,000 shares
+  (consolidated) and a 14-day ATR over $0.50; of those whose first 5
+  minutes' volume is at least their 14-day average for the same 5 minutes,
+  the 20 highest by that ratio. Up in the first 5 minutes: a buy stop at
+  their high; down: a sell stop at their low; unchanged: no trade. A stop
+  loss at 10% of the ATR from the fill; otherwise out at the close. Fills
+  at the stop level, or at the next bar's open if it gaps through.
+- **Volume scaling:** the 1,000,000-share filter becomes 1,000,000 × the
+  median ratio of Nasdaq to consolidated daily volume over the stored
+  Schwab stocks (AAPL, AMD and the rest, whose Schwab volumes are
+  consolidated), May 2018 – Nov 2026. A count, set before anything else.
+- **Costs:** 5 bps of price a side, entry and exit (Schwab charges no
+  commission; this stands for spread and slippage on a stop order a few
+  minutes after the open); 2 and 10 bps reported.
+- **Measure:** each trade's net result in R (dollars over the stop
+  distance), averaged a trade, with its t clustered by day. Reported: the
+  paper's portfolio (1% of equity risked a trade, at most 4 times
+  leverage), its Sharpe, and longs and shorts apart.
+- **Periods:** pooled May 2018 – Nov 2026 (judged). Reported: May 2018 –
+  2023, inside the paper's sample, and 2024 – Nov 2026, after it.
+- **Power check, from the daily bars only, before any minute bar is
+  bought.** Counts and price behaviour only:
+  - **Candidates:** each day, the 20 symbols passing the price, volume and
+    ATR filters with the highest whole-day volume against their 14-day
+    average (a stand-in for the opening ratio, which needs minute bars).
+  - **Expected effect:** +0.08R (the paper's smaller figure, already net
+    of its commission) less the candidates' average round-trip cost in R,
+    2 × 5 bps × price / (0.1 × ATR).
+  - **Standard error:** n = 20 a day × trading days × 0.5 (half the
+    orders assumed to fill); the spread of a trade's R taken as the
+    standard deviation of max(−1, ±(close − open) / (0.1 × ATR)) over the
+    candidates; the day's trades assumed to move together as much as the
+    candidates' open-to-close returns did (their average pairwise
+    correlation, ρ), so SE = sd × √(1 + 19 × 0.5 × ρ) / √n. Mixing longs
+    and shorts would lower ρ; this is the cautious side.
+  - If (1.645 + 0.84) × SE is over the expected effect, or the expected
+    effect is not above zero, the test stops there, untested, and no
+    minute data is bought.
+- **Pass:** pooled trades above zero in R with clustered t ≥ 1.645, and
+  neither period with an estimate below zero at t ≤ −1.
+
+**Seen before:** nothing of this rule or these data; the paper's sample
+overlaps May 2018 – 2023.
+
+**Found while running:**
+- **Databento's daily bars cover the whole UTC day, pre-market and
+  after-hours included.** Their open is the first trade after midnight
+  UTC (near the prior evening's last price), and their high and low span
+  the extended sessions. AAPL on Nov 2 2026: Databento open 343.92, low
+  323.01; Schwab's regular-session open 342.67, low 335.82. So the ATR
+  here is wider than the regular session's, which makes the cost in R
+  look smaller than it is, and (close − open) includes the overnight
+  move, which widens the spread of R.
+- **Splits:** Databento's volumes are as traded, Schwab's are adjusted
+  for later splits, so the Nasdaq-to-consolidated ratio reads low for
+  NVDA (0.018), TSLA, AMZN and GOOGL. The median over the 20 stocks
+  (0.113) is the pre-registered figure; a higher, truer ratio would raise
+  the volume filter toward larger stocks, whose ATR is smaller against
+  their price, raising the cost in R.
+- Databento refuses an all-symbols request with symbol names through its
+  direct endpoint (nothing billed); the batch endpoint serves it at the
+  same $31. Eight rows had no prices and were skipped.
+
+**Results (Dec 15 2026): stopped at the power check, untested; no
+minute data bought.**
+
+| | |
+|---|---|
+| Symbols; trading days | 24,286; 2,297 |
+| Volume filter | 1,000,000 × 0.113 = 113,127 Nasdaq shares |
+| Symbols passing the filters a day (median) | 1,567 |
+| Candidates a day (median); days with fewer than 20 | 20; 155 |
+| Trades assumed (half of the candidates) | 21,428 |
+| Round-trip cost in R at 5 bps a side: mean, median | 0.268, 0.218 |
+| Expected effect at 5 bps a side (2 bps) | −0.188R (−0.027R) |
+| Spread of R; within-day correlation | 17.9; 0.013 |
+| Standard error; smallest detectable effect | 0.130R; 0.323R |
+
+The expected effect is below zero, so the test stops on that alone. The
+stop sits at 10% of the ATR, about 0.4% of the price for a typical
+candidate, so 5 bps a side costs about a quarter of the risk on every
+trade, three times the paper's +0.08R; even 2 bps a side takes all of
+it. Starting from the paper's best figure instead (+0.38R, relative
+volume of 30 times or more) leaves +0.19R at 5 bps, still under the
+0.32R the test could detect. The paper's result rests on its having no
+cost beyond about a basis point of commission; the paper's numbers
+themselves were not tested.
+
 ## Summary
 
 | Strategy | Market | Verdict |
@@ -4958,6 +5004,7 @@ new dates can.
 | Volatility-managed markets outside the US; breakout breadth (pre-registered, one family of four at p ≤ 0.0125) | French Europe, Japan, Asia Pacific ex Japan 1990 – Oct 2026; Kraken coins ranked 12–20, 2019 – Sep 2026 | Both fail. Volatility management: ahead 2000–2015, behind 1990s and since 2016 (0.370 against 0.502), p = 0.58. Breadth: measured from the close, crowded −0.40% against lone −0.33%; from the stop fill +0.62% against −0.71%, so the Dec 14 lead was the entry day |
 | End-of-month TLT; RSI(2) when the VIX ≥ 20 (same family) | TLT 2002 – Nov 2026; 13 ETFs 2000 – Nov 2026 | Both fail on t. TLT's last five days +0.28% a month over T-bills since 2019 (t 1.60; 3.37 before). High-VIX RSI(2) +0.49% (t 2.66) in 2000–2015, +0.33% (t 1.91) since; beats low-VIX in both. The 30 stocks and ETFs outside the 13 at high VIX +0.69% (t 2.94), reported only and not unseen |
 | RSI(2) when the VIX ≥ 20 on 20 iShares country funds and XLB, XLI, XLP, XLY (pre-registered, p ≤ 0.01) | Schwab daily with dividends, 2000 – Nov 2026 | Stopped at the power check, untested: it could detect 0.46% a trade against 0.25% expected, because the high-VIX entries fall on the same days and the funds move together in selloffs. Found Schwab's history subtracting some distributions as a flat amount (EWM, EWJ, XLE most) |
+| 5-minute opening-range breakout on the day's 20 stocks in play (Zarattini, Barbon and Aziz 2024; pre-registered, p ≤ 0.05) | Databento Nasdaq daily bars, every symbol, May 2018 – Nov 2026 | Stopped at the power check, untested: with the stop at 10% of the ATR, 5 bps a side costs 0.27R a trade against the paper's +0.08R (expected −0.19R; −0.03R at 2 bps). No minute data bought |
 
 ## Market maker (ZEC/USDT)
 
