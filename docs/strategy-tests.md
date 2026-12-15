@@ -23,90 +23,10 @@ Unless a test says otherwise:
 
 ## Upcoming tests
 
-### Three structural variations: a 4-hour `trend_ensemble`, a BTC gate on altcoins, and limit entries for RSI(2) (planned Dec 15 2026)
-
-From a review by Gemini of variations on the rules tested, checked by
-Claude: changes to the clock, the conditions or the way an order is
-filled, not to smoothing or lookbacks. They are judged as one batch on
-data used many times before, so each needs **p ≤ 0.017** (0.05 over
-three). A pass earns a paper run, not money. Script screens.
-
-#### Test 1: `trend_ensemble` on 4-hour bars
-
-On BTC the 4-hour Donchian breakout beat its daily version after 2022.
-Does `trend_ensemble` gain the same way?
-- **Data and lists:** the quarterly top-11 Kraken lists and the 4-hour
-  bars of [the 4-hour Donchian on the quarterly
-  lists](#the-posted-donchian-breakout-on-4-hour-bars-on-a-coin-list-chosen-each-quarter-planned-and-run-dec-14-2026)
-  (Kraken hourly bars, bad bars out, wicks clamped).
-- **The strategy:** the script of [the quarterly-list
-  test](#trend-ensemble-on-a-coin-list-chosen-each-quarter-planned-dec-12-2026-run-dec-13),
-  every count in 4-hour bars: lookbacks `[5, 10, 20, 30, 60, 90, 150,
-  250, 360]` bars, volatility over 90 bars annualized by 6 × 365 bars,
-  `target_vol = 0.25`, the 20% threshold, `0.95 / 11` a slot, fills at the
-  next 4-hour open; the gap rule's 7 days and the halt rule's 8 are kept
-  in days. Equity at each day's last 4-hour close.
-- **Against:** the daily ensemble on the same lists (that test's run),
-  and BTC and cash at the same volatility.
-- **Pass:** a higher Sharpe than the daily ensemble in each of A
-  (2015–2017), B (2018–2021) and C (2022 – Sep 30 2026) at 10 bps and at
-  35 bps; a worst fall no deeper than the daily ensemble's scaled to the
-  same volatility, in each; p ≤ 0.017 against the daily ensemble over A,
-  B and C (paired bootstrap of daily returns, the daily ensemble scaled to
-  the 4-hour one's volatility in each period, 20-day blocks, 2,000
-  resamples, seed 20261213).
-- **Reported:** trades a year; C without its top coin; against BTC and
-  cash.
-
-#### Test 2: a BTC trend gate on the altcoins
-
-In 2022–2026 most of the list was altcoins, and the ensemble's lead over
-BTC and cash leaned on them (SOL). The gate holds an altcoin only while
-BTC's own ensemble is long.
-- **The rule:** the daily ensemble on the quarterly lists, as in that
-  test, with one change: on a day BTC/USD's nine models are all flat,
-  every other coin's target weight is 0 (sold at the next open, no buys);
-  BTC trades as before. The idle slots stay in cash.
-- **Against:** the same ensemble without the gate.
-- **Pass:** a higher Sharpe than the ungated ensemble in each of A, B and
-  C at 10 bps; a worst fall no deeper in each; p ≤ 0.017 against it over
-  A, B and C (as above, the ungated scaled to the gated one's volatility).
-- **Reported:** 35 bps; C without its top coin; against BTC and cash; the
-  share of days the gate is shut.
-
-#### Test 3: RSI(2) entered by a resting limit below the close
-
-Connors RSI(2) with the 200-day filter beat its random entries on ETFs
-before 2016 but was not clear of chance, and paid the open's spread.
-This keeps the signal and changes only the entry.
-- **Data:** the 13 ETFs of [Connors RSI(2) on ETFs before
-  2016](#connors-rsi2-on-etfs-before-2016-planned-and-run-dec-10-2026),
-  Schwab daily bars from the database (bad bars out), split-adjusted and
-  without dividends; **P1**, Jan 2000 – Dec 2015, and **P2**, Jan 2016 –
-  Nov 30 2026.
-- **The baseline:** that test's rule, as a script: RSI(2) (Wilder's) at
-  10 or under at a close above the 200-day average; buy at the next open;
-  sell at the next open after a close at or above the 5-day average or at
-  an RSI(2) of 90 or more. 5 bps a side. Before it is trusted it must
-  match that test's trade counts within 2% and its average a trade within
-  0.05% in 2000–2007, 2008–2015 and 2016–2026.
-- **The variant:** the same signal; a limit buy at the signal close less
-  0.5 × ATR(14) (Wilder's), good for the next day only. It fills only if
-  that day's low is below the limit, at the limit, or at the open if the
-  open is below it. Unfilled, the signal lapses. The same exit; 0 on the
-  entry (a resting order) and 5 bps on the exit.
-- **Measures:** each trade over drift (the ETF's average daily
-  close-to-close return in the period times the days held), pooled, with
-  t clustered by entry day; and the profit per signal (an unfilled signal
-  counts 0), against the baseline's per signal.
-- **Pass:** in each of P1 and P2, the variant's average a trade over
-  drift above 0 with clustered t ≥ 2.13 (one-sided p ≤ 0.017), and its
-  profit over drift per signal at least the baseline's.
-- **Reported:** the share of signals filled; limits at 0.25 and 1.0 ATR;
-  each ETF.
-
-**Seen before:** every data set here, and the baselines' results. Not
-run: the ensemble on 4-hour bars, the gate, or limit entries.
+None planned (Dec 15 2026). A new test is written here in full, with its
+data, settings and pass rules, and pushed before it runs; once it has run,
+its results are added and it moves to [Pre-registered
+tests](#pre-registered-tests).
 
 ## Pre-registered tests
 
@@ -4261,6 +4181,151 @@ higher, a little more return at the same volatility, falls no shallower.
 It is not the crisis hedge that futures trend was. No paper run is
 started for it; run 59 and 69 already forward-test the ensemble.
 
+### Three structural variations: a 4-hour `trend_ensemble`, a BTC gate on altcoins, and limit entries for RSI(2) (planned and run Dec 15 2026)
+
+From a review by Gemini of variations on the rules tested, checked by
+Claude: changes to the clock, the conditions or the way an order is
+filled, not to smoothing or lookbacks. They are judged as one batch on
+data used many times before, so each needs **p ≤ 0.017** (0.05 over
+three). A pass earns a paper run, not money. Script screens.
+
+#### Test 1: `trend_ensemble` on 4-hour bars
+
+On BTC the 4-hour Donchian breakout beat its daily version after 2022.
+Does `trend_ensemble` gain the same way?
+- **Data and lists:** the quarterly top-11 Kraken lists and the 4-hour
+  bars of [the 4-hour Donchian on the quarterly
+  lists](#the-posted-donchian-breakout-on-4-hour-bars-on-a-coin-list-chosen-each-quarter-planned-and-run-dec-14-2026)
+  (Kraken hourly bars, bad bars out, wicks clamped).
+- **The strategy:** the script of [the quarterly-list
+  test](#trend-ensemble-on-a-coin-list-chosen-each-quarter-planned-dec-12-2026-run-dec-13),
+  every count in 4-hour bars: lookbacks `[5, 10, 20, 30, 60, 90, 150,
+  250, 360]` bars, volatility over 90 bars annualized by 6 × 365 bars,
+  `target_vol = 0.25`, the 20% threshold, `0.95 / 11` a slot, fills at the
+  next 4-hour open; the gap rule's 7 days and the halt rule's 8 are kept
+  in days. Equity at each day's last 4-hour close.
+- **Against:** the daily ensemble on the same lists (that test's run),
+  and BTC and cash at the same volatility.
+- **Pass:** a higher Sharpe than the daily ensemble in each of A
+  (2015–2017), B (2018–2021) and C (2022 – Sep 30 2026) at 10 bps and at
+  35 bps; a worst fall no deeper than the daily ensemble's scaled to the
+  same volatility, in each; p ≤ 0.017 against the daily ensemble over A,
+  B and C (paired bootstrap of daily returns, the daily ensemble scaled to
+  the 4-hour one's volatility in each period, 20-day blocks, 2,000
+  resamples, seed 20261213).
+- **Reported:** trades a year; C without its top coin; against BTC and
+  cash.
+
+#### Test 2: a BTC trend gate on the altcoins
+
+In 2022–2026 most of the list was altcoins, and the ensemble's lead over
+BTC and cash leaned on them (SOL). The gate holds an altcoin only while
+BTC's own ensemble is long.
+- **The rule:** the daily ensemble on the quarterly lists, as in that
+  test, with one change: on a day BTC/USD's nine models are all flat,
+  every other coin's target weight is 0 (sold at the next open, no buys);
+  BTC trades as before. The idle slots stay in cash.
+- **Against:** the same ensemble without the gate.
+- **Pass:** a higher Sharpe than the ungated ensemble in each of A, B and
+  C at 10 bps; a worst fall no deeper in each; p ≤ 0.017 against it over
+  A, B and C (as above, the ungated scaled to the gated one's volatility).
+- **Reported:** 35 bps; C without its top coin; against BTC and cash; the
+  share of days the gate is shut.
+
+#### Test 3: RSI(2) entered by a resting limit below the close
+
+Connors RSI(2) with the 200-day filter beat its random entries on ETFs
+before 2016 but was not clear of chance, and paid the open's spread.
+This keeps the signal and changes only the entry.
+- **Data:** the 13 ETFs of [Connors RSI(2) on ETFs before
+  2016](#connors-rsi2-on-etfs-before-2016-planned-and-run-dec-10-2026),
+  Schwab daily bars from the database (bad bars out), split-adjusted and
+  without dividends; **P1**, Jan 2000 – Dec 2015, and **P2**, Jan 2016 –
+  Nov 30 2026.
+- **The baseline:** that test's rule, as a script: RSI(2) (Wilder's) at
+  10 or under at a close above the 200-day average; buy at the next open;
+  sell at the next open after a close at or above the 5-day average or at
+  an RSI(2) of 90 or more. 5 bps a side. Before it is trusted it must
+  match that test's trade counts within 2% and its average a trade within
+  0.05% in 2000–2007, 2008–2015 and 2016–2026.
+- **The variant:** the same signal; a limit buy at the signal close less
+  0.5 × ATR(14) (Wilder's), good for the next day only. It fills only if
+  that day's low is below the limit, at the limit, or at the open if the
+  open is below it. Unfilled, the signal lapses. The same exit; 0 on the
+  entry (a resting order) and 5 bps on the exit.
+- **Measures:** each trade over drift (the ETF's average daily
+  close-to-close return in the period times the days held), pooled, with
+  t clustered by entry day; and the profit per signal (an unfilled signal
+  counts 0), against the baseline's per signal.
+- **Pass:** in each of P1 and P2, the variant's average a trade over
+  drift above 0 with clustered t ≥ 2.13 (one-sided p ≤ 0.017), and its
+  profit over drift per signal at least the baseline's.
+- **Reported:** the share of signals filled; limits at 0.25 and 1.0 ATR;
+  each ETF.
+
+**Seen before:** every data set here, and the baselines' results. Not
+run: the ensemble on 4-hour bars, the gate, or limit entries.
+
+**Found while running (Dec 15 2026):**
+- **Checks:** the daily ensemble reproduces the quarterly-list test
+  (Sharpe 2.921, 1.140, 0.653). Test 3's baseline matches the Dec 10
+  test's trade counts (594, 704 and 1,009 against 593, 704 and 1,009)
+  and its average a trade within 0.035 points; XLF's Mar 16 2000 bar,
+  flagged since, is left out here.
+- **Test 3's t** is the average a trade with its t clustered by entry
+  day, the usual estimate (see [the 10-day breakout on the quarterly
+  lists](#the-10-day-breakout-on-a-coin-list-chosen-each-quarter-planned-and-run-dec-14-2026)).
+  A variant that misses more entries is flat more often, so it has more
+  signals than the baseline: profit per signal is over each version's own
+  signals.
+
+**Results (Dec 15 2026).** One run of each, nothing changed after. All
+three fail.
+
+**Test 1, the 4-hour ensemble, fails.** Sharpe, and the return a year:
+
+| Period | 4-hour, 10 bps | Daily, 10 bps | 4-hour, 35 bps | Daily, 35 bps | BTC and cash at the 4-hour's volatility |
+|---|---|---|---|---|---|
+| A, 2015–2017 | **3.374** (+15.3%) | 2.921 (+13.8%) | 2.902 | 2.849 | 2.043 |
+| B, 2018–2021 | **1.272** (+12.7%) | 1.140 (+9.5%) | 0.654 | **1.045** | 0.792 |
+| C, 2022 – Sep 2026 | 0.570 (+4.7%) | **0.653** (+4.3%) | −0.375 | **0.487** | 0.486 |
+
+p = 0.32 against the daily ensemble. Ahead in 2015–2021 at 10 bps, behind
+in C, and far behind at 35 bps: it makes about 6,700–6,900 fills a year
+against 1,100–1,160 for the daily run. In C without DOGE, its top coin,
+it is behind BTC and cash (0.395 against 0.486). The 4-hour clock that
+helped the BTC breakout does not help the ensemble.
+
+**Test 2, the BTC gate, fails.** Shut on 11%, 22% and 19% of days in A,
+B and C, it changes almost nothing: Sharpe 2.922, 1.148 and 0.632 against
+2.921, 1.140 and 0.653 ungated; behind in C, p = 0.59. The ensemble's own
+models already leave most altcoins when BTC turns down, so the gate
+rarely binds; in C it cost a little (SOL's and DOGE's rises while BTC's
+models were flat). Without SOL the gated C is 0.456 against BTC and
+cash's 0.486.
+
+**Test 3, limit entries for RSI(2), fails.** Over drift a trade
+(clustered t), and over drift per signal:
+
+| Period | Baseline (next open) | Limit 0.5 ATR | Filled | Limit 0.25 ATR | Limit 1.0 ATR |
+|---|---|---|---|---|---|
+| P1, 2000–2015 | +0.252% (2.92); per signal +0.252% | **+0.499% (4.04)**; per signal +0.202% | 41% | +0.489% (4.64); +0.300% | +0.665% (3.42); +0.120% |
+| P2, 2016 – Nov 2026 | +0.003% (0.04); +0.003% | +0.128% (0.97); +0.052% | 41% | +0.085% (0.70); +0.048% | +0.254% (1.30); +0.045% |
+
+- **P1:** the limit's trades are twice as good over drift, clearly so
+  (t = 4.04), but it fills only 41% of signals, so it earns less per
+  signal (+0.202% against +0.252%) and fails the second condition.
+  Waiting for a deeper dip picks better trades and misses most of them.
+  At 0.25 ATR it would have passed both in P1 (+0.300% a signal), but
+  that is not the setting judged.
+- **P2:** nothing is significant: +0.128% a trade (t = 0.97), and the
+  baseline's edge is gone (+0.003%). The deeper dip helps a little; the
+  RSI(2) edge on ETFs since 2016 is not there to rescue.
+
+Changing the clock, adding a gate or entering on a limit does not
+revive any of the three: each works where the rule already worked
+(2015–2021 crypto, pre-2016 ETFs) and not since. No paper runs.
+
 ## Summary
 
 | Strategy | Market | Verdict |
@@ -4315,6 +4380,7 @@ started for it; run 59 and 69 already forward-test the ensemble.
 | The same 4-hour Donchian rules on the quarterly top-11 Kraken lists, 11 slots (pre-registered) | Kraken 4-hour bars from hourly, 2016–2019 and 2020 – Sep 2026 | Fails: ahead of BTC and cash and the 11 held equally in both (Sharpe 1.693 and 1.098 against 1.302 and 0.910), shallower falls, but just behind without XRP in 2020–2026 (0.894) and p = 0.21. About 260 trades a year: behind at 35 bps. BTC alone does as well; the seven paper coins, picked with hindsight, 2.136 and 1.528 |
 | The 10-day breakout held a day (runs 62–68's settings) on the quarterly top-11 Kraken lists, 1-hour fills (pre-registered) | Kraken 2015–2017, 2018–2021, 2022 – Sep 2026 | Fails: over drift +1.63% (t 2.39), +0.23% (t 0.66) and −0.37% (t −1.55) a trade averaged by entry day; a trade with clustered t, +2.13%, +0.87% (2.10) and +0.42% (1.62). The 11-slot account beats BTC and cash in each (2.58, 1.38, 0.76 against 2.04, 0.79, 0.49), from holding the listed coins, not from timing; days with many breakouts carry it, lone breakouts lose since 2018. Runs 62–68 stay a forward test |
 | 80% SPY and 20% crypto `trend_ensemble` on the quarterly lists, reset monthly (pre-registered) | SPY with dividends and T-bills, Kraken ensemble, 2015–2020 and 2021 – Sep 2026 | Fails on the worst fall alone: Sharpe 0.739 and 0.737 against 0.619 and 0.714 for SPY and T-bills at the same volatility, p = 0.021, but falls of −28.4% and −20.5% against −27.7% and −20.1%. The ensemble gained or held in SPY's worst quarters but makes 2.2% of the variance; 70/30 and `target_vol = 0.5` show the same pattern |
+| Three variations judged as a batch (p ≤ 0.017 each): `trend_ensemble` on 4-hour bars; a BTC trend gate on the altcoins; RSI(2) entered by a limit 0.5 ATR below the close (pre-registered) | Kraken quarterly lists 2015 – Sep 2026; 13 ETFs 2000 – Nov 2026 | All fail. 4-hour: ahead in 2015–2021, behind in 2022–2026 (0.570 against 0.653), 6× the fills, far behind at 35 bps, p = 0.32. Gate: almost no change (behind in C, p = 0.59). Limit: twice the edge a trade before 2016 (+0.50%, t 4.04) but 41% filled, less a signal; not significant since 2016 |
 
 ## Market maker (ZEC/USDT)
 
