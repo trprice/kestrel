@@ -30,50 +30,87 @@ high](#end-of-month-buying-of-long-treasuries-and-rsi2-when-the-vix-is-high-plan
 passed on the 13 ETFs in 2000–2015 (+0.49% a trade over drift, t 2.66),
 fell short since (+0.33%, t 1.91), and beat its low-VIX trades in both;
 30 other stored symbols made +0.69% (t 2.94) at high VIX, reported only.
-This tests it on ETFs never used with RSI(2), under the rules above. A
-test run alone: **one-sided p ≤ 0.05**.
+This tests it on ETFs never used with RSI(2), under the rules above.
+It follows up a lead from a batch of four, so it is the fifth test
+counted against that lead: **one-sided p ≤ 0.01** (t ≥ 2.33).
+
+The high-VIX signal is market-wide, so these funds will mostly enter on
+the days the 13 ETFs did, and what the market did next drives much of
+the result. A pass is weaker evidence than it would be on new dates.
+For that reason the US size and style funds, which largely repeat SPY,
+QQQ and IWM, are reported but not judged.
 
 - **Data:** Schwab daily bars, fetched with `bars --store` (REST, safe
   beside the recorder) and scanned for bad prints as before (`bad` bars
-  left out, `wick` bars cut to the body):
-  - iShares country funds: EWA, EWC, EWD, EWG, EWH, EWI, EWJ, EWL, EWM,
-    EWN, EWP, EWQ, EWS, EWT, EWU, EWW, EWY, EWZ. Their markets close
-    before New York, so their closes are partly stale; noted, not
-    corrected.
-  - US size and style funds: IJH, IJR, IVE, IVW, IWB, IWD, IWF, IWN, IWO,
-    IWP, IWR, IWS, IYR, MDY.
-  - The four sector SPDRs stored but never run with RSI(2): XLB, XLI,
-    XLP, XLY (used only in the 200-day test).
+  left out, `wick` bars cut to the body). Dividends from Yahoo's history,
+  as for SPY and TLT. The VIX is the CLOSE column of Cboe's
+  `VIX_History.csv` (cdn.cboe.com, downloaded Dec 13 2026).
+  - **Judged:** every iShares single-country fund listed by the end of
+    2000: EWA, EWC, EWD, EWG, EWH, EWI, EWJ, EWK, EWL, EWM, EWN, EWO,
+    EWP, EWQ, EWS, EWT, EWU, EWW, EWY, EWZ; and the four sector SPDRs
+    stored but never run with RSI(2): XLB, XLI, XLP, XLY (used only in
+    the 200-day test).
+  - **Reported only:** the US size and style funds IJR, IVE, IVW, IWB,
+    IWD, IWF, IWN, IWO, IWP, IWR, IWS, IYR, MDY. IJH is left out: it holds
+    the same S&P 400 as MDY.
   - A fund whose bars start after 2000 joins from its 201st bar; one
-    Schwab does not serve is left out and listed.
+    Schwab does not serve is left out and listed. All of these funds
+    still trade; a fund of the same kind that closed since 2000 would be
+    missing. No iShares country fund of that age is known to have
+    closed, so the bias should be small.
+- **Dividends:** the bars carry splits but not dividends, and the
+  country funds pay large ones (often 2–5% at once, mostly in June and
+  December). An ex-date drop could make a false RSI(2) signal and book
+  the payout as a loss. So the closes have dividends added back on their
+  ex-dates (a total-return series), and RSI(2), the 200-day average, the
+  5-day average and the drift are computed from it. A trade is credited
+  a dividend whose ex-date falls after its entry day and on or before its
+  exit day. Kestrel's live RSI uses raw closes, so it would need the same
+  adjustment before this ran live.
 - **The rule:** Test D's high-VIX rule exactly (RSI(2) ≤ 10 above the
   200-day average with the VIX closing at 20 or above on the signal day;
   buy the next open, sell the next open after a close at or over the
-  5-day average or an RSI(2) of 90; 5 bps a side), each gate run as its
-  own rule. The VIX from Cboe's stored closes.
+  5-day average or an RSI(2) of 90), each gate run as its own rule.
+- **Costs:** 10 bps a side on the country funds, which trade far less
+  than the ETFs measured at the open (XLK and XLV already had 8–9 bps
+  full spreads in the first minute); 5 bps a side on the sector SPDRs.
 - **Measure:** each trade over drift (its fund's average daily
-  close-to-close return over the period × days held), the average a
-  trade with its t clustered by entry day; trades across a gap over 7
-  days left out.
+  close-to-close total return over its own span in the period × days
+  held), the average a trade with its t clustered by entry day; trades
+  across a gap over 7 days left out.
 - **Periods:** pooled Jan 2000 – Nov 2026 (judged); P1 2000–2015 and P2
   2016 – Nov 2026 reported.
-- **Power check, before any return is computed:** the expected effect is
-  +0.33% a trade (the 13 ETFs since 2016, the smallest estimate). On the
-  13 ETFs, 2000 – Nov 2026, the high-VIX trades' clustered standard error
-  was 0.128% over 398 entry days. The new data's error is estimated as
-  0.128% × √(398 / its entry days) from a count of its high-VIX entry
-  days. If (1.645 + 0.84) × that is over 0.33%, the test stops there,
-  untested, and nothing else is computed.
-- **Pass:** pooled high-VIX trades above drift with clustered t ≥ 1.645;
-  above the low-VIX rule's trades on average; and neither P1 nor P2 with
-  a high-VIX estimate below zero at t ≤ −1.
-- **Reported:** high − low with its clustered t; the country funds and
-  the US funds apart; thresholds 25 and 30; each year; the baseline's own
-  trades split by the signal day's VIX.
+- **Power check, before any trade's return is computed.** It uses only
+  counts and the funds' unconditional price behaviour, nothing that
+  depends on the signal.
+  - **Expected effect:** the 13 ETFs since 2016 made +0.33% net of 5 bps
+    a side, about +0.43% before costs. The expected effect is +0.43%
+    less twice the trade-weighted average cost a side of the judged
+    funds' high-VIX trades (counted, not measured).
+  - **Standard error:** on the 13 ETFs, 2000 – Nov 2026, the high-VIX
+    trades' clustered error was 0.128% (890 trades, 398 entry days). It
+    is scaled to the judged funds by the ratio of
+    σ × √(Σ m(1 + (m − 1)ρ)) / n, new over old, where m is the trades on
+    each entry day, n the trades, σ the funds' average standard deviation
+    of daily close-to-close total returns over 2000 – Nov 2026, and ρ
+    their average pairwise correlation of those returns. Higher
+    volatility raises the error; more funds a day that move less
+    together lower it.
+  - If (2.33 + 0.84) × that error is over the expected effect, the test
+    stops there, untested, and nothing else is computed.
+- **Pass:** pooled high-VIX trades on the judged funds above drift with
+  clustered t ≥ 2.33; above the low-VIX rule's trades on average; and
+  neither P1 nor P2 with a high-VIX estimate below zero at t ≤ −1.
+- **Reported:** high − low with its clustered t; the trades whose entry
+  day was not a high-VIX entry day for any of the 13 ETFs (the only
+  truly unseen part); the country funds and the sector SPDRs apart; the
+  US size and style funds; costs of 5 and 20 bps a side; signals on raw
+  closes; thresholds 25 and 30; each year; the baseline's own trades
+  split by the signal day's VIX.
 
 **Seen before:** RSI(2) at high VIX on the 13 ETFs and the 30 other
-stored symbols. Not seen: any of these funds with RSI(2), or any bar of
-the 32 not yet stored.
+stored symbols, and so most of the entry days. Not seen: any of these
+funds with RSI(2), or any bar of the 33 not yet stored.
 
 ## Pre-registered tests
 
@@ -86,8 +123,10 @@ fund](#a-leveraged-sp-fund-held-over-spys-200-day-average-planned-dec-12-2026-ru
 for one, passed with p = 0.37 because its rule had no significance
 condition.
 - **A significance threshold in every pass rule.** One-sided p ≤ 0.05
-  for a test run alone, divided by the number of tests pending at the
-  same time (Bonferroni). Sharpe, fall or period conditions may be added
+  for a test run alone, divided by the number of tests in its family
+  (Bonferroni): those pending at the same time and, for a follow-up of a
+  lead, the tests of the batch that produced the lead and every earlier
+  follow-up of it. A follow-up does not reset to a fresh 0.05. Sharpe, fall or period conditions may be added
   to it, never put in its place.
 - **A power check before the run.** The plan states the effect it
   expects (the published one, or an earlier result's, the smaller if
@@ -96,7 +135,9 @@ condition.
   error taken from comparable data already used. If that is larger than
   the expected effect, the test is not run as a backtest: it gets more
   data, or becomes a forward (paper) test. A check that needs the new
-  data uses only counts (signals, trades, days), never returns.
+  data uses only counts (signals, trades, days) and the symbols'
+  unconditional price volatility and correlation, never the strategy's
+  returns. The error is scaled for volatility as well as counts.
 - **Periods judged pooled.** Each period is reported; a period fails the
   test only if it is clearly against it (its estimate below zero with
   t ≤ −1), not for being narrowly behind.
