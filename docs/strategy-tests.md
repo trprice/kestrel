@@ -23,77 +23,7 @@ Unless a test says otherwise:
 
 ## Upcoming tests
 
-### Stocks near their 52-week high, on every Nasdaq-traded symbol (planned Dec 16 2026)
-
-George and Hwang, "The 52-Week High and Momentum Investing" (Journal of
-Finance 59, Oct 2004), rank stocks each month by their price over their
-highest price in the past 12 months. Over Jul 1963 – Dec 2001 (all CRSP
-stocks) the 30% nearest their high beat the 30% furthest from it by
-**+0.45% a month (t = 2.00)**, each held 6 months (Table I: winners
-1.51%, losers 1.06%); excluding Januaries the gap is 1.23% (t = 7.06),
-and in Januaries −8.27% (Table II). Kestrel trades long only, so this
-tests the winners against all eligible stocks. A test run alone, not a
-follow-up of any lead (nothing here has ranked stocks by their 52-week
-high): **one-sided p ≤ 0.05** (t ≥ 1.645). A script screen; a pass earns
-a pre-registered paper run, not money.
-
-- **Data:** the Databento Nasdaq daily file already bought (XNAS.ITCH
-  `ohlcv-1d`, every symbol, May 1 2018 – Nov 30 2026; see [the
-  stocks-in-play test](#opening-range-breakout-on-stocks-in-play-planned-and-run-dec-15-2026)).
-  Nasdaq trades every US listing, so NYSE stocks are in it; so are ETFs,
-  which cannot be told apart without the definitions and stay in.
-  Prices are Nasdaq's own trades and include extended hours; rows with an
-  empty open or close are dropped.
-- **Splits:** the bars are not adjusted. A day-to-day close ratio within
-  3% of 2, 3, 4, 5, 8, 10, 20, 1.5 or the inverse of any of them is taken
-  as a split, and earlier prices are divided by that factor. The count is
-  reported, with the largest moves left in.
-- **Eligible at each month end:** a close of at least $5; closes on at
-  least 240 of the last 252 trading days; a 14-day average of at least
-  113,127 shares on Nasdaq (1,000,000 consolidated, scaled as in the
-  stocks-in-play test).
-- **The rule, the paper's:** at each month's last close, rank the
-  eligible symbols by that close over their highest close of the last
-  252 trading days (closes, since the bars' highs include extended
-  hours). **Winners:** the top 30%. Each month's winners are held,
-  equally weighted, for the next 6 months; a month's return is the
-  average of the 6 cohorts formed in the previous 6 month ends, as in the
-  paper (no month skipped). **Benchmark:** the same, holding every
-  eligible symbol of each cohort.
-- **Delistings:** a symbol with no close at a month end earns its return
-  to its last close, then nothing; this flatters both sides alike.
-- **Costs:** 10 bps a side on the winners' monthly turnover (the share of
-  the winner book bought plus sold as cohorts roll), none on the
-  benchmark (an index fund). 5 and 25 bps reported.
-- **Measure:** the monthly return of winners less the benchmark, net,
-  Jun 2019 – Nov 2026 (the first cohort needs 252 days of closes), with a
-  Newey–West t (6 lags, as the cohorts overlap).
-- **Power check, before any holding return is computed.** Counts, ranks
-  and published figures only:
-  - **Expected effect:** half the paper's +0.45% (the winners against
-    all stocks, if winners and losers sit evenly either side, since the
-    paper does not give its middle 40%), **+0.225% a month**, less 10
-    bps a side times the winners' monthly turnover, counted from the
-    ranks.
-  - **Standard error:** the paper's winner-less-loser spread a month,
-    0.45 / 2.00 × √462 (its months), halved as above; scaled by the
-    ratio of the standard deviation of Ken French's momentum factor
-    (`Mom`) over Jun 2019 – Oct 2026 to the same over Jul 1963 – Dec
-    2001; divided by √(the test's months). Overlap is in the paper's t
-    already.
-  - If (1.645 + 0.84) × SE is over the expected effect, the test stops
-    there, untested.
-- **Pass:** winners less the benchmark, net, above zero with Newey–West
-  t ≥ 1.645, and neither Jun 2019 – Dec 2022 nor Jan 2023 – Nov 2026
-  below zero at t ≤ −1.
-- **Reported:** the losers (bottom 30%) and winners less losers;
-  Januaries apart; a one-month skip; the count of eligible symbols and
-  winners a month; turnover.
-
-**Seen before:** the file's daily bars, for the stocks-in-play power
-check (counts and volatility only). No return of any symbol over a
-month has been computed from it. Kestrel's 35 stocks were tested on
-daily setups and breakouts, never ranked by their 52-week high.
+None planned (Dec 16 2026). A new test is written here in full, with its data, settings and pass rules, and pushed before it runs; once it has run, its results are added and it moves to [Pre-registered tests](#pre-registered-tests).
 
 ## Pre-registered tests
 
@@ -5272,6 +5202,124 @@ prices to 15:00 only).
   strong day moves about 1.7%, so a few bps of edge, if there is one,
   cannot be found in any history BTC has. No paper run.
 
+### Stocks near their 52-week high, on every Nasdaq-traded symbol (planned and run Dec 16 2026)
+
+George and Hwang, "The 52-Week High and Momentum Investing" (Journal of
+Finance 59, Oct 2004), rank stocks each month by their price over their
+highest price in the past 12 months. Over Jul 1963 – Dec 2001 (all CRSP
+stocks) the 30% nearest their high beat the 30% furthest from it by
+**+0.45% a month (t = 2.00)**, each held 6 months (Table I: winners
+1.51%, losers 1.06%); excluding Januaries the gap is 1.23% (t = 7.06),
+and in Januaries −8.27% (Table II). Kestrel trades long only, so this
+tests the winners against all eligible stocks. A test run alone, not a
+follow-up of any lead (nothing here has ranked stocks by their 52-week
+high): **one-sided p ≤ 0.05** (t ≥ 1.645). A script screen; a pass earns
+a pre-registered paper run, not money.
+
+- **Data:** the Databento Nasdaq daily file already bought (XNAS.ITCH
+  `ohlcv-1d`, every symbol, May 1 2018 – Nov 30 2026; see [the
+  stocks-in-play test](#opening-range-breakout-on-stocks-in-play-planned-and-run-dec-15-2026)).
+  Nasdaq trades every US listing, so NYSE stocks are in it; so are ETFs,
+  which cannot be told apart without the definitions and stay in.
+  Prices are Nasdaq's own trades and include extended hours; rows with an
+  empty open or close are dropped.
+- **Splits:** the bars are not adjusted. A day-to-day close ratio within
+  3% of 2, 3, 4, 5, 8, 10, 20, 1.5 or the inverse of any of them is taken
+  as a split, and earlier prices are divided by that factor. The count is
+  reported, with the largest moves left in.
+- **Eligible at each month end:** a close of at least $5; closes on at
+  least 240 of the last 252 trading days; a 14-day average of at least
+  113,127 shares on Nasdaq (1,000,000 consolidated, scaled as in the
+  stocks-in-play test).
+- **The rule, the paper's:** at each month's last close, rank the
+  eligible symbols by that close over their highest close of the last
+  252 trading days (closes, since the bars' highs include extended
+  hours). **Winners:** the top 30%. Each month's winners are held,
+  equally weighted, for the next 6 months; a month's return is the
+  average of the 6 cohorts formed in the previous 6 month ends, as in the
+  paper (no month skipped). **Benchmark:** the same, holding every
+  eligible symbol of each cohort.
+- **Delistings:** a symbol with no close at a month end earns its return
+  to its last close, then nothing; this flatters both sides alike.
+- **Costs:** 10 bps a side on the winners' monthly turnover (the share of
+  the winner book bought plus sold as cohorts roll), none on the
+  benchmark (an index fund). 5 and 25 bps reported.
+- **Measure:** the monthly return of winners less the benchmark, net,
+  Jun 2019 – Nov 2026 (the first cohort needs 252 days of closes), with a
+  Newey–West t (6 lags, as the cohorts overlap).
+- **Power check, before any holding return is computed.** Counts, ranks
+  and published figures only:
+  - **Expected effect:** half the paper's +0.45% (the winners against
+    all stocks, if winners and losers sit evenly either side, since the
+    paper does not give its middle 40%), **+0.225% a month**, less 10
+    bps a side times the winners' monthly turnover, counted from the
+    ranks.
+  - **Standard error:** the paper's winner-less-loser spread a month,
+    0.45 / 2.00 × √462 (its months), halved as above; scaled by the
+    ratio of the standard deviation of Ken French's momentum factor
+    (`Mom`) over Jun 2019 – Oct 2026 to the same over Jul 1963 – Dec
+    2001; divided by √(the test's months). Overlap is in the paper's t
+    already.
+  - If (1.645 + 0.84) × SE is over the expected effect, the test stops
+    there, untested.
+- **Pass:** winners less the benchmark, net, above zero with Newey–West
+  t ≥ 1.645, and neither Jun 2019 – Dec 2022 nor Jan 2023 – Nov 2026
+  below zero at t ≤ −1.
+- **Reported:** the losers (bottom 30%) and winners less losers;
+  Januaries apart; a one-month skip; the count of eligible symbols and
+  winners a month; turnover.
+
+**Seen before:** the file's daily bars, for the stocks-in-play power
+check (counts and volatility only). No return of any symbol over a
+month has been computed from it. Kestrel's 35 stocks were tested on
+daily setups and breakouts, never ranked by their 52-week high.
+
+**Found while running (Dec 16 2026):**
+- **Thin UTC days.** Databento's daily bars are UTC days, so after-hours
+  trades late on a Friday or before a holiday become a bar dated the
+  next day: 154 such days, mostly Saturdays in winter, with 100–550
+  symbols against about 9,400 on a trading day. Counted as trading days
+  they shortened the 252-day window and failed most symbols on the
+  240-day rule (as few as 75 eligible in a month). Fixed: a trading day
+  is one with at least half the median count of symbols, and the thin
+  days' bars are dropped. The $5 rule was also reading split-adjusted
+  closes; fixed to the day's actual close. Both are bugs, fixed before
+  the check was read.
+- **The split rule catches too much:** 4,002 "splits" on 1,897 of the
+  5,610 symbols ever eligible (25,232 across all symbols), several times
+  the real number; a 3% band around 1.5, 2 and 3 also takes large
+  ordinary moves. Ranks are barely affected, so the check stands, but a
+  backtest would need real split dates (Databento's definitions, $243,
+  or Yahoo's lists).
+- **Counts:** 1,908 eligible symbols a month (median; 1,460–2,439),
+  572 winners; the winner book turns over 19.9% a month.
+- **The momentum factor** is a little more volatile now than then: Ken
+  French's `Mom` has a monthly standard deviation of 4.46% in Jun 2019 –
+  Oct 2026 against 3.95% in Jul 1963 – Dec 2001 (ratio 1.13).
+
+**Results (Dec 16 2026): stopped at the power check, untested.** No
+holding return was computed. Script: `power.py` (counts, ranks, turnover
+and published figures).
+
+| | |
+|---|---|
+| The paper's winners less losers, a month | +0.45%, t = 2.00 over 462 months: spread 4.84% |
+| Winners less all, now (half, × 1.13) | spread 2.73% a month |
+| Months, Jun 2019 – Nov 2026 | 90 |
+| Standard error | 0.287% |
+| Could detect | **0.714% a month** |
+| Expected (+0.225% less 0.020% of turnover cost) | **+0.205% a month** |
+
+- **Three and a half times short.** It would need about 1,090 months,
+  some 90 years; the paper itself needed 38 years to reach t = 2.00 on
+  the wider winners-less-losers spread. More stocks do not help: the
+  error is the whole winner book moving against the market, not single
+  names. Costs are not the issue (+0.175% even at 25 bps a side).
+- Closed. Eight years of any data set cannot judge a monthly
+  cross-sectional effect of this size; only a long history (CRSP, or
+  Ken French's portfolios sorted on prior returns, which cover momentum
+  but not the 52-week high) could. No paper run.
+
 ## Summary
 
 | Strategy | Market | Verdict |
@@ -5333,6 +5381,7 @@ prices to 15:00 only).
 | 5-minute opening-range breakout on the day's 20 stocks in play (Zarattini, Barbon and Aziz 2024; pre-registered, p ≤ 0.05) | Databento Nasdaq daily bars, every symbol, May 2018 – Nov 2026 | Stopped at the power check, untested: with the stop at 10% of the ATR, 5 bps a side costs 0.27R a trade against the paper's +0.08R (expected −0.19R; −0.03R at 2 bps). No minute data bought |
 | Connors RSI(2) on BTC and ETH, daily and 4-hour bars, each coin at its Binance.US taker cost (pre-registered, a follow-up of the RSI(2) lead, p ≤ 0.0045) | Kraken BTC/USD and ETH/USD, 2016 – Sep 2026 | Stopped at the power check, untested: ETH's 40 bps a side is more than the volatility-scaled effect, so the pooled expectation is −0.01% (daily) and −0.21% (4-hour) a trade. BTC alone would expect +0.27% against 2.3% detectable (97 trades) and +0.11% against 0.40%. Volatility before signals is no higher than usual |
 | Intraday momentum on BTC, long 15:00–16:00 New York on strong up days, at Binance.US's Jan 2027 fees (pre-registered, a follow-up of the intraday momentum lead, p ≤ 0.0167) | Kraken BTC/USD hourly, 2016–2021 | Stopped at the power check, untested: 147 trade days could detect 41 bps a trade against +3.4 bps expected (+8.5 less 5.1 bps of fees and spread); strong days move 1.7% an hour |
+| Stocks near their 52-week high (George and Hwang 2004): the top 30% by close over the 52-week high, held 6 months, against all eligible symbols, long only (pre-registered, p ≤ 0.05) | Databento Nasdaq daily, every symbol, Jun 2019 – Nov 2026 (about 1,900 eligible a month) | Stopped at the power check, untested: 90 months could detect 0.71% a month against +0.21% expected (half the paper's +0.45%, less turnover cost); it would need about 90 years. Databento's UTC daily bars add thin after-hours days that must be dropped |
 
 ## Market maker (ZEC/USDT)
 
