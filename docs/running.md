@@ -58,6 +58,7 @@ for the config file.
 | `account [--days N] [--order ID] [--store] [--backfill-orders] [--check-run RUN_ID]` | the venue's balances, positions, open orders and the fills of the last `N` days (default 7), and one order by ID; on Kraken, also the account's maker and taker fees on the `[general] symbols`; `--store` syncs fills into `account_fills`; `--backfill-orders` looks up unchecked Binance.US `account_fills` orders (`GET /api/v3/order`, weight 4 each) and records Kestrel's orders in `run_orders`; `--check-run` checks a live run's fills against `account_fills` (alone, it reads only the database); read-only on the venue |
 | `order <buy\|sell> <symbol> <quantity> [--limit P \| --stop P] [--tif gtc\|ioc\|fok\|day] [--post-only] [--client-id ID] [--no-risk] (--test \| --confirm)` | one order on the live venue, checked against the `[risk]` limits that apply to one order; Binance.US refuses `day`, and a stop order must be `gtc` (the default); `--post-only` makes a limit order refused rather than take liquidity; `--confirm` with a `[database]` also records the order in `run_orders` (`run_id` NULL) |
 | `cancel <order_id> \| --all --confirm` | cancels one order, or every open order on the configured symbols, on the live venue |
+| `screen [--index I]... [--sort S]... [--frequency F] [--symbol SYM]... [--symbol-file PATH]... [--no-movers] [filters...] [--order O] [--limit N] [--format table\|csv\|symbols] [--show-dropped] [--store]` | Schwab only: a stock screen from Schwab's market movers and your own symbols, quoted and filtered for liquidity and activity, largest move first; saved to the database with `--store`; see [below](#a-stock-screen-schwab) |
 | `authorize [--status]` | Schwab only: authorizes Kestrel to use the account and saves its tokens; `--status` shows when they expire |
 | `databento --schema <S> (--from <date> --to <date> (--dry-run \| --max-cost <USD> --store) \| --file <path\|-> [--store]) [--dataset D] [--rollup TFS] [--force]` | Databento only: imports historical US equity bars (`ohlcv-1m`/`1h`/`1d`), quotes (`bbo-1s`/`1m`, `tbbo`, `mbp-1`) or `trades` over HTTP (checking `metadata.get_cost` first) or from a CSV stream; see [venues/databento.md](venues/databento.md) |
 
@@ -88,6 +89,105 @@ refresh token expires 7 days after the authorization; run `authorize` again
 before then (`authorize --status` shows when). Processes already running take
 up the new authorization at their next renewal (or within seconds if the old
 refresh token had expired or been refused); there is no need to restart them.
+
+## A stock screen (Schwab)
+
+`screen` lists the liquid stocks moving most today, the way a day trader's
+screener starts the morning. It asks Schwab's movers endpoint
+(`GET /marketdata/v1/movers/{index}`) for each `--index` ranked by each
+`--sort`, adds any `--symbol` and the symbols in any `--symbol-file` (a
+watchlist, or a universe of your own), quotes them all
+(`GET /marketdata/v1/quotes`, fields `quote,fundamental,reference`, 100
+symbols a request) and keeps those that pass every filter, checked in this
+order:
+
+| Filter | Default | Keeps |
+|---|---|---|
+| `--all-types` | off | only stocks and ETFs (`assetMainType` `EQUITY`) unless given |
+| `--min-price` | 5 | a last price at least this |
+| `--min-avg-volume` | 1,000,000 | a 10-day average volume (`avg10DaysVolume`) at least this many shares |
+| `--min-dollar-volume` | 0 | a 10-day average volume times the last price at least this many dollars |
+| `--max-spread-bps` | 20 | a bid-ask spread at most this many bps of the midpoint |
+| `--min-rel-volume` | 0 | today's volume at least this multiple of the 10-day average |
+| `--min-pace` | 0 | a relative volume at least this multiple of the share of the regular session gone (below) |
+| `--min-change` | 0 | a move from the previous close of at least this many percent, either way |
+| `--direction` | `either` | `up` or `down` from the previous close |
+| `--min-gap` | 0 | today's open at least this many percent from the previous close, either way |
+| `--max-below-high` | 0 | a last price at most this many percent under the 52-week high |
+
+Zero turns a filter off. A filter whose input Schwab left out fails (no bid
+and ask fails the spread limit, no open the gap limit; Schwab's 0 for a
+price it has none of counts as left out). The defaults rank `EQUITY_ALL` by
+`up`, `down` and `volume`; `--index` takes `DJI`, `COMPX`, `SPX`, `NYSE`,
+`NASDAQ`, `OTCBB`, `INDEX_ALL` or `EQUITY_ALL`, and `--sort` `up`, `down`,
+`volume` or `trades`. Schwab gives about ten movers an answer, and the
+all-equity up and down lists are mostly stocks under $5, so most are
+dropped; `--show-dropped` lists each with the filter it failed. For a
+broader screen, give your own list with `--symbol-file` (and `--no-movers`
+to screen only that).
+
+`--symbol` takes symbols in any case, repeated or comma-separated;
+`--symbol-file` reads symbols separated by commas, spaces or lines, with
+anything after a `#` on a line a comment. Each symbol is asked for once (a
+quote Schwab sends for a symbol not asked for is left out).
+
+The kept stocks are ranked by `--order`: `change` (the move either way, the
+default), `rel-volume`, `pace`, `volume`, `dollar-volume`, `gap` (either
+way), all largest first, or `spread`, narrowest first; a stock without the
+figure comes last. `--limit N` prints the first N (and says how many more
+were kept). `--format` picks the output:
+
+- `table` (the default): for reading, with the header, the dropped and notes.
+- `csv`: a header line, then one line for each kept stock with every figure
+  (prices, change, gap, distance under the 52-week high, volumes, dollar
+  volume, relative volume, pace, spread, and Schwab's quote time, so a stale
+  quote shows).
+- `symbols`: the kept symbols, one a line, to paste into `[general] symbols`
+  or pass to `--symbol` (`paste -sd, -` joins them).
+
+With `csv` or `symbols` only the stocks go to stdout; the header, the
+dropped, the notes and any log line go to stderr, so the output can be
+piped or redirected.
+
+```sh
+./build/kestrel_app -c config/schwab.toml screen
+./build/kestrel_app -c config/schwab.toml screen --index SPX --index NASDAQ --min-pace 1.5 --order pace
+./build/kestrel_app -c config/schwab.toml screen --no-movers --symbol AAPL --symbol NVDA
+./build/kestrel_app -c config/schwab.toml screen --no-movers --symbol-file watchlist.txt --min-gap 2 --format csv > gaps.csv
+./build/kestrel_app -c config/schwab.toml screen --direction up --max-below-high 5 --format symbols --limit 10
+```
+
+**Relative volume and pace.** `REL VOL` is today's volume so far over the
+10-day average of whole days, so it reads low early in the session. `PACE`
+divides it by the share of the regular session (09:30 to 16:00 New York,
+13:00 on an early close) gone, so 1.00x is an ordinary day's pace at any
+time of day. The share is of time, not of volume: volume is heaviest in the
+first and last half hours, so pace reads high in the first half hour and
+very high in the first few minutes (when nearly every stock shows several
+times, so `--min-pace` keeps most of them), and a little low at midday. Before the open there is no pace (today's volume is only
+pre-market trading), and `--min-pace` drops every stock; after the close,
+and on a day the market is shut, pace equals relative volume (today's
+volume then includes after-hours trading).
+
+**Saving screens.** `--store` saves each screen to the `[database]`: when it
+ran, what it asked for, the limits, how much of the session had gone, and
+every symbol it looked at, kept (with its rank) or dropped (with why), with
+the quote it saw (tables `screens` and `screen_rows`; see
+[database.md](database.md#tables)). Saving screens every morning builds the
+record needed to check later whether the screened stocks went on to move.
+The database is opened before any request, so a missing `[database]` costs
+none; a screen that cannot be saved is still printed, and the command then
+exits 1.
+
+The screen finds what is moving, not what will keep moving: the
+[stocks-in-play
+test](strategy-tests.md#opening-range-breakout-on-stocks-in-play-planned-and-run-dec-15-2026)
+found costs larger than the published edge of trading such a list. It uses
+REST alone, no streamer connection, so it can run beside the recorder or a
+live run. Its requests (one for each index and sort, one for each 100
+symbols quoted) count against Schwab's limit of about 120 a minute, which
+every process on the app shares; each process keeps its own pace, so a
+screen beside a busy run can draw a 429, which is retried.
 
 ## Backtesting and running strategies
 

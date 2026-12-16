@@ -1,0 +1,3 @@
+# A watchlist for the screen tests.
+aapl, msft  # big tech
+nvda

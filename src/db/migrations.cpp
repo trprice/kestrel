@@ -271,6 +271,51 @@ CREATE TABLE account_fill_syncs (
     PRIMARY KEY (venue, symbol)
 );
 )sql"},
+        // Stock screens (`kestrel_app screen --store`): when one ran, what it
+        // asked for and with which limits, how much of the regular session
+        // had gone (NULL before the open), and every symbol it looked at,
+        // kept (with its rank) or dropped (with why), with the quote it saw.
+        {17, "create screen tables", R"sql(
+CREATE TABLE screens (
+    screen_id       BIGSERIAL        PRIMARY KEY,
+    taken_at        TIMESTAMPTZ      NOT NULL,
+    venue           TEXT             NOT NULL,
+    request         TEXT             NOT NULL,
+    filters         TEXT             NOT NULL,
+    session_elapsed DOUBLE PRECISION
+);
+CREATE INDEX screens_taken_at ON screens (taken_at);
+CREATE TABLE screen_rows (
+    screen_id       BIGINT           NOT NULL
+                    REFERENCES screens (screen_id) ON DELETE CASCADE,
+    symbol          TEXT             NOT NULL,
+    kept            BOOLEAN          NOT NULL,
+    rank            INTEGER,
+    reason          TEXT,
+    quote_time      TIMESTAMPTZ,
+    last            NUMERIC,
+    bid             NUMERIC,
+    ask             NUMERIC,
+    previous_close  NUMERIC,
+    open            NUMERIC,
+    high_52w        NUMERIC,
+    volume          DOUBLE PRECISION,
+    avg_volume_10d  DOUBLE PRECISION,
+    change_pct      DOUBLE PRECISION,
+    gap_pct         DOUBLE PRECISION,
+    below_high_pct  DOUBLE PRECISION,
+    spread_bps      DOUBLE PRECISION,
+    relative_volume DOUBLE PRECISION,
+    pace            DOUBLE PRECISION,
+    dollar_volume   DOUBLE PRECISION,
+    PRIMARY KEY (screen_id, symbol),
+    CHECK (rank > 0),
+    CHECK (kept = (rank IS NOT NULL)),
+    CHECK (kept = (reason IS NULL))
+);
+-- What became of a stock across screens.
+CREATE INDEX screen_rows_symbol ON screen_rows (symbol);
+)sql"},
     };
     return kMigrations;
 }

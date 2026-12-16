@@ -45,6 +45,7 @@ int Main(int argc, char** argv) {
     app::AddDatabentoCommand(app, command);
     app::AddAlertCommand(app, command);
     app::AddReportCommand(app, command);
+    app::AddScreenCommand(app, command);
 
     CLI11_PARSE(app, argc, argv);
 

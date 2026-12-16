@@ -1007,6 +1007,23 @@ constexpr std::chrono::milliseconds kKrakenLiveRiskWatchInterval{30'000};
 
 }  // namespace
 
+Result<std::shared_ptr<data::SchwabApi>> CreateSchwabApi(
+    const config::Configuration& configuration) {
+    if (configuration.GetProvider() != config::Provider::kSchwab) {
+        return MakeError(ErrorCategory::kInvalidArgument,
+                         "needs provider = \"schwab\"");
+    }
+    const auto& cfg =
+        dynamic_cast<const config::SchwabConfiguration&>(configuration);
+    auto http = net::MakeTimedHttpClient(cfg.GetHttp().slow_request);
+    auto auth = MakeSchwabAuth(cfg, http);
+    if (!auth) {
+        return std::unexpected(auth.error());
+    }
+    return std::make_shared<data::SchwabApi>(*auth, http,
+                                             data::SchwabApi::Options{});
+}
+
 Result<std::shared_ptr<data::DataSource>> CreateDataSource(
     const config::Configuration& configuration) {
     switch (configuration.GetProvider()) {

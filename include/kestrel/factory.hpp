@@ -19,6 +19,10 @@
 
 namespace kestrel {
 
+namespace data {
+class SchwabApi;
+}  // namespace data
+
 // The two halves of a provider connection. Market data and order execution are
 // separate objects: only the venue differs between paper and live mode.
 struct Components {
@@ -61,6 +65,13 @@ inline constexpr detail::CreateComponentsFn CreateComponents{};
 // Just the provider's DataSource, for work that needs no venue (backtests).
 // Schwab's needs its credentials and tokens, as above.
 types::Result<std::shared_ptr<data::DataSource>> CreateDataSource(
+    const config::Configuration& configuration);
+
+// The Schwab API connection (OAuth token, renewed as needed, and the rate
+// limit) for calls no DataSource makes, such as the screen's movers and
+// quotes. kInvalidArgument unless the provider is Schwab; kAuth without the
+// app's credentials or a token file, as for CreateDataSource.
+types::Result<std::shared_ptr<data::SchwabApi>> CreateSchwabApi(
     const config::Configuration& configuration);
 
 // Names accepted by CreateStrategy.

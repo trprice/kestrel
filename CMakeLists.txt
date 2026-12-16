@@ -77,6 +77,7 @@ add_library(kestrel
   src/data/kraken_bar_stream.cpp
   src/data/schwab_auth.cpp
   src/data/schwab_data_source.cpp
+  src/data/schwab_screener.cpp
   src/data/schwab_streamer.cpp
   src/data/recent_bars.cpp
   src/data/feed_watch.cpp
@@ -92,6 +93,7 @@ add_library(kestrel
   src/db/bar_store.cpp
   src/db/quote_store.cpp
   src/db/account_fill_store.cpp
+  src/db/screen_store.cpp
   src/db/databento_import_store.cpp
   src/db/market_trade_store.cpp
   src/db/strategy_state_store.cpp
@@ -173,6 +175,7 @@ if(KESTREL_BUILD_APP)
     app/commands/databento.cpp
     app/commands/alerts.cpp
     app/commands/report.cpp
+    app/commands/screen.cpp
   )
   target_include_directories(kestrel_app PRIVATE app)
   target_link_libraries(kestrel_app PRIVATE kestrel::kestrel CLI11::CLI11)
@@ -259,6 +262,28 @@ if(KESTREL_BUILD_APP)
       "alert_heartbeat_no_slug|${_good}|1|set heartbeat_slug|alert,--heartbeat"
       "report_no_database|${_good}|1|no [database]|report"
       "report_post_no_webhook|${_good}|1|no report webhook|report,--post"
+      "screen_wrong_provider|${_good}|2|needs provider = \"schwab\"|screen"
+      "screen_bad_index|${_good}|105|unknown movers index|screen,--index,FTSE"
+      "screen_bad_sort|${_good}|105|unknown movers sort|screen,--sort,sideways"
+      "screen_bad_frequency|${_good}|105|not in|screen,--frequency,2"
+      "screen_negative_price|${_good}|105|must not be negative|screen,--min-price=-1"
+      "screen_bad_price|${_good}|105|not a number|screen,--min-price,cheap"
+      "screen_negative_spread|${_good}|105|--max-spread-bps|screen,--max-spread-bps=-5"
+      "screen_no_movers_needs_symbol|${_good}|105|needs a symbol|screen,--no-movers"
+      "screen_nan_volume|${_good}|105|must be a finite number|screen,--min-avg-volume,nan"
+      "screen_bad_limit|${_good}|105|not a number|screen,--min-rel-volume,2x"
+      "screen_hex_limit|${_good}|105|not a number|screen,--min-rel-volume,0x10"
+      "screen_blank_symbols|${_good}|105|none is left|screen,--no-movers,--symbol= %2C "
+      "screen_empty_symbol_file|${_good}|105|none is left|screen,--no-movers,--symbol-file,${CMAKE_CURRENT_SOURCE_DIR}/tests/data/screen_comments_only.txt"
+      "screen_missing_symbol_file|${_good}|105|--symbol-file|screen,--symbol-file,/nonexistent/watchlist.txt"
+      "screen_bad_direction|${_good}|105|unknown direction|screen,--direction,sideways"
+      "screen_bad_order|${_good}|105|unknown order|screen,--order,price"
+      "screen_bad_format|${_good}|105|not in|screen,--format,json"
+      "screen_negative_limit|${_good}|104|Could not convert: --limit|screen,--limit=-1"
+      "screen_negative_gap|${_good}|105|must not be negative|screen,--min-gap=-2"
+      "screen_plus_gap_accepted|${_good}|2|needs provider|screen,--min-gap,+2"
+      "screen_plus_minus_gap|${_good}|105|must not be negative|screen,--min-gap=+-2"
+      "screen_symbol_file_wrong_provider|${_good}|2|needs provider|screen,--no-movers,--symbol-file,${CMAKE_CURRENT_SOURCE_DIR}/tests/data/screen_watchlist.txt"
       "databento_wrong_provider|${_good}|2|provider = \"databento\"|databento,--schema,ohlcv-1m,--file,/tmp/x.csv"
       "databento_bad_schema|${_databento}|105|unknown Databento schema|databento,--schema,mbo,--file,/tmp/x.csv"
       "databento_needs_cost_guard|${_databento}|2|--dry-run|databento,--schema,ohlcv-1m,--from,2025-01-02,--to,2025-01-03"
@@ -314,6 +339,7 @@ if(KESTREL_BUILD_TESTS)
     tests/market_trade_store_test.cpp
     tests/strategy_state_store_test.cpp
     tests/trade_store_test.cpp
+    tests/screen_store_test.cpp
     tests/fixture_data_test.cpp
     tests/paper_trading_venue_test.cpp
     tests/pnl_tracker_test.cpp
@@ -321,6 +347,7 @@ if(KESTREL_BUILD_TESTS)
     tests/cpr_http_client_test.cpp
     tests/schwab_auth_test.cpp
     tests/schwab_data_source_test.cpp
+    tests/schwab_screener_test.cpp
     tests/schwab_streamer_test.cpp
     tests/schwab_trading_venue_test.cpp
     tests/kraken_trading_venue_test.cpp

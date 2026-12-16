@@ -233,6 +233,19 @@ their sizes, the security status and the quote and trade times.
   the market calendar (so early closes count).
 - An unknown symbol gets no bars and no error.
 
+The `screen` command (see
+[running.md](../running.md#a-stock-screen-schwab)) uses two more market
+data calls: `GET /movers/{index}` (`sort` and `frequency`; the `$` of an
+index such as `$SPX` is percent-encoded in the path), which gives about ten
+movers an answer, and `GET /quotes` for up to 100 symbols at once with
+`fields=quote,fundamental,reference`, from which it reads the last, bid,
+ask and previous close (`closePrice`), today's `totalVolume` and the
+fundamental `avg10DaysVolume` (a malformed one fails the screen), and the
+`openPrice`, `52WeekHigh` and `quoteTime` (a malformed one is left empty).
+Schwab sends 0 for a price it has none of (an open before the session, a
+side of the book during a halt), which the screen treats as missing.
+Symbols Schwab does not know come back under `errors` and are left out.
+
 ## Market hours
 
 US stocks trade on a calendar, so the Schwab data source's `Hours()` is not
