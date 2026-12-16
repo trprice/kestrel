@@ -23,7 +23,69 @@ Unless a test says otherwise:
 
 ## Upcoming tests
 
-None planned (Dec 15 2026). A new test is written here in full, with its data, settings and pass rules, and pushed before it runs; once it has run, its results are added and it moves to [Pre-registered tests](#pre-registered-tests).
+### Intraday momentum on BTC at Binance.US's fees from Jan 15 2027 (planned Dec 16 2026)
+
+[Intraday momentum](#intraday-momentum) found on 11 pairs' 30-minute
+bars (Binance.US, 2022–2026) that the US session so far predicts its
+last hour by +3.84 bps, and by +8.5 bps on the strongest fifth of days:
+short of the 14 bps of costs then assumed. From Jan 15 2027 Binance.US
+charges BTC pairs 0.015% maker and 0.025% taker (VIP 1), and BTC/USDT's
+quoted spread there is about a tick (mean 0.12 bps on weekdays 15:00–17:00
+New York time, Nov 6–9 2026 recordings). This tests the strong-day signal
+on BTC alone, long only, at that cost. A script screen; a pass earns a
+paper run, not money.
+
+**Family:** a follow-up of the intraday momentum lead, counted with
+[the eight-ETF test](#market-intraday-momentum-on-eight-etfs-planned-and-run-dec-12-2026)
+(two signals) that followed the same lead: three, so **one-sided
+p ≤ 0.0167** (t ≥ 2.13).
+
+**Prior:** weak. On the eight ETFs, long only from 15:30 worked in
+2018–2022 and has reversed since 2023; holding BTC at a fixed time of day
+(21:00–23:00 UTC) made at best 4 bps a day. The +8.5 bps is from a
+fifth chosen after the fact, over 11 pairs and both directions.
+
+- **Data (judged):** Kraken BTC/USD 1-hour bars from the database, bad
+  bars out, **Jan 2016 – Dec 2021**: data the lead never used. Earlier
+  bars warm up the threshold.
+- **Days:** NYSE trading days (the days SPY has a daily close on Yahoo),
+  less the early closes (the day after Thanksgiving, and Jul 3 and
+  Dec 24 when they trade). Hours are New York time, daylight saving
+  included.
+- **The rule:** S = BTC's return from 10:00 to 15:00 (the close of the
+  09:00 hour bar to the close of the 14:00 bar). A day is strong if |S|
+  is at or above the 80th percentile of |S| over the previous 250 days
+  (trailing, no look-ahead). On a strong day with S > 0, buy at 15:00
+  (the 15:00 bar's open) and sell at 16:00 (its close). No other day
+  trades. A day missing any of the bars from 09:00 to 15:00 is skipped.
+- **Costs:** 2.5 bps a side (the taker fee) and 0.06 bps (half the
+  spread) a side: 5.1 bps a round trip. Reported: 1.5 bps a side (maker
+  entries and exits, if they filled), 0, and 10 bps a side.
+- **Measure:** the average net return a trade, t over trades (one a
+  day, so no clustering). One hour of BTC's drift is under 0.1 bps and is
+  not taken off; it is reported.
+- **Power check, before any trade is simulated.** Counts and price
+  behaviour only:
+  - **Expected effect:** +8.5 bps (the lead's strong-day figure, the
+    only one for this rule) less 5.1 bps of cost: **+3.4 bps**.
+  - **Standard error:** n is the number of trade days in 2016–2021,
+    counted from closes up to 15:00 alone; each trade's spread is the
+    standard deviation of BTC's five hourly returns from 10:00 to 15:00
+    that day (prices before the entry only; strong days are volatile
+    days), as a root mean square over the trade days; SE = that / √n.
+  - If (2.13 + 0.84) × SE is over +3.4 bps, the test stops there,
+    untested.
+- **Pass:** the average net return a trade above zero with t ≥ 2.13 over
+  2016–2021, and neither 2016–2018 nor 2019–2021 below zero at t ≤ −1.
+- **Reported:** every day with S > 0 (not only strong ones); the last
+  half-hour (15:30–16:00) from Binance.US's 30-minute bars, 2022–2026;
+  Kraken 2022 – Sep 2026 and Binance.US BTC/USDT 1-hour bars 2022 –
+  Dec 2026, both seen by the lead; shorts on strong days with S < 0,
+  which Kestrel cannot place on spot.
+
+**Seen before:** Kraken's BTC hourly bars in the 4-hour Donchian and
+the 1-hour fills of the 10-day breakout, not at these hours; the lead's
+Binance.US pairs 2022–2026. Not run: this signal before 2022.
 
 ## Pre-registered tests
 
