@@ -23,103 +23,7 @@ Unless a test says otherwise:
 
 ## Upcoming tests
 
-### A viewer's 5-minute trend breakout on Nasdaq-100 futures, 2010–2019 (planned Dec 16 2026)
-
-A YouTube video ("A Viewer Built a Day Trading Strategy I Couldn't
-Break") tests a viewer's intraday rule for Nasdaq index futures on
-5-minute bars. On CME Nasdaq futures' 1-minute bars, January 2020 –
-November 2026, with a tick of slippage a fill plus commission, it reports
-1,020 trades and **+197R (+0.19R a trade)**, a profit factor of 1.40 and
-every year positive. Also reported: +60R median with the same trades in
-random directions (best of 100: +131R); all 80 nearby settings
-profitable; +157R at a full point of slippage a fill; +270R holding to
-15:55 without the trailing stop; S&P 500 +135R, Dow +47R, Russell 2000
-−104R; 40% winners, median trade −0.44R, −48R without the best 5% of
-trades. The viewer built the rule on CFD prices over 2020–2025, so the
-whole reported sample is in-sample but for 2026. Nothing before 2020 was
-tested, and this tests that. A test run alone, no others pending:
-**one-sided p ≤ 0.05** (t ≥ 1.645).
-
-**Prior:** weak to fair. The noise band is Zarattini, Aziz and Barbon's
-("Beat the Market", 2024), whose intraday momentum is published; but the
-random-direction result says about a third of the +197R came from the exit
-shape and the Nasdaq's rise, not the signal, and the Russell lost.
-
-- **Data:** Databento CME Globex (GLBX.MDP3) 1-minute bars of NQ, the
-  front contract by volume (`NQ.v.0`), **June 6 2010 – December 31 2019**
-  (3,146,311 bars; quoted at $11.49, a purchase to be approved before it
-  is made). None of it was seen by the video or by Kestrel. Times are New
-  York, daylight saving included; 5-minute bars are built from the
-  1-minute bars of the regular session, 09:30–16:00, labelled by their
-  start.
-- **Days:** a day trades if it has 1-minute bars at 09:30 and 15:55 and
-  every 5-minute bar from 09:30 to 15:55 has at least one minute (so early
-  closes drop out). No trade on a day the front contract changes, nor the
-  day after (the indicators would mix two contracts).
-- **Indicators**, on the regular-session 5-minute bars, carried across
-  days (the source does not say which bars or which average; these are
-  the choices made here, before any data):
-  - the 16-bar simple moving average of closes, rising if above its value
-    a bar earlier;
-  - the efficiency ratio over 20 bars: |close − close 20 bars before| /
-    the sum of the 20 absolute bar-to-bar changes;
-  - ATR(14): the 14-bar simple average of the true range;
-  - the noise band, as Zarattini, Aziz and Barbon's: for a bar ending at
-    time t, σ_t = the mean of |close at t / that day's 09:30 open − 1| over
-    the previous 14 trading days; upper = max(today's open, the previous
-    day's 16:00 close) × (1 + σ_t), lower = min(the same two) × (1 − σ_t).
-- **Entry** (all must hold at a 5-minute bar's close, the bar ending
-  between 09:40 and 15:00): long if the close is above the rising 16-bar
-  average, above the highest high of the 8 bars before it, and above the
-  upper band, with the efficiency ratio over 0.40; short mirrored (below a
-  falling average, below the lowest low of the previous 8, below the lower
-  band). Filled at the next 1-minute bar's open. **At most one trade a
-  day**, the day's first signal (the reported 1,020 trades in about 1,740
-  days fit this; the source does not say).
-- **Exits**, checked on 1-minute bars: a stop at 2 × ATR(14) of the signal
-  bar from the entry; a trailing stop at 3.5 × ATR(14) (of the last
-  completed 5-minute bar) below the highest high since entry (above the
-  lowest low for shorts), moved only toward the price at each 5-minute
-  close; the tighter of the two applies. A stop fills at its level, or at
-  the bar's open if the bar opens through it. Anything open is sold at
-  the 15:55 bar's open.
-- **R** = 2 × ATR(14) at the signal, in points; a trade's result is its
-  net points over R.
-- **Costs:** a tick (0.25 points) of slippage a fill and $2.50 a side
-  commission (0.125 points at $20 a point): **0.75 points a round trip**.
-  Reported: a full point of slippage a fill (2.25 points a round trip).
-  The cost in R is larger here than in 2020–2026: NQ traded near 2,000 in
-  2010 and 9,000 in 2019, against 7,000–22,000 since, so R in points was
-  smaller.
-- **Measure:** the average net R a trade, t over trades (one a day, so no
-  clustering).
-- **Power check, before any exit is simulated.** Counts and price
-  behaviour only:
-  - **n:** the trade days (days with a signal under the entry rule) in
-    June 2010 – 2019.
-  - **Expected effect:** +0.193R (the reported +197R over 1,020 trades,
-    taken as already net of its own small cost) less the average cost in R
-    of these trades, 0.75 / R. The cost is subtracted in full, the cautious
-    side.
-  - **Standard error:** the spread of a trade's R taken as the standard
-    deviation of max(−1, X) and max(−1, −X) together, X = (the 15:55 open −
-    the entry) / R over the trade days: price behaviour in both
-    directions, not the trade's, and without the trailing stop, which
-    would narrow it (the cautious side). SE = that / √n.
-  - If (1.645 + 0.84) × SE is over the expected effect, or the expected
-    effect is not above zero, the test stops there, untested.
-- **Pass:** the average net R above zero with t ≥ 1.645 over June 2010 –
-  2019, and neither June 2010 – 2014 nor 2015–2019 below zero at t ≤ −1.
-- **Reported:** longs and shorts apart; the same entries in random
-  directions (1,000 runs: median and 95th percentile), so the signal's
-  share shows; the exit at 15:55 without the trailing stop; a full point
-  of slippage. Not judged, and none of them can turn a fail into a pass.
-
-**Seen before:** nothing of NQ before 2020. The rule's settings come from
-the viewer and are not changed here. A pass earns a paper run, not money:
-Kestrel cannot place futures orders through Schwab, so a pass would next
-need a test of the same rule on QQQ (whose 1-minute history on Databento's
-Nasdaq feed starts in 2018) or a futures venue.
+None planned (Dec 16 2026). A new test is written here in full, with its data, settings and pass rules, and pushed before it runs; once it has run, its results are added and it moves to [Pre-registered tests](#pre-registered-tests).
 
 ## Pre-registered tests
 
@@ -5416,6 +5320,162 @@ and published figures).
   Ken French's portfolios sorted on prior returns, which cover momentum
   but not the 52-week high) could. No paper run.
 
+### A viewer's 5-minute trend breakout on Nasdaq-100 futures, 2010–2019 (planned and run Dec 16 2026)
+
+A YouTube video ("A Viewer Built a Day Trading Strategy I Couldn't
+Break") tests a viewer's intraday rule for Nasdaq index futures on
+5-minute bars. On CME Nasdaq futures' 1-minute bars, January 2020 –
+November 2026, with a tick of slippage a fill plus commission, it reports
+1,020 trades and **+197R (+0.19R a trade)**, a profit factor of 1.40 and
+every year positive. Also reported: +60R median with the same trades in
+random directions (best of 100: +131R); all 80 nearby settings
+profitable; +157R at a full point of slippage a fill; +270R holding to
+15:55 without the trailing stop; S&P 500 +135R, Dow +47R, Russell 2000
+−104R; 40% winners, median trade −0.44R, −48R without the best 5% of
+trades. The viewer built the rule on CFD prices over 2020–2025, so the
+whole reported sample is in-sample but for 2026. Nothing before 2020 was
+tested, and this tests that. A test run alone, no others pending:
+**one-sided p ≤ 0.05** (t ≥ 1.645).
+
+**Prior:** weak to fair. The noise band is Zarattini, Aziz and Barbon's
+("Beat the Market", 2024), whose intraday momentum is published; but the
+random-direction result says about a third of the +197R came from the exit
+shape and the Nasdaq's rise, not the signal, and the Russell lost.
+
+- **Data:** Databento CME Globex (GLBX.MDP3) 1-minute bars of NQ, the
+  front contract by volume (`NQ.v.0`), **June 6 2010 – December 31 2019**
+  (3,146,311 bars; quoted at $11.49, a purchase to be approved before it
+  is made). None of it was seen by the video or by Kestrel. Times are New
+  York, daylight saving included; 5-minute bars are built from the
+  1-minute bars of the regular session, 09:30–16:00, labelled by their
+  start.
+- **Days:** a day trades if it has 1-minute bars at 09:30 and 15:55 and
+  every 5-minute bar from 09:30 to 15:55 has at least one minute (so early
+  closes drop out). No trade on a day the front contract changes, nor the
+  day after (the indicators would mix two contracts).
+- **Indicators**, on the regular-session 5-minute bars, carried across
+  days (the source does not say which bars or which average; these are
+  the choices made here, before any data):
+  - the 16-bar simple moving average of closes, rising if above its value
+    a bar earlier;
+  - the efficiency ratio over 20 bars: |close − close 20 bars before| /
+    the sum of the 20 absolute bar-to-bar changes;
+  - ATR(14): the 14-bar simple average of the true range;
+  - the noise band, as Zarattini, Aziz and Barbon's: for a bar ending at
+    time t, σ_t = the mean of |close at t / that day's 09:30 open − 1| over
+    the previous 14 trading days; upper = max(today's open, the previous
+    day's 16:00 close) × (1 + σ_t), lower = min(the same two) × (1 − σ_t).
+- **Entry** (all must hold at a 5-minute bar's close, the bar ending
+  between 09:40 and 15:00): long if the close is above the rising 16-bar
+  average, above the highest high of the 8 bars before it, and above the
+  upper band, with the efficiency ratio over 0.40; short mirrored (below a
+  falling average, below the lowest low of the previous 8, below the lower
+  band). Filled at the next 1-minute bar's open. **At most one trade a
+  day**, the day's first signal (the reported 1,020 trades in about 1,740
+  days fit this; the source does not say).
+- **Exits**, checked on 1-minute bars: a stop at 2 × ATR(14) of the signal
+  bar from the entry; a trailing stop at 3.5 × ATR(14) (of the last
+  completed 5-minute bar) below the highest high since entry (above the
+  lowest low for shorts), moved only toward the price at each 5-minute
+  close; the tighter of the two applies. A stop fills at its level, or at
+  the bar's open if the bar opens through it. Anything open is sold at
+  the 15:55 bar's open.
+- **R** = 2 × ATR(14) at the signal, in points; a trade's result is its
+  net points over R.
+- **Costs:** a tick (0.25 points) of slippage a fill and $2.50 a side
+  commission (0.125 points at $20 a point): **0.75 points a round trip**.
+  Reported: a full point of slippage a fill (2.25 points a round trip).
+  The cost in R is larger here than in 2020–2026: NQ traded near 2,000 in
+  2010 and 9,000 in 2019, against 7,000–22,000 since, so R in points was
+  smaller.
+- **Measure:** the average net R a trade, t over trades (one a day, so no
+  clustering).
+- **Power check, before any exit is simulated.** Counts and price
+  behaviour only:
+  - **n:** the trade days (days with a signal under the entry rule) in
+    June 2010 – 2019.
+  - **Expected effect:** +0.193R (the reported +197R over 1,020 trades,
+    taken as already net of its own small cost) less the average cost in R
+    of these trades, 0.75 / R. The cost is subtracted in full, the cautious
+    side.
+  - **Standard error:** the spread of a trade's R taken as the standard
+    deviation of max(−1, X) and max(−1, −X) together, X = (the 15:55 open −
+    the entry) / R over the trade days: price behaviour in both
+    directions, not the trade's, and without the trailing stop, which
+    would narrow it (the cautious side). SE = that / √n.
+  - If (1.645 + 0.84) × SE is over the expected effect, or the expected
+    effect is not above zero, the test stops there, untested.
+- **Pass:** the average net R above zero with t ≥ 1.645 over June 2010 –
+  2019, and neither June 2010 – 2014 nor 2015–2019 below zero at t ≤ −1.
+- **Reported:** longs and shorts apart; the same entries in random
+  directions (1,000 runs: median and 95th percentile), so the signal's
+  share shows; the exit at 15:55 without the trailing stop; a full point
+  of slippage. Not judged, and none of them can turn a fail into a pass.
+
+**Seen before:** nothing of NQ before 2020. The rule's settings come from
+the viewer and are not changed here. A pass earns a paper run, not money:
+Kestrel cannot place futures orders through Schwab, so a pass would next
+need a test of the same rule on QQQ (whose 1-minute history on Databento's
+Nasdaq feed starts in 2018) or a futures venue.
+
+**Found while running (Dec 16 2026):**
+- **The download was cut off** after 60 seconds by the script's time
+  limit, at Jan 11 2017. The rest was fetched from that minute on (quoted
+  at $3.77); the two parts hold 3,146,311 bars, Databento's count. Whether
+  the cut-off request was charged in full is not known, so up to $15.26
+  was spent against the $11.49 approved.
+- **Days:** 2,452 have regular-session minutes; 70 fail the full-session
+  rule (CME's holiday sessions that stop at 13:00, and early closes); 78
+  are skipped around the contract rolls (about four a year, each skipping
+  two days).
+- **The cost in R is twice as heavy early on:** R averaged 11.3 points,
+  so 0.75 points is 0.098R a trade in June 2010 – 2014 and 0.053R in
+  2015–2019.
+- The rule signals on 49% of the days it can trade; the video's 1,020
+  trades in about 1,740 days are 59%. Whether the source allowed more than
+  one trade a day is not known.
+
+**Power check: passed, narrowly.** 1,168 trade days; the spread of R
+from moves in both directions 1.544; SE 0.0452R; it could detect
+**0.112R** against **0.119R** expected (+0.193R less 0.074R of cost).
+Script: `power.py`. So the test ran (`test.py`).
+
+**Results (Dec 16 2026): passes.**
+
+| | Trades | Average net R | t | Total |
+|---|---|---|---|---|
+| **June 2010 – 2019 (judged)** | 1,168 | **+0.111** | **2.71** | +129R |
+| June 2010 – 2014 | 540 | +0.046 | 0.84 | +25R |
+| 2015–2019 | 628 | +0.166 | 2.80 | +104R |
+| Longs | 616 | +0.148 | 2.90 | +91R |
+| Shorts | 552 | +0.069 | 1.06 | +38R |
+| Exit at 15:55, no trailing stop | 1,168 | +0.099 | 2.09 | +115R |
+| A full point of slippage a fill | 1,168 | −0.037 | −0.89 | −43R |
+| No cost | 1,168 | +0.185 | 4.51 | +216R |
+
+- **The signal is real here, not drift.** The same entries in random
+  directions made +3.1R at the median (95th percentile +66R, best of
+  1,000 +116R); the rule's +129R beat every run. In the video's
+  2020–2026 the random median was +60R, which was the Nasdaq's rise.
+- **About 57% of the video's figure** (+0.11R against +0.19R), the
+  shrinkage expected out of sample. 42% winners, median trade −0.33R,
+  profit factor 1.23; without the best 5% of trades (58) it loses
+  −105R. Worst fall 29R, 13 losses in a row; 2010 (−12R from June) and
+  2013 (−13R) lost.
+- **Cost decides it.** Before cost it makes +0.185R a trade; at a full
+  point a fill it loses. The judged 0.75 points a round trip assumes a
+  tick of slippage on stop exits. With NQ near 20,000 now, R is several
+  times larger in points and the same slippage costs far less in R,
+  which is why the video's full-point test stayed positive.
+- **The trailing stop helps** (+129R against +115R holding to 15:55), the
+  reverse of the video's finding; its simpler exit stays a variation, not
+  the rule.
+- **Next:** a pass earns a paper run, not money, and Kestrel cannot place
+  futures orders through Schwab. The rule would next need a pre-registered
+  test on QQQ (Databento's Nasdaq 1-minute bars start in 2018, inside the
+  video's sample, so any QQQ result before Dec 2026 is not unseen) or a
+  forward test of NQ signals logged without trading.
+
 ## Summary
 
 | Strategy | Market | Verdict |
@@ -5478,6 +5538,7 @@ and published figures).
 | Connors RSI(2) on BTC and ETH, daily and 4-hour bars, each coin at its Binance.US taker cost (pre-registered, a follow-up of the RSI(2) lead, p ≤ 0.0045) | Kraken BTC/USD and ETH/USD, 2016 – Sep 2026 | Stopped at the power check, untested: ETH's 40 bps a side is more than the volatility-scaled effect, so the pooled expectation is −0.01% (daily) and −0.21% (4-hour) a trade. BTC alone would expect +0.27% against 2.3% detectable (97 trades) and +0.11% against 0.40%. Volatility before signals is no higher than usual |
 | Intraday momentum on BTC, long 15:00–16:00 New York on strong up days, at Binance.US's Jan 2027 fees (pre-registered, a follow-up of the intraday momentum lead, p ≤ 0.0167) | Kraken BTC/USD hourly, 2016–2021 | Stopped at the power check, untested: 147 trade days could detect 41 bps a trade against +3.4 bps expected (+8.5 less 5.1 bps of fees and spread); strong days move 1.7% an hour |
 | Stocks near their 52-week high (George and Hwang 2004): the top 30% by close over the 52-week high, held 6 months, against all eligible symbols, long only (pre-registered, p ≤ 0.05) | Databento Nasdaq daily, every symbol, Jun 2019 – Nov 2026 (about 1,900 eligible a month) | Stopped at the power check, untested: 90 months could detect 0.71% a month against +0.21% expected (half the paper's +0.45%, less turnover cost); it would need about 90 years. Databento's UTC daily bars add thin after-hours days that must be dropped |
+| A viewer's 5-minute trend breakout on Nasdaq-100 futures (rising 16-bar average, 8-bar high, efficiency ratio over 0.40, Zarattini noise band, 2 and 3.5 ATR stops; pre-registered, p ≤ 0.05) | Databento CME NQ 1-minute bars, June 2010 – 2019 | Passes: +0.111R a trade (t 2.71) over 1,168 trades at 0.75 points a round trip, +0.046R in 2010–2014 and +0.166R in 2015–2019; beats all 1,000 random-direction runs. Loses at a full point a fill; rests on the best 5% of trades. Kestrel cannot trade futures: next a QQQ or forward test |
 
 ## Market maker (ZEC/USDT)
 
