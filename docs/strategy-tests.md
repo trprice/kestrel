@@ -23,69 +23,7 @@ Unless a test says otherwise:
 
 ## Upcoming tests
 
-### Intraday momentum on BTC at Binance.US's fees from Jan 15 2027 (planned Dec 16 2026)
-
-[Intraday momentum](#intraday-momentum) found on 11 pairs' 30-minute
-bars (Binance.US, 2022–2026) that the US session so far predicts its
-last hour by +3.84 bps, and by +8.5 bps on the strongest fifth of days:
-short of the 14 bps of costs then assumed. From Jan 15 2027 Binance.US
-charges BTC pairs 0.015% maker and 0.025% taker (VIP 1), and BTC/USDT's
-quoted spread there is about a tick (mean 0.12 bps on weekdays 15:00–17:00
-New York time, Nov 6–9 2026 recordings). This tests the strong-day signal
-on BTC alone, long only, at that cost. A script screen; a pass earns a
-paper run, not money.
-
-**Family:** a follow-up of the intraday momentum lead, counted with
-[the eight-ETF test](#market-intraday-momentum-on-eight-etfs-planned-and-run-dec-12-2026)
-(two signals) that followed the same lead: three, so **one-sided
-p ≤ 0.0167** (t ≥ 2.13).
-
-**Prior:** weak. On the eight ETFs, long only from 15:30 worked in
-2018–2022 and has reversed since 2023; holding BTC at a fixed time of day
-(21:00–23:00 UTC) made at best 4 bps a day. The +8.5 bps is from a
-fifth chosen after the fact, over 11 pairs and both directions.
-
-- **Data (judged):** Kraken BTC/USD 1-hour bars from the database, bad
-  bars out, **Jan 2016 – Dec 2021**: data the lead never used. Earlier
-  bars warm up the threshold.
-- **Days:** NYSE trading days (the days SPY has a daily close on Yahoo),
-  less the early closes (the day after Thanksgiving, and Jul 3 and
-  Dec 24 when they trade). Hours are New York time, daylight saving
-  included.
-- **The rule:** S = BTC's return from 10:00 to 15:00 (the close of the
-  09:00 hour bar to the close of the 14:00 bar). A day is strong if |S|
-  is at or above the 80th percentile of |S| over the previous 250 days
-  (trailing, no look-ahead). On a strong day with S > 0, buy at 15:00
-  (the 15:00 bar's open) and sell at 16:00 (its close). No other day
-  trades. A day missing any of the bars from 09:00 to 15:00 is skipped.
-- **Costs:** 2.5 bps a side (the taker fee) and 0.06 bps (half the
-  spread) a side: 5.1 bps a round trip. Reported: 1.5 bps a side (maker
-  entries and exits, if they filled), 0, and 10 bps a side.
-- **Measure:** the average net return a trade, t over trades (one a
-  day, so no clustering). One hour of BTC's drift is under 0.1 bps and is
-  not taken off; it is reported.
-- **Power check, before any trade is simulated.** Counts and price
-  behaviour only:
-  - **Expected effect:** +8.5 bps (the lead's strong-day figure, the
-    only one for this rule) less 5.1 bps of cost: **+3.4 bps**.
-  - **Standard error:** n is the number of trade days in 2016–2021,
-    counted from closes up to 15:00 alone; each trade's spread is the
-    standard deviation of BTC's five hourly returns from 10:00 to 15:00
-    that day (prices before the entry only; strong days are volatile
-    days), as a root mean square over the trade days; SE = that / √n.
-  - If (2.13 + 0.84) × SE is over +3.4 bps, the test stops there,
-    untested.
-- **Pass:** the average net return a trade above zero with t ≥ 2.13 over
-  2016–2021, and neither 2016–2018 nor 2019–2021 below zero at t ≤ −1.
-- **Reported:** every day with S > 0 (not only strong ones); the last
-  half-hour (15:30–16:00) from Binance.US's 30-minute bars, 2022–2026;
-  Kraken 2022 – Sep 2026 and Binance.US BTC/USDT 1-hour bars 2022 –
-  Dec 2026, both seen by the lead; shorts on strong days with S < 0,
-  which Kestrel cannot place on spot.
-
-**Seen before:** Kraken's BTC hourly bars in the 4-hour Donchian and
-the 1-hour fills of the 10-day breakout, not at these hours; the lead's
-Binance.US pairs 2022–2026. Not run: this signal before 2022.
+None planned (Dec 16 2026). A new test is written here in full, with its data, settings and pass rules, and pushed before it runs; once it has run, its results are added and it moves to [Pre-registered tests](#pre-registered-tests).
 
 ## Pre-registered tests
 
@@ -5166,6 +5104,104 @@ returns correlate at 0.64.
   together on the same days, as the [new ETFs](#rsi2-when-the-vix-is-high-on-etfs-not-yet-used-planned-and-run-dec-15-2026)
   did. No paper run.
 
+### Intraday momentum on BTC at Binance.US's fees from Jan 15 2027 (planned and run Dec 16 2026)
+
+[Intraday momentum](#intraday-momentum) found on 11 pairs' 30-minute
+bars (Binance.US, 2022–2026) that the US session so far predicts its
+last hour by +3.84 bps, and by +8.5 bps on the strongest fifth of days:
+short of the 14 bps of costs then assumed. From Jan 15 2027 Binance.US
+charges BTC pairs 0.015% maker and 0.025% taker (VIP 1), and BTC/USDT's
+quoted spread there is about a tick (mean 0.12 bps on weekdays 15:00–17:00
+New York time, Nov 6–9 2026 recordings). This tests the strong-day signal
+on BTC alone, long only, at that cost. A script screen; a pass earns a
+paper run, not money.
+
+**Family:** a follow-up of the intraday momentum lead, counted with
+[the eight-ETF test](#market-intraday-momentum-on-eight-etfs-planned-and-run-dec-12-2026)
+(two signals) that followed the same lead: three, so **one-sided
+p ≤ 0.0167** (t ≥ 2.13).
+
+**Prior:** weak. On the eight ETFs, long only from 15:30 worked in
+2018–2022 and has reversed since 2023; holding BTC at a fixed time of day
+(21:00–23:00 UTC) made at best 4 bps a day. The +8.5 bps is from a
+fifth chosen after the fact, over 11 pairs and both directions.
+
+- **Data (judged):** Kraken BTC/USD 1-hour bars from the database, bad
+  bars out, **Jan 2016 – Dec 2021**: data the lead never used. Earlier
+  bars warm up the threshold.
+- **Days:** NYSE trading days (the days SPY has a daily close on Yahoo),
+  less the early closes (the day after Thanksgiving, and Jul 3 and
+  Dec 24 when they trade). Hours are New York time, daylight saving
+  included.
+- **The rule:** S = BTC's return from 10:00 to 15:00 (the close of the
+  09:00 hour bar to the close of the 14:00 bar). A day is strong if |S|
+  is at or above the 80th percentile of |S| over the previous 250 days
+  (trailing, no look-ahead). On a strong day with S > 0, buy at 15:00
+  (the 15:00 bar's open) and sell at 16:00 (its close). No other day
+  trades. A day missing any of the bars from 09:00 to 15:00 is skipped.
+- **Costs:** 2.5 bps a side (the taker fee) and 0.06 bps (half the
+  spread) a side: 5.1 bps a round trip. Reported: 1.5 bps a side (maker
+  entries and exits, if they filled), 0, and 10 bps a side.
+- **Measure:** the average net return a trade, t over trades (one a
+  day, so no clustering). One hour of BTC's drift is under 0.1 bps and is
+  not taken off; it is reported.
+- **Power check, before any trade is simulated.** Counts and price
+  behaviour only:
+  - **Expected effect:** +8.5 bps (the lead's strong-day figure, the
+    only one for this rule) less 5.1 bps of cost: **+3.4 bps**.
+  - **Standard error:** n is the number of trade days in 2016–2021,
+    counted from closes up to 15:00 alone; each trade's spread is the
+    standard deviation of BTC's five hourly returns from 10:00 to 15:00
+    that day (prices before the entry only; strong days are volatile
+    days), as a root mean square over the trade days; SE = that / √n.
+  - If (2.13 + 0.84) × SE is over +3.4 bps, the test stops there,
+    untested.
+- **Pass:** the average net return a trade above zero with t ≥ 2.13 over
+  2016–2021, and neither 2016–2018 nor 2019–2021 below zero at t ≤ −1.
+- **Reported:** every day with S > 0 (not only strong ones); the last
+  half-hour (15:30–16:00) from Binance.US's 30-minute bars, 2022–2026;
+  Kraken 2022 – Sep 2026 and Binance.US BTC/USDT 1-hour bars 2022 –
+  Dec 2026, both seen by the lead; shorts on strong days with S < 0,
+  which Kestrel cannot place on spot.
+
+**Seen before:** Kraken's BTC hourly bars in the 4-hour Donchian and
+the 1-hour fills of the 10-day breakout, not at these hours; the lead's
+Binance.US pairs 2022–2026. Not run: this signal before 2022.
+
+**Found while running (Dec 16 2026):**
+- **The threshold warmed up late.** Kraken's BTC hourly bars before 2016
+  are mostly gappy: only 19 days in 2014 and 38 in 2015 have every bar
+  from 09:00 to 15:00, against 242–251 a year from 2016. The trailing
+  250 days were not full until late 2016, so 2016 has 1 trade day. The
+  rule was not changed; a full 2016 would add perhaps 25–30 trades and
+  lower the detectable effect by about a tenth.
+- **Strong days are volatile days:** BTC's hourly moves from 10:00 to
+  15:00 average 96 bps on all days and 168 bps on trade days, so the
+  pre-entry volatility the plan asked for matters here (1.7 times).
+- **The spread** in the Nov 2026 recordings is about a tick on BTC/USDT
+  (median 0.00 bps, mean 0.12 bps at 15:00–17:00 on weekdays), so the
+  cost is almost all fee.
+
+**Results (Dec 16 2026): stopped at the power check, untested.** The
+15:00–16:00 return was never read. Script: `power_im.py` (counts and
+prices to 15:00 only).
+
+| | 2016–2021 |
+|---|---|
+| NYSE days with every bar | 1,486 |
+| Trade days (strong, S > 0) | 147 (2016 1, 2017 52, 2018 15, 2019 23, 2020 27, 2021 29) |
+| Hourly volatility before entry, trade days | 168 bps |
+| Standard error | 13.9 bps |
+| Could detect | **41.2 bps** |
+| Expected (+8.5 less 5.1 of cost) | **+3.4 bps** |
+
+- **Twelve times short.** At this spread it would need about 21,600
+  trades; one coin gives about 30 a year. Even the lead's whole +8.5 bps
+  before any cost is a fifth of what the test could see.
+- Closed. Low fees do not rescue this signal on BTC: an hour of BTC on a
+  strong day moves about 1.7%, so a few bps of edge, if there is one,
+  cannot be found in any history BTC has. No paper run.
+
 ## Summary
 
 | Strategy | Market | Verdict |
@@ -5226,6 +5262,7 @@ returns correlate at 0.64.
 | RSI(2) when the VIX ≥ 20 on 20 iShares country funds and XLB, XLI, XLP, XLY (pre-registered, p ≤ 0.01) | Schwab daily with dividends, 2000 – Nov 2026 | Stopped at the power check, untested: it could detect 0.46% a trade against 0.25% expected, because the high-VIX entries fall on the same days and the funds move together in selloffs. Found Schwab's history subtracting some distributions as a flat amount (EWM, EWJ, XLE most) |
 | 5-minute opening-range breakout on the day's 20 stocks in play (Zarattini, Barbon and Aziz 2024; pre-registered, p ≤ 0.05) | Databento Nasdaq daily bars, every symbol, May 2018 – Nov 2026 | Stopped at the power check, untested: with the stop at 10% of the ATR, 5 bps a side costs 0.27R a trade against the paper's +0.08R (expected −0.19R; −0.03R at 2 bps). No minute data bought |
 | Connors RSI(2) on BTC and ETH, daily and 4-hour bars, each coin at its Binance.US taker cost (pre-registered, a follow-up of the RSI(2) lead, p ≤ 0.0045) | Kraken BTC/USD and ETH/USD, 2016 – Sep 2026 | Stopped at the power check, untested: ETH's 40 bps a side is more than the volatility-scaled effect, so the pooled expectation is −0.01% (daily) and −0.21% (4-hour) a trade. BTC alone would expect +0.27% against 2.3% detectable (97 trades) and +0.11% against 0.40%. Volatility before signals is no higher than usual |
+| Intraday momentum on BTC, long 15:00–16:00 New York on strong up days, at Binance.US's Jan 2027 fees (pre-registered, a follow-up of the intraday momentum lead, p ≤ 0.0167) | Kraken BTC/USD hourly, 2016–2021 | Stopped at the power check, untested: 147 trade days could detect 41 bps a trade against +3.4 bps expected (+8.5 less 5.1 bps of fees and spread); strong days move 1.7% an hour |
 
 ## Market maker (ZEC/USDT)
 
