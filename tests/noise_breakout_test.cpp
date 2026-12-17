@@ -235,6 +235,29 @@ TEST(NoiseBreakoutTest, EntersLongPlacesTheStopFromTheFillAndTrails) {
     EXPECT_EQ(context.venue.orders.size(), 3u);
 }
 
+// The ATR is kept to 8 places, so 1.5 ATRs of a true trail of exactly 4
+// came out as 4.000000005, and the trail under a 106 high as 101.999999995,
+// rounded down a whole cent to 101.99. The NQ check against the tested rule
+// found 26 such trades, stopped a minute or more late.
+TEST(NoiseBreakoutTest, AStopOnTheTickIsNotPushedATickAwayByTheAtrsRounding) {
+    FakeContext context;
+    auto p = Params();
+    p.atr_bars = 3;
+    p.trail_atr = D("1.5");
+    NoiseBreakout strategy(p);
+    strategy.OnStart(context);
+    FlatDayThenOpen(strategy, context);
+    // True ranges 1, 1 and 4: an ATR of 2, the stop 4 under 103.2.
+    Feed(strategy, context, 15, 9, 35, "103", "103.5", "99.5");
+    strategy.OnFill(context, FillOf(Side::kBuy, "103.2", "10", "order-1"));
+    ASSERT_EQ(context.venue.orders.size(), 2u);
+    EXPECT_EQ(context.venue.orders[1].stop_price, D("99.2"));
+    // True ranges 1, 4 and 3: an ATR of 2.66666667 (8/3), so 1.5 ATRs is 4.
+    Feed(strategy, context, 15, 9, 40, "105", "106", "103");
+    ASSERT_EQ(context.venue.orders.size(), 3u);
+    EXPECT_EQ(context.venue.orders[2].stop_price, D("102"));
+}
+
 TEST(NoiseBreakoutTest, EntersShortWithTheSidesSwapped) {
     FakeContext context;
     NoiseBreakout strategy(Params());

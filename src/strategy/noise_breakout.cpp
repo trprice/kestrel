@@ -33,6 +33,18 @@ std::chrono::seconds BarLength(types::Timeframe timeframe) {
     return *length;
 }
 
+// A stop worked out from an ATR, rounded to 6 places before it is rounded
+// to the tick. The ATR is good to 8 places, so a stop that should sit exactly
+// on a tick (3.5 ATR(14) is the true ranges' sum over 4, a multiple of
+// 0.0625 on NQ's 0.25 ticks) can come out a hair beyond it, and rounding away
+// from the price would then move it a whole tick.
+Decimal WithoutIndicatorNoise(const Decimal& price) {
+    constexpr int kPlaces = 6;
+    return price.Scale() > kPlaces
+               ? price.Rescale(kPlaces, types::Rounding::kNearest)
+               : price;
+}
+
 types::Symbol CheckedSymbol(const types::Symbol& symbol) {
     if (auto norm = types::NormalizeSymbol(symbol); !norm) {
         throw std::invalid_argument(norm.error().message);
@@ -439,7 +451,8 @@ void NoiseBreakout::Trail(Context& context, std::span<const types::Bar> bars,
     const auto atr = SimpleAtr(bars, mParams.atr_bars);
     if (mParams.trail_atr.Sign() > 0 && atr) {
         const Decimal market = mSide.Price(*mBest - mParams.trail_atr * *atr);
-        const Decimal rounded = mPosition.RoundStopPrice(context, market);
+        const Decimal rounded =
+            mPosition.RoundStopPrice(context, WithoutIndicatorNoise(market));
         if (market.Sign() > 0 && rounded.Sign() > 0) {
             const Decimal trail = mSide.Price(rounded);
             if (!mStop || trail > *mStop) {
@@ -470,7 +483,8 @@ void NoiseBreakout::StopFromEntry(Context& context) {
     }
     const Decimal market =
         mSide.Price(mSide.Price(paid) - mParams.atr_stop * mEntryAtr);
-    const Decimal rounded = mPosition.RoundStopPrice(context, market);
+    const Decimal rounded =
+        mPosition.RoundStopPrice(context, WithoutIndicatorNoise(market));
     if (market.Sign() <= 0 || rounded.Sign() <= 0) {
         Log(context).Warn("{} ATRs of {} from {} is no price for a stop",
                           mParams.atr_stop.ToString(), mEntryAtr.ToString(),
