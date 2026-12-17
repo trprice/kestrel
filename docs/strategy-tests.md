@@ -5476,6 +5476,34 @@ Script: `power.py`. So the test ran (`test.py`).
   video's sample, so any QQQ result before Dec 2026 is not unseen) or a
   forward test of NQ signals logged without trading.
 
+**Checked in Kestrel (Dec 17 2026): the same trades.** Kestrel's
+`noise_breakout` ([how it works](strategies/noise-breakout.md)) was
+backtested on `test.py`'s own valid days and 5-minute bars, with the
+1-minute bars driving the fills, one contract and no cost, and its trades
+paired with `test.py`'s day by day (`prep_check.py`, `compare_check.py`).
+
+| | First run | After the fix |
+|---|---|---|
+| Same side, entry minute and entry price | 1,168 of 1,168 | 1,168 of 1,168 |
+| Exit within a cent too | 1,078 | **1,104** |
+| Stopped a minute or more late | 26 | **0** |
+| Exit in the 15:55 minute at another price | 64 | 64 |
+| Missing, extra, or a second trade in a day | 0 | 0 |
+| Trades on the 78 roll-skipped days | 44 | 44 |
+
+- **One bug, fixed.** The ATR is kept to 8 places, so a stop that falls
+  exactly on a tick could come out a hair past it, and rounding away from
+  the price moved it a whole cent; a touch of the true stop then did not
+  stop the trade out. Stops from an ATR are now rounded to 6 places before
+  the tick.
+- **The 64 closing exits** fill at the 15:54 close instead of the 15:55
+  open, in the same minute: the backtest fills an order sent by the
+  session-closing hook at the last price walked, not the next bar's open.
+  It averages +0.03 points a trade, against 0.75 points of cost, and is
+  not lookahead (the price was known at 15:55), so it was left.
+- **Roll days:** `test.py` skips the roll day and the day after; Kestrel
+  does not, which matters only on futures. QQQ has no rolls.
+
 ## Summary
 
 | Strategy | Market | Verdict |
