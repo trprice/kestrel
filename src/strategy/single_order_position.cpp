@@ -85,7 +85,9 @@ Decimal SingleOrderPosition::RoundStopPrice(Context& context,
     }
     auto info = context.SymbolInfo(mSymbol);
     if (info && info->tick_size.Sign() > 0) {
-        return price.RoundToIncrement(info->tick_size, Rounding::kDown)
+        return price
+            .RoundToIncrement(info->tick_size,
+                              mSide.Short() ? Rounding::kUp : Rounding::kDown)
             .Normalized();
     }
     return price.Normalized();
@@ -98,11 +100,12 @@ types::Result<Decimal> SingleOrderPosition::VenueHeld(Context& context) const {
     }
     for (const auto& position : *positions) {
         if (MatchesSymbol(position.symbol)) {
-            return std::max(position.quantity, Decimal());
+            return std::max(mSide.Price(position.quantity), Decimal());
         }
     }
     // A spot venue reports balances, not positions: what is held is the
-    // base asset's total (a stop's locked part included).
+    // base asset's total (a stop's locked part included); a short shows as
+    // a negative total.
     const auto parts = types::SplitSymbol(mNormSymbol);
     if (!parts || !parts->quote.has_value()) {
         return Decimal();
@@ -113,7 +116,7 @@ types::Result<Decimal> SingleOrderPosition::VenueHeld(Context& context) const {
     }
     for (const auto& balance : *balances) {
         if (balance.asset == parts->base) {
-            return std::max(balance.total, Decimal());
+            return std::max(mSide.Price(balance.total), Decimal());
         }
     }
     return Decimal();
@@ -123,30 +126,93 @@ types::Result<Decimal> SingleOrderPosition::VenueHeld(Context& context) const {
 // Market orders
 // ---------------------------------------------------------------------------
 
-bool SingleOrderPosition::Buy(Context& context, const Decimal& requested) {
+const char* SingleOrderPosition::Verb(Side side) const {
+    if (side == Side::kBuy) {
+        return mSide.Short() ? "sell short" : "buy";
+    }
+    return mSide.Short() ? "buy to cover" : "sell";
+}
+
+bool SingleOrderPosition::Enter(Context& context, const TradeSide& side,
+                                const Decimal& requested) {
     if (Busy()) {
         return false;
     }
+    if (side.Short() && mBudget.Allocation().Sign() > 0) {
+        Log(context).Error(
+            "cannot go short with a budget allocation; no entry");
+        return false;
+    }
+    if (side.Short() != mSide.Short()) {
+        if (mOpen || mStop || !mPendingCancels.empty() ||
+            SellableQuantity(context, mHeld).Sign() > 0) {
+            Log(context).Warn("still {} {}; cannot go {}", mSide.Name(),
+                              mHeld.ToString(), side.Name());
+            return false;
+        }
+        SwitchSide(context, side);
+    }
     const Decimal quantity = RoundDownToLot(context, mSymbol, requested);
     if (quantity.Sign() <= 0) {
-        Log(context).Warn("quantity {} is under one lot; no buy",
-                          requested.ToString());
+        Log(context).Warn("quantity {} is under one lot; no {}",
+                          requested.ToString(), Verb(Side::kBuy));
         return false;
     }
     const Decimal prev_last_buy = mLastBuyQuantity;
     mLastBuyQuantity = quantity;
     const bool placed = Place(context, Side::kBuy, quantity);
-    if (!placed && !mOrder && !mLong) {
+    if (!placed && !mOrder && !mOpen) {
         mLastBuyQuantity = prev_last_buy;
     }
     return placed;
 }
 
+void SingleOrderPosition::SwitchSide(Context& context, const TradeSide& side) {
+    // Dust left from the side before (under a lot or the minimum notional)
+    // cannot be traded either way: it is left uncounted rather than block
+    // the new side for good.
+    if (!mHeld.IsZero()) {
+        Log(context).Warn("leaving {} {} dust uncounted to go {}",
+                          mHeld.ToString(), mSide.Name(), side.Name());
+        mHeld = Decimal();
+    }
+    // The old side's orders are remembered as such, so that a late fill or
+    // update of one is not read in the new side's terms.
+    for (const std::string* id : {mLastOrder ? &mLastOrder->id : nullptr,
+                                  &mLastStopId, &mBookedStopId}) {
+        if (id && !id->empty() && !IsOtherSideId(*id)) {
+            mOtherSideIds.push_back(*id);
+        }
+    }
+    constexpr std::size_t kKeptIds = 16;
+    if (mOtherSideIds.size() > kKeptIds) {
+        mOtherSideIds.erase(mOtherSideIds.begin(),
+                            mOtherSideIds.end() - kKeptIds);
+    }
+    mLastOrder.reset();
+    mLastStopId.clear();
+    mLastStopFilled = Decimal();
+    mBookedStopId.clear();
+    mCountedStopFill = Decimal();
+    mSide = side;
+}
+
 bool SingleOrderPosition::Sell(Context& context) {
+    if (mOpen && mSide.Short()) {
+        Log(context).Warn(
+            "Sell called while short {}; nothing sent (Close "
+            "buys to cover)",
+            mHeld.ToString());
+        return false;
+    }
+    return Close(context);
+}
+
+bool SingleOrderPosition::Close(Context& context) {
     if (mOrder) {
         return false;
     }
-    if (mLong && context.Venue().ClosingPosition(mSymbol)) {
+    if (mOpen && context.Venue().ClosingPosition(mSymbol)) {
         mRetrySell = true;
         return false;
     }
@@ -163,8 +229,8 @@ bool SingleOrderPosition::Sell(Context& context) {
     if (!stop_cleared) {
         // The sell is still wanted. If the stop turned out to be filling,
         // it follows once the stop has settled (SettleClosingStop);
-        // otherwise the strategy asks again (RetrySell).
-        if (mLong && !mOrder) {
+        // otherwise the strategy asks again (RetryClose).
+        if (mOpen && !mOrder) {
             if (mStop && mStop->closing) {
                 mSellAfterStop = true;
             } else {
@@ -173,7 +239,7 @@ bool SingleOrderPosition::Sell(Context& context) {
         }
         return false;
     }
-    if (!mLong) {
+    if (!mOpen) {
         // The stop sold it all while it was being cancelled.
         mRetrySell = false;
         return false;
@@ -183,25 +249,26 @@ bool SingleOrderPosition::Sell(Context& context) {
     const Decimal quantity =
         SellableQuantity(context, mHeld.Sign() > 0 ? mHeld : mLastBuyQuantity);
     if (quantity.Sign() <= 0) {
-        Log(context).Warn("{} is too little to sell; flat", mHeld.ToString());
+        Log(context).Warn("{} is too little to {}; flat", mHeld.ToString(),
+                          Verb(Side::kSell));
         Exit(context);
         return false;
     }
-    if (Place(context, Side::kSell, quantity) || mOrder || !mLong) {
+    if (Place(context, Side::kSell, quantity) || mOrder || !mOpen) {
         if (!mOrder) {
             // Done inside the call: all sold, or closed there with some
             // still held, and Finish has asked for the retry.
-            return !mLong;
+            return !mOpen;
         }
         mRetrySell = false;
         return !mOrder->unanswered;
     }
-    if (mLong && context.Venue().ClosingPosition(mSymbol)) {
+    if (mOpen && context.Venue().ClosingPosition(mSymbol)) {
         mRetrySell = true;
         return false;
     }
     // Refused, and the stop is gone: put it back.
-    if (mLong && mStopPrice.Sign() > 0) {
+    if (mOpen && mStopPrice.Sign() > 0) {
         SyncStop(context);
     }
     return false;
@@ -209,7 +276,7 @@ bool SingleOrderPosition::Sell(Context& context) {
 
 bool SingleOrderPosition::Place(Context& context, Side side,
                                 const Decimal& quantity) {
-    if (side == Side::kBuy && !mLong) {
+    if (side == Side::kBuy && !mOpen) {
         mEntryCost = mEntryFilled = mEntryPrice = Decimal();
     }
     // Tracked before it is sent: a venue that fills inside PlaceOrder
@@ -217,18 +284,18 @@ bool SingleOrderPosition::Place(Context& context, Side side,
     mOrder = Order{"", "", side, quantity, quantity, {}, false, false, true};
     types::OrderRequest request;
     request.symbol = mSymbol;
-    request.side = side;
+    request.side = ToVenue(side);
     request.type = OrderType::kMarket;
     request.quantity = quantity;
-    const auto sub = SubmitOrder(context, request, types::ToString(side));
+    const auto sub = SubmitOrder(context, request, Verb(side));
     if (!mOrder || !mOrder->submitting) {
         // It filled and finished inside the call (or another order took its
         // place there).
         if (sub.ack) {
-            Log(context).Info("{} {} (order {})", types::ToString(side),
+            Log(context).Info("{} {} (order {})", Verb(side),
                               quantity.ToString(), sub.ack->order_id);
         }
-        return sub.ack.has_value() || (side == Side::kBuy ? mLong : !mLong);
+        return sub.ack.has_value() || (side == Side::kBuy ? mOpen : !mOpen);
     }
     mOrder->submitting = false;
     mOrder->client_id = sub.client_order_id;
@@ -248,7 +315,7 @@ bool SingleOrderPosition::Place(Context& context, Side side,
         mOrder->unanswered = mOrder->id.empty();
         Log(context).Warn(
             "{} {} got no answer; waiting for the venue before sending another",
-            types::ToString(side), quantity.ToString());
+            Verb(side), quantity.ToString());
         return false;
     }
     if (!mOrder->id.empty() && mOrder->id != sub.ack->order_id) {
@@ -259,12 +326,12 @@ bool SingleOrderPosition::Place(Context& context, Side side,
         mOrder->closed = false;
     }
     mOrder->id = sub.ack->order_id;
-    Log(context).Info("{} {} (order {})", types::ToString(side),
-                      quantity.ToString(), sub.ack->order_id);
+    Log(context).Info("{} {} (order {})", Verb(side), quantity.ToString(),
+                      sub.ack->order_id);
     return true;
 }
 
-SingleOrderPosition::Change SingleOrderPosition::FinishIncompleteBuy(
+SingleOrderPosition::Change SingleOrderPosition::FinishIncompleteEntry(
     Context& context) {
     if (!mOrder || mOrder->side != Side::kBuy || mOrder->filled.Sign() <= 0 ||
         mHeld.Sign() <= 0) {
@@ -284,16 +351,17 @@ SingleOrderPosition::Change SingleOrderPosition::Finish(Context& context) {
         mLastOrder = order;
     }
     if (order.side == Side::kBuy) {
-        if ((order.filled.Sign() <= 0 || mHeld.Sign() <= 0) && !mLong) {
+        if ((order.filled.Sign() <= 0 || mHeld.Sign() <= 0) && !mOpen) {
             mEntryCost = mEntryFilled = mEntryPrice = Decimal();
             return Change::kNone;  // nothing bought
         }
         if (order.closed && order.filled.Sign() > 0 &&
             order.filled < order.requested) {
-            Log(context).Warn("bought {} of {}", order.filled.ToString(),
+            Log(context).Warn("{}: {} of {}", Verb(Side::kBuy),
+                              order.filled.ToString(),
                               order.requested.ToString());
         }
-        const bool entered = !std::exchange(mLong, true);
+        const bool entered = !std::exchange(mOpen, true);
         if (entered) {
             mRetrySell = false;
             mSellAfterStop = false;
@@ -306,7 +374,7 @@ SingleOrderPosition::Change SingleOrderPosition::Finish(Context& context) {
     if (order.unanswered && order.filled.Sign() <= 0) {
         if (auto held = VenueHeld(context);
             held && SellableQuantity(context, *held).Sign() <= 0) {
-            if (mHeld.Sign() > 0) {
+            if (mHeld.Sign() > 0 && Budgeted()) {
                 const Decimal mark =
                     mLastPrice.Sign() > 0 ? mLastPrice : mEntryPrice;
                 mBudget.NoteFallbackExit(mHeld, mark);
@@ -316,18 +384,19 @@ SingleOrderPosition::Change SingleOrderPosition::Finish(Context& context) {
     }
     // Nothing left to sell, or the position went flat while this sell was
     // working (another order's sell): there is no sell to retry.
-    if (!mLong || SellableQuantity(context, mHeld).Sign() <= 0) {
+    if (!mOpen || SellableQuantity(context, mHeld).Sign() <= 0) {
         return Exit(context);
     }
-    Log(context).Warn("sold {} of {}; still holds {}", order.filled.ToString(),
-                      order.requested.ToString(), mHeld.ToString());
+    Log(context).Warn("{}: {} of {}; still {} {}", Verb(Side::kSell),
+                      order.filled.ToString(), order.requested.ToString(),
+                      mSide.Name(), mHeld.ToString());
     // Still long: the strategy sells again, and the stop goes back meanwhile.
     mRetrySell = true;
     return SyncStopThen(context, Change::kNone);
 }
 
 SingleOrderPosition::Change SingleOrderPosition::Exit(Context& context) {
-    const bool was_long = std::exchange(mLong, false);
+    const bool was_long = std::exchange(mOpen, false);
     // What is left stays counted in mHeld and goes with the next exit: dust
     // (under a lot, from a fee in the coin), or more after another order
     // sold part of the position.
@@ -359,7 +428,7 @@ void SingleOrderPosition::NoteEntryFill(const Decimal& quantity,
 bool SingleOrderPosition::IsOtherId(const std::string& order_id) const {
     return !order_id.empty() &&
            ((mStop && order_id == mStop->id) || order_id == mLastStopId ||
-            order_id == mBookedStopId ||
+            IsOtherSideId(order_id) || order_id == mBookedStopId ||
             (mLastOrder && order_id == mLastOrder->id) ||
             std::ranges::contains(mPendingCancels, order_id));
 }
@@ -391,7 +460,7 @@ void SingleOrderPosition::SetStop(Context& context, const Decimal& stop_price) {
         // A resting stop is at the old price.
         mStopDirty = (mStop && !mStop->closing) || mStopDirty;
     }
-    if (mLong) {
+    if (mOpen) {
         SyncStop(context);
     }
 }
@@ -402,9 +471,9 @@ void SingleOrderPosition::SyncStop(Context& context) {
     // between states, or an order that may be an unanswered stop is still
     // being cleared up. ReconcileOpenOrders can itself find the position
     // sold or a stop filling, hence the second look.
-    if (!mLong || mStopPrice.Sign() <= 0 || mOrder || StopBusy() ||
+    if (!mOpen || mStopPrice.Sign() <= 0 || mOrder || StopBusy() ||
         !mPendingCancels.empty() || !ReconcileOpenOrders(context, false) ||
-        !mLong || StopBusy()) {
+        !mOpen || StopBusy()) {
         return;
     }
     if (context.Venue().ClosingPosition(mSymbol)) {
@@ -417,10 +486,10 @@ void SingleOrderPosition::SyncStop(Context& context) {
     // market closed it is left as it is, to be replaced at the open.
     if (mStop && mStopDirty && context.MarketOpen()) {
         const bool cancelled = CancelActiveStop(context);
-        if (!cancelled || !mLong || mOrder || StopBusy()) {
+        if (!cancelled || !mOpen || mOrder || StopBusy()) {
             // The cancel failed, or the stop had filled: if it is filling,
             // the new one follows once it has settled.
-            if (mLong && mStop && mStop->closing) {
+            if (mOpen && mStop && mStop->closing) {
                 mStop->replace = true;
             }
             return;
@@ -446,7 +515,7 @@ void SingleOrderPosition::PlaceStop(Context& context, const Decimal& quantity) {
     mStop = Stop{"", quantity, {}, false, false, false, true, 0};
     types::OrderRequest request;
     request.symbol = mSymbol;
-    request.side = Side::kSell;
+    request.side = ToVenue(Side::kSell);
     request.type = OrderType::kStop;
     request.quantity = quantity;
     request.stop_price = mStopPrice;
@@ -456,7 +525,7 @@ void SingleOrderPosition::PlaceStop(Context& context, const Decimal& quantity) {
     // the position went flat, the stop was removed, or this stop was settled
     // or forgotten there. Then a stop that did get placed is cancelled, and
     // one that may have been is looked for later.
-    if (!mLong || !mStop || !mStop->submitting || mStopPrice.Sign() <= 0) {
+    if (!mOpen || !mStop || !mStop->submitting || mStopPrice.Sign() <= 0) {
         if (ack && types::IsActive(ack->state) &&
             ack->order_id != mLastStopId) {
             QueueCancel(ack->order_id);
@@ -547,7 +616,7 @@ bool SingleOrderPosition::CancelActiveStop(Context& context) {
                            result.error().ToString());
         return false;
     }
-    if (result && *result == trading::CancelOutcome::kAlreadyFilled && mLong &&
+    if (result && *result == trading::CancelOutcome::kAlreadyFilled && mOpen &&
         (mStop->qty.IsZero() || mStop->filled < mStop->qty)) {
         // It has filled, and its fills are still to come: wait for them.
         mStop->closing = true;
@@ -578,7 +647,7 @@ void SingleOrderPosition::RetryPendingCancels(Context& context) {
                               result.error().ToString());
             QueueCancel(id);
         } else if (result &&
-                   *result == trading::CancelOutcome::kAlreadyFilled && mLong &&
+                   *result == trading::CancelOutcome::kAlreadyFilled && mOpen &&
                    !mStop) {
             // It filled before the cancel got there: its fills are still to
             // be counted, and its size is not known.
@@ -598,11 +667,11 @@ SingleOrderPosition::Change SingleOrderPosition::SettleClosingStop(
     // It sold only part. A sell that waited on it goes out now, or is left
     // for the strategy to retry if it cannot. Otherwise a new stop covers
     // what is left, if one is to be placed (`replace`) and no sell is owed.
-    if (!mLong || mOrder || (sell_now && !context.MarketOpen())) {
-        mRetrySell = mRetrySell || (sell_now && mLong);
+    if (!mOpen || mOrder || (sell_now && !context.MarketOpen())) {
+        mRetrySell = mRetrySell || (sell_now && mOpen);
     } else if (sell_now) {
-        Sell(context);
-        if (!mLong) {
+        Close(context);
+        if (!mOpen) {
             return Change::kExited;  // sold inside the call
         }
     } else if (!mRetrySell && replace) {
@@ -621,7 +690,7 @@ SingleOrderPosition::Change SingleOrderPosition::Tick(Context& context) {
     }
     if (!mOrder && !StopBusy() && mPendingCancels.empty()) {
         if (ReconcileOpenOrders(context, false) && mDeferredStop &&
-            !mRetrySell && mLong && mStopPrice.Sign() > 0 &&
+            !mRetrySell && mOpen && mStopPrice.Sign() > 0 &&
             context.MarketOpen() && !context.Venue().ClosingPosition(mSymbol)) {
             mDeferredStop = false;
             return SyncStopThen(context, Change::kNone);
@@ -648,10 +717,10 @@ SingleOrderPosition::Change SingleOrderPosition::SettleOverdueStop(
         if (!mStop || !mStop->closing || mStop->id != id) {
             return Change::kNone;  // settled inside the call
         }
-        if (status && status->side != Side::kSell) {
+        if (status && FromVenue(status->side) != Side::kSell) {
             // Not a stop of this position after all.
             mStop.reset();
-            if (std::exchange(mSellAfterStop, false) && mLong) {
+            if (std::exchange(mSellAfterStop, false) && mOpen) {
                 mRetrySell = true;
             }
             return Change::kNone;
@@ -661,7 +730,7 @@ SingleOrderPosition::Change SingleOrderPosition::SettleOverdueStop(
             context.TrackOrder(*status);
             mStop = Stop{status->order_id, status->quantity, mStop->filled};
             mStopDirty = status->stop_price != mStopPrice;
-            if (std::exchange(mSellAfterStop, false) && mLong) {
+            if (std::exchange(mSellAfterStop, false) && mOpen) {
                 mRetrySell = true;
             }
             return Change::kNone;
@@ -689,7 +758,7 @@ SingleOrderPosition::Change SingleOrderPosition::SettleOverdueStop(
                 mHeld = std::max(mHeld - unseen, Decimal());
                 mStop->filled += unseen;
                 NoteCountedStopFill(id, unseen);
-                if (credited.Sign() > 0) {
+                if (credited.Sign() > 0 && Budgeted()) {
                     mBudget.NoteCountedSell(id, credited, est_price);
                 }
             }
@@ -713,11 +782,13 @@ SingleOrderPosition::Change SingleOrderPosition::SettleOverdueStop(
     // is not taken for fills still to come (see OnStopUpdate).
     const Decimal sold = mHeld - left;
     if (sold.Sign() > 0) {
+        NoteCountedStopFill(mStop->id, sold);
+    }
+    if (sold.Sign() > 0 && Budgeted()) {
         const Decimal fallback_mark =
             mLastPrice.Sign() > 0 ? mLastPrice : mEntryPrice;
         const Decimal est_price =
             mStopPrice.Sign() > 0 ? mStopPrice : fallback_mark;
-        NoteCountedStopFill(mStop->id, sold);
         mBudget.NoteCountedSell(mStop->id, sold, est_price);
     }
     mStop->filled += sold;
@@ -731,7 +802,9 @@ SingleOrderPosition::Change SingleOrderPosition::SettleOverdueStop(
 
 bool SingleOrderPosition::Restore(Context& context, const Decimal& saved_held,
                                   const Decimal& entry_price,
-                                  const Decimal& stop_price) {
+                                  const Decimal& stop_price, bool is_short) {
+    // The side first: what the venue holds is read on it.
+    mSide.SetShort(is_short);
     auto venue_held = VenueHeld(context);
     if (!venue_held) {
         Log(context).Error("cannot read holdings ({}); not trading",
@@ -750,21 +823,23 @@ bool SingleOrderPosition::Restore(Context& context, const Decimal& saved_held,
     const Decimal held = std::min(saved_held, *venue_held);
     if (SellableQuantity(context, held, entry_price).Sign() > 0) {
         mHeld = mAdopted = held;
-        mLong = true;
+        mOpen = true;
         mEntryPrice = entry_price;
         mEntryCost = held * entry_price;
         mEntryFilled = entry_price.Sign() > 0 ? held : Decimal();
         mStopPrice = RoundStopPrice(context, stop_price);
-        mBudget.NoteAdopted(held, entry_price);
+        if (Budgeted()) {
+            mBudget.NoteAdopted(held, entry_price);
+        }
     }
     if (!ReconcileOpenOrders(context, true)) {
         reset();
         return false;
     }
-    if (mLong) {
+    if (mOpen) {
         SyncStop(context);
     } else {
-        Log(context).Info("saved {} not on venue; flat",
+        Log(context).Info("saved {} {} not on venue; flat", mSide.Name(),
                           saved_held.Normalized().ToString());
     }
     return true;
@@ -776,7 +851,7 @@ bool SingleOrderPosition::ReconcileOpenOrders(Context& context, bool startup) {
     }
     if (!startup && context.Venue().ClosingPosition(mSymbol)) {
         // Looked for again, and the stop put right, once the close is over.
-        mDeferredStop = mLong;
+        mDeferredStop = mOpen;
         return false;
     }
     auto open = context.Venue().GetOpenOrders();
@@ -787,8 +862,9 @@ bool SingleOrderPosition::ReconcileOpenOrders(Context& context, bool startup) {
     }
     // Kestrel owns the orders on its symbols (docs/running.md). At startup
     // every active order on this one is from before the restart; later, an
-    // active sell this position does not know is the stop whose placement
-    // got no answer.
+    // active order on the closing side (a sell for a long, a buy for a
+    // short) this position does not know is the stop whose placement got no
+    // answer.
     std::vector<const types::OrderStatus*> strays;
     for (const auto& order : *open) {
         if (!MatchesSymbol(order.symbol) || !types::IsActive(order.state)) {
@@ -798,7 +874,7 @@ bool SingleOrderPosition::ReconcileOpenOrders(Context& context, bool startup) {
             (mStop && order.order_id == mStop->id) ||
             (mOrder && order.order_id == mOrder->id) ||
             std::ranges::contains(mPendingCancels, order.order_id);
-        if (startup || (order.side == Side::kSell && !known)) {
+        if (startup || (FromVenue(order.side) == Side::kSell && !known)) {
             strays.push_back(&order);
         }
     }
@@ -810,10 +886,10 @@ bool SingleOrderPosition::ReconcileOpenOrders(Context& context, bool startup) {
     // A single sell-stop for what is held, while a stop is wanted, is the
     // position's own: adopt it.
     const Decimal quantity =
-        mLong ? SellableQuantity(context, mHeld) : Decimal();
-    if (mLong && mStopPrice.Sign() > 0 && strays.size() == 1 &&
-        strays[0]->side == Side::kSell && strays[0]->type == OrderType::kStop &&
-        quantity.Sign() > 0) {
+        mOpen ? SellableQuantity(context, mHeld) : Decimal();
+    if (mOpen && mStopPrice.Sign() > 0 && strays.size() == 1 &&
+        FromVenue(strays[0]->side) == Side::kSell &&
+        strays[0]->type == OrderType::kStop && quantity.Sign() > 0) {
         const auto& stop = *strays[0];
         const Decimal remaining = stop.quantity - stop.filled_quantity;
         // At startup what it has filled is already off the saved holding,
@@ -842,7 +918,7 @@ bool SingleOrderPosition::ReconcileOpenOrders(Context& context, bool startup) {
     }
     // The rest are cancelled; not for a closed market, though, where the
     // position would be left with no stop until the open.
-    if (!startup && mLong && !context.MarketOpen()) {
+    if (!startup && mOpen && !context.MarketOpen()) {
         return false;
     }
     bool sold_out = false;
@@ -850,22 +926,22 @@ bool SingleOrderPosition::ReconcileOpenOrders(Context& context, bool startup) {
         const auto result = context.Venue().CancelOrder(order->order_id);
         if (!result &&
             result.error().category != types::ErrorCategory::kNotFound) {
-            if (mLong) {
+            if (mOpen) {
                 Log(context).Warn("cannot cancel {}", order->order_id);
             }
             QueueCancel(order->order_id);
-        } else if (order->side == Side::kSell && result &&
+        } else if (FromVenue(order->side) == Side::kSell && result &&
                    *result == trading::CancelOutcome::kAlreadyFilled) {
             // A sell that filled before the cancel got there: at startup the
             // venue's holding says whether it sold everything; if not, it is
             // waited on as a closing stop so that its fills are counted.
             context.TrackOrder(*order);
-            if (startup && mLong) {
+            if (startup && mOpen) {
                 auto venue_held = VenueHeld(context);
                 sold_out = venue_held &&
                            SellableQuantity(context, *venue_held).Sign() <= 0;
             }
-            if (!sold_out && mLong && !mStop) {
+            if (!sold_out && mOpen && !mStop) {
                 mStop =
                     Stop{order->order_id, order->quantity,
                          startup ? order->filled_quantity : Decimal(), true};
@@ -886,10 +962,21 @@ bool SingleOrderPosition::ReconcileOpenOrders(Context& context, bool startup) {
 // ---------------------------------------------------------------------------
 
 SingleOrderPosition::Change SingleOrderPosition::OnFill(
-    Context& context, const types::Fill& fill) {
-    if (!MatchesSymbol(fill.symbol)) {
+    Context& context, const types::Fill& venue_fill) {
+    if (!MatchesSymbol(venue_fill.symbol)) {
         return Change::kNone;
     }
+    if (IsOtherSideId(venue_fill.order_id)) {
+        Log(context).Error(
+            "late fill of order {} from before going {} ({} {} at {}); not "
+            "counted",
+            venue_fill.order_id, mSide.Name(), types::ToString(venue_fill.side),
+            venue_fill.quantity.ToString(), venue_fill.price.ToString());
+        return Change::kNone;
+    }
+    // In long terms: for a short, a sell is the entry and a buy the exit.
+    types::Fill fill = venue_fill;
+    fill.side = FromVenue(venue_fill.side);
     if (fill.price.Sign() <= 0 || fill.quantity.Sign() < 0 ||
         fill.fee.Sign() < 0) {
         Log(context).Error(
@@ -930,11 +1017,10 @@ SingleOrderPosition::Change SingleOrderPosition::OnFill(
     }
     NoteReferencePrice(fill.price);
     const Decimal raw_quantity = quantity;
-    const Decimal total_quote_fee =
-        (!mBudget.QuoteAsset().empty() &&
-         fill.fee_asset == mBudget.QuoteAsset())
-            ? fill.fee
-            : Decimal();
+    const Decimal total_quote_fee = (!mBudget.QuoteAsset().empty() &&
+                                     fill.fee_asset == mBudget.QuoteAsset())
+                                        ? fill.fee
+                                        : Decimal();
     Decimal remaining_quote_fee = total_quote_fee;
     // A fill of a stop already settled by the venue's word (see
     // SettleOverdueStop): what was counted then is not counted again.
@@ -948,7 +1034,10 @@ SingleOrderPosition::Change SingleOrderPosition::OnFill(
                                   Rounding::kNearest);
         remaining_quote_fee =
             std::max(Decimal(), remaining_quote_fee - skip_fee);
-        mBudget.ReconcileCountedSell(fill.order_id, skip, fill.price, skip_fee);
+        if (Budgeted()) {
+            mBudget.ReconcileCountedSell(fill.order_id, skip, fill.price,
+                                         skip_fee);
+        }
         quantity -= skip;
         mCountedStopFill -= skip;
         if (mCountedStopFill.Sign() <= 0) {
@@ -959,12 +1048,17 @@ SingleOrderPosition::Change SingleOrderPosition::OnFill(
         }
     }
     if (fill.side == Side::kBuy) {
-        mBudget.NoteBuy(quantity, fill.price, remaining_quote_fee);
-        mHeld += ReceivedOnBuy(fill, mBaseAsset, quantity);
+        if (Budgeted()) {
+            mBudget.NoteBuy(quantity, fill.price, remaining_quote_fee);
+        }
+        // A fee in the coin is off what a long receives; a short's sale owes
+        // what it sold.
+        mHeld += mSide.Short() ? quantity
+                               : ReceivedOnBuy(fill, mBaseAsset, quantity);
         NoteEntryFill(quantity, fill.price);
     } else {
         const Decimal credited = std::min(quantity, mHeld);
-        if (credited.Sign() > 0) {
+        if (credited.Sign() > 0 && Budgeted()) {
             const Decimal sell_fee =
                 credited >= quantity
                     ? remaining_quote_fee
@@ -1000,7 +1094,7 @@ SingleOrderPosition::Change SingleOrderPosition::OnFill(
         }
     }
     if (fill.side == Side::kBuy) {
-        const bool entered = !std::exchange(mLong, true);
+        const bool entered = !std::exchange(mOpen, true);
         if (entered) {
             mRetrySell = false;
             mSellAfterStop = false;
@@ -1037,7 +1131,7 @@ SingleOrderPosition::Change SingleOrderPosition::OnOtherSellFill(
     if (SellableQuantity(context, mHeld, fill.price).Sign() <= 0) {
         // While an entry buy is still filling, keep its price paid so far for
         // the remaining buy fills rather than wiping entry state prematurely.
-        if (!mLong && mOrder && mOrder->side == Side::kBuy) {
+        if (!mOpen && mOrder && mOrder->side == Side::kBuy) {
             return Change::kNone;
         }
         // Nothing left to sell: flat. A stop that is done is forgotten here
@@ -1053,7 +1147,7 @@ SingleOrderPosition::Change SingleOrderPosition::OnOtherSellFill(
         return SettleClosingStop(context, false);  // its last fill
     }
     // Still sellable: stay long in what is left, and re-size any resting stop.
-    if (mLong && !of_stop && mStop && !mStop->closing) {
+    if (mOpen && !of_stop && mStop && !mStop->closing) {
         mStopDirty = true;
         return SyncStopThen(context, Change::kNone);
     }
@@ -1062,18 +1156,24 @@ SingleOrderPosition::Change SingleOrderPosition::OnOtherSellFill(
 
 SingleOrderPosition::Change SingleOrderPosition::SyncStopThen(Context& context,
                                                               Change change) {
-    const bool was_long = mLong;
+    const bool was_long = mOpen;
     SyncStop(context);
     // A stop placed with the price already through it can fill inside the
     // call and end the position there.
-    if (was_long && !mLong && change == Change::kNone) {
+    if (was_long && !mOpen && change == Change::kNone) {
         return Change::kExited;
     }
     return change;
 }
 
 SingleOrderPosition::Change SingleOrderPosition::OnOrderUpdate(
-    Context& context, const types::OrderStatus& status) {
+    Context& context, const types::OrderStatus& venue_status) {
+    if (IsOtherSideId(venue_status.order_id)) {
+        return Change::kNone;  // an order from before the side changed
+    }
+    // In long terms, as for fills; the venue's own is what is tracked.
+    types::OrderStatus status = venue_status;
+    status.side = FromVenue(venue_status.side);
     // Is it the working order's? While that order's id is not known, an
     // update for a market order on its side is taken as its own.
     bool of_order = false;
@@ -1088,10 +1188,10 @@ SingleOrderPosition::Change SingleOrderPosition::OnOrderUpdate(
             mOrder->id = status.order_id;
             if (std::exchange(mOrder->unanswered, false)) {
                 Log(context).Info("adopted unanswered {} order {} ({})",
-                                  types::ToString(mOrder->side), mOrder->id,
+                                  Verb(mOrder->side), mOrder->id,
                                   types::ToString(status.state));
                 if (types::IsActive(status.state)) {
-                    context.TrackOrder(status);
+                    context.TrackOrder(venue_status);
                 }
             }
             if (types::IsActive(status.state)) {
@@ -1155,7 +1255,7 @@ SingleOrderPosition::Change SingleOrderPosition::OnStopUpdate(
 
     // The stop already forgotten (cancelled, as far as was known) turns out
     // to have filled more than was counted: wait for those fills.
-    if (!mStop && mLong && !mLastStopId.empty() &&
+    if (!mStop && mOpen && !mLastStopId.empty() &&
         status.order_id == mLastStopId &&
         status.filled_quantity > mLastStopFilled) {
         mStop = Stop{mLastStopId,     status.filled_quantity,
@@ -1206,7 +1306,7 @@ SingleOrderPosition::Change SingleOrderPosition::OnStopUpdate(
         return Change::kNone;
     }
     mStopDirty = false;
-    if (mLong && !mOrder && mStopPrice.Sign() > 0) {
+    if (mOpen && !mOrder && mStopPrice.Sign() > 0) {
         if (!can_replace) {
             Log(context).Error("protective stop {} rejected", status.order_id);
         } else if (context.Venue().ClosingPosition(mSymbol)) {

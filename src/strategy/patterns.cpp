@@ -4,6 +4,7 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <functional>
 #include <limits>
 #include <vector>
 
@@ -710,9 +711,8 @@ Decimal RatioPercent(const Decimal& num, const Decimal& den,
     for (int s = 0; s < scale; ++s) {
         factor *= 10;  // at most 10^17 for scale <= 15
     }
-    constexpr i128 kMaxProduct =
-        static_cast<i128>(1'000'000'000'000'000'000) *
-        1'000'000'000'000'000'000;  // 10^36
+    constexpr i128 kMaxProduct = static_cast<i128>(1'000'000'000'000'000'000) *
+                                 1'000'000'000'000'000'000;  // 10^36
     const i128 limit = kMaxProduct / factor;
     while ((a >= limit || b >= limit) && b >= 10) {
         a /= 10;
@@ -818,8 +818,7 @@ constexpr std::array<u128, 39> MakePow10U() {
 constexpr auto kPow10U = MakePow10U();
 
 u128 AbsU128(i128 value) {
-    return value < 0 ? ~static_cast<u128>(value) + 1
-                     : static_cast<u128>(value);
+    return value < 0 ? ~static_cast<u128>(value) + 1 : static_cast<u128>(value);
 }
 
 // Rounds `num / den` (den > 0) to nearest, ties away from zero, without
@@ -886,8 +885,8 @@ struct UInt {
     void AddU128(u128 add) {
         u128 carry = add;
         for (std::size_t i = 0; i < N && carry > 0; ++i) {
-            const u128 sum = static_cast<u128>(limbs[i]) +
-                             static_cast<std::uint64_t>(carry);
+            const u128 sum =
+                static_cast<u128>(limbs[i]) + static_cast<std::uint64_t>(carry);
             limbs[i] = static_cast<std::uint64_t>(sum);
             carry = (carry >> 64) + (sum >> 64);
         }
@@ -1066,6 +1065,143 @@ std::optional<Decimal> Atr(std::span<const types::Bar> bars, std::size_t period,
     return Out(Smoothed(ranges, period, WilderAlpha(period)).back());
 }
 
+std::optional<Decimal> SimpleAtr(std::span<const types::Bar> bars,
+                                 std::size_t period, std::size_t back) {
+    if (period == 0 || !Holds(bars, period + 1, back)) {
+        return std::nullopt;
+    }
+    const auto window = Window(bars, back).last(period + 1);
+    Decimal sum;
+    for (std::size_t i = 1; i < window.size(); ++i) {
+        sum += TrueRange(window[i], window[i - 1].close);
+    }
+    return Out(Decimal::Divide(sum, Count(period), Decimal::kMaxScale - 4,
+                               Rounding::kNearest));
+}
+
+std::optional<Decimal> EfficiencyRatio(std::span<const types::Bar> bars,
+                                       std::size_t period, std::size_t back) {
+    if (period == 0 || !Holds(bars, period + 1, back)) {
+        return std::nullopt;
+    }
+    const auto window = Window(bars, back).last(period + 1);
+    Decimal path;
+    for (std::size_t i = 1; i < window.size(); ++i) {
+        path += (window[i].close - window[i - 1].close).Abs();
+    }
+    if (path.IsZero()) {
+        return Decimal();
+    }
+    const Decimal net = (window.back().close - window.front().close).Abs();
+    return Decimal::Divide(net, path, kOutScale, Rounding::kNearest);
+}
+
+namespace {
+
+// The index of the first bar opening at or after `t`.
+std::size_t FirstAtOrAfter(std::span<const types::Bar> bars,
+                           types::Timestamp t) {
+    return static_cast<std::size_t>(
+        std::ranges::lower_bound(bars, t, {}, &types::Bar::open_time) -
+        bars.begin());
+}
+
+// The index of the bar opening at `t`, if there is one.
+std::optional<std::size_t> BarAt(std::span<const types::Bar> bars,
+                                 types::Timestamp t) {
+    const std::size_t i = FirstAtOrAfter(bars, t);
+    if (i == bars.size() || bars[i].open_time != t) {
+        return std::nullopt;
+    }
+    return i;
+}
+
+// Places for sigma so that a price times it stays inside Decimal's 18
+// digits: 10, fewer for a price with many digits.
+int SigmaScale(const Decimal& price) {
+    int digits = 0;
+    for (auto m = static_cast<u128>(price.Abs().Mantissa()); m >= 1; m /= 10) {
+        ++digits;
+    }
+    return std::clamp(17 - digits, 4, 10);
+}
+
+}  // namespace
+
+std::optional<NoiseArea> NoiseAreaOf(std::span<const types::Bar> bars,
+                                     const types::MarketHours& hours,
+                                     std::size_t days, std::size_t back) {
+    if (days == 0 || hours.IsAlwaysOpen() || !Holds(bars, 1, back)) {
+        return std::nullopt;
+    }
+    const auto window = Window(bars, back);
+    const auto today = hours.SessionContaining(window.back().open_time);
+    if (!today) {
+        return std::nullopt;
+    }
+    const auto offset = window.back().open_time - today->start;
+    const auto opening = BarAt(window, today->start);
+    if (!opening || window[*opening].open.Sign() <= 0) {
+        return std::nullopt;
+    }
+    const Decimal open = window[*opening].open;
+
+    // The previous session's last close: the newest bar before today's
+    // open that is inside a session.
+    std::optional<Decimal> previous_close;
+    for (std::size_t k = *opening; k-- > 0;) {
+        if (hours.SessionContaining(window[k].open_time)) {
+            previous_close = window[k].close;
+            break;
+        }
+    }
+    if (!previous_close || !(previous_close->Sign() > 0)) {
+        return std::nullopt;
+    }
+
+    // |close / open - 1| at the same time into each earlier session.
+    constexpr int kWork = Decimal::kMaxScale - 6;
+    Decimal sum;
+    std::size_t used = 0;
+    std::size_t before = *opening;  // bars before this index are earlier
+    while (used < days) {
+        std::optional<types::MarketHours::Session> session;
+        std::size_t k = before;
+        while (k-- > 0) {
+            session = hours.SessionContaining(window[k].open_time);
+            if (session) {
+                break;
+            }
+        }
+        if (!session) {
+            return std::nullopt;  // not enough sessions in the window
+        }
+        const auto first = BarAt(window, session->start);
+        const auto at = BarAt(window, session->start + offset);
+        if (first && at && window[*first].open.Sign() > 0) {
+            const Decimal move = window[*at].close - window[*first].open;
+            sum += Decimal::Divide(move.Abs(), window[*first].open, kWork,
+                                   Rounding::kNearest);
+            ++used;
+        }
+        before = FirstAtOrAfter(window, session->start);
+    }
+    const Decimal sigma =
+        Decimal::Divide(sum, Count(days), kWork, Rounding::kNearest);
+    const Decimal high = std::max(open, *previous_close);
+    const Decimal low = std::min(open, *previous_close);
+    const Decimal one = Decimal::FromInt(1);
+    const auto band = [&sigma, &one](const Decimal& price, bool up) {
+        const Decimal s = sigma.Rescale(SigmaScale(price), Rounding::kNearest);
+        return Out(price * (up ? one + s : one - s));
+    };
+    return NoiseArea{.sigma = Out(sigma),
+                     .upper = band(high, true),
+                     .lower = band(low, false),
+                     .open = open,
+                     .previous_close = *previous_close};
+}
+
 std::optional<BollingerBands> Bollinger(std::span<const types::Bar> bars,
                                         std::size_t period,
                                         const Decimal& width,
@@ -1155,8 +1291,7 @@ std::optional<AdxValue> Adx(std::span<const types::Bar> bars,
         std::min({WorkScale(ranges), WorkScale(plus_dm), WorkScale(minus_dm)});
     const std::vector<Decimal> atr = Smoothed(ranges, period, alpha, scale);
     const std::vector<Decimal> plus = Smoothed(plus_dm, period, alpha, scale);
-    const std::vector<Decimal> minus =
-        Smoothed(minus_dm, period, alpha, scale);
+    const std::vector<Decimal> minus = Smoothed(minus_dm, period, alpha, scale);
     // 100 / ATR cancels out of 100 * |+DI - -DI| / (+DI + -DI) whenever ATR
     // is positive; 14 fractional places match WorkScale on [0, 100].
     constexpr int kDxScale = 14;
@@ -1438,8 +1573,8 @@ std::optional<VwapBands> SessionVwap(std::span<const types::Bar> bars,
                 }
                 UInt<7> corr_wide;
                 corr_wide.Add(corr_q);
-                n4 = AtLeast(n4, corr_wide) ? SubUInt(n4, corr_wide)
-                                            : UInt<7>{};
+                n4 =
+                    AtLeast(n4, corr_wide) ? SubUInt(n4, corr_wide) : UInt<7>{};
             }
 
             const auto [q4_at_18, var_rem] = DivRemU128(n4, 9 * total_v);

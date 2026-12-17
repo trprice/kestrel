@@ -15,9 +15,9 @@
 #include "kestrel/db/database.hpp"
 #include "kestrel/factory.hpp"
 #include "kestrel/trading/binanceus_trading_venue.hpp"
+#include "kestrel/trading/client_order_id.hpp"
 #include "kestrel/trading/kraken_trading_venue.hpp"
 #include "kestrel/trading/paper_trading_venue.hpp"
-#include "kestrel/trading/client_order_id.hpp"
 #include "strategy_fakes.hpp"
 #include "test_helpers.hpp"
 
@@ -335,11 +335,11 @@ TEST(Config, KrakenPaperDefaultsAndOverrides) {
     EXPECT_EQ(custom->WsUrl(), "wss://ws.kraken.test/v2");
     EXPECT_EQ(custom->WsAuthUrl(), "wss://ws-auth.kraken.test/v2");
 
-    EXPECT_FALSE(config::KrakenConfiguration::Parse(
-                     std::string(kKrakenToml) +
-                         "\n[kraken]\nws_auth_url = 123\n",
-                     NoEnv())
-                     .has_value());
+    EXPECT_FALSE(
+        config::KrakenConfiguration::Parse(
+            std::string(kKrakenToml) + "\n[kraken]\nws_auth_url = 123\n",
+            NoEnv())
+            .has_value());
 }
 
 TEST(Config, LiveModeAndSymbolsValidation) {
@@ -759,14 +759,12 @@ TEST(Config, AlertsTakeHeartbeatSettingsAndPingKeyFromSecretsAndEnv) {
     EXPECT_EQ(alerts.RedactedHeartbeatUrl(),
               "https://hc.example.com:8443/ping/<secret>/zec_mm-live1");
 
-    auto from_env = config::KrakenConfiguration::Parse(
-        toml,
-        [&] {
-            auto env =
-                NoEnv({{"KESTREL_ALERTS_HEARTBEAT_PING_KEY", "env-key_999"}});
-            env.base_dir = dir;
-            return env;
-        }());
+    auto from_env = config::KrakenConfiguration::Parse(toml, [&] {
+        auto env =
+            NoEnv({{"KESTREL_ALERTS_HEARTBEAT_PING_KEY", "env-key_999"}});
+        env.base_dir = dir;
+        return env;
+    }());
     std::filesystem::remove_all(dir);
     ASSERT_OK(from_env);
     EXPECT_EQ(from_env->GetAlerts().HeartbeatUrl(),
@@ -819,8 +817,7 @@ TEST(Config, AlertsDecoupleDiscordAndHeartbeatWarnings) {
             NoEnv({{"KESTREL_ALERTS_HEARTBEAT_PING_KEY", "ping-key-22"}}));
         ASSERT_OK(cfg);
     });
-    EXPECT_NE(missing_discord.find("no discord_webhook_url"),
-              std::string::npos)
+    EXPECT_NE(missing_discord.find("no discord_webhook_url"), std::string::npos)
         << missing_discord;
 
     // Heartbeat interval without heartbeat_slug: warns clearly.
@@ -1033,8 +1030,8 @@ TEST(Config, DatabentoSettingsAndCredentials) {
                      .has_value());
     for (const char* bad_venue :
          {"venue=''", "venue='   '", "venue=\"\\t\"", "venue='databento equs'",
-          "venue=42", "venue='kraken'", "venue='SCHWAB'",
-          "venue='BinanceUS'", "venue='paper'"}) {
+          "venue=42", "venue='kraken'", "venue='SCHWAB'", "venue='BinanceUS'",
+          "venue='paper'"}) {
         EXPECT_FALSE(config::DatabentoConfiguration::Parse(
                          base + "[databento]\n" + bad_venue + "\n", NoEnv())
                          .has_value())
@@ -1473,6 +1470,60 @@ TEST(Factory, CreateStrategyBuildsSqueezeBreakoutFromParameters) {
     EXPECT_FALSE(make("unknown_key=1\n").has_value());
 }
 
+TEST(Factory, CreateStrategyBuildsNoiseBreakoutFromParameters) {
+    const auto names = StrategyNames();
+    EXPECT_NE(std::find(names.begin(), names.end(), "noise_breakout"),
+              names.end());
+
+    const std::string base = "[strategy]\nsymbol='BTC/USD'\n";
+    auto make = [&](const std::string& extra) {
+        auto cfg = config::BinanceUSConfiguration::Parse(
+            WithTables(base + extra), NoEnv());
+        EXPECT_TRUE(cfg.has_value());
+        return CreateStrategy("noise_breakout", *cfg);
+    };
+    auto plain = make("quantity='10'\n");
+    ASSERT_OK(plain);
+    EXPECT_EQ((*plain)->Name(), "noise_breakout");
+    EXPECT_TRUE((*plain)->Needs().state);
+    EXPECT_EQ((*plain)->Needs().symbols, std::vector<types::Symbol>{"BTC/USD"});
+    EXPECT_EQ((*plain)->Needs().bar_timeframes,
+              std::vector<types::Timeframe>{types::Timeframe::kM5});
+    EXPECT_EQ((*plain)->Needs().warmup_bars, 1248u);  // 16 sessions of 78
+
+    // The bar, the warmup and every rule come from the configuration.
+    auto custom = make(
+        "timeframe='15m'\nrisk_per_trade='10'\nquantity='25'\n"
+        "direction='long'\nsma_bars=20\nbreakout_bars=10\ner_bars=30\n"
+        "min_er=0.5\nnoise_days=10\natr_bars=20\natr_stop=1.5\n"
+        "trail_atr=3\nentry_after_open_minutes=30\n"
+        "entry_before_close_minutes=90\nexit_before_close_minutes=15\n"
+        "warmup_bars=500\n");
+    ASSERT_OK(custom);
+    EXPECT_EQ((*custom)->Needs().warmup_bars, 500u);
+    EXPECT_EQ((*custom)->Needs().bar_timeframes,
+              std::vector<types::Timeframe>{types::Timeframe::kM15});
+    // The default follows the timeframe and noise_days: 12 sessions of 26.
+    auto quarter = make("quantity='1'\ntimeframe='15m'\nnoise_days=10\n");
+    ASSERT_OK(quarter);
+    EXPECT_EQ((*quarter)->Needs().warmup_bars, 312u);
+    // risk_per_trade makes quantity an optional cap.
+    EXPECT_TRUE(make("risk_per_trade='10'\n").has_value());
+
+    EXPECT_FALSE(make("").has_value());  // neither quantity nor risk
+    EXPECT_FALSE(make("quantity='1'\nwarmup_bars=20\n").has_value());
+    EXPECT_FALSE(make("quantity='1'\ntimeframe='1d'\n").has_value());
+    EXPECT_FALSE(make("quantity='1'\ndirection='up'\n").has_value());
+    EXPECT_FALSE(make("quantity='1'\nsma_bars=1\n").has_value());
+    EXPECT_FALSE(make("quantity='1'\nmin_er=1\n").has_value());
+    EXPECT_FALSE(make("quantity='1'\natr_stop=0\n").has_value());
+    EXPECT_FALSE(make("quantity='1'\ntrail_atr=-1\n").has_value());
+    EXPECT_FALSE(make("quantity='1'\nrisk_per_trade=-1\n").has_value());
+    EXPECT_FALSE(
+        make("quantity='1'\nentry_before_close_minutes=2\n").has_value());
+    EXPECT_FALSE(make("quantity='1'\nunknown_key=1\n").has_value());
+}
+
 TEST(Factory, MarketMakerProtectionRulesAreOptIn) {
     const std::string base =
         "[strategy]\nsymbol='BTC/USD'\nquantity='0.05'\n"
@@ -1731,9 +1782,8 @@ TEST(Factory, CreateRunnerRefusesWhatCannotRun) {
     EXPECT_TRUE(CreateRunner("ma_crossover", *kraken_live).has_value());
 
     auto disabled = config::KrakenConfiguration::Parse(
-        WithTables(std::string(strategy) +
-                       "[kraken]\nlive_trading=false\n"
-                       "[risk]\nmax_open_orders=1\n",
+        WithTables(std::string(strategy) + "[kraken]\nlive_trading=false\n"
+                                           "[risk]\nmax_open_orders=1\n",
                    "live"),
         NoEnv({{"KESTREL_KRAKEN_API_KEY", "key"},
                {"KESTREL_KRAKEN_API_SECRET", "c2VjcmV0"}}));
@@ -1859,8 +1909,7 @@ TEST(Config, RecordingSectionIsParsed) {
     EXPECT_EQ(off->GetRecording().pnl_interval, std::chrono::seconds(60));
     EXPECT_TRUE(off->GetRecording().latency);
     EXPECT_EQ(off->GetRecording().latency_interval, std::chrono::seconds(60));
-    EXPECT_EQ(off->GetRecording().account_sync_interval,
-              std::chrono::hours(1));
+    EXPECT_EQ(off->GetRecording().account_sync_interval, std::chrono::hours(1));
 
     auto on = config::BinanceUSConfiguration::Parse(
         WithTables("[recording]\nenabled=true\npnl_interval_ms=5000\n"),
@@ -1878,8 +1927,7 @@ TEST(Config, RecordingSectionIsParsed) {
               std::chrono::seconds(15));
 
     auto sync = config::BinanceUSConfiguration::Parse(
-        WithTables("[recording]\naccount_sync_interval_ms=600000\n"),
-        NoEnv());
+        WithTables("[recording]\naccount_sync_interval_ms=600000\n"), NoEnv());
     ASSERT_OK(sync);
     EXPECT_EQ(sync->GetRecording().account_sync_interval,
               std::chrono::minutes(10));
@@ -2257,9 +2305,8 @@ TEST(Factory, CreateRunnerScopesStartingAccountFillsToLiveSpotRuns) {
          }) {
         SCOPED_TRACE(name);
         auto gate_only = config::BinanceUSConfiguration::Parse(
-            WithTables(params +
-                           "[risk]\nmax_open_orders=2\n"
-                           "[database]\nhost='db.local'\n",
+            WithTables(params + "[risk]\nmax_open_orders=2\n"
+                                "[database]\nhost='db.local'\n",
                        "live"),
             binance_env);
         ASSERT_OK(gate_only);
@@ -2355,9 +2402,9 @@ TEST(Factory, CreateRunnerSyncsAccountFillsOnRecordedLiveRuns) {
     };
     const auto parse = [&](const std::string& extra, const char* mode) {
         return config::BinanceUSConfiguration::Parse(
-            WithTables(std::string(kSmaParams) +
-                           "[risk]\nmax_open_orders=1\n" + extra,
-                       mode),
+            WithTables(
+                std::string(kSmaParams) + "[risk]\nmax_open_orders=1\n" + extra,
+                mode),
             std::string(mode) == "live" ? binance_env : NoEnv());
     };
     const std::string recorded = "[recording]\nenabled=true\n";
@@ -2399,13 +2446,13 @@ TEST(Factory, CreateRunnerSyncsAccountFillsOnRecordedLiveRuns) {
     // set it up is fatal, as recording is.
     FakeComponents no_db;
     no_db.venue->shared_account_fills = true;
-    ASSERT_OK(CreateRunner(
-        "ma_crossover", *live, no_db.Factory(), fake_log, no_state, no_fills,
-        [](const config::Configuration&,
-           const std::shared_ptr<trading::TradingVenue>&) {
-            return SyncResult(
-                types::MakeError(types::ErrorCategory::kNotFound, "none"));
-        }));
+    ASSERT_OK(CreateRunner("ma_crossover", *live, no_db.Factory(), fake_log,
+                           no_state, no_fills,
+                           [](const config::Configuration&,
+                              const std::shared_ptr<trading::TradingVenue>&) {
+                               return SyncResult(types::MakeError(
+                                   types::ErrorCategory::kNotFound, "none"));
+                           }));
     FakeComponents broken;
     broken.venue->shared_account_fills = true;
     auto failed = CreateRunner(
@@ -2683,9 +2730,8 @@ TEST(SchwabTokenStore, HealthClassification) {
 }
 
 TEST(Factory, AcquireLiveRunLockBlocksConcurrentSameAccountAndSymbolOnly) {
-    const auto dir =
-        std::filesystem::temp_directory_path() /
-        ("kestrel-run-lock-test-" + std::to_string(::getpid()));
+    const auto dir = std::filesystem::temp_directory_path() /
+                     ("kestrel-run-lock-test-" + std::to_string(::getpid()));
     std::filesystem::remove_all(dir);
 
     const std::string btc_tables =
@@ -2779,13 +2825,13 @@ TEST(Factory, AcquireLiveRunLockBlocksConcurrentSameAccountAndSymbolOnly) {
     ASSERT_OK(ValidateForRun(*live_btc_1, *limits));
     auto strategy = CreateStrategy("ma_crossover", *live_btc_1);
     ASSERT_OK(strategy);
-    auto after_release = AcquireLiveRunLock(
-        "ma_crossover", *live_btc_1, (*strategy)->Needs().symbols, dir);
+    auto after_release = AcquireLiveRunLock("ma_crossover", *live_btc_1,
+                                            (*strategy)->Needs().symbols, dir);
     ASSERT_OK(after_release);
     FakeComponents fake;
-    auto prebuilt_runner = CreateRunner("ma_crossover", *live_btc_1,
-                                        std::move(*strategy), *limits,
-                                        fake.Factory());
+    auto prebuilt_runner =
+        CreateRunner("ma_crossover", *live_btc_1, std::move(*strategy), *limits,
+                     fake.Factory());
     ASSERT_OK(prebuilt_runner);
     EXPECT_EQ(fake.built, 1);
 
@@ -3039,8 +3085,7 @@ TEST(Config, ParamTextAcceptsStringArraysAndRejectsBadArrays) {
     EXPECT_EQ(one->GetStrategyParams().at("symbols"), "SPY");
 
     for (const char* bad :
-         {"[strategy]\nsymbols=[]\n",
-          "[strategy]\nsymbols=['IWM', '']\n",
+         {"[strategy]\nsymbols=[]\n", "[strategy]\nsymbols=['IWM', '']\n",
           "[strategy]\nsymbols=['IWM,TLT']\n",
           "[strategy]\nsymbols=['IWM', 'TLT,AGG']\n",
           "[strategy]\nextra={ a = 1 }\n"}) {
@@ -3054,8 +3099,7 @@ TEST(Config, ParamTextAcceptsStringArraysAndRejectsBadArrays) {
     // Non-string arrays still enforce whole-number elements with the existing
     // diagnostic.
     for (const char* non_whole :
-         {"[strategy]\nlookbacks=[5, -1]\n",
-          "[strategy]\nsymbols=['IWM', 5]\n",
+         {"[strategy]\nlookbacks=[5, -1]\n", "[strategy]\nsymbols=['IWM', 5]\n",
           "[strategy]\nsymbols=[5, 'IWM']\n"}) {
         auto res = config::BinanceUSConfiguration::Parse(WithTables(non_whole),
                                                          NoEnv());
@@ -3223,13 +3267,13 @@ TEST(Config, MultiStrategyValidatesSlotStrategyLabelAndSymbols) {
 
     // Valid 1-char and 64-char labels with A-Z, a-z, 0-9, '_' and '-'.
     const std::string label64(64, 'a');
-    auto valid = parse("[[strategies]]\nlabel='A'\nstrategy='breakout'\n"
-                       "symbol='BTC/USD'\n"
-                       "[[strategies]]\nlabel='Slot_2-Beta9'\n"
-                       "strategy='breakout'\nsymbol='ETH/USD'\n"
-                       "[[strategies]]\nlabel='" +
-                       label64 +
-                       "'\nstrategy='breakout'\nsymbol='SOL/USD'\n");
+    auto valid = parse(
+        "[[strategies]]\nlabel='A'\nstrategy='breakout'\n"
+        "symbol='BTC/USD'\n"
+        "[[strategies]]\nlabel='Slot_2-Beta9'\n"
+        "strategy='breakout'\nsymbol='ETH/USD'\n"
+        "[[strategies]]\nlabel='" +
+        label64 + "'\nstrategy='breakout'\nsymbol='SOL/USD'\n");
     ASSERT_OK(valid);
     ASSERT_EQ(valid->GetStrategies().size(), 3u);
     EXPECT_EQ(valid->GetStrategies()[0].label, "A");
@@ -3290,17 +3334,16 @@ TEST(Config, MultiStrategyValidatesSlotStrategyLabelAndSymbols) {
              "max_symbol_share",
              "max_quote_age_ms",
          }) {
-        auto explicit_res = parse(
-            std::string("[[strategies]]\nstrategy='breakout'\nlabel='") +
-            reserved + "'\nsymbol='BTC/USD'\n");
+        auto explicit_res =
+            parse(std::string("[[strategies]]\nstrategy='breakout'\nlabel='") +
+                  reserved + "'\nsymbol='BTC/USD'\n");
         ASSERT_FALSE(explicit_res.has_value()) << reserved;
         EXPECT_EQ(explicit_res.error().category,
                   types::ErrorCategory::kInvalidArgument)
             << reserved;
 
-        auto default_res =
-            parse(std::string("[[strategies]]\nstrategy='") + reserved +
-                  "'\nsymbol='BTC/USD'\n");
+        auto default_res = parse(std::string("[[strategies]]\nstrategy='") +
+                                 reserved + "'\nsymbol='BTC/USD'\n");
         ASSERT_FALSE(default_res.has_value()) << reserved;
         EXPECT_EQ(default_res.error().category,
                   types::ErrorCategory::kInvalidArgument)
@@ -3449,9 +3492,9 @@ TEST(Config, MultiStrategyRiskValidatesLabelsPortfolioKeysAndAllowedSymbols) {
     const auto spy = ok->GetRiskLimits("spy_mr");
     ASSERT_TRUE(spy.has_value());
     EXPECT_EQ(spy->max_total_notional, D("25000"));
-    EXPECT_EQ(spy->max_order_notional, D("5000"));     // relaxed above 3000
-    EXPECT_EQ(spy->max_position_notional, D("10000")); // relaxed above 6000
-    EXPECT_EQ(spy->max_open_orders, 2u);               // tightened below 6
+    EXPECT_EQ(spy->max_order_notional, D("5000"));      // relaxed above 3000
+    EXPECT_EQ(spy->max_position_notional, D("10000"));  // relaxed above 6000
+    EXPECT_EQ(spy->max_open_orders, 2u);                // tightened below 6
     EXPECT_EQ(spy->max_consecutive_losses, 3u);
     EXPECT_EQ(spy->allowed_symbols, std::set<types::Symbol>{"SPY"});
 
@@ -3489,8 +3532,8 @@ TEST(Config, MultiStrategyRiskValidatesLabelsPortfolioKeysAndAllowedSymbols) {
              "[risk.spy_mr]\nmax_drawdown='800'\n",
              "[risk.spy_mr]\nmax_drawdown_close='1000'\n",
          }) {
-        auto res = config::SchwabConfiguration::Parse(
-            base + portfolio_override, NoEnv());
+        auto res = config::SchwabConfiguration::Parse(base + portfolio_override,
+                                                      NoEnv());
         ASSERT_FALSE(res.has_value()) << portfolio_override;
         EXPECT_EQ(res.error().category, types::ErrorCategory::kInvalidArgument)
             << portfolio_override;
@@ -3557,9 +3600,8 @@ TEST(Factory, ParamReaderSymbolsAndAllocationInPortfolioStrategies) {
     ASSERT_OK(fallback_cfg);
     auto mr_fallback = CreateStrategy("momentum_rotation", *fallback_cfg);
     ASSERT_OK(mr_fallback);
-    EXPECT_EQ(
-        (*mr_fallback)->Needs().symbols,
-        (std::vector<types::Symbol>{"BTC/USD", "ETH/USD", "SOL/USD"}));
+    EXPECT_EQ((*mr_fallback)->Needs().symbols,
+              (std::vector<types::Symbol>{"BTC/USD", "ETH/USD", "SOL/USD"}));
 
     // Symbol outside [general] symbols, duplicate symbols, negative allocation,
     // or malformed comma-separated symbols in StrategyParams fail.
@@ -3568,8 +3610,8 @@ TEST(Factory, ParamReaderSymbolsAndAllocationInPortfolioStrategies) {
              "[strategy]\nsymbols=['BTC/USD', 'btc-usd']\n",
              "[strategy]\nsymbols=['BTC/USD', 'ETH/USD']\nallocation='-1'\n",
          }) {
-        auto cfg = config::BinanceUSConfiguration::Parse(general + bad_table,
-                                                         NoEnv());
+        auto cfg =
+            config::BinanceUSConfiguration::Parse(general + bad_table, NoEnv());
         ASSERT_OK(cfg);
         auto te = CreateStrategy("trend_ensemble", *cfg);
         ASSERT_FALSE(te.has_value()) << bad_table;
@@ -3595,8 +3637,8 @@ TEST(Factory, ParamReaderSymbolsAndAllocationInPortfolioStrategies) {
              "[[strategies]]\nstrategy='ma_crossover'\nsymbols=['BTC/USD']\n"
              "quantity='1'\n",
          }) {
-        auto cfg = config::BinanceUSConfiguration::Parse(general + bad_slot,
-                                                         NoEnv());
+        auto cfg =
+            config::BinanceUSConfiguration::Parse(general + bad_slot, NoEnv());
         ASSERT_OK(cfg);
         auto session = BuildConfiguredSession(*cfg);
         ASSERT_FALSE(session.has_value()) << bad_slot;
@@ -3607,8 +3649,8 @@ TEST(Factory, ParamReaderSymbolsAndAllocationInPortfolioStrategies) {
 }
 
 TEST(Factory, BuildConfiguredSessionEnforcesDisjointSymbolsAndBaseAssets) {
-    auto single = config::BinanceUSConfiguration::Parse(
-        WithTables(kSmaParams), NoEnv());
+    auto single =
+        config::BinanceUSConfiguration::Parse(WithTables(kSmaParams), NoEnv());
     ASSERT_OK(single);
     auto non_multi = BuildConfiguredSession(*single);
     ASSERT_FALSE(non_multi.has_value());
@@ -3833,8 +3875,8 @@ TEST(Factory, BuildConfiguredSessionEnforcesSharedQuoteAllocationRule) {
             NoEnv());
         ASSERT_OK(ok_cfg);
         auto built = CreateStrategy(strat, *ok_cfg);
-        ASSERT_TRUE(built.has_value()) << strat << ": "
-                                       << built.error().ToString();
+        ASSERT_TRUE(built.has_value())
+            << strat << ": " << built.error().ToString();
         EXPECT_GE((*built)->Needs().warmup_bars, 31u) << strat;
 
         auto zero_tv_no_qty = config::BinanceUSConfiguration::Parse(
@@ -4027,11 +4069,10 @@ TEST(Factory, MultiSlotCreateRunnerWiresLogsRunIdsStateAndAccountSync) {
         "[general]\nprovider='binanceus'\nmode='paper'\n" + two_slots, NoEnv());
     ASSERT_OK(paper_plain);
     FakeComponents plain_fake;
-    EXPECT_EQ(
-        CreateRunner("ma_crossover", *paper_plain, plain_fake.Factory())
-            .error()
-            .category,
-        types::ErrorCategory::kInvalidArgument);
+    EXPECT_EQ(CreateRunner("ma_crossover", *paper_plain, plain_fake.Factory())
+                  .error()
+                  .category,
+              types::ErrorCategory::kInvalidArgument);
     auto plain_runner = CreateRunner(*paper_plain, plain_fake.Factory());
     ASSERT_OK(plain_runner);
     EXPECT_EQ((*plain_runner)->RiskGate(), nullptr);
@@ -4098,8 +4139,7 @@ TEST(Factory, MultiSlotCreateRunnerWiresLogsRunIdsStateAndAccountSync) {
         types::Result<strategy::RunnerOptions::StartingFillsLoader>;
     ASSERT_OK(CreateRunner(
         *live_non_adopting, non_adopt_fake.Factory(), OpenTradeLog,
-        OpenStateStore,
-        [&](const config::Configuration&, const std::string&) {
+        OpenStateStore, [&](const config::Configuration&, const std::string&) {
             ++non_adopt_fills_asked;
             return FillsResult{};
         }));
@@ -4362,9 +4402,8 @@ TEST(Factory, MultiSlotCreateRunnerWiresLogsRunIdsStateAndAccountSync) {
 }
 
 TEST(Factory, MultiSlotAcquireLiveRunLockLocksOnlyActiveSlotUnionU) {
-    const auto dir =
-        std::filesystem::temp_directory_path() /
-        ("kestrel-msr-lock-test-" + std::to_string(::getpid()));
+    const auto dir = std::filesystem::temp_directory_path() /
+                     ("kestrel-msr-lock-test-" + std::to_string(::getpid()));
     std::filesystem::remove_all(dir);
 
     const auto acct = NoEnv({{"KESTREL_BINANCEUS_API_KEY", "secret-key-msr"},
@@ -4390,10 +4429,9 @@ TEST(Factory, MultiSlotAcquireLiveRunLockLocksOnlyActiveSlotUnionU) {
     auto live_multi = config::BinanceUSConfiguration::Parse(
         "[general]\nprovider='binanceus'\nmode='live'\n" + body, acct);
     ASSERT_OK(live_multi);
-    EXPECT_EQ(AcquireLiveRunLock("ma_crossover", *live_multi, dir)
-                  .error()
-                  .category,
-              types::ErrorCategory::kInvalidArgument);
+    EXPECT_EQ(
+        AcquireLiveRunLock("ma_crossover", *live_multi, dir).error().category,
+        types::ErrorCategory::kInvalidArgument);
 
     {
         auto held = AcquireLiveRunLock(*live_multi, dir);
@@ -4438,7 +4476,6 @@ TEST(Factory, MultiSlotAcquireLiveRunLockLocksOnlyActiveSlotUnionU) {
     EXPECT_FALSE(relocked->Empty());
     std::filesystem::remove_all(dir);
 }
-
 
 // With [[strategies]], ResolveRiskLimits takes slot labels: [risk.<label>]
 // sections are checked against the labels, not the strategy registry.

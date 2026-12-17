@@ -29,6 +29,7 @@
 #include "kestrel/strategy/market_maker.hpp"
 #include "kestrel/strategy/mean_reversion.hpp"
 #include "kestrel/strategy/momentum_rotation.hpp"
+#include "kestrel/strategy/noise_breakout.hpp"
 #include "kestrel/strategy/squeeze_breakout.hpp"
 #include "kestrel/strategy/trend_ensemble.hpp"
 #include "kestrel/trading/binanceus_trading_venue.hpp"
@@ -290,8 +291,7 @@ class ParamReader {
     }
 
     std::string DefaultQuoteAsset() const {
-        return (mUsePaperQuoteAsset ||
-                mCfg.GetMode() == config::Mode::kPaper)
+        return (mUsePaperQuoteAsset || mCfg.GetMode() == config::Mode::kPaper)
                    ? mCfg.GetPaperOptions().default_quote_asset
                    : "USD";
     }
@@ -936,6 +936,55 @@ Result<StrategyPtr> BuildSqueezeBreakout(ParamReader& p) {
     }
 }
 
+Result<StrategyPtr> BuildNoiseBreakout(ParamReader& p) {
+    strategy::NoiseBreakoutParams params;
+    std::optional<types::Error> error;
+    Take(p.Symbol(), params.symbol, error);
+    Take(p.Timeframe("timeframe", params.timeframe), params.timeframe, error);
+    Take(p.Number("risk_per_trade", params.risk_per_trade),
+         params.risk_per_trade, error);
+    Take(p.Quantity("quantity", !params.risk_per_trade.IsZero()),
+         params.quantity, error);
+    std::string direction = "both";
+    Take(p.Word("direction", direction, {"both", "long", "short"}), direction,
+         error);
+    params.direction = direction == "long"
+                           ? strategy::NoiseBreakoutParams::Direction::kLong
+                       : direction == "short"
+                           ? strategy::NoiseBreakoutParams::Direction::kShort
+                           : strategy::NoiseBreakoutParams::Direction::kBoth;
+    Take(p.Count("sma_bars", params.sma_bars), params.sma_bars, error);
+    Take(p.Count("breakout_bars", params.breakout_bars), params.breakout_bars,
+         error);
+    Take(p.Count("er_bars", params.er_bars), params.er_bars, error);
+    Take(p.Number("min_er", params.min_er), params.min_er, error);
+    Take(p.Count("noise_days", params.noise_days), params.noise_days, error);
+    Take(p.Count("atr_bars", params.atr_bars), params.atr_bars, error);
+    Take(p.Number("atr_stop", params.atr_stop), params.atr_stop, error);
+    Take(p.Number("trail_atr", params.trail_atr), params.trail_atr, error);
+    Take(p.Whole("entry_after_open_minutes", params.entry_after_open_minutes),
+         params.entry_after_open_minutes, error);
+    Take(p.Whole("entry_before_close_minutes",
+                 params.entry_before_close_minutes),
+         params.entry_before_close_minutes, error);
+    Take(p.Whole("exit_before_close_minutes", params.exit_before_close_minutes),
+         params.exit_before_close_minutes, error);
+    Take(p.Whole("warmup_bars", params.warmup_bars), params.warmup_bars, error);
+    if (error) {
+        return std::unexpected(*error);
+    }
+    if (auto ok = p.Finish(); !ok) {
+        return std::unexpected(ok.error());
+    }
+    try {
+        return StrategyPtr(
+            std::make_unique<strategy::NoiseBreakout>(std::move(params)));
+    } catch (const std::invalid_argument& e) {
+        return MakeError(ErrorCategory::kInvalidArgument,
+                         std::string("[strategy] ") + e.what());
+    }
+}
+
 struct StrategyEntry {
     const char* name;
     Result<StrategyPtr> (*build)(ParamReader&);
@@ -949,6 +998,7 @@ constexpr StrategyEntry kStrategies[] = {
     {"trend_ensemble", BuildTrendEnsemble},
     {"mean_reversion", BuildMeanReversion},
     {"squeeze_breakout", BuildSqueezeBreakout},
+    {"noise_breakout", BuildNoiseBreakout},
 };
 
 // Why `run` may not trade live with `cfg`, or nothing if it may. Schwab's
@@ -1107,8 +1157,7 @@ Result<StrategyPtr> CreateStrategy(const std::string& name,
                                    const config::Configuration& cfg,
                                    const config::StrategyParams& params,
                                    bool use_paper_quote_asset) {
-    return BuildStrategyWithQuoteMode(name, cfg, params,
-                                      use_paper_quote_asset);
+    return BuildStrategyWithQuoteMode(name, cfg, params, use_paper_quote_asset);
 }
 
 Result<StrategyPtr> CreateStrategy(const std::string& name,
@@ -1149,9 +1198,9 @@ Result<ConfiguredSession> BuildConfiguredSession(
         if (overrides.max_total_notional || overrides.max_symbol_share ||
             overrides.max_daily_loss || overrides.max_drawdown ||
             overrides.max_drawdown_close) {
-            return MakeError(ErrorCategory::kInvalidArgument,
-                             "[risk." + name +
-                                 "] cannot set account-only portfolio limits");
+            return MakeError(
+                ErrorCategory::kInvalidArgument,
+                "[risk." + name + "] cannot set account-only portfolio limits");
         }
     }
 
@@ -1162,10 +1211,9 @@ Result<ConfiguredSession> BuildConfiguredSession(
                 types::NormalizeSymbol(raw_allowed).value_or(raw_allowed);
             if (std::find(universe.begin(), universe.end(), norm) ==
                 universe.end()) {
-                return MakeError(
-                    ErrorCategory::kInvalidArgument,
-                    "[risk] allowed_symbols symbol '" + norm +
-                        "' is not in [general] symbols");
+                return MakeError(ErrorCategory::kInvalidArgument,
+                                 "[risk] allowed_symbols symbol '" + norm +
+                                     "' is not in [general] symbols");
             }
         }
     }
@@ -1221,11 +1269,11 @@ Result<ConfiguredSession> BuildConfiguredSession(
             if (const auto [sit, sinserted] =
                     symbol_owner.try_emplace(*norm, i);
                 !sinserted && sit->second != i) {
-                return MakeError(
-                    ErrorCategory::kInvalidArgument,
-                    "symbol " + *norm + " is shared by [[strategies]] slots '" +
-                        session.slots[sit->second].label + "' and '" + label +
-                        "'");
+                return MakeError(ErrorCategory::kInvalidArgument,
+                                 "symbol " + *norm +
+                                     " is shared by [[strategies]] slots '" +
+                                     session.slots[sit->second].label +
+                                     "' and '" + label + "'");
             }
             auto parts = types::SplitSymbol(*norm);
             if (!parts) {
@@ -1234,12 +1282,11 @@ Result<ConfiguredSession> BuildConfiguredSession(
             if (const auto [bit, binserted] =
                     base_owner.try_emplace(parts->base, i);
                 !binserted && bit->second != i) {
-                return MakeError(
-                    ErrorCategory::kInvalidArgument,
-                    "base asset " + parts->base +
-                        " is shared by [[strategies]] slots '" +
-                        session.slots[bit->second].label + "' and '" + label +
-                        "'");
+                return MakeError(ErrorCategory::kInvalidArgument,
+                                 "base asset " + parts->base +
+                                     " is shared by [[strategies]] slots '" +
+                                     session.slots[bit->second].label +
+                                     "' and '" + label + "'");
             }
             const std::string quote = parts->quote.value_or(default_quote);
             if (!quote.empty()) {
@@ -1280,8 +1327,7 @@ Result<ConfiguredSession> BuildConfiguredSession(
             spec.strategy == "trend_ensemble" ||
             spec.strategy == "momentum_rotation" ||
             (spec.strategy == "breakout" && positive_param("risk_fraction")) ||
-            ((spec.strategy == "breakout" ||
-              spec.strategy == "ma_crossover" ||
+            ((spec.strategy == "breakout" || spec.strategy == "ma_crossover" ||
               spec.strategy == "mean_reversion" ||
               spec.strategy == "squeeze_breakout") &&
              positive_param("target_vol"));
@@ -1354,8 +1400,7 @@ Result<ConfiguredSession> BuildConfiguredSession(
             break;
         }
     }
-    session.has_effective_risk =
-        session.risk.has_value() || any_slot_effective;
+    session.has_effective_risk = session.risk.has_value() || any_slot_effective;
     return session;
 }
 
@@ -1374,13 +1419,13 @@ Result<std::optional<trading::RiskLimits>> ResolveRiskLimits(
     }
     for (const auto& [name, limits] : cfg.GetRiskOverrides()) {
         if (std::find(names.begin(), names.end(), name) == names.end()) {
-            return MakeError(ErrorCategory::kInvalidArgument,
-                             cfg.HasMultiStrategies()
-                                 ? "[risk." + name +
-                                       "] does not match any [[strategies]] "
-                                       "label"
-                                 : "[risk." + name +
-                                       "] names an unknown strategy");
+            return MakeError(
+                ErrorCategory::kInvalidArgument,
+                cfg.HasMultiStrategies()
+                    ? "[risk." + name +
+                          "] does not match any [[strategies]] "
+                          "label"
+                    : "[risk." + name + "] names an unknown strategy");
         }
     }
     return cfg.GetRiskLimits(strategy);
@@ -1460,10 +1505,9 @@ Result<std::shared_ptr<trading::TradeLog>> OpenScopedTradeLog(
         return std::unexpected(migrated.error());
     }
     auto store = db::TradeStore::StartRun(
-        database,
-        db::RunInfo{strategy, venue,
-                    std::string(config::ToString(cfg.GetMode())), types::Now(),
-                    symbols});
+        database, db::RunInfo{strategy, venue,
+                              std::string(config::ToString(cfg.GetMode())),
+                              types::Now(), symbols});
     if (!store) {
         return std::unexpected(store.error());
     }
@@ -1638,16 +1682,15 @@ Result<std::unique_ptr<strategy::Runner>> BuildMultiSlotRunner(
         session.slots.size());
     bool any_trade_log = false;
     if (cfg.GetRecording().enabled) {
-        const std::string run_venue(
-            cfg.GetMode() == config::Mode::kPaper
-                ? components->data_source->Name()
-                : components->venue->Name());
+        const std::string run_venue(cfg.GetMode() == config::Mode::kPaper
+                                        ? components->data_source->Name()
+                                        : components->venue->Name());
         auto* binance = dynamic_cast<trading::BinanceUSTradingVenue*>(
             components->venue.get());
-        auto* kraken = dynamic_cast<trading::KrakenTradingVenue*>(
-            components->venue.get());
-        auto* paper = dynamic_cast<trading::PaperTradingVenue*>(
-            components->venue.get());
+        auto* kraken =
+            dynamic_cast<trading::KrakenTradingVenue*>(components->venue.get());
+        auto* paper =
+            dynamic_cast<trading::PaperTradingVenue*>(components->venue.get());
 
         for (std::size_t i = 0; i < session.slots.size(); ++i) {
             const auto& slot = session.slots[i];
@@ -1707,8 +1750,7 @@ Result<std::unique_ptr<strategy::Runner>> BuildMultiSlotRunner(
 
     const bool gate_basis = !any_trade_log && session.has_effective_risk &&
                             any_may_adopt && cfg.GetDatabase().has_value();
-    if ((any_trade_log || gate_basis) &&
-        cfg.GetMode() == config::Mode::kLive &&
+    if ((any_trade_log || gate_basis) && cfg.GetMode() == config::Mode::kLive &&
         cfg.GetProvider() != config::Provider::kSchwab &&
         components->venue->Name() != "paper") {
         options.account_symbols = cfg.GetSymbols();
@@ -1809,10 +1851,9 @@ Result<std::unique_ptr<strategy::Runner>> CreateRunner(
     const bool default_log =
         make_log.target<detail::OpenTradeLogFn>() != nullptr;
     SlotTradeLogFactory slot_log =
-        [&make_log, default_log](const config::Configuration& c,
-                                 const std::string& label,
-                                 const std::string& venue,
-                                 const std::vector<types::Symbol>& syms) {
+        [&make_log, default_log](
+            const config::Configuration& c, const std::string& label,
+            const std::string& venue, const std::vector<types::Symbol>& syms) {
             return default_log ? OpenTradeLog(c, label, venue, syms)
                                : make_log(c, label, venue);
         };
@@ -1829,10 +1870,9 @@ Result<std::unique_ptr<strategy::Runner>> CreateRunner(
     const AccountSyncFactory& make_account_sync) {
     if (cfg.HasMultiStrategies()) {
         if (!strategy_name.empty()) {
-            return MakeError(
-                ErrorCategory::kInvalidArgument,
-                "cannot specify strategy '" + strategy_name +
-                    "' when [[strategies]] is configured");
+            return MakeError(ErrorCategory::kInvalidArgument,
+                             "cannot specify strategy '" + strategy_name +
+                                 "' when [[strategies]] is configured");
         }
         return CreateRunner(cfg, make_components, make_log, make_state,
                             make_account_fills, make_account_sync);
@@ -1895,10 +1935,9 @@ Result<std::unique_ptr<strategy::Runner>> CreateRunner(
         // A paper run is recorded under the provider whose data it trades on
         // (the paper venue's own name is "paper"), so `runs.venue` tells
         // Binance.US paper runs from Kraken ones; mode tells paper from live.
-        const std::string_view run_venue =
-            cfg.GetMode() == config::Mode::kPaper
-                ? components->data_source->Name()
-                : components->venue->Name();
+        const std::string_view run_venue = cfg.GetMode() == config::Mode::kPaper
+                                               ? components->data_source->Name()
+                                               : components->venue->Name();
         auto log = make_log(cfg, strategy_name, std::string(run_venue));
         if (!log) {
             return WithContext(log.error(), "recording");
@@ -2215,9 +2254,8 @@ Result<LiveRunLock> AcquireLiveRunLock(std::string_view strategy_name,
         const std::filesystem::path path =
             dir / (provider + "-" + account_tag + "-" + target.filename_key +
                    ".lock");
-        const int fd =
-            ::open(path.c_str(), O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW,
-                   0600);
+        const int fd = ::open(path.c_str(),
+                              O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW, 0600);
         if (fd < 0) {
             return MakeError(ErrorCategory::kInternal,
                              "cannot open live run lock " + path.string() +
@@ -2235,9 +2273,9 @@ Result<LiveRunLock> AcquireLiveRunLock(std::string_view strategy_name,
                         (holder.empty() ? "" : " (" + holder + ")") +
                         "; stop it before starting a second live run");
             }
-            return MakeError(ErrorCategory::kInternal,
-                             "cannot lock " + path.string() + ": " +
-                                 std::strerror(err));
+            return MakeError(
+                ErrorCategory::kInternal,
+                "cannot lock " + path.string() + ": " + std::strerror(err));
         }
         if (::ftruncate(fd, 0) == 0 &&
             ::pwrite(fd, stamp.data(), stamp.size(), 0) < 0) {
@@ -2274,10 +2312,9 @@ Result<LiveRunLock> AcquireLiveRunLock(const std::string& strategy_name,
                                        const std::filesystem::path& lock_dir) {
     if (cfg.HasMultiStrategies()) {
         if (!strategy_name.empty()) {
-            return MakeError(
-                ErrorCategory::kInvalidArgument,
-                "cannot specify strategy '" + strategy_name +
-                    "' when [[strategies]] is configured");
+            return MakeError(ErrorCategory::kInvalidArgument,
+                             "cannot specify strategy '" + strategy_name +
+                                 "' when [[strategies]] is configured");
         }
         return AcquireLiveRunLock(cfg, lock_dir);
     }

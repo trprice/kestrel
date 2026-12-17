@@ -4,8 +4,10 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <initializer_list>
 #include <limits>
+#include <memory>
 #include <optional>
 #include <vector>
 
@@ -845,6 +847,145 @@ TEST(Indicators, TrueRange) {
     EXPECT_EQ(TrueRange(B("12", "10"), D("11")), D("2"));
 }
 
+TEST(Indicators, SimpleAtr) {
+    // True ranges after the first bar: 3 (12 - 9), 1 (11 - 10, or 11 - 10
+    // from the close of 11), 4 (14 - 10).
+    const std::vector<types::Bar> bars = {B("10", "8", "9"), B("12", "9", "11"),
+                                          B("11", "10", "10.5"),
+                                          B("14", "10", "13")};
+    EXPECT_EQ(SimpleAtr(bars, 3), D("2.66666667"));
+    EXPECT_EQ(SimpleAtr(bars, 2), D("2.5"));
+    EXPECT_EQ(SimpleAtr(bars, 2, 1), D("2"));  // ending a bar earlier
+    // A gap counts: from a close of 9 to a bar of 15 to 14.
+    EXPECT_EQ(SimpleAtr(std::vector{B("10", "8", "9"), B("15", "14", "14")}, 1),
+              D("6"));
+    // Only the newest period + 1 bars count: an earlier wild bar does not.
+    std::vector<types::Bar> longer = {B("100", "1", "50")};
+    longer.insert(longer.end(), bars.begin(), bars.end());
+    EXPECT_EQ(SimpleAtr(longer, 3), D("2.66666667"));
+    EXPECT_FALSE(SimpleAtr(bars, 4));  // needs period + 1 bars
+    EXPECT_FALSE(SimpleAtr(bars, 0));
+    EXPECT_FALSE(SimpleAtr(bars, 3, 1));
+}
+
+TEST(Indicators, EfficiencyRatio) {
+    const auto closes = [](std::initializer_list<const char*> values) {
+        std::vector<types::Bar> bars;
+        for (const char* v : values) {
+            bars.push_back(B(v, v, v));
+        }
+        return bars;
+    };
+    EXPECT_EQ(EfficiencyRatio(closes({"10", "11", "12", "13"}), 3), D("1"));
+    EXPECT_EQ(EfficiencyRatio(closes({"13", "12", "11", "10"}), 3), D("1"));
+    // Net 2 over a path of 6.
+    EXPECT_EQ(EfficiencyRatio(closes({"10", "12", "10", "12"}), 3),
+              D("0.33333333"));
+    EXPECT_EQ(EfficiencyRatio(closes({"10", "12", "10", "12"}), 2), D("0"));
+    EXPECT_EQ(EfficiencyRatio(closes({"10", "10", "10"}), 2), D("0"));
+    // A bar earlier: 10, 12, 10 is net 0 over 4.
+    EXPECT_EQ(EfficiencyRatio(closes({"10", "12", "10", "12"}), 2, 1), D("0"));
+    EXPECT_EQ(EfficiencyRatio(closes({"10", "11", "13", "12"}), 2, 1), D("1"));
+    EXPECT_FALSE(EfficiencyRatio(closes({"10", "11", "12"}), 3));
+    EXPECT_FALSE(EfficiencyRatio(closes({"10", "11", "12"}), 0));
+}
+
+// A 5-minute bar opening at New York `hour`:`minute` on a December 2026 day
+// (EST, UTC-5).
+types::Bar NyBar(int day, int hour, int minute, const char* open,
+                 const char* close) {
+    using namespace std::chrono;
+    types::Bar bar;
+    bar.open_time = types::Timestamp(sys_days{year{2026} / December / day} +
+                                     hours(hour + 5) + minutes(minute));
+    bar.open = D(open);
+    bar.close = D(close);
+    bar.high = std::max(bar.open, bar.close);
+    bar.low = std::min(bar.open, bar.close);
+    return bar;
+}
+
+types::MarketHours UsRegular() {
+    return types::MarketHours(std::make_shared<types::UsEquityCalendar>(),
+                              false);
+}
+
+TEST(Indicators, NoiseArea) {
+    // Monday to Wednesday, Dec 14-16 2026: 09:30, 09:35 and 09:40 bars.
+    const std::vector<types::Bar> bars = {
+        NyBar(14, 9, 30, "100", "100.5"), NyBar(14, 9, 35, "100.5", "102"),
+        NyBar(14, 9, 40, "102", "101"),  // 09:40: +1% from 100
+        NyBar(15, 9, 30, "200", "199"),   NyBar(15, 9, 35, "199", "202"),
+        NyBar(15, 9, 40, "202", "194"),  // -3% from 200; the last close
+        NyBar(16, 9, 30, "150", "151"),   NyBar(16, 9, 35, "151", "152"),
+        NyBar(16, 9, 40, "152", "153"),
+    };
+    const auto hours = UsRegular();
+    auto area = NoiseAreaOf(bars, hours, 2);
+    ASSERT_TRUE(area);
+    EXPECT_EQ(area->sigma, D("0.02"));  // (1% + 3%) / 2
+    EXPECT_EQ(area->open, D("150"));
+    EXPECT_EQ(area->previous_close, D("194"));
+    EXPECT_EQ(area->upper, D("197.88"));  // max(150, 194) * 1.02
+    EXPECT_EQ(area->lower, D("147"));     // min(150, 194) * 0.98
+    // At 09:35 (a bar earlier): +2% and +1%.
+    area = NoiseAreaOf(bars, hours, 2, 1);
+    ASSERT_TRUE(area);
+    EXPECT_EQ(area->sigma, D("0.015"));
+    EXPECT_EQ(area->upper, D("196.91"));
+    // One day: only the session before.
+    area = NoiseAreaOf(bars, hours, 1);
+    ASSERT_TRUE(area);
+    EXPECT_EQ(area->sigma, D("0.03"));
+    // At today's open the move is from the opening bar's open to its close.
+    area = NoiseAreaOf(bars, hours, 2, 2);
+    ASSERT_TRUE(area);
+    EXPECT_EQ(area->sigma, D("0.005"));  // (0.5% + 0.5%) / 2
+    // Not enough sessions, or none asked for.
+    EXPECT_FALSE(NoiseAreaOf(bars, hours, 3));
+    EXPECT_FALSE(NoiseAreaOf(bars, hours, 0));
+    // A market that never closes has no sessions.
+    EXPECT_FALSE(NoiseAreaOf(bars, *types::MarketHours::AlwaysOpen(), 2));
+}
+
+TEST(Indicators, NoiseAreaPassesOverSessionsWithoutTheBar) {
+    // Friday Dec 11 has every bar; Monday Dec 14 stops at 09:35 (a gap at
+    // 09:40); the weekend between is no session at all.
+    const std::vector<types::Bar> bars = {
+        NyBar(11, 9, 30, "100", "100"), NyBar(11, 9, 35, "100", "101"),
+        NyBar(11, 9, 40, "101", "104"),  // +4%
+        NyBar(14, 9, 30, "50", "50"),   NyBar(14, 9, 35, "50", "51"),
+        NyBar(15, 9, 30, "80", "80"),   NyBar(15, 9, 35, "80", "81"),
+        NyBar(15, 9, 40, "81", "82"),
+    };
+    const auto area = NoiseAreaOf(bars, UsRegular(), 1);
+    ASSERT_TRUE(area);
+    EXPECT_EQ(area->sigma, D("0.04"));         // Friday's, Monday passed over
+    EXPECT_EQ(area->previous_close, D("51"));  // Monday's last close
+    EXPECT_EQ(area->upper, D("83.2"));         // 80 * 1.04
+    EXPECT_EQ(area->lower, D("48.96"));        // 51 * 0.96
+}
+
+TEST(Indicators, NoiseAreaNeedsTodaysOpenAndASession) {
+    const auto hours = UsRegular();
+    // Today's opening bar is missing.
+    std::vector<types::Bar> bars = {NyBar(14, 9, 30, "100", "100"),
+                                    NyBar(14, 9, 35, "100", "101"),
+                                    NyBar(15, 9, 35, "80", "81")};
+    EXPECT_FALSE(NoiseAreaOf(bars, hours, 1));
+    // The newest bar is before the open.
+    bars = {NyBar(14, 9, 30, "100", "100"), NyBar(15, 8, 0, "80", "81")};
+    EXPECT_FALSE(NoiseAreaOf(bars, hours, 1));
+    // A bar outside the session between them is not the previous close.
+    bars = {NyBar(14, 9, 30, "100", "100"), NyBar(14, 9, 35, "100", "101"),
+            NyBar(14, 17, 0, "101", "120"),  // after hours
+            NyBar(15, 9, 30, "80", "80"), NyBar(15, 9, 35, "80", "81")};
+    const auto area = NoiseAreaOf(bars, hours, 1);
+    ASSERT_TRUE(area);
+    EXPECT_EQ(area->previous_close, D("101"));
+    EXPECT_EQ(area->sigma, D("0.01"));
+}
+
 TEST(Indicators, Atr) {
     // True ranges 2, 4 and 1; period 2: seeded 3, then 3 + (1 - 3) / 2.
     const std::vector<types::Bar> bars = {
@@ -1002,9 +1143,9 @@ TEST(Indicators, Adx) {
     //   bar 4: outside bar with up = down = 2 (tie -> +DM = -DM = 0), TR = 13
     //          -> +DM_s = 1.375, -DM_s = 0.375, ATR = 10, +DI = 13.75,
     //          -DI = 3.75, DX = 400/7, ADX = 300/7
-    const std::vector<types::Bar> bars = {
-        B("10", "8", "9"), B("13", "9", "12"), B("12", "6", "7"),
-        B("16", "7", "15"), B("18", "5", "11")};
+    const std::vector<types::Bar> bars = {B("10", "8", "9"), B("13", "9", "12"),
+                                          B("12", "6", "7"), B("16", "7", "15"),
+                                          B("18", "5", "11")};
     const auto first = Adx(bars, 2, 1);
     ASSERT_TRUE(first);
     EXPECT_EQ(first->adx, D("28.57142857"));
@@ -1057,8 +1198,8 @@ TEST(Indicators, Adx) {
             out.open = out.close = close;
             return out;
         };
-        std::vector<types::Bar> spike_up = {
-            B("2", "1", "1"), B("100000001", "1", "100000001")};
+        std::vector<types::Bar> spike_up = {B("2", "1", "1"),
+                                            B("100000001", "1", "100000001")};
         types::Decimal level = D("100000001");
         for (int i = 0; i < 36; ++i) {
             const types::Decimal next = level + D("10");
@@ -1364,11 +1505,11 @@ TEST(Indicators, SessionVwap) {
     EXPECT_FALSE(SessionVwap(session, open, D("2"), 4));
     EXPECT_FALSE(SessionVwap(session, open, D("-0.01")));
     EXPECT_FALSE(SessionVwap(session, open, D("2"), 0, open));
-    EXPECT_FALSE(SessionVwap(session, open, D("2"), 0,
-                             types::FromEpochSeconds(599)));
+    EXPECT_FALSE(
+        SessionVwap(session, open, D("2"), 0, types::FromEpochSeconds(599)));
     EXPECT_FALSE(SessionVwap(session, types::FromEpochSeconds(900)));
-    EXPECT_FALSE(SessionVwap(session, types::FromEpochSeconds(500), D("2"), 0,
-                             open));
+    EXPECT_FALSE(
+        SessionVwap(session, types::FromEpochSeconds(500), D("2"), 0, open));
     const std::vector<types::Bar> neg_vol = {
         Vb(600, "102", "98", "100", "50"),
         Vb(660, "104", "100", "102", "-0.00000001"),
@@ -1450,9 +1591,8 @@ TEST(Indicators, SessionVwap) {
     ExpectNear(s_back->deviation, "12.16139246");
     EXPECT_EQ(s_back->volume, D("5859.5"));
 
-    const auto s_slice =
-        SessionVwap(series, types::FromEpochSeconds(600), D("2"), 0,
-                    types::FromEpochSeconds(2400));
+    const auto s_slice = SessionVwap(series, types::FromEpochSeconds(600),
+                                     D("2"), 0, types::FromEpochSeconds(2400));
     ASSERT_TRUE(s_slice);
     ExpectNear(s_slice->middle, "1199.79055162");
     ExpectNear(s_slice->upper, "1240.59865710");
@@ -1515,14 +1655,10 @@ TEST(Indicators, SessionVwapPrecisionAndOverflow) {
     // 100,000 bars combining sub-cent 8-decimal prices and trillion volumes.
     {
         const std::array<types::Bar, 4> cycle = {
-            Vb(0, "0.00001250", "0.00001220", "0.00001235",
-               "12500000000000.5"),
-            Vb(0, "0.00001290", "0.00001260", "0.00001275",
-               "37500000000001.5"),
-            Vb(0, "0.00001330", "0.00001300", "0.00001315",
-               "37500000000001.5"),
-            Vb(0, "0.00001370", "0.00001340", "0.00001355",
-               "12500000000000.5"),
+            Vb(0, "0.00001250", "0.00001220", "0.00001235", "12500000000000.5"),
+            Vb(0, "0.00001290", "0.00001260", "0.00001275", "37500000000001.5"),
+            Vb(0, "0.00001330", "0.00001300", "0.00001315", "37500000000001.5"),
+            Vb(0, "0.00001370", "0.00001340", "0.00001355", "12500000000000.5"),
         };
         std::vector<types::Bar> bars;
         bars.reserve(100'000);
@@ -1953,14 +2089,11 @@ TEST(Indicators, PriceScales) {
     {
         // Twelve-figure prices with fractional ticks: midpoint and band math
         // stay inside 128-bit intermediates without overflowing int64.
-        const auto bars = Hlc({{"500000000000.25", "499999999000.75",
-                                "499999999500.50"},
-                               {"500000001000.75", "499999999500.25",
-                                "500000000500.50"},
-                               {"500000002000.25", "500000000000.75",
-                                "500000001500.50"},
-                               {"500000003000.75", "500000001000.25",
-                                "500000002500.50"}});
+        const auto bars =
+            Hlc({{"500000000000.25", "499999999000.75", "499999999500.50"},
+                 {"500000001000.75", "499999999500.25", "500000000500.50"},
+                 {"500000002000.25", "500000000000.75", "500000001500.50"},
+                 {"500000003000.75", "500000001000.25", "500000002500.50"}});
         EXPECT_TRUE(Keltner(bars, 2, 2));
         const auto adx = Adx(bars, 2);
         ASSERT_TRUE(adx);

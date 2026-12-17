@@ -11,6 +11,7 @@
 #include "kestrel/strategy/patterns.hpp"
 #include "kestrel/strategy/position_sizing.hpp"
 #include "kestrel/strategy/strategy.hpp"
+#include "kestrel/strategy/trade_side.hpp"
 #include "kestrel/types/decimal.hpp"
 
 namespace kestrel::strategy {
@@ -103,12 +104,10 @@ struct BreakoutParams {
 // Breakout of a bar setup, long or short; how it trades is described in
 // docs/strategies/breakout.md.
 //
-// A short is the long side with every price negated: bars are mirrored on the
-// way in (Bars, Mirror), orders on the way out (Place, PlaceStop) and fills
-// on the way back (OnFill), so the setups and the state machine below are
-// written once, in long terms. Offsets that scale with the price are written
-// as p ± |p|·f rather than p·(1 ± f), so they move the same way either side
-// of zero.
+// A short is the long side with every price negated (TradeSide): bars are
+// mirrored on the way in (Bars, Mirror), orders on the way out (Place,
+// PlaceStop) and fills on the way back (OnFill), so the setups and the state
+// machine below are written once, in long terms.
 class Breakout : public Strategy {
    public:
     // Throws std::invalid_argument for parameters out of range.
@@ -126,7 +125,8 @@ class Breakout : public Strategy {
     std::optional<std::map<types::Symbol, types::Decimal>> HeldPositions()
         const override {
         const types::Decimal signed_held =
-            mHeld.IsZero() ? types::Decimal() : (mShort ? -mHeld : mHeld);
+            mHeld.IsZero() ? types::Decimal()
+                           : (mSide.Short() ? -mHeld : mHeld);
         return std::map<types::Symbol, types::Decimal>{
             {mParams.symbol, signed_held}};
     }
@@ -284,7 +284,7 @@ class Breakout : public Strategy {
     // A price between the trade's terms and the market's (negated for a
     // short; its own inverse).
     types::Decimal Mirror(const types::Decimal& price) const {
-        return mShort ? -price : price;
+        return mSide.Price(price);
     }
     std::string Price(const types::Decimal& price) const {
         return Mirror(price).Normalized().ToString();
@@ -301,7 +301,7 @@ class Breakout : public Strategy {
     State mState = State::kFlat;
     // The trade, or while flat the setup looked for, is short: prices are
     // mirrored, and buys are sells.
-    bool mShort = false;
+    TradeSide mSide;
     bool mReversal = false;     // this trade reverses a failed one
     types::Decimal mFirstStop;  // kLong: the stop as first placed
     // Orders given up on whose cancel is not known to have landed: a failed
@@ -319,7 +319,6 @@ class Breakout : public Strategy {
     std::vector<Stray> mStrays;
     std::size_t mTrade = 0;  // counts trades: GoFlat starts the next
     // Bars(): a short's mirrored bars.
-    mutable std::vector<types::Bar> mMirrored;
     std::optional<Levels> mLevels;  // the setup being traded
     std::size_t mBarsLeft = 0;      // kArmed / kWatching: bars still allowed
     std::size_t mCloses = 0;        // kWatching: closes above so far
@@ -328,7 +327,7 @@ class Breakout : public Strategy {
     types::Decimal mEntryPrice;     // the entry's first fill price
     types::Decimal mRisk;           // kLong: the entry less the first stop
     bool mStopMoved = false;  // kLong: mLevels->stop is above the resting stop
-    types::Decimal mHeld;           // base asset bought and not yet sold
+    types::Decimal mHeld;     // base asset bought and not yet sold
     types::Decimal mEntryFilled;    // gross entry quantity filled so far
     types::Decimal mEntryQuantity;  // what the entry out (or last) buys
     std::string mBaseAsset;         // base asset of mParams.symbol
@@ -380,7 +379,7 @@ class Breakout : public Strategy {
     std::optional<types::OrderState> mExitClosedInPlace;
     // Bars spent in kExiting waiting for an unanswered exit's fill.
     std::size_t mUnansweredExitBars = 0;
-    bool mNoOco = false;           // the venue has no one-cancels-other
+    bool mNoOco = false;  // the venue has no one-cancels-other
 };
 
 }  // namespace kestrel::strategy

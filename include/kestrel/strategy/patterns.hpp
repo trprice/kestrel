@@ -7,6 +7,7 @@
 
 #include "kestrel/types/decimal.hpp"
 #include "kestrel/types/market.hpp"
+#include "kestrel/types/market_hours.hpp"
 
 namespace kestrel::strategy {
 
@@ -255,6 +256,55 @@ types::Decimal TrueRange(const types::Bar& bar,
 std::optional<types::Decimal> Atr(std::span<const types::Bar> bars,
                                   std::size_t period = 14,
                                   std::size_t back = 0);
+
+// The average true range as a plain mean: the true ranges of the newest
+// `period` bars (each against the close of the bar before it) averaged,
+// without Wilder's smoothing, so it depends on those bars alone. Needs
+// period + 1 bars.
+std::optional<types::Decimal> SimpleAtr(std::span<const types::Bar> bars,
+                                        std::size_t period = 14,
+                                        std::size_t back = 0);
+
+// Kaufman's efficiency ratio (Smarter Trading, 1995), 0 to 1: the net change
+// of the close over the newest `period` bars, |close - the close `period`
+// bars before|, over the sum of the `period` absolute bar-to-bar changes.
+// 1 for a straight line, near 0 for chop, 0 when the price did not move.
+// Needs period + 1 bars.
+std::optional<types::Decimal> EfficiencyRatio(std::span<const types::Bar> bars,
+                                              std::size_t period = 10,
+                                              std::size_t back = 0);
+
+// Zarattini, Aziz and Barbon's noise area ("Beat the Market: An Effective
+// Intraday Momentum Strategy for S&P500 ETF (SPY)", 2024) at the newest bar:
+// sigma, the mean over the previous `days` sessions of |close / open - 1| at
+// the same time into the session (that session's bar opening as long after
+// its open as the newest bar does after today's; its open is the open of the
+// bar starting at the session's open), and the bands
+// max(today's open, the previous close) * (1 + sigma) and
+// min(the same two) * (1 - sigma), where the previous close is the last
+// close of the previous session in the window. Sessions are `hours`' (pass
+// the regular session, MarketHours::Regular()); a bar outside one is passed
+// over. A session without a bar at its open or at that time (an early close,
+// a gap) is passed over and the one before it used. Nullopt for days = 0, an
+// always-open market, a newest bar outside a session, today's opening bar or
+// the previous close missing from the window, fewer than `days` usable
+// sessions in it, or a price that is not positive. warmup_bars of
+// days + 1 sessions of bars covers it when none is passed over (1,170
+// 5-minute bars: 15 US regular sessions, today's included); give one more
+// session for each that may be (noise_breakout's default is days + 2).
+// sigma to 8 places; the bands from the unrounded
+// sigma, to 8 places.
+struct NoiseArea {
+    types::Decimal sigma;
+    types::Decimal upper;
+    types::Decimal lower;
+    types::Decimal open;            // today's
+    types::Decimal previous_close;  // the previous session's last close
+};
+std::optional<NoiseArea> NoiseAreaOf(std::span<const types::Bar> bars,
+                                     const types::MarketHours& hours,
+                                     std::size_t days = 14,
+                                     std::size_t back = 0);
 
 // Bollinger bands: the `period`-bar average close (Sma) and `width` standard
 // deviations of those closes (the population deviation, as Bollinger defines

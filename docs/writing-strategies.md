@@ -108,10 +108,10 @@ class MyStrategy : public strategy::Strategy {
 };
 ```
 
-A strategy that holds one long position in one symbol, entered and left by
-market orders, can leave the order handling to `SingleOrderPosition`
-(`include/kestrel/strategy/single_order_position.hpp`), as `ma_crossover` and
-`mean_reversion` do. It sends one order at a time, counts the position from
+A strategy that holds one position in one symbol, long or short, entered and
+left by market orders, can leave the order handling to `SingleOrderPosition`
+(`include/kestrel/strategy/single_order_position.hpp`), as `ma_crossover`,
+`mean_reversion`, `squeeze_breakout` and `noise_breakout` do. It sends one order at a time, counts the position from
 the fills (an order filled in parts is one entry or exit), takes a fee in the
 coin off what is held and sells in whole lots. Pass it every `OnFill` and
 `OnOrderUpdate`; it reports when the position was entered or exited. It can
@@ -183,8 +183,15 @@ Volatility-targeted position sizing and quote-allocation loss tracking
   size, using `SymbolInfo` and `Decimal::RoundToIncrement`. The venue rounds
   too, but your own sizing should agree with what is sent.
 - **Use `Decimal`** for prices and quantities, never `double`.
-- **Spot only:** the paper venue does not short, so do not sell more than you
-  hold.
+- **Shorting is paper-only.** No live venue in Kestrel shorts; the paper venue
+  does with `[paper] allow_short = true` (and refuses a sale of more than is
+  held without it). `SingleOrderPosition` shorts with `EnterShort` and leaves
+  either side with `Close`, swapping the order sides at the venue while your
+  logic stays in long terms (its `Buy`, `Sell`, `RetrySell` and `Long` are
+  the same calls for a long only, and never act on a short); a
+  strategy with its own order handling can use `TradeSide`
+  (`include/kestrel/strategy/trade_side.hpp`) to mirror bars, orders and
+  fills the same way, as `breakout` does.
 - **The risk gate sits between you and the venue.** If `[risk]` is set, an
   order that breaks a limit comes back as an error. After a loss, drawdown or
   order-count limit trips, only orders that reduce a position are allowed.

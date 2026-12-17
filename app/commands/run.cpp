@@ -190,8 +190,8 @@ void AddRunCommand(CLI::App& app, CommandSlot& slot) {
     auto* sub = AddSubcommand(
         app, "run",
         "Run the named strategy (ma_crossover, market_maker, breakout, "
-        "momentum_rotation, mean_reversion, squeeze_breakout or "
-        "trend_ensemble) with [strategy], or all [[strategies]] slots when "
+        "momentum_rotation, mean_reversion, squeeze_breakout, noise_breakout "
+        "or trend_ensemble) with [strategy], or all [[strategies]] slots when "
         "omitted, trading through the paper or live venue and the [risk] "
         "limits until Ctrl-C or SIGTERM. Live mode requires [risk]");
     auto name = std::make_shared<std::optional<std::string>>();

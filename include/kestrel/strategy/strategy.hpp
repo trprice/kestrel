@@ -3,6 +3,7 @@
 #include <chrono>
 #include <cstddef>
 #include <map>
+#include <memory>
 #include <optional>
 #include <span>
 #include <string>
@@ -69,6 +70,13 @@ class Context {
     virtual std::optional<types::MarketHours::Session> CurrentOrNextSession()
         const {
         return std::nullopt;
+    }
+    // The market's hours (DataSource::Hours), for a strategy that needs past
+    // or future sessions, not only the current one; Regular() gives the
+    // regular session alone. MarketHours::AlwaysOpen() on a venue that never
+    // closes, and by default.
+    virtual std::shared_ptr<const types::MarketHours> Hours() const {
+        return types::MarketHours::AlwaysOpen();
     }
 
     // Where to keep state across restarts, when Requirements::state asked

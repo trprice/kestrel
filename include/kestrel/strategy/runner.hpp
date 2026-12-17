@@ -26,7 +26,7 @@
 namespace kestrel::trading {
 class OrderLatencyStats;
 class PaperTradingVenue;
-}
+}  // namespace kestrel::trading
 
 namespace kestrel::strategy {
 
@@ -575,9 +575,9 @@ class Runner : private Context {
     std::size_t PollFills();
     // Hands one fill to the strategy (and the recorder) unless it was seen
     // before; returns whether it did.
-    bool DeliverFill(const types::Fill& fill,
-                     std::optional<types::Timestamp>* earliest_unverified =
-                         nullptr);
+    bool DeliverFill(
+        const types::Fill& fill,
+        std::optional<types::Timestamp>* earliest_unverified = nullptr);
     void NoteFillTime(types::Timestamp fill_time);
     void CommitFillCursor(
         const std::optional<types::Timestamp>& earliest_unverified);
@@ -656,6 +656,9 @@ class Runner : private Context {
     std::optional<types::MarketHours::Session> CurrentOrNextSession()
         const override {
         return mHours->CurrentOrNext(mClock());
+    }
+    std::shared_ptr<const types::MarketHours> Hours() const override {
+        return mHours;
     }
     void TrackOrder(const types::OrderStatus& order) override;
 
@@ -742,15 +745,15 @@ class Runner : private Context {
     std::thread mPoller;
     std::mutex mPollerMutex;
     std::condition_variable mPollerWake;
-    bool mPollerStop = false;             // guarded by mPollerMutex
-    bool mStoppingExecutions = false;     // guarded by mPollerMutex
-    bool mSubscribingExecutions = false;  // guarded by mPollerMutex
-    bool mStreamLive = false;             // guarded by mPollerMutex
-    types::Timestamp mLastStreamLive{};   // guarded by mPollerMutex
-    types::Timestamp mLastStreamDown{};   // guarded by mPollerMutex
-    bool mLiveTransitionCatchUp = false;  // guarded by mPollerMutex
-    bool mVenueCatchUp = false;           // guarded by mPollerMutex
-    bool mPendingPreStart = false;        // guarded by mPollerMutex
+    bool mPollerStop = false;               // guarded by mPollerMutex
+    bool mStoppingExecutions = false;       // guarded by mPollerMutex
+    bool mSubscribingExecutions = false;    // guarded by mPollerMutex
+    bool mStreamLive = false;               // guarded by mPollerMutex
+    types::Timestamp mLastStreamLive{};     // guarded by mPollerMutex
+    types::Timestamp mLastStreamDown{};     // guarded by mPollerMutex
+    bool mLiveTransitionCatchUp = false;    // guarded by mPollerMutex
+    bool mVenueCatchUp = false;             // guarded by mPollerMutex
+    bool mPendingPreStart = false;          // guarded by mPollerMutex
     std::uint64_t mPendingPreStartGen = 0;  // guarded by mPollerMutex
     // mFillCursor in milliseconds since the epoch, for FetchFills to read on
     // the poller thread.

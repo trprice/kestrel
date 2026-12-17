@@ -17,7 +17,7 @@ using types::Side;
 
 Breakout::Breakout(BreakoutParams params)
     : mParams(std::move(params)),
-      mShort(mParams.direction == BreakoutParams::Direction::kShort),
+      mSide(mParams.direction == BreakoutParams::Direction::kShort),
       mEntryQuantity(mParams.quantity),
       mBaseAsset(BaseAsset(mParams.symbol)),
       mQuoteAsset(QuoteAsset(mParams.symbol, mParams.default_quote_asset)) {
@@ -76,9 +76,8 @@ Breakout::Breakout(BreakoutParams params)
         mParams.volume_ratio.IsNegative() || mParams.breakeven_r.IsNegative() ||
         mParams.atr_stop.IsNegative() || mParams.trail_atr.IsNegative() ||
         mParams.risk_per_trade.IsNegative() ||
-        mParams.risk_fraction.IsNegative() ||
-        mParams.target_vol.IsNegative() || mParams.allocation.IsNegative() ||
-        mParams.min_gap_bps.IsNegative()) {
+        mParams.risk_fraction.IsNegative() || mParams.target_vol.IsNegative() ||
+        mParams.allocation.IsNegative() || mParams.min_gap_bps.IsNegative()) {
         throw std::invalid_argument(
             "stop_buffer_bps, confirm_percent, target_multiple, volume_ratio, "
             "breakeven_r, atr_stop, trail_atr, risk_per_trade, risk_fraction, "
@@ -652,10 +651,11 @@ void Breakout::Arm(Context& context, const Levels& levels) {
     mBarsLeft = mParams.arm_bars;
     if (sub.outcome == SubmitOutcome::kUnanswered) {
         mEntryId.clear();
-        mUnansweredEntry = UnansweredEntry{
-            levels,   *size,              Due::kStop,
-            mShort,   mReversal,          sub.client_order_id,
-            mTrade,   mClosingSession || mFlattenTrade};
+        mUnansweredEntry =
+            UnansweredEntry{levels,     *size,
+                            Due::kStop, mSide.Short(),
+                            mReversal,  sub.client_order_id,
+                            mTrade,     mClosingSession || mFlattenTrade};
         Log(context).Warn(
             "entry stop got no answer; waiting for the venue before arming "
             "another");
@@ -666,9 +666,8 @@ void Breakout::Arm(Context& context, const Levels& levels) {
     Log(context).Info(
         "armed: {} {} on a stop at {} (order {}); stop {}, "
         "for {} bar{}",
-        mShort ? "short" : "long", size->ToString(), Price(levels.trigger),
-        mEntryId, Price(levels.stop), mParams.arm_bars,
-        mParams.arm_bars == 1 ? "" : "s");
+        mSide.Name(), size->ToString(), Price(levels.trigger), mEntryId,
+        Price(levels.stop), mParams.arm_bars, mParams.arm_bars == 1 ? "" : "s");
 }
 
 std::size_t Breakout::ClosesNeeded() const {
@@ -710,10 +709,11 @@ void Breakout::ArmThrowback(Context& context) {
     mBarsLeft = mParams.throwback_bars;
     if (sub.outcome == SubmitOutcome::kUnanswered) {
         mEntryId.clear();
-        mUnansweredEntry = UnansweredEntry{
-            *mLevels, *size,              Due::kThrowback,
-            mShort,   mReversal,          sub.client_order_id,
-            mTrade,   mClosingSession || mFlattenTrade};
+        mUnansweredEntry =
+            UnansweredEntry{*mLevels,        *size,
+                            Due::kThrowback, mSide.Short(),
+                            mReversal,       sub.client_order_id,
+                            mTrade,          mClosingSession || mFlattenTrade};
         Log(context).Warn(
             "throwback limit got no answer; waiting for the venue");
         return;
@@ -750,10 +750,11 @@ void Breakout::EnterAtMarket(Context& context,
     mState = State::kEntering;
     if (sub.outcome == SubmitOutcome::kUnanswered) {
         mEntryId.clear();
-        mUnansweredEntry = UnansweredEntry{
-            *mLevels, *size,              Due::kMarket,
-            mShort,   mReversal,          sub.client_order_id,
-            mTrade,   mClosingSession || mFlattenTrade};
+        mUnansweredEntry =
+            UnansweredEntry{*mLevels,     *size,
+                            Due::kMarket, mSide.Short(),
+                            mReversal,    sub.client_order_id,
+                            mTrade,       mClosingSession || mFlattenTrade};
         Log(context).Warn("market entry got no answer; waiting for the venue");
         return;
     }
@@ -784,9 +785,9 @@ void Breakout::GoLong(Context& context) {
     if (mParams.target_multiple.Sign() > 0) {
         mTarget = mEntryPrice + mParams.target_multiple * mLevels->height;
     }
-    Log(context).Info("{} {} at {}; stop {}, target {}",
-                      mShort ? "short" : "long", mHeld.ToString(),
-                      Price(mEntryPrice), Price(mLevels->stop),
+    Log(context).Info("{} {} at {}; stop {}, target {}", mSide.Name(),
+                      mHeld.ToString(), Price(mEntryPrice),
+                      Price(mLevels->stop),
                       mTarget ? Price(*mTarget) : std::string("none"));
     if (mFlattenTrade && context.MarketOpen()) {
         Exit(context, std::exchange(mExitDue, nullptr));
@@ -798,7 +799,7 @@ void Breakout::GoLong(Context& context) {
 void Breakout::GoFlat() {
     ++mTrade;
     mState = State::kFlat;
-    mShort = mParams.direction == BreakoutParams::Direction::kShort;
+    mSide.SetShort(mParams.direction == BreakoutParams::Direction::kShort);
     mReversal = false;
     mFlattenTrade = false;
     mStopMoved = false;
@@ -904,7 +905,7 @@ Breakout::ReconcileOutcome Breakout::ReconcileUnansweredClosers(
     // any active closing-side order on mParams.symbol that is not already
     // tracked here came from the unanswered call (or an external intervention)
     // and is adopted if it matches, or cancelled before placing another.
-    const Side close_side = mShort ? Side::kBuy : Side::kSell;
+    const Side close_side = mSide.OrderSide(Side::kSell);
     std::vector<const types::OrderStatus*> untracked;
     for (const auto& order : *open) {
         if (order.symbol != mParams.symbol || !types::IsActive(order.state) ||
@@ -956,7 +957,7 @@ Breakout::ReconcileOutcome Breakout::ReconcileUnansweredClosers(
             const auto bars = Bars(context);
             const bool through =
                 !bars.empty() && bars.back().close <= mLevels->stop;
-            if (mShort || through || holding != Holding::kHeld) {
+            if (mSide.Short() || through || holding != Holding::kHeld) {
                 return ReconcileOutcome::kDeferred;
             }
             return ReconcileOutcome::kClear;
@@ -1058,8 +1059,7 @@ Breakout::ReconcileOutcome Breakout::ReconcileUnansweredClosers(
             }
         }
         if (limit && stop && limit->oco_id == stop->oco_id &&
-            limit->filled_quantity.IsZero() &&
-            stop->filled_quantity.IsZero() &&
+            limit->filled_quantity.IsZero() && stop->filled_quantity.IsZero() &&
             limit->quantity == expected_quantity &&
             stop->quantity == expected_quantity) {
             context.TrackOrder(*limit);
@@ -1128,8 +1128,7 @@ Breakout::ReconcileOutcome Breakout::ReconcileUnansweredClosers(
     return settle_unanswered_exit();
 }
 
-Breakout::StopPlacement Breakout::PlaceStop(Context& context,
-                                            bool known_held) {
+Breakout::StopPlacement Breakout::PlaceStop(Context& context, bool known_held) {
     if (ReconcileUnansweredClosers(context, true, known_held) !=
         ReconcileOutcome::kClear) {
         return StopPlacement::kDeferred;
@@ -1174,7 +1173,7 @@ Breakout::StopPlacement Breakout::PlaceStop(Context& context,
         !mExitDue && !mTargetHit) {
         types::OcoRequest pair;
         pair.symbol = mParams.symbol;
-        pair.side = mShort ? Side::kBuy : Side::kSell;
+        pair.side = mSide.OrderSide(Side::kSell);
         pair.quantity = quantity;
         pair.limit_price = Mirror(*mTarget);
         pair.stop_price = Mirror(mLevels->stop);
@@ -1352,8 +1351,8 @@ void Breakout::RaiseStop(Context& context, const types::Bar& bar) {
     // A sell-stop at or above the price would sell at once.
     if (why && level < bar.close) {
         Log(context).Info("stop {} from {} to {} ({})",
-                          mShort ? "lowered" : "raised", Price(mLevels->stop),
-                          Price(level), why);
+                          mSide.Short() ? "lowered" : "raised",
+                          Price(mLevels->stop), Price(level), why);
         mLevels->stop = level;
         mStopMoved = true;
     }
@@ -1520,8 +1519,9 @@ void Breakout::Exit(Context& context, const char* why) {
             const auto bars = Bars(context);
             const bool through =
                 !bars.empty() && bars.back().close <= mLevels->stop;
-            const Holding holding =
-                (mShort || through) ? Holding::kUnknown : StillHeld(context);
+            const Holding holding = (mSide.Short() || through)
+                                        ? Holding::kUnknown
+                                        : StillHeld(context);
             if (holding != Holding::kHeld) {
                 if (holding != Holding::kSold) {
                     Log(context).Error(
@@ -1562,9 +1562,8 @@ void Breakout::Exit(Context& context, const char* why) {
     }
 }
 
-std::optional<Decimal> Breakout::CurrentPrice(Context& context,
-                                              std::optional<Decimal> hint)
-    const {
+std::optional<Decimal> Breakout::CurrentPrice(
+    Context& context, std::optional<Decimal> hint) const {
     if (hint && hint->Sign() > 0) {
         return hint;
     }
@@ -1581,7 +1580,7 @@ std::optional<Decimal> Breakout::CurrentPrice(Context& context,
 
 bool Breakout::IsHeldDust(Context& context,
                           std::optional<Decimal> price) const {
-    if (mShort || mHeld.Sign() <= 0) {
+    if (mSide.Short() || mHeld.Sign() <= 0) {
         return false;
     }
     auto info = context.SymbolInfo(mParams.symbol);
@@ -1592,7 +1591,7 @@ bool Breakout::IsHeldDust(Context& context,
 }
 
 Decimal Breakout::ClosingQuantity(Context& context) const {
-    if (!mShort) {
+    if (!mSide.Short()) {
         const Decimal rounded = RoundDownToLot(context, mParams.symbol, mHeld);
         if (rounded.Sign() > 0) {
             return rounded;
@@ -1628,7 +1627,7 @@ Breakout::Holding Breakout::StillHeld(Context& context) const {
     const auto mark = CurrentPrice(context);
     for (const auto& position : *positions) {
         if (position.symbol == mParams.symbol) {
-            if (mShort) {
+            if (mSide.Short()) {
                 return position.quantity <= -expected ? Holding::kHeld
                                                       : Holding::kSold;
             }
@@ -1643,7 +1642,7 @@ Breakout::Holding Breakout::StillHeld(Context& context) const {
     if (!parts) {
         return Holding::kUnknown;
     }
-    if (!parts->quote.has_value() || mShort) {
+    if (!parts->quote.has_value() || mSide.Short()) {
         // Position-tracked (an equity, or any short): flat positions are
         // omitted by GetPositions(), so no entry means flat.
         return Holding::kSold;
@@ -1707,7 +1706,7 @@ void Breakout::AwaitUnansweredExitFill(Context& context) {
             if (mHeld.Sign() > 0 && !IsHeldDust(context)) {
                 if (const auto mark = CurrentPrice(context);
                     mark && mark->Sign() > 0) {
-                    if (mShort) {
+                    if (mSide.Short()) {
                         mVolSizer.Budget().NoteBuy(mHeld, *mark);
                     } else {
                         mVolSizer.Budget().NoteSell(mHeld, *mark);
@@ -1757,16 +1756,7 @@ void Breakout::Disarm(Context& context) {
 }
 
 types::OrderRequest Breakout::ToVenueTerms(types::OrderRequest request) const {
-    if (mShort) {
-        request.side = request.side == Side::kBuy ? Side::kSell : Side::kBuy;
-        if (request.limit_price) {
-            request.limit_price = -*request.limit_price;
-        }
-        if (request.stop_price) {
-            request.stop_price = -*request.stop_price;
-        }
-    }
-    return request;
+    return mSide.Mirror(std::move(request));
 }
 
 Submission Breakout::PlaceEntry(Context& context, types::OrderRequest request,
@@ -1802,10 +1792,9 @@ void Breakout::OnFill(Context& context, const types::Fill& raw) {
             (mUnansweredEntry->client_order_id.empty() ||
              raw.client_order_id.empty() ||
              raw.client_order_id == mUnansweredEntry->client_order_id)) {
-            disarm_after_fill =
-                (mState == State::kArmed &&
-                 (mDisarmOnAdopt || mBarsLeft == 0)) ||
-                (mState == State::kEntering && mDisarmOnAdopt);
+            disarm_after_fill = (mState == State::kArmed &&
+                                 (mDisarmOnAdopt || mBarsLeft == 0)) ||
+                                (mState == State::kEntering && mDisarmOnAdopt);
             if (mDisarmOnAdopt && mParams.flatten_at_close) {
                 mFlattenTrade = true;
             }
@@ -1829,7 +1818,7 @@ void Breakout::OnFill(Context& context, const types::Fill& raw) {
              raw.client_order_id.empty() ||
              raw.client_order_id == mLateEntry->client_order_id)) {
             UnansweredEntry adopted = *std::exchange(mLateEntry, std::nullopt);
-            mShort = adopted.is_short;
+            mSide.SetShort(adopted.is_short);
             mReversal = adopted.is_reversal;
             mLevels = adopted.levels;
             mEntryQuantity = adopted.quantity;
@@ -1846,8 +1835,7 @@ void Breakout::OnFill(Context& context, const types::Fill& raw) {
             mState = State::kEntering;
             Log(context).Warn(
                 "adopting late {} fill of {} (order {}) from unanswered entry",
-                mShort ? "short" : "long", raw.quantity.ToString(),
-                raw.order_id);
+                mSide.Name(), raw.quantity.ToString(), raw.order_id);
             if (!mEntryId.empty() && raw.quantity.Sign() > 0 &&
                 raw.quantity < mEntryQuantity) {
                 types::OrderStatus active;
@@ -1864,14 +1852,10 @@ void Breakout::OnFill(Context& context, const types::Fill& raw) {
             }
         }
     }
-    types::Fill fill = raw;  // in the trade's terms
-    if (mShort) {
-        fill.side = fill.side == Side::kBuy ? Side::kSell : Side::kBuy;
-        fill.price = -fill.price;
-    }
+    const types::Fill fill = mSide.Mirror(raw);  // in the trade's terms
     if (fill.side == Side::kBuy) {
         const Decimal received =
-            mShort ? fill.quantity : ReceivedOnBuy(raw, mBaseAsset);
+            mSide.Short() ? fill.quantity : ReceivedOnBuy(raw, mBaseAsset);
         if (received != fill.quantity) {
             mBaseFeePaid = true;  // a fee in the coin: less held than bought
         }
@@ -1954,9 +1938,9 @@ void Breakout::OnFill(Context& context, const types::Fill& raw) {
             closed.quantity = std::min(raw.quantity, mHeld);
             if (closed.quantity < raw.quantity && raw.quantity.Sign() > 0 &&
                 raw.fee.Sign() > 0) {
-                closed.fee = Decimal::Divide(raw.fee * closed.quantity,
-                                             raw.quantity, 8,
-                                             Rounding::kNearest);
+                closed.fee =
+                    Decimal::Divide(raw.fee * closed.quantity, raw.quantity, 8,
+                                    Rounding::kNearest);
             }
             NoteQuoteFill(closed);
         }
@@ -1970,11 +1954,11 @@ void Breakout::OnFill(Context& context, const types::Fill& raw) {
         mClosers[mExitId] = "the exit";
     }
     mHeld = std::max(mHeld - fill.quantity, Decimal());
-    if (!mShort && FeeInBase(raw, mBaseAsset) && raw.fee.Sign() > 0) {
+    if (!mSide.Short() && FeeInBase(raw, mBaseAsset) && raw.fee.Sign() > 0) {
         mBaseFeePaid = true;
         mHeld = std::max(mHeld - raw.fee, Decimal());
     }
-    if (selling && !mShort && mBaseFeePaid && mHeld.Sign() > 0 &&
+    if (selling && !mSide.Short() && mBaseFeePaid && mHeld.Sign() > 0 &&
         RoundDownToLot(context, mParams.symbol, mHeld).Sign() <= 0) {
         mHeld = Decimal();
     }
@@ -2031,17 +2015,15 @@ void Breakout::OnFill(Context& context, const types::Fill& raw) {
         // Said here, for every way out: a stop or target resting on the
         // venue fills without the strategy having done anything to log.
         const auto closer = mClosers.find(fill.order_id);
-        Log(context).Info("{} closed by {} at {}; entered at {}",
-                          mShort ? "short" : "long",
+        Log(context).Info("{} closed by {} at {}; entered at {}", mSide.Name(),
                           closer != mClosers.end() ? std::string(closer->second)
                                                    : "order " + fill.order_id,
                           Price(fill.price), Price(mEntryPrice));
         // A failed breakout: the stop, never moved, closed all of it.
-        const bool reverse = mParams.reverse && !mReversal &&
-                             !mClosingSession && !mFlattenTrade &&
-                             fill.order_id == mStopId && !mTargetHit &&
-                             mState == State::kLong && mLevels &&
-                             mLevels->stop == mFirstStop;
+        const bool reverse =
+            mParams.reverse && !mReversal && !mClosingSession &&
+            !mFlattenTrade && fill.order_id == mStopId && !mTargetHit &&
+            mState == State::kLong && mLevels && mLevels->stop == mFirstStop;
         const std::optional<Levels> failed = mLevels;
         if (reverse) {
             // A cancel acknowledged may still be crossing a fill.
@@ -2084,7 +2066,7 @@ void Breakout::Reverse(Context& context, const Levels& failed,
         (failed.high + failed.high.Abs() * buffer)
             .RoundToIncrement(info->tick_size, Rounding::kUp);
     // The other way round: the failed trade's prices negated.
-    mShort = !mShort;
+    mSide.SetShort(!mSide.Short());
     mReversal = true;
     Levels levels;
     levels.trigger = levels.high = -failed.high;
@@ -2092,7 +2074,7 @@ void Breakout::Reverse(Context& context, const Levels& failed,
     levels.height = failed.height;
     mLevels = levels;
     Log(context).Info("the breakout failed; reversing, {} at market, stop {}",
-                      mShort ? "short" : "long", Price(levels.stop));
+                      mSide.Name(), Price(levels.stop));
     EnterAtMarket(context, -stop_fill_price);
     if (mState != State::kEntering) {
         GoFlat();  // refused: flat, looking for setups the usual way
@@ -2100,28 +2082,11 @@ void Breakout::Reverse(Context& context, const Levels& failed,
 }
 
 types::Bar Breakout::Mirror(const types::Bar& bar) const {
-    if (!mShort) {
-        return bar;
-    }
-    types::Bar out = bar;
-    out.open = -bar.open;
-    out.high = -bar.low;
-    out.low = -bar.high;
-    out.close = -bar.close;
-    return out;
+    return mSide.Mirror(bar);
 }
 
 std::span<const types::Bar> Breakout::Bars(Context& context) const {
-    const auto bars = context.Bars(mParams.symbol, mParams.timeframe);
-    if (!mShort) {
-        return bars;
-    }
-    mMirrored.clear();
-    mMirrored.reserve(bars.size());
-    for (const types::Bar& bar : bars) {
-        mMirrored.push_back(Mirror(bar));
-    }
-    return mMirrored;
+    return mSide.Mirror(context.Bars(mParams.symbol, mParams.timeframe));
 }
 
 void Breakout::OnOrderUpdate(Context& context,
@@ -2189,9 +2154,8 @@ void Breakout::OnOrderUpdate(Context& context,
                 }
                 mUnansweredEntry.reset();
                 mLateEntry.reset();
-                if (prev_flatten ||
-                    (std::exchange(mDisarmOnAdopt, false) &&
-                     mParams.flatten_at_close)) {
+                if (prev_flatten || (std::exchange(mDisarmOnAdopt, false) &&
+                                     mParams.flatten_at_close)) {
                     mFlattenTrade = true;
                 }
                 if (mHeld.Sign() > 0 && mEntryFilled >= mEntryQuantity) {
@@ -2204,18 +2168,16 @@ void Breakout::OnOrderUpdate(Context& context,
             if (ClosedUnfilled(status.state)) {
                 UnansweredEntry expired = *mUnansweredEntry;
                 mUnansweredEntry.reset();
-                if (expired.flatten ||
-                    (std::exchange(mDisarmOnAdopt, false) &&
-                     mParams.flatten_at_close)) {
+                if (expired.flatten || (std::exchange(mDisarmOnAdopt, false) &&
+                                        mParams.flatten_at_close)) {
                     mFlattenTrade = true;
                 }
                 expired.flatten =
                     expired.flatten || mFlattenTrade || mClosingSession;
                 Log(context).Warn(
                     "unanswered entry {} closed: {}, {} of {} filled",
-                    status.order_id.empty()
-                        ? std::string_view("unfound")
-                        : std::string_view(status.order_id),
+                    status.order_id.empty() ? std::string_view("unfound")
+                                            : std::string_view(status.order_id),
                     types::ToString(status.state), mHeld.ToString(),
                     mEntryQuantity.ToString());
                 if (mHeld.Sign() > 0) {
@@ -2237,12 +2199,11 @@ void Breakout::OnOrderUpdate(Context& context,
     }
     if (mPlacingExit && mState == State::kExiting &&
         (status.symbol.empty() || status.symbol == mParams.symbol) &&
-        status.side == (mShort ? Side::kBuy : Side::kSell) &&
-        (mExitId.empty()
-             ? (!mClosers.contains(status.order_id) &&
-                std::ranges::find(mStrays, status.order_id, &Stray::id) ==
-                    mStrays.end())
-             : status.order_id == mExitId)) {
+        status.side == (mSide.OrderSide(Side::kSell)) &&
+        (mExitId.empty() ? (!mClosers.contains(status.order_id) &&
+                            std::ranges::find(mStrays, status.order_id,
+                                              &Stray::id) == mStrays.end())
+                         : status.order_id == mExitId)) {
         if (!status.order_id.empty() && mExitId.empty()) {
             mExitId = status.order_id;
             mClosers[mExitId] = "the exit";

@@ -8,15 +8,38 @@
 
 #include "kestrel/strategy/position_sizing.hpp"
 #include "kestrel/strategy/strategy.hpp"
+#include "kestrel/strategy/trade_side.hpp"
 #include "kestrel/types/decimal.hpp"
 
 namespace kestrel::strategy {
 
-// A long position in one symbol, entered and left by market orders one at a
-// time: the order handling ma_crossover and mean_reversion share. A strategy
-// may also ask it to keep a protective sell-stop resting at the venue
-// (SetStop) and to pick the position up again after a restart (Restore);
-// ma_crossover uses neither.
+// A position in one symbol, entered and left by market orders one at a time:
+// the order handling ma_crossover, mean_reversion, squeeze_breakout and
+// noise_breakout share. A strategy may also ask it to keep a protective stop
+// resting at the venue (SetStop) and to pick the position up again after a
+// restart (Restore); ma_crossover uses neither.
+//
+// Long or short. The comments below are written for a long; a short is the
+// same with the order sides swapped at the venue (TradeSide::OrderSide): its
+// entry is a market sell, its stop a buy-stop above the price, and its exit
+// a buy to cover, while prices stay the market's own.
+//
+// The calls for either side are Enter (EnterLong, EnterShort), Close,
+// RetryClose, FinishIncompleteEntry and InPosition. The older names are
+// those same calls narrowed to a long, and never act on a short: Buy is
+// EnterLong (refused while short), Sell is Close for a long (sends nothing
+// while short), RetrySell and FinishIncompleteBuy answer only for a long,
+// and Long() is false while short. So a long-only strategy can keep using
+// them, and Sell() always means a sell order. The side is chosen by
+// the entry (EnterLong, EnterShort) and can change only from flat: no stop,
+// no cancel owed, nothing held but untradeable dust (which is then left
+// uncounted). Late fills and updates of the old side's orders are logged
+// and not counted on the new side. A venue that
+// cannot short refuses the sale (the paper venue shorts with
+// `[paper] allow_short`). A short is not counted in the QuoteBudget, which
+// models a long's cash, so a position with a budget allocation cannot go
+// short. Fees taken in the base asset are only handled for a long: a
+// short assumes fees in the quote asset, as at every venue that shorts.
 //
 // The position changes on the fills, not on the order. An order stays
 // working until its fills add up to its quantity, or, once it has closed, to
@@ -62,9 +85,13 @@ class SingleOrderPosition {
     const types::Symbol& NormalizedSymbol() const { return mNormSymbol; }
     // Whether `symbol` is this position's, however it is spelt.
     bool MatchesSymbol(const types::Symbol& symbol) const;
-    // `price` rounded down to the symbol's tick; zero if it is not positive.
+    // `price` rounded to the symbol's tick, down for a long and up for a
+    // short; zero if it is not positive.
     types::Decimal RoundStopPrice(Context& context,
                                   const types::Decimal& price) const;
+
+    // Which side the position is on, or was on last while flat.
+    const TradeSide& Direction() const { return mSide; }
 
     // An order is working, or the stop is between states (being placed,
     // waited on for its fills, possibly placed without an answer, or with a
@@ -73,8 +100,16 @@ class SingleOrderPosition {
         return mOrder.has_value() || StopBusy() || mUnansweredStop ||
                !mPendingCancels.empty();
     }
-    bool Long() const { return mLong; }
+    // In a position, on either side (Long() || Short()).
+    bool InPosition() const { return mOpen; }
+    bool Long() const { return mOpen && !mSide.Short(); }
+    bool Short() const { return mOpen && mSide.Short(); }
+    // How much is held (long) or owed (short): never negative.
     const types::Decimal& Held() const { return mHeld; }
+    // Held(), negative for a short (Strategy::HeldPositions).
+    types::Decimal SignedHeld() const {
+        return mSide.Short() && !mHeld.IsZero() ? -mHeld : mHeld;
+    }
     // What Restore took over from before the restart (for the risk gate's
     // adopted holdings); zero if nothing was.
     const types::Decimal& Adopted() const { return mAdopted; }
@@ -89,23 +124,28 @@ class SingleOrderPosition {
     bool HasStop() const {
         return (mStop && !mStop->submitting) || mUnansweredStop;
     }
-    // A sell was asked for and did not go out or did not sell everything:
-    // the strategy should call Sell again. Only ever true while long.
-    bool RetrySell() const { return mRetrySell; }
+    // An exit was asked for and did not go out or did not close everything:
+    // the strategy should call Close again. Only ever true while in a
+    // position. RetrySell is the same for a long only (false while short).
+    bool RetryClose() const { return mRetrySell; }
+    bool RetrySell() const { return RetryClose() && Long(); }
 
     // Takes up a position saved before a restart: the lesser of `saved_held`
-    // and what the venue holds, if that can be sold, with `entry_price` and
-    // `stop_price`. An open stop from before that still matches is adopted;
-    // any other open order on the symbol is cancelled (Kestrel owns the
-    // orders on its symbols, docs/running.md), and a stop is placed if one
-    // is due. False, with the position reset to flat, if the venue's
-    // holdings or open orders cannot be read: the strategy should not trade.
+    // and what the venue holds on that side (`is_short`: what it owes), if
+    // that can be traded, with `entry_price` and `stop_price`. An open stop
+    // from before that still matches is adopted; any other open order on the
+    // symbol is cancelled (Kestrel owns the orders on its symbols,
+    // docs/running.md), and a stop is placed if one is due. False, with the
+    // position reset to flat, if the venue's holdings or open orders cannot be
+    // read: the strategy should not trade.
     bool Restore(Context& context, const types::Decimal& saved_held,
                  const types::Decimal& entry_price = {},
-                 const types::Decimal& stop_price = {});
+                 const types::Decimal& stop_price = {}, bool is_short = false);
 
-    // Sets the stop price (rounded down to the tick) and, when long, places
-    // or moves the stop. A price of zero or less removes the stop.
+    // Sets the stop price (rounded to the tick away from the price: down for
+    // a long, up for a short) and, in a position, places or moves the stop.
+    // Call it after the entry when the side changes. A price of zero or less
+    // removes the stop.
     void SetStop(Context& context, const types::Decimal& stop_price);
     // Brings the stop at the venue in line with the stop price and what is
     // held: places one if none rests, replaces one that no longer matches.
@@ -117,23 +157,47 @@ class SingleOrderPosition {
     // clears up after a stop placement that got no answer, and puts back a
     // stop deferred while the venue was closing the position.
     Change Tick(Context& context);
-    // Call when the run stops: a buy that has filled in part counts as the
-    // entry, so what it bought is saved as held.
-    Change FinishIncompleteBuy(Context& context);
+    // Call when the run stops: an entry that has filled in part counts as
+    // the entry, so what it bought (or sold short) is saved as held.
+    // FinishIncompleteBuy is the same for a long entry only (kNone for a
+    // short's).
+    Change FinishIncompleteEntry(Context& context);
+    Change FinishIncompleteBuy(Context& context) {
+        return mSide.Short() ? Change::kNone : FinishIncompleteEntry(context);
+    }
 
     // Buys `quantity` (default: the configured quantity), rounded down to the
     // lot, at market; whether the venue took the order. Nothing is sent while
-    // Busy().
-    bool Buy(Context& context) { return Buy(context, mQuantity); }
-    bool Buy(Context& context, const types::Decimal& quantity);
-    // Sells what is held at market, cancelling the stop first; whether the
-    // venue took the order. False while an order is working, while the venue
-    // is closing the position, while the stop is still being cancelled or
-    // waited on (RetrySell() then turns true, or the sell follows by itself
-    // once a closing stop has settled), and when the stop turns out to have
-    // sold everything already. Less than can be sold is dust: nothing is
-    // sent, and the position counts as flat at once (false, and Long() is
-    // false).
+    // Busy(). Buy is EnterLong: it only ever enters or adds to a long, and
+    // while short it sends nothing (Close covers).
+    bool Buy(Context& context) { return EnterLong(context, mQuantity); }
+    bool Buy(Context& context, const types::Decimal& quantity) {
+        return EnterLong(context, quantity);
+    }
+    bool EnterLong(Context& context, const types::Decimal& quantity) {
+        return Enter(context, TradeSide(false), quantity);
+    }
+    // Sells `quantity` short at market, likewise.
+    bool EnterShort(Context& context, const types::Decimal& quantity) {
+        return Enter(context, TradeSide(true), quantity);
+    }
+    // Enters, or adds to a position, on `side`. False, sending nothing, on
+    // the other side from a position or anything left over from it, and for
+    // a short with a budget allocation.
+    bool Enter(Context& context, const TradeSide& side,
+               const types::Decimal& quantity);
+    // Leaves the position at market, either side: sells what a long holds,
+    // or buys back what a short owes, cancelling the stop first; whether
+    // the venue took the order. False while an order is working, while the
+    // venue is closing the position, while the stop is still being
+    // cancelled or waited on (RetryClose() then turns true, or the exit
+    // follows by itself once a closing stop has settled), and when the stop
+    // turns out to have closed everything already. Less than can be traded
+    // is dust: nothing is sent, and the position counts as flat at once
+    // (false, and InPosition() is false).
+    bool Close(Context& context);
+    // Close for a long: it only ever sends a sell. While short it sends
+    // nothing, logs and answers false (Close buys to cover).
     bool Sell(Context& context);
 
     Change OnFill(Context& context, const types::Fill& fill);
@@ -202,8 +266,32 @@ class SingleOrderPosition {
 
     // --- Market orders ---
 
-    // Sends a market order and tracks it as mOrder; whether the venue took
-    // it (or, for one that got no answer, false while it waits).
+    // An order side between the long terms used inside and the venue's:
+    // ToVenue for an order going out, FromVenue for a fill, an update or an
+    // open order coming back. For a short both swap buy and sell (the
+    // mapping is its own inverse); for a long both change nothing.
+    types::Side ToVenue(types::Side side) const {
+        return mSide.OrderSide(side);
+    }
+    types::Side FromVenue(types::Side side) const {
+        return mSide.OrderSide(side);
+    }
+    // Whether `order_id` is an order placed on the side before the last
+    // switch (OtherSideIds), whose late fills and updates are not this
+    // side's.
+    bool IsOtherSideId(const std::string& order_id) const {
+        return !order_id.empty() &&
+               std::ranges::contains(mOtherSideIds, order_id);
+    }
+    // Whether quote cash is counted in mBudget: only for a long.
+    bool Budgeted() const { return !mSide.Short(); }
+    // A verb for an entry or exit in the log: "buy"/"sell" for a long,
+    // "sell short"/"buy to cover" for a short.
+    const char* Verb(types::Side side) const;
+
+    // Sends a market order (`side` in long terms) and tracks it as mOrder;
+    // whether the venue took it (or, for one that got no answer, false while it
+    // waits).
     bool Place(Context& context, types::Side side,
                const types::Decimal& quantity);
     // The working order is done: the position it leaves.
@@ -236,6 +324,9 @@ class SingleOrderPosition {
     // it has filled (it then waits as closing); false if the cancel failed
     // and it still rests.
     bool CancelActiveStop(Context& context);
+    // Changes the side from flat: drops untradeable dust and remembers the
+    // old side's order ids (mOtherSideIds).
+    void SwitchSide(Context& context, const TradeSide& side);
     // Forgets mStop, keeping its id and fill count so that a late fill or
     // update of it is recognised (mLastStopId). With `queue_cancel`, a stop
     // that may still rest is queued for cancelling.
@@ -275,7 +366,8 @@ class SingleOrderPosition {
     // Reads the venue's open orders for the symbol and adopts the stop that
     // matches the position or cancels what does not belong. At `startup`
     // every open order is looked at; otherwise it runs only after a stop
-    // placement got no answer, and only looks at sells it does not know.
+    // placement got no answer, and only looks at closing-side orders (sells
+    // for a long, buys for a short) it does not know.
     // False if the orders cannot be read or (not at startup) something is
     // still to be cancelled or waited on, so no stop should be placed yet.
     bool ReconcileOpenOrders(Context& context, bool startup);
@@ -288,7 +380,12 @@ class SingleOrderPosition {
     QuoteBudget mBudget;
     types::Decimal mAdopted;
     types::Decimal mHeld;
-    bool mLong = false;
+    bool mOpen = false;
+    // The side; changed only by Enter from flat, or Restore.
+    TradeSide mSide;
+    // The last orders of the sides before (a few at most): a late fill or
+    // update of one is logged and not counted on this side.
+    std::vector<std::string> mOtherSideIds;
     std::optional<Order> mOrder;
     // The last finished order the venue gave an id, so that a late fill of
     // it is counted on it.

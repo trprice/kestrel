@@ -229,6 +229,7 @@ Each strategy's document lists its parameters:
 | `trend_ensemble` | [strategies/trend-ensemble.md](strategies/trend-ensemble.md#parameters) |
 | `mean_reversion` | [strategies/mean-reversion.md](strategies/mean-reversion.md#parameters) |
 | `squeeze_breakout` | [strategies/squeeze-breakout.md](strategies/squeeze-breakout.md#parameters) |
+| `noise_breakout` | [strategies/noise-breakout.md](strategies/noise-breakout.md#parameters) |
 | `ma_crossover` | [strategies/ma-crossover.md](strategies/ma-crossover.md#parameters) |
 
 ## `[[strategies]]`: several strategies in one process

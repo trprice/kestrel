@@ -87,6 +87,15 @@ class MarketHours {
         Timestamp end;
     };
     std::optional<Session> CurrentOrNext(Timestamp t) const;
+    // The session `t` falls in, [start, end); nullopt when `t` is outside
+    // every session, and on a market that never closes.
+    std::optional<Session> SessionContaining(Timestamp t) const {
+        auto session = CurrentOrNext(t);
+        if (!session || session->start > t) {
+            return std::nullopt;
+        }
+        return session;
+    }
 
     // Whether any time in [from, to) is open.
     bool AnyOpen(Timestamp from, Timestamp to) const;

@@ -1837,12 +1837,311 @@ TEST(SingleOrderPositionTest,
         stray_sell.state = OrderState::kNew;
         stray_sell.quantity = D("2");
         ctx.venue.open_orders = {stray_sell};
-        ctx.venue.cancel_result.emplace(
-            trading::CancelOutcome::kAlreadyFilled);
+        ctx.venue.cancel_result.emplace(trading::CancelOutcome::kAlreadyFilled);
         ASSERT_TRUE(pos.Restore(ctx, D("2"), D("200"), D("0")));
         EXPECT_FALSE(pos.Long());
         EXPECT_EQ(pos.Budget().NetQuoteSpent(), D("0"));
     }
+}
+
+// --- Shorts -----------------------------------------------------------------
+
+TEST(SingleOrderPositionShortTest, EntersProtectsAndCoversWithTheSidesSwapped) {
+    std::vector<std::string> lines;
+    FakeContext context;
+    context.log = strategy::LogContext(
+        "noise_breakout",
+        [&](strategy::LogContext::Level, std::string_view line) {
+            lines.emplace_back(line);
+        });
+    context.lot = D("0.01");
+    auto position = Position();
+    ASSERT_TRUE(position.EnterShort(context, D("1")));
+    ASSERT_EQ(context.venue.orders.size(), 1u);
+    EXPECT_EQ(context.venue.orders[0].side, Side::kSell);
+    EXPECT_EQ(context.venue.orders[0].type, OrderType::kMarket);
+    EXPECT_NE(lines.back().find("sell short 1"), std::string::npos)
+        << lines.back();
+
+    // The venue's sell is the entry.
+    EXPECT_EQ(position.OnFill(context, Part(Side::kSell, "1", "100")),
+              Change::kEntered);
+    EXPECT_TRUE(position.Short());
+    EXPECT_TRUE(position.InPosition());
+    EXPECT_FALSE(position.Long());
+    EXPECT_EQ(position.Held(), D("1"));
+    EXPECT_EQ(position.SignedHeld(), D("-1"));
+    EXPECT_EQ(position.EntryPrice(), D("100"));
+
+    // The stop is a buy-stop above, its price rounded up to the tick.
+    position.SetStop(context, D("110.004"));
+    EXPECT_EQ(position.StopPrice(), D("110.01"));
+    ASSERT_EQ(context.venue.orders.size(), 2u);
+    EXPECT_EQ(context.venue.orders[1].side, Side::kBuy);
+    EXPECT_EQ(context.venue.orders[1].type, OrderType::kStop);
+    EXPECT_EQ(context.venue.orders[1].stop_price, D("110.01"));
+    EXPECT_EQ(context.venue.orders[1].quantity, D("1"));
+    EXPECT_TRUE(position.HasStop());
+
+    // Lowering it (the trail) replaces it.
+    position.SetStop(context, D("105"));
+    EXPECT_EQ(context.venue.cancels, std::vector<std::string>{"order-2"});
+    ASSERT_EQ(context.venue.orders.size(), 3u);
+    EXPECT_EQ(context.venue.orders[2].side, Side::kBuy);
+    EXPECT_EQ(context.venue.orders[2].stop_price, D("105"));
+
+    // Closing cancels the stop and buys to cover.
+    ASSERT_TRUE(position.Close(context));
+    EXPECT_EQ(context.venue.cancels.back(), "order-3");
+    ASSERT_EQ(context.venue.orders.size(), 4u);
+    EXPECT_EQ(context.venue.orders[3].side, Side::kBuy);
+    EXPECT_EQ(context.venue.orders[3].type, OrderType::kMarket);
+    EXPECT_EQ(context.venue.orders[3].quantity, D("1"));
+    EXPECT_NE(lines.back().find("buy to cover 1"), std::string::npos)
+        << lines.back();
+    EXPECT_EQ(position.OnFill(context, Part(Side::kBuy, "1", "95", "order-4")),
+              Change::kExited);
+    EXPECT_FALSE(position.InPosition());
+    EXPECT_EQ(position.SignedHeld(), D("0"));
+}
+
+TEST(SingleOrderPositionShortTest, TheBuyStopFillingEndsTheShort) {
+    FakeContext context;
+    context.lot = D("0.01");
+    auto position = Position();
+    ASSERT_TRUE(position.EnterShort(context, D("2")));
+    position.OnFill(context, Part(Side::kSell, "2", "100"));
+    position.SetStop(context, D("104"));
+    ASSERT_EQ(context.venue.orders.size(), 2u);
+
+    // Part of it fills: still short in the rest.
+    EXPECT_EQ(
+        position.OnFill(context, Part(Side::kBuy, "0.5", "104", "order-2")),
+        Change::kNone);
+    EXPECT_TRUE(position.Short());
+    EXPECT_EQ(position.Held(), D("1.5"));
+    EXPECT_EQ(
+        position.OnFill(context, Part(Side::kBuy, "1.5", "104", "order-2")),
+        Change::kExited);
+    EXPECT_FALSE(position.InPosition());
+    EXPECT_TRUE(context.venue.cancels.empty());  // nothing left to cancel
+}
+
+TEST(SingleOrderPositionShortTest, AClosedStopIsPlacedAgainOnTheSameSide) {
+    FakeContext context;
+    context.lot = D("0.01");
+    auto position = Position();
+    position.EnterShort(context, D("1"));
+    position.OnFill(context, Part(Side::kSell, "1", "100"));
+    position.SetStop(context, D("104"));
+    auto expired = Closed("order-2", OrderState::kExpired, "0");
+    expired.side = Side::kBuy;
+    expired.type = OrderType::kStop;
+    EXPECT_EQ(position.OnOrderUpdate(context, expired), Change::kNone);
+    ASSERT_EQ(context.venue.orders.size(), 3u);
+    EXPECT_EQ(context.venue.orders[2].side, Side::kBuy);
+    EXPECT_EQ(context.venue.orders[2].stop_price, D("104"));
+}
+
+TEST(SingleOrderPositionShortTest, TheSideChangesOnlyFromFlat) {
+    FakeContext context;
+    context.lot = D("0.01");
+    auto position = Position();
+    position.EnterShort(context, D("1"));
+    position.OnFill(context, Part(Side::kSell, "1", "100"));
+    EXPECT_FALSE(position.EnterLong(context, D("1")));  // still short
+    EXPECT_EQ(context.venue.orders.size(), 1u);
+    // Adding to the short is a sale.
+    ASSERT_TRUE(position.EnterShort(context, D("1")));
+    EXPECT_EQ(context.venue.orders[1].side, Side::kSell);
+    EXPECT_EQ(position.OnFill(context, Part(Side::kSell, "1", "98", "order-2")),
+              Change::kNone);
+    EXPECT_EQ(position.Held(), D("2"));
+    EXPECT_EQ(position.EntryPrice(), D("99"));
+
+    ASSERT_TRUE(position.Close(context));
+    position.OnFill(context, Part(Side::kBuy, "2", "95", "order-3"));
+    ASSERT_FALSE(position.InPosition());
+    // Flat: long next, with the sides back as they are.
+    ASSERT_TRUE(position.Buy(context));
+    EXPECT_EQ(context.venue.orders.back().side, Side::kBuy);
+    EXPECT_EQ(position.OnFill(context, Part(Side::kBuy, "1", "96", "order-4")),
+              Change::kEntered);
+    EXPECT_TRUE(position.Long());
+    position.SetStop(context, D("90.009"));
+    EXPECT_EQ(position.StopPrice(), D("90"));  // down for a long
+    EXPECT_EQ(context.venue.orders.back().side, Side::kSell);
+}
+
+TEST(SingleOrderPositionShortTest, ABudgetAllocationCannotGoShort) {
+    FakeContext context;
+    SingleOrderPosition position("BTC/USD", D("1"),
+                                 strategy::QuoteBudget("USD", D("1000")));
+    EXPECT_FALSE(position.EnterShort(context, D("1")));
+    EXPECT_TRUE(context.venue.orders.empty());
+    EXPECT_TRUE(position.Buy(context));  // long is as before
+}
+
+TEST(SingleOrderPositionShortTest, RestoreTakesUpWhatTheVenueOwes) {
+    {
+        FakeContext ctx;
+        ctx.lot = D("0.01");
+        ctx.venue.positions = {types::Position{"BTC/USD", D("-0.6"), {}, {}}};
+        types::OrderStatus open_stop;
+        open_stop.order_id = "saved-stop";
+        open_stop.symbol = "BTC/USD";
+        open_stop.side = Side::kBuy;
+        open_stop.type = OrderType::kStop;
+        open_stop.state = OrderState::kNew;
+        open_stop.quantity = D("0.6");
+        open_stop.stop_price = D("112");
+        ctx.venue.open_orders = {open_stop};
+
+        auto pos = Position();
+        ASSERT_TRUE(pos.Restore(ctx, D("1"), D("100"), D("112"), true));
+        EXPECT_TRUE(pos.Short());
+        EXPECT_EQ(pos.Held(), D("0.6"));
+        EXPECT_EQ(pos.SignedHeld(), D("-0.6"));
+        EXPECT_TRUE(pos.HasStop());  // its buy-stop adopted
+        EXPECT_TRUE(ctx.venue.orders.empty());
+        EXPECT_TRUE(ctx.venue.cancels.empty());
+    }
+    {
+        // The venue is long, not short: nothing to take up.
+        FakeContext ctx;
+        ctx.lot = D("0.01");
+        ctx.venue.positions = {types::Position{"BTC/USD", D("0.6"), {}, {}}};
+        auto pos = Position();
+        ASSERT_TRUE(pos.Restore(ctx, D("1"), D("100"), D("112"), true));
+        EXPECT_FALSE(pos.InPosition());
+    }
+    {
+        // A short with no stop resting gets one placed: a buy-stop.
+        FakeContext ctx;
+        ctx.lot = D("0.01");
+        ctx.venue.positions = {types::Position{"BTC/USD", D("-1"), {}, {}}};
+        auto pos = Position();
+        ASSERT_TRUE(pos.Restore(ctx, D("1"), D("100"), D("112"), true));
+        ASSERT_EQ(ctx.venue.orders.size(), 1u);
+        EXPECT_EQ(ctx.venue.orders[0].side, Side::kBuy);
+        EXPECT_EQ(ctx.venue.orders[0].stop_price, D("112"));
+    }
+}
+
+TEST(SingleOrderPositionShortTest, TheLongOnlyNamesNeverActOnAShort) {
+    FakeContext context;
+    context.lot = D("0.01");
+    auto position = Position();
+    ASSERT_TRUE(position.EnterShort(context, D("1")));
+    // An entry filled in part: the long-only name leaves a short's alone.
+    position.OnFill(context, Part(Side::kSell, "0.4", "100"));
+    EXPECT_EQ(position.FinishIncompleteBuy(context), Change::kNone);
+    EXPECT_FALSE(position.InPosition());
+    EXPECT_EQ(position.FinishIncompleteEntry(context), Change::kEntered);
+    ASSERT_TRUE(position.Short());
+    EXPECT_FALSE(position.Long());
+    position.SetStop(context, D("105"));
+    const auto sent = context.venue.orders.size();
+
+    // Buy does not cover and Sell does not buy: nothing goes out.
+    EXPECT_FALSE(position.Buy(context));
+    EXPECT_FALSE(position.Sell(context));
+    EXPECT_EQ(context.venue.orders.size(), sent);
+    EXPECT_TRUE(context.venue.cancels.empty());
+    EXPECT_TRUE(position.Short());
+
+    // A close the stop's failed cancel holds up is RetryClose's, not
+    // RetrySell's.
+    context.venue.cancel_error = types::ErrorCategory::kNetwork;
+    EXPECT_FALSE(position.Close(context));
+    EXPECT_TRUE(position.RetryClose());
+    EXPECT_FALSE(position.RetrySell());
+
+    // Close covers.
+    context.venue.cancel_error.reset();
+    context.venue.cancel_result.emplace(trading::CancelOutcome::kCancelled);
+    EXPECT_TRUE(position.Close(context));
+    EXPECT_EQ(context.venue.orders.back().side, Side::kBuy);
+    EXPECT_EQ(context.venue.orders.back().type, OrderType::kMarket);
+    EXPECT_EQ(context.venue.orders.back().quantity, D("0.4"));
+}
+
+TEST(SingleOrderPositionShortTest, TheOldNamesAreTheNewOnesForALong) {
+    FakeContext context;
+    context.lot = D("0.01");
+    auto position = Position();
+    ASSERT_TRUE(position.Buy(context));
+    position.OnFill(context, Part(Side::kBuy, "0.4", "100"));
+    EXPECT_EQ(position.FinishIncompleteBuy(context), Change::kEntered);
+    EXPECT_TRUE(position.Long());
+    EXPECT_TRUE(position.InPosition());
+    position.SetStop(context, D("90"));
+    context.venue.cancel_error = types::ErrorCategory::kNetwork;
+    EXPECT_FALSE(position.Sell(context));
+    EXPECT_TRUE(position.RetrySell());
+    EXPECT_TRUE(position.RetryClose());
+    context.venue.cancel_error.reset();
+    context.venue.cancel_result.emplace(trading::CancelOutcome::kCancelled);
+    EXPECT_TRUE(position.Sell(context));
+    EXPECT_EQ(context.venue.orders.back().side, Side::kSell);
+}
+
+TEST(SingleOrderPositionShortTest, LateFillsOfTheOldSidesOrdersAreNotCounted) {
+    FakeContext context;
+    context.lot = D("0.01");
+    auto position = Position();
+    ASSERT_TRUE(position.EnterLong(context, D("1")));
+    position.OnFill(context, Part(Side::kBuy, "1", "100", "order-1"));
+    position.SetStop(context, D("90"));    // order-2
+    ASSERT_TRUE(position.Close(context));  // order-3
+    ASSERT_EQ(
+        position.OnFill(context, Part(Side::kSell, "1", "101", "order-3")),
+        Change::kExited);
+
+    ASSERT_TRUE(position.EnterShort(context, D("1")));  // order-4
+    // A late sell of the old exit, and of the old stop: in the new side's
+    // terms each would read as more sold short. Neither is counted.
+    EXPECT_EQ(
+        position.OnFill(context, Part(Side::kSell, "0.5", "101", "order-3")),
+        Change::kNone);
+    EXPECT_EQ(
+        position.OnFill(context, Part(Side::kSell, "0.5", "90", "order-2")),
+        Change::kNone);
+    EXPECT_EQ(position.Held(), D("0"));
+    auto update = Closed("order-3", OrderState::kFilled, "1.5");
+    update.side = Side::kSell;
+    update.type = OrderType::kMarket;
+    EXPECT_EQ(position.OnOrderUpdate(context, update), Change::kNone);
+    EXPECT_TRUE(position.Busy());  // the short's own entry still works
+    // The short's own sale is.
+    EXPECT_EQ(
+        position.OnFill(context, Part(Side::kSell, "1", "100", "order-4")),
+        Change::kEntered);
+    EXPECT_EQ(position.Held(), D("1"));
+    EXPECT_EQ(position.SignedHeld(), D("-1"));
+}
+
+TEST(SingleOrderPositionShortTest, DustLeftFromALongDoesNotBlockAShort) {
+    FakeContext context;
+    context.lot = D("0.01");
+    auto position = Position();
+    ASSERT_TRUE(position.Buy(context));
+    auto buy = Part(Side::kBuy, "1", "100", "order-1");
+    buy.fee = D("0.004");
+    buy.fee_asset = "BTC";  // a fee in the coin: 0.996 held
+    position.OnFill(context, buy);
+    ASSERT_EQ(position.Held(), D("0.996"));
+    ASSERT_TRUE(position.Sell(context));  // 0.99, in lots
+    EXPECT_EQ(
+        position.OnFill(context, Part(Side::kSell, "0.99", "100", "order-2")),
+        Change::kExited);
+    ASSERT_EQ(position.Held(), D("0.006"));  // dust
+
+    ASSERT_TRUE(position.EnterShort(context, D("1")));
+    EXPECT_EQ(context.venue.orders.back().side, Side::kSell);
+    EXPECT_EQ(position.OnFill(context, Part(Side::kSell, "1", "99", "order-3")),
+              Change::kEntered);
+    EXPECT_EQ(position.Held(), D("1"));  // the dust is not the short's
 }
 
 }  // namespace
