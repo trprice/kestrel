@@ -10,6 +10,7 @@ provider's own details are in its document:
 | `kraken` | below, under [Kraken](#kraken) | crypto spot | yes |
 | `schwab` | [schwab.md](schwab.md) | US stocks and ETFs | yes |
 | `databento` | [databento.md](databento.md) | US stocks and ETFs (historical) | no (`databento` import + `backtest` only) |
+| `ibkr` | [ibkr.md](ibkr.md) | futures (market data through IB Gateway) | no (paper runs only so far) |
 
 The config file's `[general] provider` picks the provider and `[general]
 mode` picks `paper` or `live` (see

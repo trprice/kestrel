@@ -4,6 +4,7 @@
 #include <sys/stat.h>
 
 #include <algorithm>
+#include <limits>
 #include <charconv>
 #include <cstdlib>
 #include <fstream>
@@ -34,6 +35,8 @@ std::string_view ToString(Provider p) {
             return "binanceus";
         case Provider::kDatabento:
             return "databento";
+        case Provider::kIbkr:
+            return "ibkr";
     }
     return "unknown";
 }
@@ -1260,7 +1263,7 @@ class ConfigParser {
             "general",    "database",  "risk",      "strategy",
             "strategies", "recording", "http",      "alerts",
             "paper",      "kraken",    "binanceus", "schwab",
-            "databento"};
+            "databento",  "ibkr"};
         for (const auto& [key, node] : root) {
             if (std::find(std::begin(kTables), std::end(kTables), key.str()) ==
                 std::end(kTables)) {
@@ -1427,6 +1430,24 @@ class ConfigParser {
             }
         }
         return fallback;
+    }
+
+    // An integer key in [lo, hi], or `fallback` when absent.
+    static Result<int> IntIn(const toml::table* t, const char* section,
+                             const char* key, int fallback, int lo, int hi) {
+        const auto* v = t ? t->get(key) : nullptr;
+        if (!v) {
+            return fallback;
+        }
+        const auto i = v->value<std::int64_t>();
+        if (!v->is_integer() || !i || *i < lo || *i > hi) {
+            return MakeError(ErrorCategory::kInvalidArgument,
+                             std::string("[") + section + "] " + key +
+                                 " must be an integer from " +
+                                 std::to_string(lo) + " to " +
+                                 std::to_string(hi));
+        }
+        return static_cast<int>(*i);
     }
 
     static LoadOptions ForFile(const std::filesystem::path& path) {
@@ -1764,7 +1785,8 @@ Result<DatabentoConfiguration> DatabentoConfiguration::Parse(
     }
     const std::string upper_venue = ConfigParser::ToUpper(*venue);
     if (upper_venue == "KRAKEN" || upper_venue == "BINANCEUS" ||
-        upper_venue == "SCHWAB" || upper_venue == "PAPER") {
+        upper_venue == "SCHWAB" || upper_venue == "PAPER" ||
+        upper_venue == "IBKR") {
         return MakeError(
             ErrorCategory::kInvalidArgument,
             "[databento] venue cannot be reserved venue \"" + *venue + "\"");
@@ -1785,6 +1807,93 @@ Result<DatabentoConfiguration> DatabentoConfiguration::Parse(
 }
 
 Result<DatabentoConfiguration> DatabentoConfiguration::Load(
+    const std::filesystem::path& path) {
+    auto text = ReadFile(path);
+    if (!text) {
+        return std::unexpected(text.error());
+    }
+    return Parse(*text, ConfigParser::ForFile(path));
+}
+
+Result<IbkrConfiguration> IbkrConfiguration::Parse(std::string_view text,
+                                                  const LoadOptions& raw) {
+    const auto options = ConfigParser::WithDefaults(raw);
+    auto root = ConfigParser::ParseToml(text, "config");
+    if (!root) {
+        return std::unexpected(root.error());
+    }
+    auto common = ConfigParser::Common(*root, Provider::kIbkr, options);
+    if (!common) {
+        return std::unexpected(common.error());
+    }
+    const auto* section = (*root)["ibkr"].as_table();
+    if (auto ok = ConfigParser::RejectSecrets(section, "ibkr"); !ok) {
+        return std::unexpected(ok.error());
+    }
+    if (auto ok = ConfigParser::RejectUnknownKeys(
+            section, "ibkr",
+            {"host", "port", "client_id", "exchange", "currency",
+             "roll_days_before_expiry", "extended_hours", "market_data"});
+        !ok) {
+        return std::unexpected(ok.error());
+    }
+    auto host = ConfigParser::Str(section, "ibkr", "host", "127.0.0.1");
+    if (!host) {
+        return std::unexpected(host.error());
+    }
+    if (host->empty()) {
+        return MakeError(ErrorCategory::kInvalidArgument,
+                         "[ibkr] host must not be empty");
+    }
+    auto port = ConfigParser::IntIn(section, "ibkr", "port", 4002, 1, 65535);
+    if (!port) {
+        return std::unexpected(port.error());
+    }
+    auto client_id = ConfigParser::IntIn(section, "ibkr", "client_id", 1, 0,
+                                         std::numeric_limits<int>::max());
+    if (!client_id) {
+        return std::unexpected(client_id.error());
+    }
+    auto exchange = ConfigParser::Str(section, "ibkr", "exchange", "CME");
+    if (!exchange) {
+        return std::unexpected(exchange.error());
+    }
+    auto currency = ConfigParser::Str(section, "ibkr", "currency", "USD");
+    if (!currency) {
+        return std::unexpected(currency.error());
+    }
+    if (exchange->empty() || currency->empty()) {
+        return MakeError(ErrorCategory::kInvalidArgument,
+                         "[ibkr] exchange and currency must not be empty");
+    }
+    auto roll_days = ConfigParser::IntIn(
+        section, "ibkr", "roll_days_before_expiry", 8, 0, 60);
+    if (!roll_days) {
+        return std::unexpected(roll_days.error());
+    }
+    bool extended_hours = false;
+    if (const auto* node = section ? section->get("extended_hours") : nullptr) {
+        if (!node->is_boolean()) {
+            return MakeError(ErrorCategory::kInvalidArgument,
+                             "[ibkr] extended_hours must be true or false");
+        }
+        extended_hours = node->value_or(false);
+    }
+    auto market_data = ConfigParser::Str(section, "ibkr", "market_data", "live");
+    if (!market_data) {
+        return std::unexpected(market_data.error());
+    }
+    if (*market_data != "live" && *market_data != "delayed") {
+        return MakeError(ErrorCategory::kInvalidArgument,
+                         "[ibkr] market_data must be \"live\" or \"delayed\"");
+    }
+    return IbkrConfiguration(
+        std::move(common->settings), std::move(*host), *port, *client_id,
+        ConfigParser::ToUpper(*exchange), ConfigParser::ToUpper(*currency),
+        *roll_days, extended_hours, *market_data == "delayed");
+}
+
+Result<IbkrConfiguration> IbkrConfiguration::Load(
     const std::filesystem::path& path) {
     auto text = ReadFile(path);
     if (!text) {
@@ -1829,9 +1938,13 @@ Result<std::unique_ptr<Configuration>> LoadConfiguration(
     if (*provider == "databento") {
         return wrap(DatabentoConfiguration::Parse(*text, options));
     }
-    return MakeError(ErrorCategory::kInvalidArgument,
-                     "unknown provider '" + *provider +
-                         "' (expected schwab, kraken, binanceus or databento)");
+    if (*provider == "ibkr") {
+        return wrap(IbkrConfiguration::Parse(*text, options));
+    }
+    return MakeError(
+        ErrorCategory::kInvalidArgument,
+        "unknown provider '" + *provider +
+            "' (expected schwab, kraken, binanceus, databento or ibkr)");
 }
 
 }  // namespace kestrel::config

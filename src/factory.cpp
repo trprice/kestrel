@@ -17,6 +17,7 @@
 
 #include "kestrel/data/binanceus_data_source.hpp"
 #include "kestrel/data/databento_data_source.hpp"
+#include "kestrel/data/ibkr_data_source.hpp"
 #include "kestrel/data/kraken_data_source.hpp"
 #include "kestrel/data/schwab_auth.hpp"
 #include "kestrel/data/schwab_data_source.hpp"
@@ -201,6 +202,32 @@ Result<Components> BuildDatabento(const config::DatabentoConfiguration& cfg) {
     return MakeError(ErrorCategory::kNotImplemented,
                      "databento is a historical market-data provider and has "
                      "no live trading venue");
+}
+
+std::shared_ptr<data::IbkrDataSource> MakeIbkrDataSource(
+    const config::IbkrConfiguration& cfg) {
+    data::IbkrDataSource::Options options;
+    options.session.host = cfg.Host();
+    options.session.port = cfg.Port();
+    options.session.client_id = cfg.ClientId();
+    options.exchange = cfg.Exchange();
+    options.currency = cfg.Currency();
+    options.roll_days_before_expiry = cfg.RollDaysBeforeExpiry();
+    options.extended_hours = cfg.ExtendedHours();
+    options.market_data_type = cfg.DelayedData()
+                                   ? data::ibkr::MarketDataType::kDelayed
+                                   : data::ibkr::MarketDataType::kLive;
+    return std::make_shared<data::IbkrDataSource>(std::move(options));
+}
+
+Result<Components> BuildIbkr(const config::IbkrConfiguration& cfg) {
+    auto ds = MakeIbkrDataSource(cfg);
+    if (cfg.GetMode() == config::Mode::kPaper) {
+        return Components{ds, MakePaper(cfg, ds)};
+    }
+    return MakeError(ErrorCategory::kNotImplemented,
+                     "ibkr has market data only so far; live trading through "
+                     "IBKR is not implemented");
 }
 
 using StrategyPtr = std::unique_ptr<strategy::Strategy>;
@@ -1027,6 +1054,9 @@ std::optional<std::string> NoLiveVenue(const config::Configuration& cfg) {
         case config::Provider::kDatabento:
             return "databento is a historical market-data provider and has no "
                    "live trading venue";
+        case config::Provider::kIbkr:
+            return "ibkr has market data only so far; live trading through "
+                   "IBKR is not implemented";
     }
     return "live trading on " +
            std::string(config::ToString(cfg.GetProvider())) +
@@ -1110,6 +1140,9 @@ Result<std::shared_ptr<data::DataSource>> CreateDataSource(
             return MakeDatabentoDataSource(
                 dynamic_cast<const config::DatabentoConfiguration&>(
                     configuration));
+        case config::Provider::kIbkr:
+            return MakeIbkrDataSource(
+                dynamic_cast<const config::IbkrConfiguration&>(configuration));
     }
     return MakeError(ErrorCategory::kInternal, "unknown provider");
 }
@@ -2070,6 +2103,9 @@ Result<Components> CreateActiveComponents(
             return BuildDatabento(
                 dynamic_cast<const config::DatabentoConfiguration&>(
                     configuration));
+        case config::Provider::kIbkr:
+            return BuildIbkr(
+                dynamic_cast<const config::IbkrConfiguration&>(configuration));
     }
     return MakeError(ErrorCategory::kInternal, "unknown provider");
 }
@@ -2132,6 +2168,7 @@ std::optional<std::string> LiveAccountIdentity(
                    s.Credentials()->app_key;
         }
         case config::Provider::kDatabento:
+        case config::Provider::kIbkr:
             return std::nullopt;
     }
     return std::nullopt;

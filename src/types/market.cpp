@@ -15,17 +15,25 @@ void Quote::MergeFrom(const Quote& update) {
     if (update.exchange_time) {
         exchange_time = update.exchange_time;
     }
-    if (update.bid) {
+    if (update.full_book) {
         bid = update.bid;
-    }
-    if (update.bid_size) {
         bid_size = update.bid_size;
-    }
-    if (update.ask) {
         ask = update.ask;
-    }
-    if (update.ask_size) {
         ask_size = update.ask_size;
+        full_book = true;
+    } else {
+        if (update.bid) {
+            bid = update.bid;
+        }
+        if (update.bid_size) {
+            bid_size = update.bid_size;
+        }
+        if (update.ask) {
+            ask = update.ask;
+        }
+        if (update.ask_size) {
+            ask_size = update.ask_size;
+        }
     }
     if (update.last) {
         last = update.last;

@@ -322,6 +322,29 @@ TEST(QuoteMerge, ATradeReplacesTheTakerSideEvenWithNone) {
     EXPECT_FALSE(base.last_taker_side);
 }
 
+TEST(QuoteMerge, AFullBookUpdateClearsAnEmptySide) {
+    types::Quote base;
+    base.bid = D("1");
+    base.bid_size = D("3");
+    base.ask = D("2");
+    base.ask_size = D("4");
+
+    types::Quote partial;  // a partial update leaves the ask alone
+    partial.bid = D("1.5");
+    base.MergeFrom(partial);
+    EXPECT_EQ(base.ask, D("2"));
+
+    types::Quote book;  // the whole book: no asks
+    book.full_book = true;
+    book.bid = D("1.5");
+    book.bid_size = D("3");
+    base.MergeFrom(book);
+    EXPECT_EQ(base.bid, D("1.5"));
+    EXPECT_FALSE(base.ask);
+    EXPECT_FALSE(base.ask_size);
+    EXPECT_TRUE(base.full_book);
+}
+
 struct KrakenWire {
     using Event = data::KrakenQuoteSocket::Event;
     std::mutex mutex;

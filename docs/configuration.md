@@ -22,7 +22,7 @@ keys depend on the strategy.
 
 | Key | Meaning |
 |---|---|
-| `provider` | `kraken`, `binanceus`, `schwab` or `databento` |
+| `provider` | `kraken`, `binanceus`, `schwab`, `databento` or `ibkr` |
 | `mode` | `paper` (simulated venue; no credentials except Schwab's for market data) or `live` |
 | `symbols` | the symbols to trade and stream; with [`[[strategies]]`](#strategies-several-strategies-in-one-process), optional (see there) |
 | `secrets_file` | where the secrets file is (default: `secrets.toml` next to the config, if present) |
@@ -120,6 +120,16 @@ datasets side by side without overwriting), `rest_url` (default
 [venues/databento.md](venues/databento.md). `backtest` and `databento --file`
 need no API key; HTTP pulls use `KESTREL_DATABENTO_API_KEY` or `[databento]
 api_key` in `secrets.toml`.
+
+`[ibkr]` takes `host` (default `127.0.0.1`) and `port` (default `4002`, IB
+Gateway's paper login; `4001` live, `7497`/`7496` on TWS) of a running IB
+Gateway or TWS, `client_id` (default `1`; each connection to the gateway needs
+its own), `exchange` (default `CME`) and `currency` (default `USD`) of the
+futures, `roll_days_before_expiry` (default `8`), `extended_hours` (default
+`false`) and `market_data` (`live`, the default, or `delayed`, which needs no
+subscription: quotes 15-20 minutes late, and fetched bars about 15 minutes
+late, but no streamed bars, so `stream-bars` and `run` need `live`). No credentials: the gateway holds the login. Paper mode only;
+see [venues/ibkr.md](venues/ibkr.md).
 
 ## `[paper]`
 

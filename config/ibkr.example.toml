@@ -1,0 +1,35 @@
+# Futures market data from Interactive Brokers through a running IB Gateway
+# (or TWS), for paper runs: orders fill in Kestrel's paper venue against
+# IBKR's quotes. Copy to config/ibkr.toml and edit. See docs/venues/ibkr.md.
+#
+# Needs IB Gateway 10.50.1 or later, logged in, with the API enabled on the
+# port below. No credentials go here: the gateway holds the login.
+#
+#   ./build/kestrel_app -c config/ibkr.toml stream-bars 5m 900
+
+[general]
+provider = "ibkr"
+mode     = "paper"
+symbols  = ["NQ"]              # futures roots; the front contract is used
+
+[paper]
+initial_balances = { USD = "100000" }
+maker_fee_bps = 0
+taker_fee_bps = 0
+slippage_bps  = 0
+
+[ibkr]
+host      = "127.0.0.1"
+port      = 4002               # IB Gateway paper; 4001 live, 7497/7496 TWS
+client_id = 1                  # each connection to the gateway needs its own
+exchange  = "CME"
+currency  = "USD"
+# The next contract is used from this many days before the front one's last
+# trading day.
+roll_days_before_expiry = 8
+# Bars and quotes outside 09:30-16:00 New York time too.
+extended_hours = false
+# "delayed" needs no market data subscription: quotes 15-20 minutes late,
+# and `bars` about 15 minutes late, but no streamed bars (stream-bars and run
+# need "live" and the subscription).
+market_data = "live"

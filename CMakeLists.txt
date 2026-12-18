@@ -88,6 +88,9 @@ add_library(kestrel
   src/data/binanceus_bar_stream.cpp
   src/data/databento_client.cpp
   src/data/databento_data_source.cpp
+  src/data/ibkr_protocol.cpp
+  src/data/ibkr_session.cpp
+  src/data/ibkr_data_source.cpp
   src/db/database.cpp
   src/db/migrations.cpp
   src/db/bar_store.cpp
@@ -334,6 +337,8 @@ if(KESTREL_BUILD_TESTS)
     tests/binanceus_data_source_test.cpp
     tests/binanceus_bar_stream_test.cpp
     tests/databento_test.cpp
+    tests/ibkr_protocol_test.cpp
+    tests/ibkr_data_source_test.cpp
     tests/bar_store_test.cpp
     tests/quote_store_test.cpp
     tests/account_fill_store_test.cpp

@@ -1,8 +1,9 @@
 # Kestrel
 
 A C++23 library for gathering stock and cryptocurrency prices and trading on
-them. Providers: **Schwab**, **Kraken**, **Binance.US**, and **Databento**
-for historical US equity data to backtest on.
+them. Providers: **Schwab**, **Kraken**, **Binance.US**, **Databento**
+for historical US equity data to backtest on, and **Interactive Brokers** for
+futures market data (paper runs).
 
 Market data and order execution are separate interfaces (`data::DataSource`,
 `trading::TradingVenue`). Only the execution side changes between paper and

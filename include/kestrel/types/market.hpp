@@ -40,6 +40,11 @@ struct Quote {
     // or a seller hitting the bid. Unset when the provider does not say
     // (Kraken's ticker).
     std::optional<Side> last_taker_side;
+    // bid, ask and their sizes are the whole top of book, not a partial
+    // update: an unset one is an empty side (IBKR's -1 price in a halt or the
+    // daily break), and MergeFrom clears it rather than keep the old value.
+    // Not stored by QuoteStore, so replayed quotes merge as partial updates.
+    bool full_book = false;
 
     // Overlays every field `update` actually carries onto this quote, so
     // partial updates accumulate into the latest known state. received_time
@@ -47,7 +52,8 @@ struct Quote {
     // one, so after a book update without it (Binance.US bookTicker) it is
     // still the last trade's time. An update that carries a trade
     // (last) also replaces last_taker_side, even with nothing, so one trade's
-    // side never sticks to the next.
+    // side never sticks to the next. An update with full_book replaces the
+    // book fields (and an unset one clears the side).
     void MergeFrom(const Quote& update);
 };
 

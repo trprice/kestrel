@@ -1056,6 +1056,68 @@ TEST(Config, DatabentoSettingsAndCredentials) {
               types::ErrorCategory::kNotImplemented);
 }
 
+TEST(Config, IbkrSettings) {
+    const std::string base =
+        "[general]\nprovider='ibkr'\nsymbols=['nq','es']\n";
+    auto cfg = config::IbkrConfiguration::Parse(base, NoEnv());
+    ASSERT_OK(cfg);
+    EXPECT_EQ(cfg->GetProvider(), config::Provider::kIbkr);
+    EXPECT_EQ(cfg->GetSymbols(), (std::vector<types::Symbol>{"NQ", "ES"}));
+    EXPECT_EQ(cfg->Host(), "127.0.0.1");
+    EXPECT_EQ(cfg->Port(), 4002);
+    EXPECT_EQ(cfg->ClientId(), 1);
+    EXPECT_EQ(cfg->Exchange(), "CME");
+    EXPECT_EQ(cfg->Currency(), "USD");
+    EXPECT_EQ(cfg->RollDaysBeforeExpiry(), 8);
+    EXPECT_FALSE(cfg->ExtendedHours());
+    EXPECT_FALSE(cfg->DelayedData());
+    auto ds = CreateDataSource(*cfg);
+    ASSERT_OK(ds);
+    EXPECT_EQ((*ds)->Name(), "ibkr");
+
+    auto custom = config::IbkrConfiguration::Parse(
+        base +
+            "[ibkr]\nhost='gateway.local'\nport=4001\nclient_id=12\n"
+            "exchange='cbot'\nroll_days_before_expiry=5\nextended_hours=true\n"
+            "market_data='delayed'\n",
+        NoEnv());
+    ASSERT_OK(custom);
+    EXPECT_EQ(custom->Host(), "gateway.local");
+    EXPECT_EQ(custom->Port(), 4001);
+    EXPECT_EQ(custom->ClientId(), 12);
+    EXPECT_EQ(custom->Exchange(), "CBOT");
+    EXPECT_EQ(custom->RollDaysBeforeExpiry(), 5);
+    EXPECT_TRUE(custom->ExtendedHours());
+    EXPECT_TRUE(custom->DelayedData());
+
+    for (const char* bad :
+         {"port=0", "port=70000", "port='4002'", "client_id=-1",
+          "roll_days_before_expiry=61", "market_data='snapshot'",
+          "extended_hours='yes'", "host=''", "exchange=''", "unknown_key=1",
+          "api_key='x'"}) {
+        EXPECT_FALSE(config::IbkrConfiguration::Parse(
+                         base + "[ibkr]\n" + bad + "\n", NoEnv())
+                         .has_value())
+            << bad;
+    }
+
+    // Paper components build; live mode is refused until IBKR orders exist.
+    ASSERT_OK(CreateComponents(*cfg));
+    auto live = config::IbkrConfiguration::Parse(
+        "[general]\nprovider='ibkr'\nmode='live'\nsymbols=['NQ']\n", NoEnv());
+    ASSERT_OK(live);
+    auto live_components = CreateComponents(*live);
+    ASSERT_FALSE(live_components.has_value());
+    EXPECT_EQ(live_components.error().category,
+              types::ErrorCategory::kNotImplemented);
+
+    EXPECT_FALSE(config::DatabentoConfiguration::Parse(
+                     "[general]\nprovider='databento'\nsymbols=['SPY']\n"
+                     "[databento]\nvenue='ibkr'\n",
+                     NoEnv())
+                     .has_value());
+}
+
 TEST(Config, LoadConfigurationDispatchesOnProvider) {
     const auto dir =
         std::filesystem::temp_directory_path() / "kestrel-config-dispatch";

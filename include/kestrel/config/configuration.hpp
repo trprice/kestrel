@@ -20,7 +20,7 @@
 namespace kestrel::config {
 
 enum class Mode { kPaper, kLive };
-enum class Provider { kSchwab, kKraken, kBinanceUS, kDatabento };
+enum class Provider { kSchwab, kKraken, kBinanceUS, kDatabento, kIbkr };
 
 std::string_view ToString(Mode);
 std::string_view ToString(Provider);
@@ -132,7 +132,7 @@ struct CommonSettings {
 // Base class for per-provider configuration, loaded from a TOML file:
 //
 //   [general]
-//   provider = "kraken"          # schwab | kraken | binanceus | databento
+//   provider = "kraken"          # schwab | kraken | binanceus | databento | ibkr
 //   mode     = "paper"           # paper | live
 //   symbols  = ["BTC/USD"]
 //
@@ -411,6 +411,61 @@ class DatabentoConfiguration : public Configuration {
     std::string mVenue;
     bool mExtendedHours = false;
     std::optional<DatabentoCredentials> mCredentials;
+};
+
+// Interactive Brokers market data through a running TWS or IB Gateway, for
+// futures (see data::IbkrDataSource). Paper mode only for now: Kestrel does
+// not yet place orders at IBKR.
+//
+//   [ibkr]
+//   host = "127.0.0.1"
+//   port = 4002                    # IB Gateway paper; 4001 live, 7497/7496 TWS
+//   client_id = 1                  # one connection per id
+//   exchange = "CME"
+//   currency = "USD"
+//   roll_days_before_expiry = 8
+//   extended_hours = false
+//   market_data = "live"           # or "delayed" (no subscription needed)
+class IbkrConfiguration : public Configuration {
+   public:
+    static types::Result<IbkrConfiguration> Load(
+        const std::filesystem::path& path);
+    static types::Result<IbkrConfiguration> Parse(
+        std::string_view toml_text, const LoadOptions& options);
+
+    Provider GetProvider() const override { return Provider::kIbkr; }
+    const std::string& Host() const { return mHost; }
+    int Port() const { return mPort; }
+    int ClientId() const { return mClientId; }
+    const std::string& Exchange() const { return mExchange; }
+    const std::string& Currency() const { return mCurrency; }
+    int RollDaysBeforeExpiry() const { return mRollDays; }
+    bool ExtendedHours() const { return mExtendedHours; }
+    // True for market_data = "delayed".
+    bool DelayedData() const { return mDelayedData; }
+
+   private:
+    IbkrConfiguration(CommonSettings c, std::string host, int port,
+                      int client_id, std::string exchange, std::string currency,
+                      int roll_days, bool extended_hours, bool delayed_data)
+        : Configuration(std::move(c)),
+          mHost(std::move(host)),
+          mPort(port),
+          mClientId(client_id),
+          mExchange(std::move(exchange)),
+          mCurrency(std::move(currency)),
+          mRollDays(roll_days),
+          mExtendedHours(extended_hours),
+          mDelayedData(delayed_data) {}
+    friend class ConfigParser;
+    std::string mHost;
+    int mPort = 4002;
+    int mClientId = 1;
+    std::string mExchange;
+    std::string mCurrency;
+    int mRollDays = 8;
+    bool mExtendedHours = false;
+    bool mDelayedData = false;
 };
 
 // Every credential `config` holds (the venue's keys, the database password,
