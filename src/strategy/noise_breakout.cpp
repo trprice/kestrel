@@ -181,6 +181,12 @@ std::span<const types::Bar> NoiseBreakout::SessionBars(
 void NoiseBreakout::OnStart(Context& context) {
     mReady = false;
     mInPosition = false;
+    // The warmup bars are the current contract's: no roll to skip until the
+    // contract changes.
+    mContract = context.Contract(mParams.symbol);
+    mContractSession = 0;
+    mRollSkipsLeft = 0;
+    mRollSession = 0;
     mRegular = std::make_shared<types::MarketHours>(context.Hours()->Regular());
     if (mRegular->IsAlwaysOpen()) {
         Log(context).Error(
@@ -316,6 +322,7 @@ void NoiseBreakout::OnBar(Context& context, const types::Symbol& symbol,
     if (!session) {
         return;  // outside the regular session
     }
+    NoteContract(context, *session);
     const auto bar_end = bar.open_time + BarLength(mParams.timeframe);
     if (bar_end + std::chrono::minutes(mParams.exit_before_close_minutes) >=
         session->end) {
@@ -349,13 +356,38 @@ void NoiseBreakout::OnBar(Context& context, const types::Symbol& symbol,
     }
 }
 
+void NoiseBreakout::NoteContract(Context& context,
+                                 const types::MarketHours::Session& session) {
+    const std::int64_t session_id = types::ToEpochSeconds(session.start);
+    if (session_id == mContractSession) {
+        return;  // looked once a session, at its first bar
+    }
+    mContractSession = session_id;
+    const auto now = context.Contract(mParams.symbol);
+    if (!now.empty() && !mContract.empty() && now != mContract) {
+        mRollSkipsLeft = 2;
+        Log(context).Info(
+            "{} rolled from {} to {}: no entry this session or the next (as "
+            "the tested rule; the indicators still hold the old contract's "
+            "bars)",
+            mParams.symbol, mContract, now);
+    }
+    if (!now.empty()) {
+        mContract = now;
+    }
+    if (mRollSkipsLeft > 0) {
+        --mRollSkipsLeft;
+        mRollSession = session_id;
+    }
+}
+
 void NoiseBreakout::LookForEntry(Context& context,
                                  std::span<const types::Bar> bars,
                                  const types::Bar& bar,
                                  const types::MarketHours::Session& session) {
     const std::int64_t session_id = types::ToEpochSeconds(session.start);
-    if (mTradedSession == session_id || bars.empty() ||
-        bars.back().open_time != bar.open_time) {
+    if (mTradedSession == session_id || mRollSession == session_id ||
+        bars.empty() || bars.back().open_time != bar.open_time) {
         return;
     }
     const auto bar_end = bar.open_time + BarLength(mParams.timeframe);

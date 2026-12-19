@@ -109,6 +109,14 @@ class DataSource {
     virtual std::shared_ptr<const types::MarketHours> Hours() const {
         return types::MarketHours::AlwaysOpen();
     }
+
+    // For a futures root, the contract its data comes from now (IBKR:
+    // "NQH7"), which changes at the roll; empty when the symbol is not
+    // known yet, or is not a future (every other provider).
+    virtual std::string Contract(const types::Symbol& symbol) const {
+        (void)symbol;
+        return {};
+    }
 };
 
 }  // namespace kestrel::data

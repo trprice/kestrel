@@ -660,6 +660,9 @@ class Runner : private Context {
     std::shared_ptr<const types::MarketHours> Hours() const override {
         return mHours;
     }
+    std::string Contract(const types::Symbol& symbol) const override {
+        return mData->Contract(symbol);
+    }
     void TrackOrder(const types::OrderStatus& order) override;
 
     std::shared_ptr<data::DataSource> mData;

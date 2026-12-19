@@ -79,6 +79,14 @@ class Context {
         return types::MarketHours::AlwaysOpen();
     }
 
+    // DataSource::Contract: the futures contract `symbol`'s data comes from
+    // now, so a strategy can tell when it rolled; empty for anything else,
+    // and by default.
+    virtual std::string Contract(const types::Symbol& symbol) const {
+        (void)symbol;
+        return {};
+    }
+
     // Where to keep state across restarts, when Requirements::state asked
     // for it and the run has a store (`run` with a [database]); null
     // otherwise, as in a backtest, where every run starts afresh.

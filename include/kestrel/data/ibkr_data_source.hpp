@@ -100,6 +100,9 @@ class IbkrDataSource final : public DataSource {
         const types::Symbol& symbol) override;
 
     std::shared_ptr<const types::MarketHours> Hours() const override;
+    // The contract last resolved for `symbol` (its local symbol, "NQH7"):
+    // the one its bars and quotes come from. Empty before the first lookup.
+    std::string Contract(const types::Symbol& symbol) const override;
 
     // The contract `symbol` trades as today (front month, before its roll).
     types::Result<ResolvedContract> Resolve(const types::Symbol& symbol);

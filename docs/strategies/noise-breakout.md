@@ -123,7 +123,16 @@ noise area, and it logs an error and does not trade.
   to the session: 10 minutes after the open, 60 and 5 minutes before the close.
   On a full US day they are 09:40, 15:00 and 15:55. On an early-close day they
   move with the close, a day the test left out.
-- **Rolls.** The test skipped futures roll days. Stocks and ETFs have none.
+- **NQ on IBKR.** `config/ibkr-nq-noise-breakout.example.toml` runs the
+  tested rule on NQ in paper mode on IBKR's data (see
+  [strategy-tests.md](../strategy-tests.md#noise_breakout-on-nq-a-paper-run-on-ibkrs-data-planned-dec-19-2026)).
+- **Rolls.** The test skipped futures roll days. On a futures provider that
+  reports its contract (IBKR), the first two sessions on a new contract take
+  no entry, as the test skipped the day the front contract changed and the
+  day after: the averages, breakout range, ratio, ATR and the noise band's
+  previous close still hold the old contract's bars. A run started after the
+  roll warms up on the new contract alone and trades at once. Stocks and
+  ETFs have no rolls.
 
 ## Parameters
 

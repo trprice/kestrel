@@ -1413,6 +1413,17 @@ Result<std::vector<types::Bar>> IbkrDataSource::GetBars(
     return out;
 }
 
+std::string IbkrDataSource::Contract(const types::Symbol& symbol) const {
+    auto normalized = types::NormalizeSymbol(symbol);
+    if (!normalized) {
+        return {};
+    }
+    std::lock_guard lock(mCore->contracts_mutex);
+    auto it = mCore->contracts.find(*normalized);
+    return it == mCore->contracts.end() ? std::string{}
+                                        : it->second.contract.local_symbol;
+}
+
 Result<std::unique_ptr<Subscription>> IbkrDataSource::StreamBars(
     const std::vector<std::string>& symbols, types::Timeframe timeframe,
     BarCallback callback) {

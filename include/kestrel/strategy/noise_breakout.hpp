@@ -123,6 +123,10 @@ class NoiseBreakout : public Strategy {
     // distance, capped at quantity; or quantity. Zero for none.
     types::Decimal EntryQuantity(Context& context,
                                  const types::Decimal& atr) const;
+    // At a session's first bar: notes a futures roll since the last
+    // session; it and the next session take no entry (mRollSession).
+    void NoteContract(Context& context,
+                      const types::MarketHours::Session& session);
     // Moves the stop to the trail when that is tighter.
     void Trail(Context& context, std::span<const types::Bar> bars,
                const types::Bar& bar);
@@ -169,6 +173,15 @@ class NoiseBreakout : public Strategy {
     bool mStateDirty = false;
     // NoiseAreaOf found too few sessions with a full window: logged once.
     bool mWarnedWarmup = false;
+    // Futures rolls (Context::Contract): the contract at the last session
+    // seen and that session's start; the sessions still to skip after a
+    // roll, and the session being skipped. The first two sessions on a new
+    // contract take no entry, as the tested rule skipped the day the front
+    // contract changed and the day after (the indicators mix two contracts).
+    std::string mContract;
+    std::int64_t mContractSession = 0;
+    int mRollSkipsLeft = 0;
+    std::int64_t mRollSession = 0;
 };
 
 }  // namespace kestrel::strategy

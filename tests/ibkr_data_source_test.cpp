@@ -926,6 +926,21 @@ TEST(IbkrDataSource, AnEmptyBookSideClearsItsPrice) {
     EXPECT_FALSE(merged.ask_size);
 }
 
+TEST(IbkrDataSource, ReportsTheContractItsDataComesFrom) {
+    FakeGateway gw;
+    gw.OnRequest(AnswerContracts);
+    auto clock = std::make_shared<ManualClock>();
+    IbkrDataSource source(SourceOptions(gw, clock));
+    EXPECT_EQ(source.Contract("NQ"), "");  // not looked up yet
+    ASSERT_TRUE(source.Resolve("NQ"));
+    EXPECT_EQ(source.Contract("NQ"), "NQH6");
+    EXPECT_EQ(source.Contract("nq"), "NQH6");
+    // 2026-03-13: inside NQH6's roll window, the next lookup moves on.
+    clock->Set(1'773'403'200);
+    ASSERT_TRUE(source.Resolve("NQ"));
+    EXPECT_EQ(source.Contract("NQ"), "NQM6");
+}
+
 TEST(IbkrDataSource, ResolvesTheOutrightNotAnotherTradingClass) {
     FakeGateway gw;
     gw.OnRequest([](FakeGateway& g, const FakeGateway::Request& r) {

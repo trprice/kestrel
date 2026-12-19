@@ -1,0 +1,86 @@
+# A paper run of noise_breakout on NQ futures, on Interactive Brokers' market
+# data through a running IB Gateway: the forward test that the NQ backtest's
+# pass earned (docs/strategy-tests.md). Orders fill in Kestrel's paper venue
+# against IBKR's quotes; nothing is sent to IBKR. Copy to config/ and edit.
+# See docs/venues/ibkr.md and docs/strategies/noise-breakout.md.
+#
+# Needs IB Gateway 10.50.1 or later, logged in, with the API on the port
+# below, and a live CME market data subscription ("CME Real-Time (NP,L1)")
+# with the Market Data API Acknowledgement signed: `run` needs streamed
+# bars, which delayed data does not give.
+#
+#   ./build/kestrel_app -c config/ibkr-nq-noise-breakout.toml run noise_breakout
+#
+# Units: the contract multiplier (20) is not applied. Prices, P&L, balances
+# and risk limits are in index points: a point is $20 a contract.
+
+[general]
+provider = "ibkr"
+mode     = "paper"
+symbols  = ["NQ"]
+
+[paper]
+# Index points, not dollars. The paper venue checks cash as for a stock: a
+# contract bought at 28,000 reserves 28,000, and a short locks 1.5 times
+# its price as collateral.
+initial_balances = { USD = "200000" }
+# The commission only: $2.50 a side is 0.125 points, and basis points scale
+# with the price, so this is set for NQ near 28,000. No slippage: market
+# orders and triggered stops fill at IBKR's own bid or ask, so the cost the
+# run measures is the real spread and timing, which is what the test's
+# tick a fill stood in for. Any slippage above zero rounds out to a whole
+# 0.25-point tick past the touch on every fill, and would only measure
+# itself.
+maker_fee_bps = 0
+taker_fee_bps = 0.045          # 0.126 points a side at 28,000
+slippage_bps  = 0
+allow_short   = true           # the rule trades both sides
+short_borrow_bps = 0           # futures pay no borrow fee
+
+[risk]
+allowed_symbols        = ["NQ"]
+max_position_notional  = "35000"   # one contract (points); raise it if NQ
+                                   # nears 35,000, or every entry is refused
+max_open_orders        = 3         # an entry, its stop, and an exit
+max_orders_per_day     = 100       # an entry, its stop, a new stop each time
+                                   # the trail moves (up to one a bar), and the
+                                   # exit; stops still pass past the limit, by
+                                   # a slower path
+max_quote_age_ms       = 120000    # no entry while IBKR's quotes have stopped
+
+[recording]
+enabled = true                 # fills and P&L in [database]
+
+[database]
+dbname = "kestrel"
+# user = "kestrel"
+# The password is not set here: use KESTREL_DATABASE_PASSWORD, [database]
+# password in secrets.toml, or libpq's PGPASSWORD / ~/.pgpass.
+
+[strategy]
+# The settings of the pre-registered NQ test, unchanged.
+symbol    = "NQ"
+timeframe = "5m"
+quantity  = "1"                # one contract
+direction = "both"
+sma_bars      = 16
+breakout_bars = 8
+er_bars       = 20
+min_er        = 0.40
+noise_days    = 14
+atr_bars      = 14
+atr_stop      = 2
+trail_atr     = 3.5
+entry_after_open_minutes   = 10
+entry_before_close_minutes = 60
+exit_before_close_minutes  = 5
+
+[ibkr]
+host      = "127.0.0.1"
+port      = 4002               # IB Gateway paper login
+client_id = 2                  # not 1, which stream and bars use by default
+exchange  = "CME"
+currency  = "USD"
+roll_days_before_expiry = 8
+extended_hours = false         # the rule trades 09:30-16:00 New York
+market_data    = "live"

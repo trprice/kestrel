@@ -75,6 +75,9 @@ class FakeContext : public strategy::Context {
     std::shared_ptr<const types::MarketHours> Hours() const override {
         return hours;
     }
+    std::string Contract(const types::Symbol&) const override {
+        return contract;
+    }
     strategy::StateStore* State() override { return state; }
     void TrackOrder(const types::OrderStatus& order) override {
         tracked.push_back(order);
@@ -104,6 +107,7 @@ class FakeContext : public strategy::Context {
     std::vector<types::Bar> bars;
     types::Timestamp now;
     bool market_open = true;
+    std::string contract;  // the futures contract; empty: not a future
     strategy::StateStore* state = nullptr;
     std::vector<types::OrderStatus> tracked;
 };
@@ -366,6 +370,56 @@ TEST(NoiseBreakoutTest, TheNoiseBandBlocksAnEntry) {
         Feed(strategy, context, 15, 9, 35, "103", "103.5", "99.5");
         EXPECT_TRUE(context.venue.orders.empty());
     }
+}
+
+TEST(NoiseBreakoutTest, NoEntryInTheFirstSessionOnANewContract) {
+    FakeContext context;
+    context.contract = "NQH7";
+    NoiseBreakout strategy(Params());
+    strategy.OnStart(context);
+    for (int k = 0; k < 78; ++k) {
+        Feed(strategy, context, 14, 9 + (30 + 5 * k) / 60, (30 + 5 * k) % 60,
+             "100", "100.5", "99.5");
+    }
+    // Rolled overnight: the indicators still hold the old contract's bars.
+    context.contract = "NQM7";
+    strategy.OnSessionOpen(context);
+    Feed(strategy, context, 15, 9, 30, "100", "100.5", "99.5");
+    Feed(strategy, context, 15, 9, 35, "103", "103.5", "99.5");
+    EXPECT_TRUE(context.venue.orders.empty());
+    // Nor the day after, as the tested rule. The rest of Tuesday is flat at
+    // 100; Wednesday's breakout, past a band Tuesday's move widened to 3% at
+    // this time of day, is passed over too.
+    for (int k = 2; k < 78; ++k) {
+        Feed(strategy, context, 15, 9 + (30 + 5 * k) / 60, (30 + 5 * k) % 60,
+             "100", "100.5", "99.5");
+    }
+    strategy.OnSessionOpen(context);
+    Feed(strategy, context, 16, 9, 30, "100", "100.5", "99.5");
+    Feed(strategy, context, 16, 9, 35, "110", "110.5", "99.5");
+    EXPECT_TRUE(context.venue.orders.empty());
+    // Thursday trades again (past a band Wednesday's move widened to 10%).
+    for (int k = 2; k < 78; ++k) {
+        Feed(strategy, context, 16, 9 + (30 + 5 * k) / 60, (30 + 5 * k) % 60,
+             "100", "100.5", "99.5");
+    }
+    strategy.OnSessionOpen(context);
+    Feed(strategy, context, 17, 9, 30, "100", "100.5", "99.5");
+    Feed(strategy, context, 17, 9, 35, "120", "120.5", "99.5");
+    ASSERT_EQ(context.venue.orders.size(), 1u);
+    EXPECT_EQ(context.venue.orders[0].side, Side::kBuy);
+}
+
+TEST(NoiseBreakoutTest, AStartOnTheNewContractTradesItsFirstSession) {
+    // Started after the roll, the warmup bars are the new contract's alone.
+    FakeContext context;
+    context.contract = "NQM7";
+    NoiseBreakout strategy(Params());
+    strategy.OnStart(context);
+    FlatDayThenOpen(strategy, context);
+    Feed(strategy, context, 15, 9, 35, "103", "103.5", "99.5");
+    ASSERT_EQ(context.venue.orders.size(), 1u);
+    EXPECT_EQ(context.venue.orders[0].side, Side::kBuy);
 }
 
 TEST(NoiseBreakoutTest, OneTradeASession) {

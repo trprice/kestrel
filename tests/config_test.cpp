@@ -202,6 +202,25 @@ TEST(Config, TheExampleConfigsLoad) {
     EXPECT_GE(loaded, 3);
 }
 
+// The NQ paper run's config builds its strategy at the tested settings.
+TEST(Config, TheNqNoiseBreakoutExampleBuildsItsStrategy) {
+    const auto path = std::filesystem::path(KESTREL_TEST_DATA_DIR) / ".." /
+                      ".." / "config" / "ibkr-nq-noise-breakout.example.toml";
+    auto cfg = config::LoadConfiguration(path);
+    ASSERT_TRUE(cfg.has_value()) << cfg.error().ToString();
+    EXPECT_EQ((*cfg)->GetProvider(), config::Provider::kIbkr);
+    auto strategy = CreateStrategy("noise_breakout", **cfg);
+    ASSERT_TRUE(strategy.has_value()) << strategy.error().ToString();
+    const auto needs = (*strategy)->Needs();
+    EXPECT_EQ(needs.symbols, std::vector<types::Symbol>{"NQ"});
+    EXPECT_EQ(needs.warmup_bars, 1248u);
+    const auto paper = (*cfg)->GetPaperOptions();
+    EXPECT_TRUE(paper.allow_short);
+    EXPECT_EQ(paper.taker_fee_rate, D("0.0000045"));
+    // Fills at IBKR's own touch: the run measures the real cost.
+    EXPECT_TRUE(paper.slippage.IsZero());
+}
+
 TEST(Config, UnknownKeysAndTablesAreErrors) {
     const std::string base = kKrakenToml;
     for (const char* extra :

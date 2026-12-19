@@ -6,7 +6,10 @@ Kestrel does not place orders at IBKR yet: `mode = "live"` is refused, and
 paper orders fill in Kestrel's paper venue against IBKR's quotes.
 
 Source: `include/kestrel/data/ibkr_protocol.hpp`, `ibkr_session.hpp` and
-`ibkr_data_source.hpp`, with their `src/data/` files.
+`ibkr_data_source.hpp`, with their `src/data/` files. Example configs:
+`config/ibkr.example.toml` (data only) and
+`config/ibkr-nq-noise-breakout.example.toml` (the NQ `noise_breakout`
+paper run, in index points).
 
 **Status:** tested against a fake gateway in gtest (`ibkr_*_test.cpp`).
 Against IBKR's own gateway (IB Gateway 10.50.1l, paper login, December 18
@@ -78,6 +81,10 @@ stream checks each day and moves to the next contract at the roll (a roll is
 not counted as a reconnect). The tick size is
 the contract's minimum tick (0.25 for NQ). The contract multiplier is not
 used yet: positions and P&L are in index points, as in the NQ backtests.
+
+The data source reports the contract it is on (`DataSource::Contract`,
+`NQH7`, say), so a strategy can tell a roll: `noise_breakout` takes no entry
+in the first two sessions on a new contract.
 
 `GetBars` fetches the current contract's history only, so a range older than
 that contract's life comes back short. Bars from before a roll and after it

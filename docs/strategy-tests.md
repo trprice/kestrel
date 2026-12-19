@@ -23,7 +23,78 @@ Unless a test says otherwise:
 
 ## Upcoming tests
 
-None planned (Dec 16 2026). A new test is written here in full, with its data, settings and pass rules, and pushed before it runs; once it has run, its results are added and it moves to [Pre-registered tests](#pre-registered-tests).
+A new test is written here in full, with its data, settings and pass rules, and pushed before it runs; once it has run, its results are added and it moves to [Pre-registered tests](#pre-registered-tests).
+
+### `noise_breakout` on NQ, a paper run on IBKR's data (planned Dec 19 2026)
+
+The NQ backtest
+([planned and run Dec 16 2026](#a-viewers-5-minute-trend-breakout-on-nasdaq-100-futures-20102019-planned-and-run-dec-16-2026))
+passed (+0.111R a trade, t 2.71, 1,168 trades) and earned a paper run, not
+money. This is that run. It cannot confirm the edge (the power check below),
+so it is judged on whether Kestrel trades the rule as tested and at the
+tested cost, with a line at which the run stops early.
+
+- **Settings:** `config/ibkr-nq-noise-breakout.example.toml`, unchanged:
+  the test's rule and parameters, one NQ contract, long and short, the
+  regular session, 5-minute bars. The commission is the test's $2.50 a
+  side (0.125 points at NQ near 28,000). There is no configured slippage:
+  fills are at IBKR's bid or ask, so the cost measured below is real, not
+  the setting's (a setting above zero rounds out to a whole tick a fill).
+- **Data and fills:** IBKR's live CME data through IB Gateway (paper login).
+  Orders fill in Kestrel's paper venue against IBKR's quotes: market entries
+  at the signal bar's close, stops resting at the venue.
+- **Known differences from the test:**
+  - The test filled entries at the next 1-minute open. Kestrel fills at
+    the quote when the signal bar closes.
+  - The test rolled when the front contract by volume changed. Kestrel rolls
+    by date, 8 days before expiry. Both skip the first day on the new
+    contract and the day after. A run restarted on either of those days
+    does not skip: it warms up on the new contract's bars alone, so its
+    indicators mix nothing.
+  - The test left early-close days out. Kestrel trades them, with its times
+    moved with the close; those trades are reported apart.
+- **Start and length:** from the first session with live data, on a build
+  pinned at its commit. It runs until 120 trades or December 31 2027,
+  whichever comes first. About 122 trades a year in the test.
+- **Power check (Dec 19 2026), counts only:**
+  - The test's trades spread about 1.40R each (0.111 / 2.71 × √1,168).
+  - At 120 trades the standard error is 0.128R, so the smallest effect
+    detectable at one-sided p ≤ 0.05 with 80% power is
+    (1.645 + 0.84) × 0.128 = **0.32R**.
+  - That is about three times the expected +0.111R. Detecting +0.111R
+    would take about 980 trades, about 8 years.
+  - So the run's R is **reported, not judged**. Whatever it shows stays a
+    lead (no other test is pending, so a significance test would have
+    been at p ≤ 0.05 alone).
+- **Judged:**
+  1. **The same trades.** A Kestrel backtest over the run's sessions, on
+     the same 5-minute bars (IBKR's, fetched after each month), takes the
+     same trades: the same session, side and signal bar. Passes if at
+     least 90% of the run's trades match and every difference is
+     explained (a fill, a quote, the roll, an early close).
+  2. **The tested cost.** Average cost a round trip, against the signal
+     bar's close for entries and the stop level or the 15:55 bar's open
+     for exits, measured in points with fees included. Passes at 0.75
+     points or less. Above it, the backtest's cost was optimistic: the
+     test is rerun at the measured cost before any next step.
+  3. **The rolls.** At each roll, the first two sessions on the new
+     contract take no entry, unless the run was started after the roll
+     (see above). This is checked in the log ("rolled from").
+
+  Each trade's R and cost come from the run's own log, without the
+  backtest: the signal line gives the signal bar's close and ATR (R = 2 ×
+  ATR), the fill line the entry price and stop, and the database the
+  fills and fees.
+- **Stops early** if the run's cumulative net R falls to **−15R or below**.
+  That is below the backtest's 5% band (mean 0.111R, spread 1.40R a trade)
+  at every count up to 240 trades: −9R at 30 trades, −12R at 120. Reaching
+  it says the rule is not trading as tested.
+- **Reported:**
+  - R a trade with its t, with longs and shorts apart;
+  - early-close days apart;
+  - the run's dollar result (points × $20).
+
+  None of these can turn a fail into a pass.
 
 ## Pre-registered tests
 

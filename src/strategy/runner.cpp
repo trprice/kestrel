@@ -3617,6 +3617,9 @@ class Runner::SlotContext final : public Context {
     std::shared_ptr<const types::MarketHours> Hours() const override {
         return mRunner.Hours();
     }
+    std::string Contract(const types::Symbol& symbol) const override {
+        return mRunner.Contract(symbol);
+    }
     void TrackOrder(const types::OrderStatus& order) override {
         mRunner.TrackOrder(order);
     }
