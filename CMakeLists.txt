@@ -399,7 +399,7 @@ if(KESTREL_BUILD_TESTS)
   endif()
   include(GoogleTest)
   string(CONCAT _kestrel_db_test_filter "MigrateTest.*:"
-    "AccountFillStoreTest.*:BacktestDbTest.*:BarStoreTest.*:CompressedQuoteStoreTest.*:DatabentoDbTest.*:FixtureDataTest.*:MarketTradeStoreTest.*:QuoteStoreTest.*:StrategyStateStoreTest.*:TradeStoreTest.*")
+    "AccountFillStoreTest.*:BacktestDbTest.*:BarStoreTest.*:CompressedQuoteStoreTest.*:DatabentoDbTest.*:FixtureDataTest.*:MarketTradeStoreTest.*:QuoteStoreTest.*:ScreenStoreTest.*:StrategyStateStoreTest.*:TradeStoreTest.*")
   string(APPEND _kestrel_db_test_filter ":RunReportDbTest.*")
   gtest_discover_tests(kestrel_tests
     DISCOVERY_MODE PRE_TEST
