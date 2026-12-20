@@ -159,6 +159,77 @@ TEST(PaperMarket, BuyFillsAtAskPlusSlippageWithTakerFee) {
     EXPECT_EQ((*positions)[0].average_price, D("50025.0"));
 }
 
+// Fees announced for a date: a fill pays what is in force for its symbol when
+// it fills, though its order was placed before.
+TEST(PaperFees, AChangeAppliesFromItsTimeToItsSymbols) {
+    Fixture f;
+    f.options.slippage = D("0");
+    const auto start = f.clock_seconds.load();
+    f.data->extra_infos["ETH/USD"] = f.data->info;
+    f.data->extra_infos["ETH/USD"].symbol = "ETH/USD";
+    // The named symbol's change wins whichever is listed first.
+    f.options.fee_changes = {
+        {types::FromEpochSeconds(start + 200), D("0.02"), D("0.03"), {}},
+        {types::FromEpochSeconds(start + 100),
+         D("0.00015"),
+         D("0.00025"),
+         {"BTC/USD"}},
+        {types::FromEpochSeconds(start + 100), D("0.005"), D("0.009"), {}}};
+    auto venue = f.Make();
+    const auto quote = [&](const char* symbol, const char* bid,
+                           const char* ask) {
+        auto q = Q(bid, ask);
+        q.symbol = symbol;
+        venue->OnQuote(q);
+    };
+    const auto buy = [&](const char* symbol) {
+        auto order = Order(Side::kBuy, OrderType::kMarket, "1");
+        order.symbol = symbol;
+        ASSERT_OK(venue->PlaceOrder(order));
+    };
+    quote("BTC/USD", "100", "100");
+    quote("ETH/USD", "100", "100");
+    f.clock_seconds = start + 99;
+    buy("BTC/USD");
+    auto resting = Order(Side::kBuy, OrderType::kLimit, "1", "90");
+    resting.symbol = "ETH/USD";
+    ASSERT_OK(venue->PlaceOrder(resting));
+    f.clock_seconds = start + 100;
+    buy("BTC/USD");
+    buy("ETH/USD");
+    quote("ETH/USD", "89", "90");
+    f.clock_seconds = start + 200;
+    buy("BTC/USD");
+
+    auto fills = venue->GetFills(types::FromEpochSeconds(0));
+    ASSERT_OK(fills);
+    ASSERT_EQ(fills->size(), 5u);
+    EXPECT_EQ((*fills)[0].fee, D("0.4"));    // the starting 40 bps
+    EXPECT_EQ((*fills)[1].fee, D("0.025"));  // BTC's own rate
+    EXPECT_EQ((*fills)[2].fee, D("0.9"));    // every other symbol's
+    EXPECT_EQ((*fills)[3].liquidity, types::Liquidity::kMaker);
+    EXPECT_EQ((*fills)[3].fee, D("0.45"));  // placed before, filled after
+    EXPECT_EQ((*fills)[4].fee, D("3"));     // a later change for all
+}
+
+// The cash set aside follows the fees in force when an order is placed.
+TEST(PaperFees, AnOrderReservesTheNewFee) {
+    Fixture f;
+    f.options.slippage = D("0");
+    f.options.initial_balances = {{"USD", D("101")}};
+    const auto start = f.clock_seconds.load();
+    f.options.fee_changes = {
+        {types::FromEpochSeconds(start + 100), D("0.02"), D("0.02"), {}}};
+    auto venue = f.Make();
+    venue->OnQuote(Q("99", "100"));
+    f.clock_seconds = start + 100;
+    auto refused =
+        venue->PlaceOrder(Order(Side::kBuy, OrderType::kMarket, "1"));
+    ASSERT_FALSE(refused.has_value());
+    EXPECT_EQ(refused.error().category, ErrorCategory::kInsufficientFunds);
+    ASSERT_OK(venue->PlaceOrder(Order(Side::kBuy, OrderType::kMarket, "0.99")));
+}
+
 // A long run keeps the newest max_fills fills and max_closed_orders closed
 // orders; balances and positions still count everything.
 TEST(PaperMarket, KeepsABoundedHistory) {

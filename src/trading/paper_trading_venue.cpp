@@ -227,6 +227,24 @@ PaperTradingVenue::PaperTradingVenue(
 
 PaperTradingVenue::~PaperTradingVenue() { Stop(); }
 
+PaperTradingVenue::FeeRates PaperTradingVenue::FeesAt(
+    const types::Symbol& symbol, types::Timestamp now) const {
+    const PaperFeeChange* latest = nullptr;
+    for (const auto& change : mOptions.fee_changes) {
+        if (change.from > now || (!change.symbols.empty() &&
+                                  std::ranges::find(change.symbols, symbol) ==
+                                      change.symbols.end())) {
+            continue;
+        }
+        if (!latest || change.from > latest->from ||
+            (change.from == latest->from && latest->symbols.empty())) {
+            latest = &change;
+        }
+    }
+    return latest ? FeeRates{latest->maker_fee_rate, latest->taker_fee_rate}
+                  : FeeRates{mOptions.maker_fee_rate, mOptions.taker_fee_rate};
+}
+
 Result<void> PaperTradingVenue::Start(const std::vector<std::string>& symbols) {
     if (!mDataSource) {
         return MakeError(ErrorCategory::kInvalidArgument,
@@ -663,9 +681,9 @@ bool PaperTradingVenue::Execute(Order& order, const Candidate& candidate,
     Candidate c = candidate;
     bool gap_partial = false;
     const Side side = order.status.side;
-    const Decimal& rate = liquidity == Liquidity::kMaker
-                              ? mOptions.maker_fee_rate
-                              : mOptions.taker_fee_rate;
+    const FeeRates fees = FeesAt(order.status.symbol, now);
+    const Decimal& rate =
+        liquidity == Liquidity::kMaker ? fees.maker : fees.taker;
 
     // Shorting: the collateral a sale adds to the short (if it opens or
     // deepens one), and what a buy releases (if it covers one), pro rata.
@@ -1164,7 +1182,7 @@ void PaperTradingVenue::CheckMarginCall(const types::Symbol& symbol,
     }
     const Decimal notional = fill_price * quantity;
     const Decimal trade_fee =
-        ToBookScale(notional * mOptions.taker_fee_rate, Rounding::kUp);
+        ToBookScale(notional * FeesAt(pos.symbol, now).taker, Rounding::kUp);
     const Decimal borrow_settled = pos.unsettled_borrow;
     spdlog::warn(
         "paper: margin call on {}: covering a short of {} at {}, its {} {} of "
@@ -1549,10 +1567,10 @@ Result<PaperTradingVenue::Order> PaperTradingVenue::Build(
                                           Rounding::kUp)
                    : raw;
     };
-    const Decimal fee_rate =
-        request.type == OrderType::kLimit
-            ? std::max(mOptions.maker_fee_rate, mOptions.taker_fee_rate)
-            : mOptions.taker_fee_rate;
+    const FeeRates fees = FeesAt(request.symbol, now);
+    const Decimal fee_rate = request.type == OrderType::kLimit
+                                 ? std::max(fees.maker, fees.taker)
+                                 : fees.taker;
     const auto held = [](const std::map<std::string, Decimal>& book,
                          const std::string& asset) {
         const auto it = book.find(asset);

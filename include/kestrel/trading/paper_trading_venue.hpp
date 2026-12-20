@@ -51,6 +51,15 @@ enum class LimitFillModel {
     kConservative,
 };
 
+// A change of the paper venue's fees at a set time, as a venue announces one.
+struct PaperFeeChange {
+    types::Timestamp from;  // fills at or after this pay the rates below
+    types::Decimal maker_fee_rate;
+    types::Decimal taker_fee_rate;
+    // The symbols it applies to (normalized); empty: every symbol.
+    std::vector<types::Symbol> symbols;
+};
+
 struct PaperOptions {
     // Starting balances by asset. Defaults to 10,000 USD.
     std::map<std::string, types::Decimal> initial_balances{
@@ -59,6 +68,13 @@ struct PaperOptions {
     // 0.40%.
     types::Decimal maker_fee_rate{25, 4};
     types::Decimal taker_fee_rate{40, 4};
+    // Later fees, in any order. A fill pays the rates of the latest change
+    // in force for its symbol when it fills, whenever its order was placed;
+    // of two from the same time, the one that names the symbol. Before any,
+    // the two rates above. Funds are set aside at the rates in force when an
+    // order is placed, so one resting across a rise needs free cash for the
+    // difference, or is cancelled at its fill.
+    std::vector<PaperFeeChange> fee_changes;
     // Market orders fill at ask*(1+slippage) / bid*(1-slippage).
     types::Decimal slippage{5, 4};
     // Quote asset for symbols that have none (equities like AAPL).
@@ -368,6 +384,11 @@ class PaperTradingVenue : public TradingVenue {
     std::optional<types::Decimal> MarginCallTrigger(
         const std::string& base, const ShortPosition& pos,
         types::Timestamp now) const;
+    struct FeeRates {
+        types::Decimal maker;
+        types::Decimal taker;
+    };
+    FeeRates FeesAt(const types::Symbol& symbol, types::Timestamp now) const;
     types::Decimal Reserve(const Order& order,
                            const types::Decimal& remaining) const;
     void Adjust(std::map<std::string, types::Decimal>& book,

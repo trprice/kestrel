@@ -6634,7 +6634,43 @@ data at a 2 bps taker fee and 5 bps of slippage unless a run says
 otherwise. Each records its fills and P&L to the database (`runs`,
 `fills`, `pnl_snapshots`), and `kestrel_app report` gives a line for each.
 
-**Running now** (Dec 11 2026):
+**Running now** (Dec 20 2026), on commit 0bfb1bc plus the dated paper fees
+(`[[paper.fee_changes]]`):
+
+| Runs | Strategy | Account | Continues | Judged against |
+|---|---|---|---|---|
+| 78 | `trend_ensemble`, the paper's defaults, 11 USDT pairs | 1,000 USDT | 59 | BTC and cash at the backtests' volatility (about 15% BTC) |
+| 79 | `breakout` BTC/USDT, long-only 20/10 Turtle | 100 USDT | 61 | holding BTC |
+| 80 | `breakout` BTC/USDT, 10-day high, sold after a day | 100 USDT | 62 | holding BTC |
+| 81 | `trend_ensemble`, the paper's defaults, the same 11 coins against USD on **Kraken**, at 40 bps maker, 80 taker and 5 bps of slippage | 1,000 USD | 69 | run 78, and BTC and cash as for it |
+
+Same settings as the runs they continue, on fresh accounts. Runs 78–80 pay
+2 bps taker until 12:00 UTC on Jan 15 2027, then [Binance.US's new
+fees](https://support.binance.us/en/articles/19013181-updates-to-advanced-spot-trading-fees-effective-january-15-2027)
+at its lowest volume tier: maker and taker 1.5 and 2.5 bps on BTC, 25 and 40
+on ETH, SOL, BNB and XRP, 50 and 90 on the rest.
+
+**Runs 59–69, 76 and 77 ended about 08:44 UTC on Dec 19 2026**, when the
+machine stopped without a shutdown. The paper venue keeps its account in
+memory, so none could resume; they have no end time in `runs`. P&L at the last
+snapshot, realized and unrealized, in the quote currency:
+
+| Run | P&L | Not started again because |
+|---|---|---|
+| 59 | −1.63 | (run 78) |
+| 60, `trend_ensemble` `[20, 55]` | −1.34 | no better than the default in any test |
+| 61, 62 | 0, never entered | (runs 79 and 80) |
+| 63 SOL, 67 XRP | 0, never entered | a round trip costs about 0.8% from Jan 15, the backtest's whole average trade |
+| 64 ZEC | +0.84 | the same, at about 1.8% |
+| 65 ETH | +1.82, still long | as SOL; due to sell at 00:00 UTC Dec 21 |
+| 66 ADA | +1.26, still long | as ZEC; due to sell at 00:00 UTC Dec 21 |
+| 68 HYPE | −9.97 | as ZEC; its losses also left too little cash for its fixed quantity, so 13 entries were refused |
+| 69 | −0.83 | (run 81) |
+| 76 `eth_mr` | −21.22 | about its fees and slippage over 1,026 round trips: no edge before costs |
+| 77 `trend` | +0.47 | a smaller copy of run 59 |
+
+**The runs that ended Dec 19**, as first listed (Dec 11 2026):
+
 
 | Runs | Strategy | Account | Build, started | Judged against |
 |---|---|---|---|---|

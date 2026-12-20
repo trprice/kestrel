@@ -172,6 +172,101 @@ class ConfigParser {
         return *bps * Decimal(1, 4);
     }
 
+    // [[paper.fee_changes]]: every key but `symbols` is required, and the
+    // symbols must be ones the config trades, so a typo is not a fee that
+    // quietly never applies.
+    static Result<std::vector<trading::PaperFeeChange>> FeeChanges(
+        const toml::table& paper, const std::vector<types::Symbol>& traded) {
+        std::vector<trading::PaperFeeChange> out;
+        const auto* node = paper.get("fee_changes");
+        if (!node) {
+            return out;
+        }
+        const auto bad = [](const std::string& what) {
+            return MakeError(ErrorCategory::kInvalidArgument,
+                             "[[paper.fee_changes]] " + what);
+        };
+        const auto* entries = node->as_array();
+        if (!entries || !std::ranges::all_of(*entries, [](const auto& e) {
+                return e.is_table();
+            })) {
+            return bad("must be an array of tables");
+        }
+        for (const auto& element : *entries) {
+            const auto& entry = *element.as_table();
+            if (auto ok = RejectUnknownKeys(
+                    &entry, "paper.fee_changes",
+                    {"from", "maker_fee_bps", "taker_fee_bps", "symbols"});
+                !ok) {
+                return std::unexpected(ok.error());
+            }
+            trading::PaperFeeChange change;
+            const auto from = entry["from"].value<std::string>();
+            if (!from) {
+                return bad(
+                    "needs from, a time such as "
+                    "\"2027-01-15T12:00:00Z\"");
+            }
+            auto time = types::ParseTimestamp(*from);
+            if (!time) {
+                return std::unexpected(time.error());
+            }
+            change.from = *time;
+            if (!entry.contains("maker_fee_bps") ||
+                !entry.contains("taker_fee_bps")) {
+                return bad("needs maker_fee_bps and taker_fee_bps");
+            }
+            auto maker = Bps(entry, "maker_fee_bps", {});
+            auto taker = Bps(entry, "taker_fee_bps", {});
+            if (!maker) {
+                return std::unexpected(maker.error());
+            }
+            if (!taker) {
+                return std::unexpected(taker.error());
+            }
+            change.maker_fee_rate = *maker;
+            change.taker_fee_rate = *taker;
+            if (const auto* symbols_node = entry.get("symbols")) {
+                const auto* symbols = symbols_node->as_array();
+                if (!symbols || symbols->empty()) {
+                    return bad("symbols must list at least one symbol");
+                }
+                for (const auto& s : *symbols) {
+                    const auto text = s.value<std::string>();
+                    if (!text) {
+                        return bad("symbols must be strings");
+                    }
+                    auto symbol = types::NormalizeSymbol(*text);
+                    if (!symbol) {
+                        return std::unexpected(symbol.error());
+                    }
+                    if (std::ranges::find(traded, *symbol) == traded.end()) {
+                        return bad("symbol '" + *symbol +
+                                   "' is not in [general] symbols");
+                    }
+                    change.symbols.push_back(*symbol);
+                }
+            }
+            for (const auto& other : out) {
+                const bool same =
+                    change.symbols.empty()
+                        ? other.symbols.empty()
+                        : std::ranges::any_of(
+                              change.symbols, [&](const auto& symbol) {
+                                  return std::ranges::find(other.symbols,
+                                                           symbol) !=
+                                         other.symbols.end();
+                              });
+                if (other.from == change.from && same) {
+                    return bad("sets the same symbol's fees twice from " +
+                               *from);
+                }
+            }
+            out.push_back(std::move(change));
+        }
+        return out;
+    }
+
     static Result<ParsedCommon> Common(const toml::table& root,
                                        Provider expected,
                                        const LoadOptions& options) {
@@ -601,7 +696,7 @@ class ConfigParser {
                      "cap_limit_fills_at_quote_size", "order_latency_ms",
                      "report_latency_ms", "limit_fill_model", "allow_short",
                      "short_margin", "short_maintenance_margin",
-                     "short_borrow_bps"});
+                     "short_borrow_bps", "fee_changes"});
                 !ok) {
                 return std::unexpected(ok.error());
             }
@@ -637,6 +732,11 @@ class ConfigParser {
             p.maker_fee_rate = *maker;
             p.taker_fee_rate = *taker;
             p.slippage = *slip;
+            auto changes = FeeChanges(*paper, c.symbols);
+            if (!changes) {
+                return std::unexpected(changes.error());
+            }
+            p.fee_changes = std::move(*changes);
             if (const auto v = paper->get("default_quote_asset")) {
                 if (!v->is_string()) {
                     return MakeError(ErrorCategory::kInvalidArgument,

@@ -139,6 +139,7 @@ Used in paper mode, by `run` and by `backtest`.
 |---|---|
 | `initial_balances` | starting balances by asset, e.g. `{ USDT = "50", ZEC = "0.041" }` |
 | `maker_fee_bps`, `taker_fee_bps` | fees in basis points |
+| `fee_changes` | later fees, as `[[paper.fee_changes]]` tables; see [below](#fees-that-change-on-a-date) |
 | `slippage_bps` | how far through the touch a market order fills |
 | `default_quote_asset` | quote asset for symbols that have none (equities) |
 | `cap_limit_fills_at_quote_size` | limit fills capped at the size shown at the touch |
@@ -154,6 +155,29 @@ Set both latencies for any backtest meant to predict a live run. Without
 them a cancel takes effect at once, so a quote is never filled after the
 strategy decided to move it, which flatters a market maker more than any of
 its parameters.
+
+### Fees that change on a date
+
+```toml
+[[paper.fee_changes]]
+from          = "2027-01-15T12:00:00Z"
+maker_fee_bps = 50
+taker_fee_bps = 90
+
+[[paper.fee_changes]]
+from          = "2027-01-15T12:00:00Z"
+maker_fee_bps = 1.5
+taker_fee_bps = 2.5
+symbols       = ["BTC/USDT"]
+```
+
+A fill pays the latest change in force for its symbol when it fills, whenever
+its order was placed; before any, `maker_fee_bps` and `taker_fee_bps`. Without
+`symbols` a change covers every symbol; of two from the same time, the one
+naming the symbol applies. `from` is a time with `Z` or an offset, or a date
+(midnight UTC). In a backtest the replayed time decides. An order's cash is
+set aside at the fees in force when it is placed, so one resting across a rise
+is cancelled at its fill if the account cannot pay the difference.
 
 The paper venue applies the same symbol rules as a live one: tick, lot,
 minimum size and minimum order value.

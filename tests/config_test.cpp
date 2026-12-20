@@ -84,6 +84,42 @@ TEST(Config, PaperKeysOfTheWrongTypeAreRefused) {
     EXPECT_TRUE(ok->GetPaperOptions().cap_limit_fills_at_quote_size);
 }
 
+TEST(Config, PaperFeeChangesAreReadAndChecked) {
+    const std::string base = kKrakenToml;
+    const std::string all =
+        "\n[[paper.fee_changes]]\nfrom = \"2027-01-15T07:00:00-05:00\"\n"
+        "maker_fee_bps = 50\ntaker_fee_bps = 90\n";
+    const std::string btc = all + "symbols = [\"btc/usd\"]\n";
+    auto set = config::KrakenConfiguration::Parse(base + all + btc, NoEnv());
+    ASSERT_OK(set);
+    const auto& changes = set->GetPaperOptions().fee_changes;
+    ASSERT_EQ(changes.size(), 2u);
+    EXPECT_EQ(changes[0].from,
+              types::ParseTimestamp("2027-01-15T12:00:00Z").value());
+    EXPECT_EQ(changes[0].maker_fee_rate, D("0.005"));
+    EXPECT_EQ(changes[0].taker_fee_rate, D("0.009"));
+    EXPECT_TRUE(changes[0].symbols.empty());
+    EXPECT_EQ(changes[1].symbols, std::vector<types::Symbol>{"BTC/USD"});
+
+    const std::string head = "\n[[paper.fee_changes]]\n";
+    const std::string fees = "maker_fee_bps = 1\ntaker_fee_bps = 2\n";
+    const std::string dated = head + "from = \"2027-01-15\"\n";
+    for (const std::string& bad :
+         {head + fees,                           // no time
+          head + fees + "from = \"January\"\n",  // not a time
+          dated + "maker_fee_bps = 1\n",         // no taker
+          dated + "maker_fee_bps = -1\ntaker_fee_bps = 2\n",
+          dated + fees + "symbols = [\"ZZZ/USD\"]\n",  // not traded
+          dated + fees + "symbols = []\n",
+          dated + fees + "symbol = \"BTC/USD\"\n",  // unknown key
+          all + all, btc + btc,                     // set twice
+          std::string("fee_changes = 5\n")}) {
+        EXPECT_FALSE(
+            config::KrakenConfiguration::Parse(base + bad, NoEnv()).has_value())
+            << bad;
+    }
+}
+
 TEST(Config, PaperShortingIsOffByDefaultAndTakesAMargin) {
     auto def = config::KrakenConfiguration::Parse(kKrakenToml, NoEnv());
     ASSERT_OK(def);

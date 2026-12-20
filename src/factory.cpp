@@ -55,6 +55,18 @@ VenuePtr MakePaper(const config::Configuration& cfg,
     trading::PaperOptions options = cfg.GetPaperOptions();
     options.max_fills = 100'000;
     options.max_closed_orders = 100'000;
+    for (const auto& change : options.fee_changes) {
+        std::string symbols;
+        for (const auto& symbol : change.symbols) {
+            symbols += (symbols.empty() ? "" : ", ") + symbol;
+        }
+        const types::Decimal bps(10'000, 0);
+        spdlog::info("paper fees from {}: maker {} bps, taker {} bps on {}",
+                     types::FormatIso8601(change.from),
+                     (change.maker_fee_rate * bps).Normalized().ToString(),
+                     (change.taker_fee_rate * bps).Normalized().ToString(),
+                     symbols.empty() ? "every other symbol" : symbols);
+    }
     return std::make_unique<trading::PaperTradingVenue>(std::move(ds), options);
 }
 
