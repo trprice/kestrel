@@ -6645,25 +6645,53 @@ data at a 2 bps taker fee and 5 bps of slippage unless a run says
 otherwise. Each records its fills and P&L to the database (`runs`,
 `fills`, `pnl_snapshots`), and `kestrel_app report` gives a line for each.
 
-**Running now** (Dec 20 2026), on commit 0bfb1bc plus the dated paper fees
-(`[[paper.fee_changes]]`):
+**Running now** (Dec 28 2026):
 
 | Runs | Strategy | Account | Continues | Judged against |
 |---|---|---|---|---|
-| 78 | `trend_ensemble`, the paper's defaults, 11 USDT pairs | 1,000 USDT | 59 | BTC and cash at the backtests' volatility (about 15% BTC) |
-| 79 | `breakout` BTC/USDT, long-only 20/10 Turtle | 100 USDT | 61 | holding BTC |
-| 80 | `breakout` BTC/USDT, 10-day high, sold after a day | 100 USDT | 62 | holding BTC |
-| 81 | `trend_ensemble`, the paper's defaults, the same 11 coins against USD on **Kraken**, at 40 bps maker, 80 taker and 5 bps of slippage | 1,000 USD | 69 | run 78, and BTC and cash as for it |
+| 82 | `trend_ensemble`, the paper's defaults, 11 USDT pairs | 1,000 USDT | 78 | BTC and cash at the backtests' volatility (about 15% BTC) |
+| 83 | `breakout` BTC/USDT, long-only 20/10 Turtle | 100 USDT | 79 | holding BTC |
+| 84 | `breakout` BTC/USDT, 10-day high, sold after a day | 100 USDT | 80 | holding BTC |
+| 85 | `trend_ensemble`, the paper's defaults, the same 11 coins against USD on **Kraken**, at 40 bps maker, 80 taker and 5 bps of slippage | 1,000 USD | 81 | run 82, and BTC and cash as for it |
+| 87 | `noise_breakout` on NQ, IBKR's paper account and data | one NQ contract | 86 | its plan, under [Upcoming tests](#noise_breakout-on-nq-a-paper-run-on-ibkrs-data-planned-dec-19-2026) |
 
-Same settings as the runs they continue, on fresh accounts. Runs 78–80 pay
-2 bps taker until 12:00 UTC on Jan 15 2027, then [Binance.US's new
+Runs 82–85 started at 17:55 UTC on Dec 23 2026, with the same build and
+settings as the runs they continue (commit 0bfb1bc plus the dated paper
+fees, `[[paper.fee_changes]]`, committed as e481fe0), on fresh accounts.
+Runs 82–84 pay 2 bps taker until 12:00 UTC on Jan 15 2027, then
+[Binance.US's new
 fees](https://support.binance.us/en/articles/19013181-updates-to-advanced-spot-trading-fees-effective-january-15-2027)
 at its lowest volume tier: maker and taker 1.5 and 2.5 bps on BTC, 25 and 40
-on ETH, SOL, BNB and XRP, 50 and 90 on the rest.
+on ETH, SOL, BNB and XRP, 50 and 90 on the rest. Run 87 is recorded under
+its plan.
+
+**Runs 78–81 ended about 05:27 UTC on Dec 23 2026**, when the machine
+rebooted; like the runs before them, none could resume. They had started at
+06:07 UTC on Dec 20. P&L at the last snapshot, realized and unrealized, in
+the quote currency, except run 80, whose open trade is scored at its exit
+(below):
+
+| Run | P&L | Fills | At the end |
+|---|---|---|---|
+| 78 | −2.73 | 19 | holding 9 coins |
+| 79 | 0 | 0 | never entered |
+| 80 | −2.63 scored at its exit (−2.65 at the last snapshot) | 1 | long 0.0015 BTC, see below |
+| 81 | −3.34 | 16 | holding 9 coins |
+
+Run 80 bought 0.0015 BTC at 48,777.49 at 22:13 UTC on Dec 22, a new 10-day
+high, and was cut off still long. Its trade is scored at the exit the
+strategy would have made: with `max_hold_bars = 1`, a market sale at the
+open after the Dec 23 bar, 00:00 UTC Dec 24, at 47,043.17 (the recorded
+open 47,066.70 less the run's 5 bps of slippage), paying its 2 bps fee.
+The stop, the 10-bar low (42,516.83) less 10 bps, was never near: Dec 23's low was
+46,136.66. The trade lost 2.63 USDT, fees included (2.6% of the account);
+BTC fell 3.5% from the entry to that open. At the last snapshot (47,022.42)
+it was −2.65.
 
 **Runs 59–69, 76 and 77 ended about 08:44 UTC on Dec 19 2026**, when the
 machine stopped without a shutdown. The paper venue keeps its account in
-memory, so none could resume; they have no end time in `runs`. P&L at the last
+memory, so none could resume. Their end times in `runs`, and those of runs
+78–81, were set on Dec 28 to each run's last P&L snapshot. P&L at the last
 snapshot, realized and unrealized, in the quote currency:
 
 | Run | P&L | Not started again because |
