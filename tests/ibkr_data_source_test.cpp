@@ -20,6 +20,8 @@ using namespace std::chrono_literals;
 
 constexpr std::int64_t kT0 = 1'766'068'200;  // 2025-12-18 14:30:00 UTC
 constexpr std::int64_t kDay = 86'400;
+constexpr std::int64_t kHour = 3'600;
+constexpr std::int64_t kBar = 300;  // 5 minutes
 
 Timestamp At(std::int64_t seconds) {
     return Timestamp(std::chrono::seconds(seconds));
@@ -96,6 +98,15 @@ IbkrDataSource::Options SourceOptions(
     o.reconnect.initial_delay = 20ms;
     o.reconnect.max_delay = 50ms;
     o.clock = [clock] { return (*clock)(); };
+    return o;
+}
+
+// The same with extended hours, so that bars at any time of day are kept:
+// for tests about something other than the session.
+IbkrDataSource::Options AllHoursOptions(
+    const FakeGateway& gw, const std::shared_ptr<ManualClock>& clock) {
+    auto o = SourceOptions(gw, clock);
+    o.extended_hours = true;
     return o;
 }
 
@@ -380,7 +391,7 @@ TEST(IbkrDataSource, GetBarsPagesBackwardsAndDropsTheFormingBar) {
     });
     auto clock = std::make_shared<ManualClock>();
     clock->Set(kT0 + 3'600 + 120);  // the kT0 + 1 h bar is still forming
-    IbkrDataSource source(SourceOptions(gw, clock));
+    IbkrDataSource source(AllHoursOptions(gw, clock));
     auto bars = source.GetBars("NQ", types::Timeframe::kM5,
                                At(kT0 - 40 * kDay), At(kT0 + kDay));
     ASSERT_TRUE(bars) << bars.error().ToString();
@@ -398,7 +409,7 @@ TEST(IbkrDataSource, GetBarsPagesBackwardsAndDropsTheFormingBar) {
     EXPECT_EQ(first->contract.con_id, 202603);
     EXPECT_EQ(first->contract.exchange, "CME");
     EXPECT_EQ(first->bar_size, "5 mins");
-    EXPECT_TRUE(first->use_rth);
+    EXPECT_FALSE(first->use_rth);  // extended hours
     EXPECT_FALSE(first->keep_up_to_date);
     EXPECT_EQ(first->format_date, 2);
     EXPECT_EQ(first->end_date_time, "20251218-15:32:00");  // now, not the end
@@ -439,13 +450,182 @@ TEST(IbkrDataSource, GetBarsPagesPastAClosedMarketLongerThanAPage) {
     });
     auto clock = std::make_shared<ManualClock>();
     clock->Set(kT0 + 120);
-    IbkrDataSource source(SourceOptions(gw, clock));
+    IbkrDataSource source(AllHoursOptions(gw, clock));
     auto bars = source.GetBars("NQ", types::Timeframe::kM1,
                                At(kT0 - 12 * kDay), At(kT0));
     ASSERT_TRUE(bars) << bars.error().ToString();
     ASSERT_EQ(bars->size(), static_cast<std::size_t>((4 + 3) * 1'440));
     EXPECT_EQ(bars->front().open_time, At(kT0 - 12 * kDay));
     EXPECT_EQ(bars->back().open_time, At(kT0 - 60));
+}
+
+// IBKR's regular hours for CME futures run 09:30 to 17:00 New York, and past
+// an early close; the bars kept are those of Hours()' 09:30-16:00 session.
+TEST(IbkrDataSource, GetBarsKeepsTheRegularSessionOnly) {
+    // 5-minute bars from 09:30 to 17:00 New York (14:30-22:00 UTC in
+    // December) on Tuesday Dec 23 2025 and on Christmas Eve, which closes
+    // at 13:00.
+    const std::int64_t dec23 = kT0 + 5 * kDay;  // 14:30 UTC
+    const std::int64_t dec24 = kT0 + 6 * kDay;
+    FakeGateway gw;
+    gw.OnRequest([&](FakeGateway& g, const FakeGateway::Request& r) {
+        AnswerContracts(g, r);
+        if (r.id != ibkr::out::kRequestHistoricalData) {
+            return;
+        }
+        auto req = ibkr::request::HistoricalDataRequest(r.body);
+        ASSERT_TRUE(req);
+        std::tm tm{};
+        strptime(req->end_date_time.c_str(), "%Y%m%d-%H:%M:%S", &tm);
+        const std::int64_t end = timegm(&tm);
+        const std::int64_t days = std::stoll(req->duration);
+        ibkr::HistoricalData data{req->req_id, {}};
+        for (const std::int64_t day : {dec23, dec24}) {
+            for (std::int64_t t = day; t < day + 90 * kBar; t += 300) {
+                if (t >= end - days * kDay && t < end) {
+                    data.bars.push_back(RawBar(t, 100));
+                }
+            }
+        }
+        g.Reply(ibkr::in::kHistoricalData, ibkr::reply::HistoricalData(data));
+        g.Reply(ibkr::in::kHistoricalDataEnd,
+                ibkr::reply::ReqIdOnly(req->req_id));
+    });
+    auto clock = std::make_shared<ManualClock>();
+    clock->Set(kT0 + 7 * kDay);
+    const auto fetch = [&](const IbkrDataSource::Options& options) {
+        IbkrDataSource source(options);
+        auto bars = source.GetBars("NQ", types::Timeframe::kM5,
+                                   At(dec23 - 3'600), At(kT0 + 7 * kDay));
+        EXPECT_TRUE(bars) << bars.error().ToString();
+        return bars.value_or(std::vector<types::Bar>{});
+    };
+    const auto regular = fetch(SourceOptions(gw, clock));
+    auto first = ibkr::request::HistoricalDataRequest(
+        gw.RequestsWithId(ibkr::out::kRequestHistoricalData).at(0).body);
+    ASSERT_TRUE(first);
+    EXPECT_TRUE(first->use_rth);
+    const auto on = [&](std::int64_t day) {
+        std::vector<Timestamp> opens;
+        for (const auto& bar : regular) {
+            if (bar.open_time >= At(day) &&
+                bar.open_time < At(day + kDay / 2)) {
+                opens.push_back(bar.open_time);
+            }
+        }
+        return opens;
+    };
+    // 09:30 to the 15:55 bar: 78 bars.
+    const auto tuesday = on(dec23);
+    ASSERT_EQ(tuesday.size(), 78U);
+    EXPECT_EQ(tuesday.front(), At(dec23));
+    EXPECT_EQ(tuesday.back(), At(dec23 + 6 * kHour + 1'500));
+    // 09:30 to the 12:55 bar: 42 bars.
+    const auto christmas_eve = on(dec24);
+    ASSERT_EQ(christmas_eve.size(), 42U);
+    EXPECT_EQ(christmas_eve.back(), At(dec24 + 3 * kHour + 1'500));
+    EXPECT_EQ(regular.size(), 78U + 42U);
+
+    // With extended hours, every bar is kept.
+    EXPECT_EQ(fetch(AllHoursOptions(gw, clock)).size(), 2U * 90U);
+}
+
+TEST(IbkrDataSource, GetBarsPagesPastPagesWhoseBarsAreAllDropped) {
+    // 1-minute bars (3-day pages): the regular session on Nov 18-21 2025,
+    // then only bars of 16:00-17:00 New York for four weeks, more than four
+    // pages in a row with no bar kept. They still move the fetch back.
+    const std::int64_t first_day = kT0 - 30 * kDay;  // Tue Nov 18, 14:30 UTC
+    FakeGateway gw;
+    gw.OnRequest([&](FakeGateway& g, const FakeGateway::Request& r) {
+        AnswerContracts(g, r);
+        if (r.id != ibkr::out::kRequestHistoricalData) {
+            return;
+        }
+        auto req = ibkr::request::HistoricalDataRequest(r.body);
+        ASSERT_TRUE(req);
+        std::tm tm{};
+        strptime(req->end_date_time.c_str(), "%Y%m%d-%H:%M:%S", &tm);
+        const std::int64_t end = timegm(&tm);
+        const std::int64_t days = std::stoll(req->duration);
+        ibkr::HistoricalData data{req->req_id, {}};
+        for (std::int64_t day = first_day; day < kT0; day += kDay) {
+            const bool session = day < first_day + 4 * kDay;
+            const std::int64_t from = session ? day : day + 6 * kHour + 1'800;
+            const std::int64_t to =
+                session ? day + 6 * kHour + 1'800 : day + 7 * kHour + 1'800;
+            for (std::int64_t t = from; t < to; t += 60) {
+                if (t >= end - days * kDay && t < end) {
+                    data.bars.push_back(RawBar(t, 100));
+                }
+            }
+        }
+        g.Reply(ibkr::in::kHistoricalData, ibkr::reply::HistoricalData(data));
+        g.Reply(ibkr::in::kHistoricalDataEnd,
+                ibkr::reply::ReqIdOnly(req->req_id));
+    });
+    auto clock = std::make_shared<ManualClock>();
+    clock->Set(kT0);
+    IbkrDataSource source(SourceOptions(gw, clock));
+    auto bars =
+        source.GetBars("NQ", types::Timeframe::kM1, At(first_day), At(kT0));
+    ASSERT_TRUE(bars) << bars.error().ToString();
+    ASSERT_EQ(bars->size(), 4U * 390U);
+    EXPECT_EQ(bars->front().open_time, At(first_day));
+    EXPECT_EQ(bars->back().open_time,
+              At(first_day + 3 * kDay + 6 * kHour + 1'740));
+}
+
+TEST(IbkrDataSource, AStreamDeliversNoBarsAfterTheRegularSession) {
+    // The last bar of the session opens at 15:55 New York (20:55 UTC).
+    const std::int64_t last = kT0 + 6 * kHour + 1'500;
+    FakeGateway gw;
+    std::atomic<std::int32_t> stream_id{0};
+    gw.OnRequest([&](FakeGateway& g, const FakeGateway::Request& r) {
+        AnswerContracts(g, r);
+        if (r.id != ibkr::out::kRequestHistoricalData) {
+            return;
+        }
+        auto req = ibkr::request::HistoricalDataRequest(r.body);
+        ASSERT_TRUE(req);
+        EXPECT_TRUE(req->use_rth);
+        g.Reply(
+            ibkr::in::kHistoricalData,
+            ibkr::reply::HistoricalData(
+                {req->req_id, {RawBar(last - 300, 99), RawBar(last, 100)}}));
+        g.Reply(ibkr::in::kHistoricalDataEnd,
+                ibkr::reply::ReqIdOnly(req->req_id));
+        stream_id = req->req_id;
+    });
+    auto clock = std::make_shared<ManualClock>();
+    clock->Set(last + 100);
+    IbkrDataSource source(SourceOptions(gw, clock));
+    std::mutex mutex;
+    std::vector<types::Bar> got;
+    auto sub = source.StreamBars(
+        {"NQ"}, types::Timeframe::kM5,
+        [&](const types::Symbol&, types::Timeframe, const types::Bar& bar) {
+            std::lock_guard lock(mutex);
+            got.push_back(bar);
+        });
+    ASSERT_TRUE(sub);
+    ASSERT_TRUE(gw.WaitFor([&] { return stream_id.load() != 0; }));
+    auto count = [&] {
+        std::lock_guard lock(mutex);
+        return got.size();
+    };
+    auto update = [&](std::int64_t t, double close) {
+        gw.Reply(ibkr::in::kHistoricalDataUpdate,
+                 ibkr::reply::HistoricalDataUpdate(
+                     {stream_id.load(), RawBar(t, close)}));
+    };
+    update(last + 300, 101);  // 16:00: the 15:55 bar is done
+    ASSERT_TRUE(gw.WaitFor([&] { return count() == 1; }));
+    update(last + 600, 102);      // 16:05: the 16:00 bar is done, but not kept
+    clock->Set(last + 900 + 16);  // and the 16:05 bar closes by the clock
+    std::this_thread::sleep_for(100ms);
+    std::lock_guard lock(mutex);
+    ASSERT_EQ(got.size(), 1U);
+    EXPECT_EQ(got[0].open_time, At(last));
 }
 
 TEST(IbkrDataSource, StreamBarsDeliversEachBarOnceWhenItCloses) {
@@ -469,7 +649,7 @@ TEST(IbkrDataSource, StreamBarsDeliversEachBarOnceWhenItCloses) {
     });
     auto clock = std::make_shared<ManualClock>();
     clock->Set(kT0 + 100);
-    IbkrDataSource source(SourceOptions(gw, clock));
+    IbkrDataSource source(AllHoursOptions(gw, clock));
     std::mutex mutex;
     std::vector<types::Bar> got;
     auto sub = source.StreamBars(
@@ -760,7 +940,7 @@ TEST(IbkrDataSource, DelayedDataFetchesBarsButDoesNotStreamThem) {
     });
     auto clock = std::make_shared<ManualClock>();
     clock->Set(kT0);
-    auto options = SourceOptions(gw, clock);
+    auto options = AllHoursOptions(gw, clock);
     options.market_data_type = ibkr::MarketDataType::kDelayed;
     IbkrDataSource source(options);
     auto stream = source.StreamBars(
@@ -805,7 +985,7 @@ TEST(IbkrDataSource, GetBarsDropsTheNewestBarOfDataTheGatewayCallsDelayed) {
     });
     auto clock = std::make_shared<ManualClock>();
     clock->Set(kT0);
-    IbkrDataSource source(SourceOptions(gw, clock));  // live, unsubscribed
+    IbkrDataSource source(AllHoursOptions(gw, clock));  // live, unsubscribed
     auto opens = [&](std::int64_t from) {
         std::vector<Timestamp> out;
         auto bars = source.GetBars("NQ", types::Timeframe::kM5, At(from),
@@ -851,7 +1031,7 @@ TEST(IbkrDataSource, ACallbackMayCallBackIntoTheDataSource) {
     });
     auto clock = std::make_shared<ManualClock>();
     clock->Set(kT0);
-    IbkrDataSource source(SourceOptions(gw, clock));
+    IbkrDataSource source(AllHoursOptions(gw, clock));
     std::atomic<int> fetched{-1};
     auto sub = source.StreamQuotes({"NQ"}, [&](const types::Quote&) {
         if (fetched.load() >= 0) {
@@ -989,7 +1169,7 @@ TEST(IbkrDataSource, BarsThatCloseDuringAReconnectAreDelivered) {
     });
     auto clock = std::make_shared<ManualClock>();
     clock->Set(kT0 + 100);
-    IbkrDataSource source(SourceOptions(gw, clock));
+    IbkrDataSource source(AllHoursOptions(gw, clock));
     std::mutex mutex;
     std::vector<Timestamp> got;
     auto sub = source.StreamBars(
@@ -1044,7 +1224,7 @@ TEST(IbkrDataSource, BarsThatCloseWhileSubscribingAreDeliveredFromEveryFrame) {
         stream_id = req->req_id;
     });
     clock->Set(kT0 + 100);
-    IbkrDataSource source(SourceOptions(gw, clock));
+    IbkrDataSource source(AllHoursOptions(gw, clock));
     std::mutex mutex;
     std::vector<Timestamp> got;
     auto sub = source.StreamBars(
@@ -1213,7 +1393,7 @@ TEST(IbkrDataSource, OnlyTheNewestPageOfDelayedHistoryLosesItsNewestBar) {
     });
     auto clock = std::make_shared<ManualClock>();
     clock->Set(kT0);
-    auto options = SourceOptions(gw, clock);
+    auto options = AllHoursOptions(gw, clock);
     options.market_data_type = ibkr::MarketDataType::kDelayed;
     IbkrDataSource source(options);
     auto bars = source.GetBars("NQ", types::Timeframe::kM5, At(kT0 - 1500),
@@ -1350,7 +1530,7 @@ TEST(IbkrDataSource, TheFormingBarSurvivesACatchUp) {
     });
     auto clock = std::make_shared<ManualClock>();
     clock->Set(kT0 + 100);
-    IbkrDataSource source(SourceOptions(gw, clock));
+    IbkrDataSource source(AllHoursOptions(gw, clock));
     std::mutex mutex;
     std::vector<Timestamp> got;
     auto sub = source.StreamBars(

@@ -95,6 +95,17 @@ tested cost, with a line at which the run stops early.
   - the run's dollar result (points × $20).
 
   None of these can turn a fail into a pass.
+- **Run record:**
+  - **Run 86** (Dec 28 2026, 17:13-18:40 UTC, build `c7452ca`) could
+    take no entry. With regular hours only, IBKR's NQ bars run 09:30 to
+    17:00 New York, 90 five-minute bars a day. So the 1,248-bar warm-up
+    held 13 sessions before the day, short of the 14 the noise area
+    needs. It was stopped with no orders.
+  - **Run 87** (from Dec 28 2026, 18:40 UTC) is the run judged here. Its
+    build keeps only bars inside the 09:30-16:00 session. It was built
+    from that day's fix before the fix was committed; the commit is
+    recorded here once made. Its first session is Dec 28, joined
+    mid-session.
 
 ## Pre-registered tests
 

@@ -126,7 +126,8 @@ Gateway's paper login; `4001` live, `7497`/`7496` on TWS) of a running IB
 Gateway or TWS, `client_id` (default `1`; each connection to the gateway needs
 its own), `exchange` (default `CME`) and `currency` (default `USD`) of the
 futures, `roll_days_before_expiry` (default `8`), `extended_hours` (default
-`false`) and `market_data` (`live`, the default, or `delayed`, which needs no
+`false`: only bars of the 09:30-16:00 New York session, though IBKR's regular
+CME hours run to 17:00) and `market_data` (`live`, the default, or `delayed`, which needs no
 subscription: quotes 15-20 minutes late, and fetched bars about 15 minutes
 late, but no streamed bars, so `stream-bars` and `run` need `live`). No credentials: the gateway holds the login. Paper mode only;
 see [venues/ibkr.md](venues/ibkr.md).

@@ -103,6 +103,14 @@ them.
   Bar streams' requests count against the same limits, and a bar stream
   waits at least 15 s before sending an identical request again, as IBKR
   requires.
+- **Regular hours only** (`extended_hours = false`): IBKR's regular hours for
+  CME futures run from 09:30 to 17:00 New York, and on past an early close,
+  so both `GetBars` and `StreamBars` keep only the bars that open inside
+  `Hours()`' 09:30-16:00 session (to 13:00 on an early close). The bars
+  then agree with the session the strategy trades: 78 five-minute bars a
+  day, as its warm-up and indicators expect, with none from the evening
+  hour. A bar longer than the session's last stretch (an `8h` bar opening
+  at 09:30) still holds IBKR's whole bar.
 - **`StreamBars`**: one keep-up-to-date historical request per symbol. The
   gateway updates the forming bar every 4 to 6 seconds; a bar is delivered
   when the next bar's first update arrives, or 15 seconds after its end

@@ -188,6 +188,15 @@ struct IbkrDataSource::Core {
     Options options;
     std::shared_ptr<const types::MarketHours> hours;
 
+    // Whether the bar opening at `open` is kept. With regular hours only,
+    // IBKR's bars for CME futures run to 17:00 New York (and past an early
+    // close), while Hours() is the 09:30-16:00 session the strategies trade:
+    // bars opening outside it are dropped, so a strategy's bars and its
+    // session agree. With extended hours every bar is kept.
+    bool KeepsBar(Timestamp open) const {
+        return options.extended_hours || hours->IsOpen(open);
+    }
+
     std::mutex session_mutex;
     std::shared_ptr<ibkr::Session> session;
 
@@ -943,6 +952,9 @@ class BarStream final : public StreamBase {
         state.forming.reset();
         state.last_emitted = bar.open_time;
         mLastEmitted[state.symbol] = bar.open_time;
+        if (!mCore->KeepsBar(bar.open_time)) {
+            return;  // after the regular session (see KeepsBar)
+        }
         Deliver([this, symbol = state.symbol, bar] {
             mCallback(symbol, mTimeframe, bar);
         });
@@ -1387,8 +1399,8 @@ Result<std::vector<types::Bar>> IbkrDataSource::GetBars(
         newest_page = false;
         for (const auto& bar : converted) {
             if (bar.open_time >= start && bar.open_time < end &&
-                bar.open_time + interval <= now &&
-                bar.open_time != cut_short) {
+                bar.open_time + interval <= now && bar.open_time != cut_short &&
+                mCore->KeepsBar(bar.open_time)) {
                 bars[bar.open_time] = bar;
             }
         }
