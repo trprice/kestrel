@@ -103,8 +103,8 @@ tested cost, with a line at which the run stops early.
     needs. It was stopped with no orders.
   - **Run 87** (from Dec 28 2026, 18:40 UTC) is the run judged here. Its
     build keeps only bars inside the 09:30-16:00 session. It was built
-    from that day's fix before the fix was committed; the commit is
-    recorded here once made. Its first session is Dec 28, joined
+    from that day's fix before the fix was committed, as `8a11532`; the
+    build's code matches that commit. Its first session is Dec 28, joined
     mid-session.
 
 ## Pre-registered tests
