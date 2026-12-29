@@ -18,8 +18,7 @@ run above all, are the work in hand, so what keeps them going and what judges
 them come first. Each step's details are in its issues, labelled
 `priority: N`; every other open issue is `priority: low`.
 
-1. A real run on a saved paper account, killed and restarted ([#100]), then
-   backtests that match the paper runs: stops on the bid and ask ([#90]), the
+1. Backtests that match the paper runs: stops on the bid and ask ([#90]), the
    first bar after `--from` ([#77]), and Schwab's distorted daily history
    ([#95]).
 2. Judging the paper runs: orders' final state and strategy decisions in the
@@ -51,7 +50,6 @@ Waiting: the IBKR trading venue ([#96]) on the NQ paper run, and options
 [#94]: https://github.com/trprice/kestrel/issues/94
 [#95]: https://github.com/trprice/kestrel/issues/95
 [#96]: https://github.com/trprice/kestrel/issues/96
-[#100]: https://github.com/trprice/kestrel/issues/100
 
 Not now: new strategies, MSVC.
 
@@ -126,7 +124,7 @@ Sections in priority order: safety first, then what is in use.
 - [#64](https://github.com/trprice/kestrel/issues/64) Runner: quote subscription for the clock-skew check in runs that need no quotes
 - [#98](https://github.com/trprice/kestrel/issues/98) Paper account: a run that lost its lock can overwrite the strategies' notes until it notices
 - [#99](https://github.com/trprice/kestrel/issues/99) Paper account: a run that fails late in its start has already claimed the account
-- [#100](https://github.com/trprice/kestrel/issues/100) Paper account: check a real run through a kill and a restart
+- [#101](https://github.com/trprice/kestrel/issues/101) `report`: a run that failed to start is shown as going
 
 ### Backtesting and research
 - [#23](https://github.com/trprice/kestrel/issues/23) Review the paper runs once each has a few weeks of trades
@@ -1456,8 +1454,9 @@ the header of the code concerned.
 - [x] Paper runs that survive a restart (`[paper] account`, #97): the account
       saved with each fill in one transaction, taken up again after any stop
       with the strategy's trade, its stop, the risk counters and the P&L;
-      `noise_breakout`, `breakout`, `trend_ensemble` and `momentum_rotation`
-      (Dec 29 2026)
+      `noise_breakout`, `breakout`, `trend_ensemble` and `momentum_rotation`.
+      Checked on live Kraken prices with `breakout`, killed and restarted
+      (#100; Dec 29 2026)
 - [x] Several strategies in one process (`[[strategies]]`): one data
       source, venue, risk gate and state store shared by labelled slots,
       each with its own symbols, orders, fills, saved state

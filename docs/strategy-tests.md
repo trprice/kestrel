@@ -101,11 +101,20 @@ tested cost, with a line at which the run stops early.
     17:00 New York, 90 five-minute bars a day. So the 1,248-bar warm-up
     held 13 sessions before the day, short of the 14 the noise area
     needs. It was stopped with no orders.
-  - **Run 87** (from Dec 28 2026, 18:40 UTC) is the run judged here. Its
+  - **Run 87** (Dec 28 2026, 18:40 UTC, to Dec 29, 22:31 UTC) placed no
+    order. It was stopped after the Dec 29 close, to go on as run 88. Its
     build keeps only bars inside the 09:30-16:00 session. It was built
     from that day's fix before the fix was committed, as `8a11532`; the
     build's code matches that commit. Its first session is Dec 28, joined
     mid-session.
+  - **Run 88** (from Dec 29 2026, 22:31 UTC) is the run judged here, with
+    run 87's sessions counted: they took no trade. Its build was made just
+    before its code was committed, unchanged, as `47c3c6e`. The
+    settings are the same, but for a saved account (`[paper] account`), so
+    that a restart goes on with the account and an open trade
+    ([running.md](running.md#paper-runs-that-survive-a-restart)). Its first
+    session is Dec 30. A later start on the same account is part of this
+    run, though it gets a run number of its own.
 
 ## Pre-registered tests
 
@@ -6645,7 +6654,7 @@ data at a 2 bps taker fee and 5 bps of slippage unless a run says
 otherwise. Each records its fills and P&L to the database (`runs`,
 `fills`, `pnl_snapshots`), and `kestrel_app report` gives a line for each.
 
-**Running now** (Dec 28 2026):
+**Running now** (Dec 29 2026):
 
 | Runs | Strategy | Account | Continues | Judged against |
 |---|---|---|---|---|
@@ -6653,7 +6662,7 @@ otherwise. Each records its fills and P&L to the database (`runs`,
 | 83 | `breakout` BTC/USDT, long-only 20/10 Turtle | 100 USDT | 79 | holding BTC |
 | 84 | `breakout` BTC/USDT, 10-day high, sold after a day | 100 USDT | 80 | holding BTC |
 | 85 | `trend_ensemble`, the paper's defaults, the same 11 coins against USD on **Kraken**, at 40 bps maker, 80 taker and 5 bps of slippage | 1,000 USD | 81 | run 82, and BTC and cash as for it |
-| 87 | `noise_breakout` on NQ, IBKR's paper account and data | one NQ contract | 86 | its plan, under [Upcoming tests](#noise_breakout-on-nq-a-paper-run-on-ibkrs-data-planned-dec-19-2026) |
+| 88 | `noise_breakout` on NQ, IBKR's paper account and data | one NQ contract | 87 | its plan, under [Upcoming tests](#noise_breakout-on-nq-a-paper-run-on-ibkrs-data-planned-dec-19-2026) |
 
 Runs 82–85 started at 17:55 UTC on Dec 23 2026, with the same build and
 settings as the runs they continue (commit 0bfb1bc plus the dated paper
@@ -6662,8 +6671,8 @@ Runs 82–84 pay 2 bps taker until 12:00 UTC on Jan 15 2027, then
 [Binance.US's new
 fees](https://support.binance.us/en/articles/19013181-updates-to-advanced-spot-trading-fees-effective-january-15-2027)
 at its lowest volume tier: maker and taker 1.5 and 2.5 bps on BTC, 25 and 40
-on ETH, SOL, BNB and XRP, 50 and 90 on the rest. Run 87 is recorded under
-its plan.
+on ETH, SOL, BNB and XRP, 50 and 90 on the rest. Runs 86–88 are recorded
+under their plan.
 
 **Runs 78–81 ended about 05:27 UTC on Dec 23 2026**, when the machine
 rebooted; like the runs before them, none could resume. They had started at
