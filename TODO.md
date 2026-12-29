@@ -13,28 +13,46 @@ which holds the details. Order of this file: Priorities, In progress, Projects
 
 ## Priorities
 
-From the Nov 20 2026 reviews of this list (GLM-5.3, then Gemini, checked
-against the code by Claude), renumbered on Nov 22 once the first three and half
-of the sixth were done, on Nov 30 once the alerts heartbeat was done, on Dec 1
-once the venue-answer checks, the small engineering items and the run order IDs
-were done, and on Dec 2 once pushed executions on Binance.US, Schwab and Kraken
-were done (see Done). Each step's details are in its issues, labelled
-`priority: N`; the live checks are under In progress.
+From the Dec 29 2026 review of every open issue. The paper runs, and the NQ
+run above all, are the work in hand, so what keeps them going and what judges
+them come first. Each step's details are in its issues, labelled
+`priority: N`; every other open issue is `priority: low`.
 
-1. Done (Dec 9 2026; [#2]): the Schwab real-account checks, and `[schwab]
-   live_trading` on by default.
-2. Quote retention by venue (Operations; [#13]).
-3. Continuous crypto recording (Operations; [#12]), once retention is in.
-4. Research: backtest-against-live checks, the pair scanner (Backtesting and
-   research; [#26], [#29]).
+1. Paper runs that survive a restart ([#97]), then backtests that match them:
+   stops on the bid and ask ([#90]), the first bar after `--from` ([#77]), and
+   Schwab's distorted daily history ([#95]).
+2. Judging the paper runs: orders' final state and strategy decisions in the
+   database ([#17]), the review of the runs ([#23]), and more checks of the
+   backtest against live ones ([#26]).
+3. Small fixes: sizing refused on a coarse tick ([#89]), a live Schwab run
+   against the recorder ([#11]), the overflow on a huge balance ([#76]), and
+   the clock-skew checks ([#63], [#64]).
+4. Data: quote retention by venue ([#13]), then continuous crypto recording
+   ([#12]); the paid Databento re-import ([#74]).
 
-[#2]: https://github.com/trprice/kestrel/issues/2
+Waiting: the IBKR trading venue ([#96]) on the NQ paper run, and options
+([#91]-[#94]) on an options strategy that passes a pre-registered test.
+
+[#11]: https://github.com/trprice/kestrel/issues/11
 [#12]: https://github.com/trprice/kestrel/issues/12
 [#13]: https://github.com/trprice/kestrel/issues/13
+[#17]: https://github.com/trprice/kestrel/issues/17
+[#23]: https://github.com/trprice/kestrel/issues/23
 [#26]: https://github.com/trprice/kestrel/issues/26
-[#29]: https://github.com/trprice/kestrel/issues/29
+[#63]: https://github.com/trprice/kestrel/issues/63
+[#64]: https://github.com/trprice/kestrel/issues/64
+[#74]: https://github.com/trprice/kestrel/issues/74
+[#76]: https://github.com/trprice/kestrel/issues/76
+[#77]: https://github.com/trprice/kestrel/issues/77
+[#89]: https://github.com/trprice/kestrel/issues/89
+[#90]: https://github.com/trprice/kestrel/issues/90
+[#91]: https://github.com/trprice/kestrel/issues/91
+[#94]: https://github.com/trprice/kestrel/issues/94
+[#95]: https://github.com/trprice/kestrel/issues/95
+[#96]: https://github.com/trprice/kestrel/issues/96
+[#97]: https://github.com/trprice/kestrel/issues/97
 
-Not now: new strategies, the indicator backlog, MSVC, paper shorting fees.
+Not now: new strategies, MSVC.
 
 ## In progress
 
@@ -85,11 +103,15 @@ Sections in priority order: safety first, then what is in use.
 - [#7](https://github.com/trprice/kestrel/issues/7) FIFO and specific-lot P&L options in `PnlTracker`
 
 ### Venues
-- [#9](https://github.com/trprice/kestrel/issues/9) A stop-limit order type, if a venue needs one
 - [#10](https://github.com/trprice/kestrel/issues/10) `RateLimiter::Penalize` with a hold, to honour `Retry-After`
 - [#71](https://github.com/trprice/kestrel/issues/71) Binance.US: check a pushed-execution stream reconnect on a real account
 - [#72](https://github.com/trprice/kestrel/issues/72) Binance.US: check a key without the user-data stream permission is refused cleanly
 - [#74](https://github.com/trprice/kestrel/issues/74) Databento: re-import SPY, QQQ and IWM under a venue per dataset (the `[databento] venue` setting is in)
+- [#91](https://github.com/trprice/kestrel/issues/91) Options, first step: single-leg SPY and QQQ options on Schwab, paper first
+- [#92](https://github.com/trprice/kestrel/issues/92) Options: cash-secured puts
+- [#93](https://github.com/trprice/kestrel/issues/93) Options: multi-leg orders
+- [#94](https://github.com/trprice/kestrel/issues/94) Options: uncovered short options and margin
+- [#95](https://github.com/trprice/kestrel/issues/95) Schwab daily history: flat-dollar distribution offsets stretch earlier prices
 - [#96](https://github.com/trprice/kestrel/issues/96) IBKR trading venue for futures (NQ, MNQ), pending the `noise_breakout` paper run
 
 ### Operations
@@ -101,22 +123,19 @@ Sections in priority order: safety first, then what is in use.
 - [#22](https://github.com/trprice/kestrel/issues/22) Run-environment `Dockerfile`
 - [#63](https://github.com/trprice/kestrel/issues/63) Clock skew: check the venue's server time at startup (Binance.US, Kraken)
 - [#64](https://github.com/trprice/kestrel/issues/64) Runner: quote subscription for the clock-skew check in runs that need no quotes
-- [#85](https://github.com/trprice/kestrel/issues/85) Multi-strategy paper run: per-slot recording, saved state, report and stop
+- [#97](https://github.com/trprice/kestrel/issues/97) Paper runs can't resume after a restart: save and restore the paper account
 
 ### Backtesting and research
 - [#23](https://github.com/trprice/kestrel/issues/23) Review the paper runs once each has a few weeks of trades
 - [#26](https://github.com/trprice/kestrel/issues/26) Check the backtest against more live runs
-- [#28](https://github.com/trprice/kestrel/issues/28) Random-entry modes for `breakout`, `trend_ensemble` and `momentum_rotation` (`backtest --random-entries` covers `ma_crossover` and `mean_reversion`)
 - [#29](https://github.com/trprice/kestrel/issues/29) A pair scanner
 - [#30](https://github.com/trprice/kestrel/issues/30) Benchmark comparison against buy-and-hold
-- [#65](https://github.com/trprice/kestrel/issues/65) Screen the VWAP trend-trading day strategy (Zarattini and Aziz 2023) on QQQ: screened Dec 8 2026 and fails (see Done); to close
+- [#77](https://github.com/trprice/kestrel/issues/77) Backtest: the first bar after `--from` is not traded
+- [#90](https://github.com/trprice/kestrel/issues/90) Backtest: stops on bars trigger on trade lows and highs, live stops on the bid and ask
 
 ### Strategies
-- [#32](https://github.com/trprice/kestrel/issues/32) Agent access: decide what it should look like
-- [#34](https://github.com/trprice/kestrel/issues/34) Pairs trading strategy
-- [#35](https://github.com/trprice/kestrel/issues/35) `momentum_rotation` ranked and sized by volatility (`Atr` / close)
-- [#36](https://github.com/trprice/kestrel/issues/36) Grid trading and dollar-cost averaging
-- [#37](https://github.com/trprice/kestrel/issues/37) Session VWAP reversion (`SessionVwap` is in)
+- [#88](https://github.com/trprice/kestrel/issues/88) `target_vol`: annualize a stock's intraday bars by its sessions, not round the clock
+- [#89](https://github.com/trprice/kestrel/issues/89) Sizing up to 0.99 of the cash is refused for funds on a symbol whose tick is large against its price
 
 #### Market maker
 Every item here is done (Nov 2026; see Done). The Nov 2026 replays found
@@ -132,7 +151,6 @@ Other engineering:
 - [#52](https://github.com/trprice/kestrel/issues/52) Exercise the cpr FetchContent fallback
 - [#53](https://github.com/trprice/kestrel/issues/53) Sanitize the Docker image's build and run TSan on a long paper run
 - [#54](https://github.com/trprice/kestrel/issues/54) Integration tests against venue sandboxes or recorded responses
-- [#56](https://github.com/trprice/kestrel/issues/56) MSVC: a fallback for `Decimal`'s `__int128`
 
 ## Known limitations
 
@@ -474,6 +492,9 @@ the header of the code concerned.
   anything meant to predict a live run.
 
 ### Backtesting (`backtest/backtest.hpp`)
+- `--random-entries` does not cover `breakout`, `noise_breakout`,
+  `trend_ensemble`, `momentum_rotation` or `market_maker`: they have no
+  `SetEntryOverride`.
 - Latency is off unless `[paper] order_latency_ms` / `report_latency_ms` are
   set, and it changes the results more than any strategy parameter. On the
   ZEC/USDT quote days with 130 ms / 600 ms, the market maker filled 3 to 6
