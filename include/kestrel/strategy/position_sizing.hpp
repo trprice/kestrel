@@ -80,6 +80,10 @@ class QuoteBudget {
 
     void Reset();
 
+    // Goes on from `spent`, the net quote cash put in before a restart (gains
+    // and losses included).
+    void Resume(const types::Decimal& spent);
+
     // Startup restoration/adoption of `quantity` held from before a restart.
     // When `entry_price > 0`, counts `quantity * entry_price` as deployed;
     // otherwise defers valuation until LockUnpricedAdopted sees a positive

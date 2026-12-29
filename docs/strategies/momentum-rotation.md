@@ -96,6 +96,9 @@ an account (or sub-account) of its own, the only place it should run live. A
 restart also starts the `rebalance_bars` count again, so the first ranking
 after it rebalances.
 
+On a saved paper account ([`[paper] account`](../running.md#paper-runs-that-survive-a-restart))
+what the last run held is its own, `adopt_holdings` or not.
+
 ## How it differs from the research
 
 | | The research | Kestrel |
@@ -125,4 +128,4 @@ In the `[strategy]` table (see [configuration.md](../configuration.md#strategy))
 | `positive_only` | hold only symbols whose momentum is above zero, else cash (default `true`) |
 | `invest_fraction` | share of equity invested, split over the `top_n` slots; the rest covers fees and the move to the fill (default 0.95; above 0, at most 1) |
 | `adopt_holdings` | count the coins of the universe the account holds at startup as held, to keep or sell (default `false`); see [What it holds](#how-it-works) |
-| `allocation` | the most of the quote asset it may put in, for a share of an account (default 0: the whole balance; not negative): its equity is then what it holds, what it has on order to buy, and as cash what is left of `allocation` (net losses reduce what is left; profits do not raise it; a restart forgets the losses, so lower `allocation` before restarting after them), no more than the account's free cash. Required above 0 when another `[[strategies]]` slot shares the quote asset |
+| `allocation` | the most of the quote asset it may put in, for a share of an account (default 0: the whole balance; not negative): its equity is then what it holds, what it has on order to buy, and as cash what is left of `allocation` (net losses reduce what is left; profits do not raise it; a restart forgets the losses, except on a saved paper account, so lower `allocation` before restarting after them), no more than the account's free cash. Required above 0 when another `[[strategies]]` slot shares the quote asset |

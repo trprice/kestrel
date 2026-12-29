@@ -78,6 +78,7 @@ class TrendEnsemble : public Strategy {
     std::map<types::Symbol, types::Decimal> AdoptedPositions() const override {
         return mBook.Adopted();
     }
+    bool ContinuesAccount() const override { return true; }
     bool MayAdopt() const override { return mParams.adopt_holdings; }
     bool BusyWithOrders() const override { return mBook.OrdersOut(); }
 
@@ -101,6 +102,11 @@ class TrendEnsemble : public Strategy {
         std::optional<std::size_t> pending_traded_long;
     };
 
+    // With a saved paper account: keeps each symbol's traded_long beside it,
+    // when it has changed, and takes them up again. What is held comes from
+    // the account itself (SpotBook::ResumeAccount).
+    void SaveSignals(Context& context);
+    void LoadSignals(Context& context);
     // Counts the bars of `symbol` after the last counted one into its models.
     void Advance(Context& context, const types::Symbol& symbol);
     // The longest space between bars that is not a halt.
@@ -139,6 +145,7 @@ class TrendEnsemble : public Strategy {
     std::map<types::Symbol, Entry> mEntries;
     // Symbols being sold, and what is left held once the sell has filled.
     std::map<types::Symbol, types::Decimal> mSelling;
+    std::string mSavedSignals;  // as last saved
 };
 
 }  // namespace kestrel::strategy

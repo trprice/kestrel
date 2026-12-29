@@ -40,6 +40,12 @@ types::Decimal ReceivedOnBuy(const types::Fill& fill,
 types::Decimal RoundDownToLot(Context& context, const types::Symbol& symbol,
                               const types::Decimal& quantity);
 
+// `symbol`'s position in the saved paper account the run continues
+// (Context::ResumedAccount), signed, with what it realized since the account
+// was opened (a flat one too); nullopt without one.
+std::optional<types::Position> ResumedPosition(const Context& context,
+                                               const types::Symbol& symbol);
+
 // Whether `error` from a PlaceOrder or PlaceOco call on `venue` means the
 // order may have taken effect on the venue (excluding acknowledgement
 // mismatches and pre-send errors that never reached the venue).

@@ -102,9 +102,10 @@ class RunRecorder {
     // Finish calls it first; tests use it to see a sync through.
     void WaitForAccountSync();
 
-    // Takes `positions` as the cost basis and zeroes the realized P&L.
+    // Takes `positions` as the cost basis and zeroes the realized P&L, or
+    // with `keep_realized` goes on from theirs (a saved paper account's).
     void Start(const std::vector<types::Position>& positions,
-               types::Timestamp now);
+               types::Timestamp now, bool keep_realized = false);
     void SetDefaultQuoteAsset(std::string quote_asset);
     void SetPriceLookup(
         trading::PnlTracker::PriceLookup lookup,

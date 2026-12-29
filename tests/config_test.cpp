@@ -4617,4 +4617,193 @@ TEST(Factory, ResolveRiskLimitsUsesSlotLabelsWithStrategies) {
     EXPECT_EQ((*eth)->max_order_notional, types::Decimal::FromInt(1000));
 }
 
+TEST(Config, PaperAccountIsAName) {
+    auto off = config::BinanceUSConfiguration::Parse(
+        WithTables("[paper]\nslippage_bps=5\n"), NoEnv());
+    ASSERT_OK(off);
+    EXPECT_TRUE(off->GetPaperAccount().empty());
+    auto on = config::BinanceUSConfiguration::Parse(
+        WithTables("[paper]\naccount='btc'\n"), NoEnv());
+    ASSERT_OK(on);
+    EXPECT_EQ(on->GetPaperAccount(), "btc");
+    for (const char* bad : {"[paper]\naccount=''\n", "[paper]\naccount=1\n",
+                            "[paper]\naccount=true\n"}) {
+        EXPECT_FALSE(
+            config::BinanceUSConfiguration::Parse(WithTables(bad), NoEnv()))
+            << bad;
+    }
+}
+
+// [paper] account through CreateRunner, with the account kept in memory.
+class FactoryPaperAccount : public ::testing::Test {
+   protected:
+    class MemoryAccount : public trading::PaperAccountStore {
+       public:
+        types::Result<void> Save(const trading::PaperAccountState& state,
+                                 std::span<const NewFill>) override {
+            saved = state;
+            return {};
+        }
+        types::Result<void> Keep() override { return {}; }
+        bool Lost() const override { return false; }
+        std::optional<trading::PaperAccountState> saved;
+    };
+    class MemoryState : public strategy::StateStore {
+       public:
+        types::Result<std::optional<std::string>> Load(
+            const std::string&) override {
+            return std::optional<std::string>();
+        }
+        types::Result<void> Save(const std::string&,
+                                 const std::string&) override {
+            return {};
+        }
+        types::Result<void> Erase(const std::string&) override { return {}; }
+    };
+    class Source : public backtest::ReplayDataSource {
+       public:
+        std::string_view Name() const override { return "binanceus"; }
+    };
+
+    types::Result<std::unique_ptr<strategy::Runner>> Build(
+        const std::string& strategy, const std::string& tables,
+        const char* mode = "paper") {
+        auto cfg = config::BinanceUSConfiguration::Parse(
+            WithTables(tables, mode),
+            NoEnv({{"KESTREL_BINANCEUS_API_KEY", "key"},
+                   {"KESTREL_BINANCEUS_API_SECRET", "secret"}}));
+        if (!cfg) {
+            ADD_FAILURE() << cfg.error().ToString();
+            return std::unexpected(cfg.error());
+        }
+        const auto components =
+            [this](
+                const config::Configuration& c) -> types::Result<Components> {
+            auto data = std::make_shared<Source>();
+            data->SetSymbolInfo(
+                {"BTC/USD", D("0.01"), D("0.0001"), D("0.0001"), {}});
+            auto paper = std::make_unique<trading::PaperTradingVenue>(
+                data, c.GetPaperOptions());
+            venue = paper.get();
+            return Components{data, std::move(paper)};
+        };
+        const auto log = [this](const config::Configuration&,
+                                const std::string&, const std::string&)
+            -> types::Result<std::shared_ptr<trading::TradeLog>> {
+            auto made = std::make_shared<kestrel::testing::FakeTradeLog>();
+            made->run_id = ++runs;
+            return std::shared_ptr<trading::TradeLog>(std::move(made));
+        };
+        const auto open = [this](const config::Configuration& c,
+                                 const std::string& name,
+                                 const std::vector<std::string>& strategies)
+            -> types::Result<OpenedPaperAccount> {
+            opened.push_back(c.GetPaperAccount() + "@" + name);
+            labels = strategies;
+            if (open_error) {
+                return std::unexpected(*open_error);
+            }
+            OpenedPaperAccount account;
+            account.store = store;
+            account.resumed = resumed;
+            account.state = std::make_shared<MemoryState>();
+            account.link_run = [this](std::int64_t id) {
+                linked.push_back(id);
+            };
+            return account;
+        };
+        return CreateRunner(strategy, *cfg, components, log, OpenStateStore,
+                            OpenAccountFills, OpenAccountSync, open);
+    }
+
+    std::shared_ptr<MemoryAccount> store = std::make_shared<MemoryAccount>();
+    std::optional<trading::PaperAccountState> resumed;
+    std::optional<types::Error> open_error;
+    trading::PaperTradingVenue* venue = nullptr;
+    std::int64_t runs = 40;
+    std::vector<std::string> opened;
+    std::vector<std::string> labels;
+    std::vector<std::int64_t> linked;
+};
+
+constexpr const char* kBreakoutOnAccount =
+    "[strategy]\nsymbol='BTC/USD'\nquantity='0.01'\n"
+    "[recording]\nenabled=true\n[paper]\naccount='btc'\n";
+
+TEST_F(FactoryPaperAccount, OpensResumesAndLinksIt) {
+    const auto first = Build("breakout", kBreakoutOnAccount);  // has `venue`
+    ASSERT_OK(first);
+    EXPECT_EQ(opened, std::vector<std::string>{"btc@binanceus"});
+    EXPECT_EQ(labels, std::vector<std::string>{"breakout"});
+    EXPECT_EQ(linked, std::vector<std::int64_t>{41});
+    // Only a run that gets to its start saves.
+    EXPECT_FALSE(store->saved);
+    ASSERT_OK(venue->ClaimAccount());
+    ASSERT_TRUE(store->saved);
+    EXPECT_EQ(store->saved->balances.at("USD"), D("10000"));
+
+    resumed = store->saved;
+    resumed->balances["USD"] = D("9000");
+    resumed->balances["BTC"] = D("0.01");
+    resumed->positions = {{"BTC/USD", D("0.01"), D("100000"), D("0")}};
+    const auto runner = Build("breakout", kBreakoutOnAccount);
+    ASSERT_OK(runner);
+    EXPECT_EQ(venue->GetPositions()->at(0).quantity, D("0.01"));
+    EXPECT_EQ(venue->Account().balances.at("USD"), D("9000"));
+}
+
+TEST_F(FactoryPaperAccount, UnsetNoneIsOpened) {
+    ASSERT_OK(Build("breakout", kSmaParams));
+    EXPECT_TRUE(opened.empty());
+    EXPECT_FALSE(store->saved);
+}
+
+TEST_F(FactoryPaperAccount, RefusesWhatItCannotGoOnWith) {
+    // A strategy that would leave the account's position unmanaged.
+    auto refused = Build("ma_crossover",
+                         std::string(kSmaParams) + "[paper]\naccount='btc'\n");
+    ASSERT_FALSE(refused);
+    EXPECT_EQ(refused.error().category, types::ErrorCategory::kInvalidArgument);
+    EXPECT_TRUE(opened.empty());
+    // Coins no fill bought: the saved account could not say what they cost.
+    refused = Build("breakout", std::string(kBreakoutOnAccount) +
+                                    "initial_balances={USD='1000',BTC='1'}\n");
+    ASSERT_FALSE(refused);
+    EXPECT_NE(refused.error().message.find("holds BTC"), std::string::npos);
+    EXPECT_TRUE(opened.empty());
+    // A position in what the run does not trade.
+    resumed.emplace().balances = {{"USD", D("1")}, {"ETH", D("1")}};
+    resumed->positions = {{"ETH/USD", D("1"), D("100"), D("0")}};
+    refused = Build("breakout", kBreakoutOnAccount);
+    ASSERT_FALSE(refused);
+    EXPECT_NE(refused.error().message.find("ETH/USD"), std::string::npos);
+    EXPECT_FALSE(store->saved);
+    // One that cannot be opened: no fresh account in its place.
+    open_error = types::MakeError(types::ErrorCategory::kParse, "junk").error();
+    refused = Build("breakout", kBreakoutOnAccount);
+    ASSERT_FALSE(refused);
+    EXPECT_EQ(refused.error().category, types::ErrorCategory::kParse);
+    EXPECT_TRUE(linked.empty());
+}
+
+TEST_F(FactoryPaperAccount, SeveralStrategiesShareIt) {
+    ASSERT_OK(Build("",
+                    "[[strategies]]\nstrategy='breakout'\nlabel='a'\n"
+                    "symbol='BTC/USD'\nquantity='0.01'\n"
+                    "[[strategies]]\nstrategy='breakout'\nlabel='b'\n"
+                    "symbol='ETH/USD'\nquantity='0.1'\n"
+                    "[recording]\nenabled=true\n[paper]\naccount='both'\n"));
+    EXPECT_EQ(labels, (std::vector<std::string>{"a=breakout", "b=breakout"}));
+    EXPECT_EQ(linked, (std::vector<std::int64_t>{41, 42}));
+}
+
+TEST(Factory, APaperAccountNeedsADatabase) {
+    auto cfg = config::BinanceUSConfiguration::Parse(
+        WithTables("[paper]\naccount='btc'\n"), NoEnv());
+    ASSERT_OK(cfg);
+    const auto opened = OpenPaperAccount(*cfg, "binanceus", {"breakout"});
+    ASSERT_FALSE(opened);
+    EXPECT_EQ(opened.error().category, types::ErrorCategory::kInvalidArgument);
+}
+
 }  // namespace

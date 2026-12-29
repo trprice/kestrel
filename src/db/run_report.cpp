@@ -16,6 +16,38 @@ using types::Timestamp;
 
 namespace {
 
+// `run` and those it continues, as a bigint[] parameter.
+std::string RunIds(const ReportedRun& run) {
+    std::string text = "{";
+    for (const auto id : run.continues) {
+        text += std::to_string(id) + ",";
+    }
+    return text + std::to_string(run.run_id) + "}";
+}
+
+// The run ids of a bigint[] column.
+Result<std::vector<std::int64_t>> ParseRunIds(
+    const std::optional<std::string>& text) {
+    std::vector<std::int64_t> ids;
+    std::string_view rest = text ? std::string_view(*text) : "";
+    if (rest.size() < 2 || rest.front() != '{' || rest.back() != '}') {
+        return types::MakeError(types::ErrorCategory::kParse,
+                                "runs: malformed run ids");
+    }
+    rest = rest.substr(1, rest.size() - 2);
+    while (!rest.empty()) {
+        const auto comma = std::min(rest.find(','), rest.size());
+        auto id =
+            sql::ParseInt(std::string(rest.substr(0, comma)), "runs: run_id");
+        if (!id) {
+            return std::unexpected(id.error());
+        }
+        ids.push_back(*id);
+        rest.remove_prefix(std::min(comma + 1, rest.size()));
+    }
+    return ids;
+}
+
 std::string Millis(const char* column) {
     return std::string(sql::kMillis) + column + ") * 1000)::bigint";
 }
@@ -167,11 +199,11 @@ Result<void> LoadSnapshots(Database& database, ReportedRun& run,
         "snapshot_time = $4::timestamptz, "
         "symbol, quantity, mark_price, realized, COALESCE(unrealized, 0) "
         "FROM pnl_snapshots "
-        "WHERE run_id = $1 "
+        "WHERE run_id = ANY($1::bigint[]) "
         "AND snapshot_time IN ($2::timestamptz, $3::timestamptz, "
         "$4::timestamptz) "
         "ORDER BY symbol",
-        {std::to_string(run.run_id), first_text, last_text, day_text});
+        {RunIds(run), first_text, last_text, day_text});
     if (!rows) {
         return std::unexpected(rows.error());
     }
@@ -244,10 +276,11 @@ Result<void> LoadSnapshots(Database& database, ReportedRun& run,
         // along the primary key from the run's start.
         auto first = database.Query(
             "SELECT mark_price FROM pnl_snapshots "
-            "WHERE run_id = $1 AND symbol = $2 AND mark_price IS NOT NULL "
+            "WHERE run_id = ANY($1::bigint[]) AND symbol = $2 AND mark_price "
+            "IS NOT NULL "
             "AND snapshot_time <= $3::timestamptz "
             "ORDER BY snapshot_time LIMIT 1",
-            {std::to_string(run.run_id), symbol.symbol, last_text});
+            {RunIds(run), symbol.symbol, last_text});
         if (!first) {
             return std::unexpected(first.error());
         }
@@ -273,9 +306,9 @@ Result<void> LoadSnapshots(Database& database, ReportedRun& run,
 Result<void> LoadFillCounts(Database& database, ReportedRun& run,
                             Timestamp day_start, Timestamp now) {
     auto rows = database.Query(
-        "SELECT side, count(*) FROM fills WHERE run_id = $1 "
+        "SELECT side, count(*) FROM fills WHERE run_id = ANY($1::bigint[]) "
         "AND fill_time > $2 AND fill_time <= $3 GROUP BY side",
-        {std::to_string(run.run_id), types::FormatIso8601(day_start),
+        {RunIds(run), types::FormatIso8601(day_start),
          types::FormatIso8601(now)});
     if (!rows) {
         return std::unexpected(rows.error());
@@ -301,7 +334,8 @@ Result<void> LoadFillCounts(Database& database, ReportedRun& run,
 }  // namespace
 
 Timestamp LastSeen(const ReportedRun& run) {
-    return run.last_snapshot.value_or(run.started);
+    // A run that continues another starts with the other's snapshots.
+    return std::max(run.last_snapshot.value_or(run.started), run.started);
 }
 
 RunState ClassifyRun(const ReportedRun& run, const ReportOptions& options) {
@@ -367,19 +401,35 @@ Result<std::vector<ReportedRun>> LoadReportedRuns(
     // detail queries bind exact microsecond TIMESTAMPTZ values).
     auto rows = database.Query(
         "SELECT r.run_id, r.strategy, r.venue, r.mode, " +
-            Millis("r.started_at") + ", " +
-            "CASE WHEN r.ended_at <= $2 THEN " + Millis("r.ended_at") +
-            " END, " + Millis("s.first_time") + ", " + Millis("s.last_time") +
-            ", s.first_time::text, s.last_time::text, d.day_time::text "
+            Millis("r.started_at") + ", " + "CASE WHEN r.ended_at <= $2 THEN " +
+            Millis("r.ended_at") + " END, " + Millis("s.first_time") + ", " +
+            Millis("s.last_time") +
+            ", s.first_time::text, s.last_time::text, d.day_time::text, "
+            "a.earlier "
             "FROM runs r "
-            "LEFT JOIN LATERAL (SELECT min(snapshot_time) AS first_time, "
+            // The runs on the same paper account this one continues.
+            "CROSS JOIN LATERAL (SELECT ARRAY(SELECT e.run_id FROM runs e "
+            "WHERE e.paper_account_id = r.paper_account_id "
+            "AND e.strategy = r.strategy AND e.run_id < r.run_id "
+            "ORDER BY e.run_id) AS earlier) a "
+            "LEFT JOIN LATERAL (SELECT min(b.first_time) AS first_time, "
+            "max(b.last_time) AS last_time "
+            "FROM unnest(a.earlier || r.run_id) AS i(run_id) "
+            "CROSS JOIN LATERAL (SELECT min(snapshot_time) AS first_time, "
             "max(snapshot_time) AS last_time FROM pnl_snapshots p "
-            "WHERE p.run_id = r.run_id AND p.snapshot_time <= $2) s ON true "
-            "LEFT JOIN LATERAL (SELECT max(snapshot_time) AS day_time "
-            "FROM pnl_snapshots p WHERE p.run_id = r.run_id "
-            "AND p.snapshot_time <= $1) d ON true "
+            "WHERE p.run_id = i.run_id AND p.snapshot_time <= $2) b) s ON true "
+            "LEFT JOIN LATERAL (SELECT max(b.day_time) AS day_time "
+            "FROM unnest(a.earlier || r.run_id) AS i(run_id) "
+            "CROSS JOIN LATERAL (SELECT max(snapshot_time) AS day_time "
+            "FROM pnl_snapshots p WHERE p.run_id = i.run_id "
+            "AND p.snapshot_time <= $1) b) d ON true "
             "WHERE r.started_at <= $2 "
             "AND (r.ended_at IS NULL OR r.ended_at > $1) "
+            // One that was continued is part of the run that did.
+            "AND NOT EXISTS (SELECT FROM runs n "
+            "WHERE n.paper_account_id = r.paper_account_id "
+            "AND n.strategy = r.strategy AND n.run_id > r.run_id "
+            "AND n.started_at <= $2) "
             "ORDER BY r.run_id",
         {types::FormatIso8601(day_start), types::FormatIso8601(now)});
     if (!rows) {
@@ -388,7 +438,7 @@ Result<std::vector<ReportedRun>> LoadReportedRuns(
     std::vector<ReportedRun> runs;
     runs.reserve(rows->size());
     for (const auto& row : *rows) {
-        if (row.size() < 11 || !row[1] || !row[2] || !row[3]) {
+        if (row.size() < 12 || !row[1] || !row[2] || !row[3]) {
             return types::MakeError(types::ErrorCategory::kParse,
                                     "runs: malformed row");
         }
@@ -406,6 +456,11 @@ Result<std::vector<ReportedRun>> LoadReportedRuns(
                                               : last.error());
         }
         run.run_id = *run_id;
+        auto earlier = ParseRunIds(row[11]);
+        if (!earlier) {
+            return std::unexpected(earlier.error());
+        }
+        run.continues = std::move(*earlier);
         run.strategy = *row[1];
         run.venue = *row[2];
         run.mode = *row[3];

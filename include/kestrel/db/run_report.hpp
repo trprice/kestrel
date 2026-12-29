@@ -58,6 +58,10 @@ struct ReportedSymbol {
 // A run the report covers, as recorded in PostgreSQL.
 struct ReportedRun {
     std::int64_t run_id = 0;
+    // The earlier runs of the same strategy on the same saved paper account
+    // ([paper] account), oldest first. The snapshots, marks and fills below
+    // are of all of them; `started` and `ended` are the newest's, run_id.
+    std::vector<std::int64_t> continues;
     std::string strategy;
     std::string venue;
     std::string mode;  // "paper" | "live"

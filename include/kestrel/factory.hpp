@@ -227,6 +227,28 @@ types::Result<strategy::RunnerOptions::AccountSync> OpenAccountSync(
     const config::Configuration& configuration,
     const std::shared_ptr<trading::TradingVenue>& venue);
 
+// A paper account opened for a run ([paper] account).
+struct OpenedPaperAccount {
+    std::shared_ptr<trading::PaperAccountStore> store;
+    // As it was saved; nullopt for a new account.
+    std::optional<trading::PaperAccountState> resumed;
+    // What goes with the account: the strategies' state and the risk gate's
+    // counters.
+    std::shared_ptr<strategy::StateStore> state;
+    // Marks a recorded run as one on this account, once it has claimed it.
+    std::function<void(std::int64_t run_id)> link_run;
+};
+// Opens the account a paper run trades, for the data source `venue` and the
+// strategy names or slot labels `strategies`. The default, OpenPaperAccount,
+// keeps it in the [database] (db::PaperAccountStore) after applying the
+// migrations. Tests pass a fake.
+using PaperAccountFactory = std::function<types::Result<OpenedPaperAccount>(
+    const config::Configuration&, const std::string& venue,
+    const std::vector<std::string>& strategies)>;
+types::Result<OpenedPaperAccount> OpenPaperAccount(
+    const config::Configuration& configuration, const std::string& venue,
+    const std::vector<std::string>& strategies);
+
 // Builds everything `kestrel_app run` needs, ready for Runner::Run(): checks
 // the configuration may trade (ValidateForRun), resolves the strategy's risk
 // limits, builds the strategy, the provider connection (CreateComponents) and
@@ -241,6 +263,11 @@ types::Result<strategy::RunnerOptions::AccountSync> OpenAccountSync(
 // run on a venue whose fills are account-wide (HasSharedAccountFills) syncs
 // account_fills every [recording] account_sync_interval_ms through the sync
 // from `make_account_sync` (failing to set it up fails, as recording does).
+// With [paper] account, a paper run trades the account `make_account` opens,
+// going on where it stood if it was traded before; it is refused if that
+// cannot be done, if a strategy does not carry its trades on
+// (Strategy::ContinuesAccount), or if the account holds a symbol none of them
+// trades.
 // The runner has no risk gate (see
 // Runner::RiskGate) when no limits apply, which is allowed only in paper mode.
 types::Result<std::unique_ptr<strategy::Runner>> CreateRunner(
@@ -250,7 +277,8 @@ types::Result<std::unique_ptr<strategy::Runner>> CreateRunner(
     const TradeLogFactory& make_log = OpenTradeLog,
     const StateStoreFactory& make_state = OpenStateStore,
     const AccountFillsFactory& make_account_fills = OpenAccountFills,
-    const AccountSyncFactory& make_account_sync = OpenAccountSync);
+    const AccountSyncFactory& make_account_sync = OpenAccountSync,
+    const PaperAccountFactory& make_account = OpenPaperAccount);
 
 // Overload accepting an already-built `strategy` and pre-validated `limits`
 // (from ResolveRiskLimits + ValidateForRun), so `kestrel_app run` validates
@@ -264,7 +292,8 @@ types::Result<std::unique_ptr<strategy::Runner>> CreateRunner(
     const TradeLogFactory& make_log = OpenTradeLog,
     const StateStoreFactory& make_state = OpenStateStore,
     const AccountFillsFactory& make_account_fills = OpenAccountFills,
-    const AccountSyncFactory& make_account_sync = OpenAccountSync);
+    const AccountSyncFactory& make_account_sync = OpenAccountSync,
+    const PaperAccountFactory& make_account = OpenPaperAccount);
 
 // Multi-strategy [[strategies]] runner builders.
 types::Result<std::unique_ptr<strategy::Runner>> CreateRunner(
@@ -279,7 +308,8 @@ types::Result<std::unique_ptr<strategy::Runner>> CreateRunner(
     const TradeLogFactory& make_log = OpenTradeLog,
     const StateStoreFactory& make_state = OpenStateStore,
     const AccountFillsFactory& make_account_fills = OpenAccountFills,
-    const AccountSyncFactory& make_account_sync = OpenAccountSync);
+    const AccountSyncFactory& make_account_sync = OpenAccountSync,
+    const PaperAccountFactory& make_account = OpenPaperAccount);
 
 // Host-local advisory OS file locks (flock) held for the lifetime of a live
 // `run` on each `(provider, account, symbol)` and pair base asset the strategy

@@ -274,6 +274,20 @@ class RiskGatedVenue : public TradingVenue {
                             std::span<const std::string> seen_fill_ids = {},
                             std::chrono::milliseconds lead = {});
 
+    // What the limits have counted, as JSON, for a run that continues a saved
+    // paper account ([paper] account): the day's losses, the losing streaks,
+    // the day's orders, the peak equity and total the drawdown is measured
+    // from, the symbols stopped for the day and a halt.
+    std::string SaveCounters() const;
+    // Goes on from SaveCounters' `saved`, after ResetDailyBaseline: counts
+    // those of `recent_fills` (the account's, oldest first) it had not, then
+    // takes `positions`, the account's, as what is held. A halt stands: with
+    // the drawdown it was for, it is the account's, not the run's. kParse,
+    // changing nothing, if `saved` cannot be read.
+    types::Result<void> ResumeCounters(
+        std::string_view saved, const std::vector<types::Position>& positions,
+        std::span<const types::Fill> recent_fills);
+
     // Adds `positions` (longs, each at its average price as its cost) to what
     // the loss count holds: holdings a strategy took over at its start
     // (Strategy::AdoptedPositions) rather than bought. They are not fills:
@@ -437,6 +451,8 @@ class RiskGatedVenue : public TradingVenue {
     // Starts the loss count if needed and applies the venue's fills since
     // the last call to mPnl.
     types::Result<void> CatchUpFills(types::Timestamp now);
+    // Applies an owned fill, not seen before, to the losses.
+    void CountFill(const types::Fill& fill);
     // Marks a fill stamped before mCountStart as seen without counting it,
     // logging it once.
     void DropPreStartFill(const types::Fill& fill);

@@ -98,6 +98,7 @@ order, on one thread and a simulated clock.
 | `FeedWatch` (`data/`) | Tracks open-market silence across a whole quote stream so `Runner` and `stream` log one error when the stream is down and one info line when quotes return. |
 | `RunRecorder` | Inside the runner. Tracks P&L from the fills the runner sees and the latest marks, and writes fills, periodic snapshots and response-time windows to a `TradeLog`. Failures are logged and retried, never fatal. |
 | `StateStore` / `StrategyStateStore` | A key-value store a strategy keeps state in across restarts (`Context::State`, when `Requirements::state` asks); `StrategyStateStore` implements it on the `strategy_state` table, scoped by provider and mode. |
+| `PaperAccountStore` (`trading/`, `db/`) | Where a paper run with `[paper] account` keeps its account. `PaperTradingVenue` saves through the interface after each fill and before anyone hears of it; the database's version writes the account and its new fills in one transaction, holds an advisory lock so that one process has the account, takes it over, and links the run to it, only at the first save (`ClaimAccount`, once the run is ready to trade), and refuses writes, the strategies' state included, from a process that lost it. `KeepAccount` checks once a minute, for a run with nothing to save. The runner hands the account as resumed to the strategy (`Context::ResumedAccount`), the recorder and the risk gate. |
 | `TradeLog` / `TradeStore` | `TradeLog` is the recorder's output interface; `TradeStore` implements it on PostgreSQL (`runs`, `fills`, `pnl_snapshots`, `venue_latency`, `order_latency`). |
 | `Database`, `BarStore`, `QuoteStore`/`QuoteWriter`, `AccountFillStore`, `MarketTradeStore` (`db/`) | The connection, schema migrations, and the bar, quote, account-fill and public-trade tables. `QuoteWriter` buffers on the WebSocket thread and inserts from a background thread. |
 | `app/commands/*` | One class per subcommand. Each parses its arguments, calls the factory and drives the result; `run` also owns the signal-watching thread that calls `Runner::Stop()`. |
@@ -113,7 +114,12 @@ provider; the providers know nothing about strategies.
   `Stop()` or destroy a subscription from inside a callback. The paper venue
   pushes executions from here too (a resting order filled by a quote), or
   from the Run() thread when an order fills or closes inside `PlaceOrder` /
-  `CancelOrder`; the runner's execution callback also only enqueues.
+  `CancelOrder`; the runner's execution callback also only enqueues. With
+  `[paper] account` the thread that filled an order first writes the account
+  to the database, on a connection of its own; the server ends a
+  write after 10 seconds (a dead network, after about a minute), and it is
+  tried again later. This is the one place a quote callback does more than
+  enqueue: the fill has to be saved before anyone hears of it.
 - **Run() thread**: the only thread that calls the strategy. It is free to call
   the venue over HTTP, take fills, and write to the database.
 - **Poller thread** (`Run()` only, when polling is on): every poll interval it

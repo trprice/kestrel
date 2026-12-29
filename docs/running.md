@@ -595,6 +595,72 @@ slot in one process, over one data source, venue and risk gate:
   assets differ, the account's summary prints as unavailable, with the
   reason, and each slot's section still prints.
 
+## Paper runs that survive a restart
+
+```toml
+[paper]
+account = "btc-breakout"
+```
+
+With `[paper] account`, a paper `run` keeps its account in the `[database]`
+(`paper_accounts`): balances, positions with their cost and realized P&L, and
+an open short's collateral and borrow fee. A name not used before opens a new
+account from `initial_balances`; one that exists is taken up where it stood,
+however the last run ended (`kill -9` and a power cut included). `run` says
+which at its start, and posts it to the alerts when it resumed.
+
+- **What is kept.** Every fill is saved, in one transaction with its `fills`
+  row (when `[recording]` is on), before the strategy hears of it, so none is lost or counted twice. If
+  the database cannot be reached the run trades on and tries again every 5
+  seconds, with an alert: a restart before it succeeds undoes the trades
+  since.
+- **Orders are not kept.** As on a live venue, a run starts with none open,
+  and the strategy places its stop (or its stop and target) again.
+- **A stop passed while nothing ran** fills at the first quote, as after a
+  gap, at a worse price than the stop. If the price has come back by then the
+  trade goes on, except that `breakout` sells if the last bar missed closed
+  past its stop or target. A resting target the price is still past sells at
+  the first quote too, or at the open if the run started while the market was
+  closed and a quote from the last minute says so.
+- **Strategies** that carry on: `noise_breakout`, `breakout`,
+  `trend_ensemble` and `momentum_rotation`. The others are refused with
+  `account`. Bars that closed meanwhile count as held and move the trail. A
+  rebalance `trend_ensemble` missed waits for the next bar, and
+  `momentum_rotation` starts its `rebalance_bars` count again, so it
+  rebalances at the next bar. An entry signal missed is not taken late:
+  `breakout` drops a setup whose entry price was passed. `noise_breakout` does
+  not know of a futures roll that happened while it was down, so it does not
+  skip the two sessions after it.
+- **`[risk]` counters** go on too: the day's loss and orders, the losing
+  streaks, the peak equity, and a halt (`max_drawdown_close`), which for an
+  account lasts until another account name is used. They are saved every 5
+  seconds: after a crash the fills since are counted from the account, but
+  up to 5 seconds of order counts and peak equity are lost.
+- **Cash only.** `initial_balances` cannot hold a coin or share the run
+  trades: `run` refuses it with `account`.
+- **Refused**, rather than started afresh: an account that cannot be read, one
+  another process is running, one opened with a different provider, strategy
+  (or slot labels), `initial_balances`, `default_quote_asset` or
+  `allow_short`, and one holding a symbol the run does not trade. Fees,
+  slippage and the strategy's own settings may change between runs. A strategy
+  that finds a position its saved trade does not explain logs an error and
+  does not trade. A run that fails before it is ready to trade leaves the
+  account as it was, and is not one of its runs in `report`.
+- **One process at a time.** After the database restarts, a run takes its hold
+  on the account back within a minute. If another process took it before
+  that, the first run finds out then, or at its next fill: it raises an alert,
+  trades no more and saves nothing more. Until then both save the strategies'
+  notes and the `[risk]` counters, so do not start a second run on an account
+  in use.
+- **Recording.** Each start is a `runs` row of its own, linked by
+  `paper_account_id`. Its P&L counts from when the account was opened, and
+  `report` shows the runs as one.
+- **Changing the symbols.** One that is flat can be taken out of a run; what
+  it realized then no longer counts in a strategy's `allocation`, or in the
+  recorded P&L of its `[[strategies]]` slot.
+
+To start over, use another name.
+
 ## The daily P&L report
 
 `report` reads the recorded runs from the `[database]`, not from the
@@ -653,6 +719,10 @@ r realized, u unrealized, in the quote currency; held: the pair's own price chan
   all has no known symbols and is never matched. A
   run silent for over 7 days is only counted, in one line with the run IDs,
   and nothing more of it is read, so old crashes do not fill every report.
+- **Continued paper runs.** Runs on one saved paper account (`[paper]
+  account`) are one line, the newest run's, marked `continues #44`: its P&L,
+  marks and fills are of them all, `start` counting from when the account was
+  opened.
 - **P&L**, grouped by quote currency from `pnl_snapshots` (bare equity tickers
   default to `USD`), rounded to 2 decimals for fiat and USD-pegged quote
   assets (`USD`, `USDT`, `USDC`, ...) and 2–8 decimals for non-fiat quote

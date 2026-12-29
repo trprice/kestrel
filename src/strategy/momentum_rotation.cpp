@@ -100,6 +100,10 @@ void MomentumRotation::OnSessionOpen(Context& context) {
 }
 
 void MomentumRotation::OnStart(Context& context) {
+    if (const auto* account = context.ResumedAccount()) {
+        mBook.ResumeAccount(context, *account);
+        return;
+    }
     // The coins of the universe the account already holds: with
     // adopt_holdings, counted as held (a restart picks up what the last run
     // bought, and sells it if it is ranked out); else neither counted nor

@@ -79,6 +79,12 @@ class FakeContext : public strategy::Context {
         return contract;
     }
     strategy::StateStore* State() override { return state; }
+    strategy::StateStore* AccountState() override {
+        return paper_account ? state : nullptr;
+    }
+    const trading::PaperAccountState* ResumedAccount() const override {
+        return resumed ? &*resumed : nullptr;
+    }
     void TrackOrder(const types::OrderStatus& order) override {
         tracked.push_back(order);
     }
@@ -109,6 +115,8 @@ class FakeContext : public strategy::Context {
     bool market_open = true;
     std::string contract;  // the futures contract; empty: not a future
     strategy::StateStore* state = nullptr;
+    bool paper_account = false;  // [paper] account
+    std::optional<trading::PaperAccountState> resumed;
     std::vector<types::OrderStatus> tracked;
 };
 
@@ -745,6 +753,194 @@ TEST(NoiseBreakoutTest, ATradeTakenUpInALaterSessionIsClosedAtTheFirstBar) {
     EXPECT_EQ(context.venue.orders[0].side, Side::kSell);
     EXPECT_EQ(context.venue.orders[0].type, OrderType::kMarket);
     EXPECT_EQ(context.venue.orders[0].quantity, D("10"));
+}
+
+// With [paper] account, killed between the entry's fill and the trade's save:
+// the position is taken up at the account's cost with the stop it would have
+// had, on either side. Holding what was never entered, it does not trade.
+TEST(NoiseBreakoutTest, TakesUpAnEntryThatFilledBeforeItWasSaved) {
+    struct Case {
+        const char* close;
+        const char* high;
+        const char* low;
+        const char* filled;
+        const char* quantity;
+        const char* stop;
+    };
+    for (const auto& c :
+         {Case{"103", "103.5", "99.5", "103.2", "10", "98.2"},
+          Case{"97", "100.5", "96.5", "96.8", "-10", "101.8"}}) {
+        MemoryState state;
+        FakeContext context;
+        context.state = &state;
+        context.paper_account = true;
+        {
+            NoiseBreakout strategy(Params());
+            strategy.OnStart(context);
+            FlatDayThenOpen(strategy, context);
+            Feed(strategy, context, 15, 9, 35, c.close, c.high, c.low);
+            ASSERT_EQ(context.venue.orders.size(), 1u);
+        }  // killed: the fill was never seen
+        FakeContext after;
+        after.state = &state;
+        after.paper_account = true;
+        after.bars = context.bars;
+        after.now = context.now;
+        const types::Position position{"QQQ", D(c.quantity), D(c.filled), {}};
+        after.venue.positions = {position};
+        after.venue.balances = {{"QQQ", D("10"), D("10"), D("0")}};
+        after.resumed.emplace().positions = {position};
+        const auto saved = state.values;
+        NoiseBreakout restarted(Params());
+        restarted.OnStart(after);
+        EXPECT_EQ(restarted.HeldPositions()->at("QQQ"), D(c.quantity));
+        ASSERT_EQ(after.venue.orders.size(), 1u);
+        EXPECT_EQ(after.venue.orders[0].type, OrderType::kStop);
+        EXPECT_EQ(after.venue.orders[0].stop_price, D(c.stop));
+        // Saved as held now: a second restart needs no entry to go by.
+        EXPECT_NE(state.values.begin()->second.find("\"held\""),
+                  std::string::npos);
+
+        // The other side of what was being entered is no trade of its own.
+        state.values = saved;
+        after.venue.orders.clear();
+        after.resumed->positions[0].quantity = -D(c.quantity);
+        after.venue.positions = after.resumed->positions;
+        NoiseBreakout unexplained(Params());
+        unexplained.OnStart(after);
+        Feed(unexplained, after, 15, 9, 40, "106", "106.5", "99.5");
+        EXPECT_TRUE(after.venue.orders.empty());
+        state.values.clear();
+        NoiseBreakout unsaved(Params());
+        unsaved.OnStart(after);
+        Feed(unsaved, after, 15, 9, 45, "110", "110.5", "105.5");
+        EXPECT_TRUE(after.venue.orders.empty());
+    }
+}
+
+// The bars that closed while nothing ran move the trail as they would have,
+// and more of an entry than was saved is taken at the account's cost.
+TEST(NoiseBreakoutTest, TrailsOverTheBarsMissedWhileDown) {
+    MemoryState state;
+    FakeContext context;
+    context.state = &state;
+    context.paper_account = true;
+    {
+        NoiseBreakout strategy(Params());
+        strategy.OnStart(context);
+        FlatDayThenOpen(strategy, context);
+        Feed(strategy, context, 15, 9, 35, "103", "103.5", "99.5");
+        strategy.OnFill(context, FillOf(Side::kBuy, "103", "4", "order-1"));
+    }
+    // 9:40 and 9:45 close unseen: a high of 110.5, then ATR(2) of 5.75.
+    context.Add(15, 9, 40, "108", "110.5", "102.5");
+    context.Add(15, 9, 45, "107", "108", "104.5");
+    context.venue.orders.clear();
+    context.venue.positions = {types::Position{"QQQ", D("10"), D("103.2"), {}}};
+    context.venue.balances = {{"QQQ", D("10"), D("10"), D("0")}};
+    context.resumed.emplace().positions = context.venue.positions;
+    NoiseBreakout restarted(Params());
+    restarted.OnStart(context);
+    EXPECT_EQ(restarted.HeldPositions()->at("QQQ"), D("10"));
+    ASSERT_FALSE(context.venue.orders.empty());
+    EXPECT_EQ(context.venue.orders.back().quantity, D("10"));
+    EXPECT_EQ(context.venue.orders.back().stop_price, D("104.75"));
+    EXPECT_NE(state.values.begin()->second.find("\"entry_price\":\"103.2\""),
+              std::string::npos)
+        << state.values.begin()->second;
+}
+
+// The rest of an entry filled unseen, with no bar since: the stop follows the
+// price paid for all of it, and all of it is saved.
+TEST(NoiseBreakoutTest, TheRestOfAnEntryFilledUnseenMovesTheStop) {
+    MemoryState state;
+    FakeContext context;
+    context.state = &state;
+    context.paper_account = true;
+    {
+        NoiseBreakout strategy(Params());
+        strategy.OnStart(context);
+        FlatDayThenOpen(strategy, context);
+        Feed(strategy, context, 15, 9, 35, "103", "103.5", "99.5");
+        strategy.OnFill(context, FillOf(Side::kBuy, "103", "10", "order-1"));
+        ASSERT_EQ(context.venue.orders.back().stop_price, D("98"));
+    }
+    // As if its order had closed with 4 filled, before a last fill of 6.
+    auto& text = state.values.begin()->second;
+    const std::string all = "\"held\":\"10\"";
+    const auto at = text.find(all);
+    ASSERT_NE(at, std::string::npos) << text;
+    text.replace(at, all.size(), "\"held\":\"4\"");
+    context.venue.orders.clear();
+    context.venue.positions = {types::Position{"QQQ", D("10"), D("103.2"), {}}};
+    context.venue.balances = {{"QQQ", D("10"), D("10"), D("0")}};
+    context.resumed.emplace().positions = context.venue.positions;
+    NoiseBreakout restarted(Params());
+    restarted.OnStart(context);
+    ASSERT_FALSE(context.venue.orders.empty());
+    EXPECT_EQ(context.venue.orders.back().quantity, D("10"));
+    EXPECT_EQ(context.venue.orders.back().stop_price, D("98.2"));
+    const auto& saved = state.values.begin()->second;
+    EXPECT_NE(saved.find("\"held\":\"10\""), std::string::npos) << saved;
+}
+
+// Taken up in a later session, the trade is closed at once, not at the next
+// bar.
+TEST(NoiseBreakoutTest, ATradeOfAnEarlierSessionIsClosedAtTheRestart) {
+    MemoryState state;
+    FakeContext context;
+    context.state = &state;
+    context.paper_account = true;
+    {
+        NoiseBreakout strategy(Params());
+        strategy.OnStart(context);
+        FlatDayThenOpen(strategy, context);
+        Feed(strategy, context, 15, 9, 35, "103", "103.5", "99.5");
+        strategy.OnFill(context, FillOf(Side::kBuy, "103.2", "10", "order-1"));
+    }
+    context.venue.orders.clear();
+    context.venue.positions = {types::Position{"QQQ", D("10"), D("103.2"), {}}};
+    context.venue.balances = {{"QQQ", D("10"), D("10"), D("0")}};
+    context.resumed.emplace().positions = context.venue.positions;
+    context.now += std::chrono::hours(24);
+    NoiseBreakout restarted(Params());
+    restarted.OnStart(context);
+    ASSERT_FALSE(context.venue.orders.empty());
+    EXPECT_EQ(context.venue.orders.back().type, OrderType::kMarket);
+    EXPECT_EQ(context.venue.orders.back().side, Side::kSell);
+}
+
+// Killed with the entry placed and not filled: flat, with the session's one
+// trade still to take. A run without an account saves no entry.
+TEST(NoiseBreakoutTest, AnEntryThatNeverFilledLeavesItFlat) {
+    MemoryState state;
+    FakeContext context;
+    context.state = &state;
+    context.paper_account = true;
+    {
+        NoiseBreakout strategy(Params());
+        strategy.OnStart(context);
+        FlatDayThenOpen(strategy, context);
+        Feed(strategy, context, 15, 9, 35, "103", "103.5", "99.5");
+    }
+    context.resumed.emplace();
+    context.venue.orders.clear();
+    NoiseBreakout restarted(Params());
+    restarted.OnStart(context);
+    EXPECT_TRUE(restarted.HeldPositions()->at("QQQ").IsZero());
+    EXPECT_TRUE(context.venue.orders.empty());
+
+    MemoryState plain;
+    FakeContext other;
+    other.state = &plain;
+    NoiseBreakout strategy(Params());
+    strategy.OnStart(other);
+    FlatDayThenOpen(strategy, other);
+    Feed(strategy, other, 15, 9, 35, "103", "103.5", "99.5");
+    ASSERT_EQ(other.venue.orders.size(), 1u);
+    for (const auto& [key, value] : plain.values) {
+        EXPECT_EQ(value.find("entering"), std::string::npos) << value;
+    }
 }
 
 }  // namespace

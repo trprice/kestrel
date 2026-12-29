@@ -18,9 +18,9 @@ run above all, are the work in hand, so what keeps them going and what judges
 them come first. Each step's details are in its issues, labelled
 `priority: N`; every other open issue is `priority: low`.
 
-1. Paper runs that survive a restart ([#97]), then backtests that match them:
-   stops on the bid and ask ([#90]), the first bar after `--from` ([#77]), and
-   Schwab's distorted daily history ([#95]).
+1. Backtests that match the paper runs: stops on the bid and ask ([#90]), the
+   first bar after `--from` ([#77]), and Schwab's distorted daily history
+   ([#95]).
 2. Judging the paper runs: orders' final state and strategy decisions in the
    database ([#17]), the review of the runs ([#23]), and more checks of the
    backtest against live ones ([#26]).
@@ -50,7 +50,6 @@ Waiting: the IBKR trading venue ([#96]) on the NQ paper run, and options
 [#94]: https://github.com/trprice/kestrel/issues/94
 [#95]: https://github.com/trprice/kestrel/issues/95
 [#96]: https://github.com/trprice/kestrel/issues/96
-[#97]: https://github.com/trprice/kestrel/issues/97
 
 Not now: new strategies, MSVC.
 
@@ -123,7 +122,6 @@ Sections in priority order: safety first, then what is in use.
 - [#22](https://github.com/trprice/kestrel/issues/22) Run-environment `Dockerfile`
 - [#63](https://github.com/trprice/kestrel/issues/63) Clock skew: check the venue's server time at startup (Binance.US, Kraken)
 - [#64](https://github.com/trprice/kestrel/issues/64) Runner: quote subscription for the clock-skew check in runs that need no quotes
-- [#97](https://github.com/trprice/kestrel/issues/97) Paper runs can't resume after a restart: save and restore the paper account
 
 ### Backtesting and research
 - [#23](https://github.com/trprice/kestrel/issues/23) Review the paper runs once each has a few weeks of trades
@@ -1450,6 +1448,11 @@ the header of the code concerned.
       day, t = 0.67); session VWAP band reversion fails
 
 ### Operations
+- [x] Paper runs that survive a restart (`[paper] account`, #97): the account
+      saved with each fill in one transaction, taken up again after any stop
+      with the strategy's trade, its stop, the risk counters and the P&L;
+      `noise_breakout`, `breakout`, `trend_ensemble` and `momentum_rotation`
+      (Dec 29 2026)
 - [x] Several strategies in one process (`[[strategies]]`): one data
       source, venue, risk gate and state store shared by labelled slots,
       each with its own symbols, orders, fills, saved state

@@ -316,6 +316,26 @@ CREATE TABLE screen_rows (
 -- What became of a stock across screens.
 CREATE INDEX screen_rows_symbol ON screen_rows (symbol);
 )sql"},
+        // Paper accounts that outlive their process ([paper] account): the
+        // settings it was opened with, the account itself (NULL until its
+        // first save), both JSON, and a token of the process trading it. The
+        // runs that traded one account are one record, which `report` reads
+        // as such.
+        {18, "create paper_accounts", R"sql(
+CREATE TABLE paper_accounts (
+    account_id  BIGSERIAL   PRIMARY KEY,
+    name        TEXT        NOT NULL UNIQUE,
+    terms       TEXT        NOT NULL,
+    state       TEXT,
+    owner       TEXT,
+    created_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+    saved_at    TIMESTAMPTZ
+);
+ALTER TABLE runs ADD COLUMN paper_account_id BIGINT
+    REFERENCES paper_accounts (account_id) ON DELETE SET NULL;
+CREATE INDEX runs_paper_account ON runs (paper_account_id)
+    WHERE paper_account_id IS NOT NULL;
+)sql"},
     };
     return kMigrations;
 }

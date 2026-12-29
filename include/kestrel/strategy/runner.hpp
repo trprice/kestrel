@@ -75,6 +75,19 @@ struct RunnerOptions {
     // Handed to a strategy whose Requirements::state asks for one
     // (Context::State). Null: none.
     std::shared_ptr<StateStore> state_store;
+    // [paper] account: where what goes with the saved account is kept (the
+    // risk gate's counters, and through Context::AccountState the
+    // strategies' trades). Null for every other run.
+    std::shared_ptr<StateStore> account_state;
+    // The paper venue continues a saved account (false for one just opened):
+    // strategies get it as Context::ResumedAccount, and the recorded P&L goes
+    // on from its realized P&L, so it counts from when it was opened.
+    bool account_resumed = false;
+    // How long the start of a resumed run waits, while the market is open,
+    // for a first quote of each symbol of the run, so that a stop the
+    // price passed, or an exit that fell due, while nothing ran fills as the
+    // strategy starts and not a bar later.
+    std::chrono::milliseconds resume_quote_wait{std::chrono::seconds(10)};
     std::chrono::milliseconds pnl_interval{60'000};
     // With a trade_log, the venue's response times are stored in windows of
     // this length (zero: not at all); see RunRecorder::RecordLatency.
@@ -420,6 +433,7 @@ class Runner : private Context {
         std::set<types::Symbol> norm_symbols;
         LogContext log;
         std::shared_ptr<StateStore> state;
+        std::shared_ptr<StateStore> account_state;
         std::shared_ptr<RunRecorder> recorder;
         std::shared_ptr<ScopedVenue> venue;
         std::unique_ptr<SlotContext> context;
@@ -546,6 +560,23 @@ class Runner : private Context {
     bool AnyMayAdopt() const;
     bool AnyRecorder() const;
     void FlushRecorders();
+    // [paper] account: the risk gate's counters, kept with it. A crash loses
+    // up to kCountersInterval of the order counts and the peak equity; the
+    // fills since are counted from the account (ResumeCounters).
+    static constexpr const char* kCountersKey = "risk_counters";
+    static constexpr std::chrono::seconds kCountersInterval{5};
+    types::Result<void> ResumeCounters(
+        const std::vector<types::Position>& positions);
+    void SaveCounters(bool now = false);
+    // How often PaperTradingVenue::KeepAccount is called.
+    static constexpr std::chrono::minutes kAccountKeepInterval{1};
+    void KeepAccount();
+    // What a position taken up is worth at the start: the newest price, or
+    // the newest warmup bar's close.
+    std::optional<types::Decimal> ResumedMark(
+        const types::Symbol& symbol) const;
+    // Takes the account up in mResumedAccount, once its quotes have come.
+    void TakeResumedAccount();
     void CancelEntriesForSymbols(const std::vector<types::Symbol>& symbols,
                                  const LogContext& log, bool record_stop_dust);
     void RunHook(StrategySlot& slot, const char* hook,
@@ -653,6 +684,14 @@ class Runner : private Context {
                                      types::Timeframe timeframe) const override;
     bool MarketOpen() const override { return mHours->IsOpen(mClock()); }
     StateStore* State() override { return mState.get(); }
+    StateStore* AccountState() override {
+        return mSlots.empty() ? nullptr : mSlots.front().account_state.get();
+    }
+    const trading::PaperAccountState* ResumedAccount() const override {
+        return mResumedAccount ? &*mResumedAccount : nullptr;
+    }
+    std::optional<types::Quote> PaperQuote(
+        const types::Symbol& symbol) const override;
     std::optional<types::MarketHours::Session> CurrentOrNextSession()
         const override {
         return mHours->CurrentOrNext(mClock());
@@ -664,6 +703,12 @@ class Runner : private Context {
         return mData->Contract(symbol);
     }
     void TrackOrder(const types::OrderStatus& order) override;
+
+    std::optional<trading::PaperAccountState> mResumedAccount;
+    types::Timestamp mCountersSaved{};
+    types::Timestamp mAccountKept{};
+    std::string mSavedCounters;
+    bool mCountersFailing = false;
 
     std::shared_ptr<data::DataSource> mData;
     std::shared_ptr<const types::MarketHours> mHours;

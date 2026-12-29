@@ -192,6 +192,11 @@ void QuoteBudget::Reset() {
     mCountedSells.clear();
 }
 
+void QuoteBudget::Resume(const Decimal& spent) {
+    Reset();
+    mNetQuoteSpent = spent;
+}
+
 void QuoteBudget::NoteAdopted(const Decimal& quantity,
                               const Decimal& entry_price) {
     if (quantity.Sign() <= 0) {

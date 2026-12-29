@@ -9,6 +9,7 @@
 
 #include "kestrel/data/guarded_callback.hpp"
 #include "kestrel/trading/order_rules.hpp"
+#include "kestrel/util/notice.hpp"
 
 namespace kestrel::trading {
 
@@ -23,6 +24,14 @@ using types::Rounding;
 using types::Side;
 
 namespace {
+
+// How long after a failed Save of the account to try again.
+constexpr std::chrono::seconds kSaveRetry{5};
+// How often borrow fees alone save the account.
+constexpr std::chrono::minutes kBorrowSaveInterval{1};
+constexpr const char* kAccountLost =
+    "another process has taken over the paper account; this one no longer "
+    "trades it";
 
 constexpr int kBookScale =
     8;  // balances, fees and reserves are kept to 8 places
@@ -225,7 +234,248 @@ PaperTradingVenue::PaperTradingVenue(
     }
 }
 
-PaperTradingVenue::~PaperTradingVenue() { Stop(); }
+PaperTradingVenue::~PaperTradingVenue() {
+    Stop();
+    SaveAccount(/*now_or_never=*/true);
+}
+
+Result<void> PaperTradingVenue::UseAccount(
+    std::shared_ptr<PaperAccountStore> store,
+    const PaperAccountState* resumed) {
+    if (!store || mAccount) {
+        return MakeError(ErrorCategory::kInvalidArgument,
+                         "paper: UseAccount needs a store, once");
+    }
+    std::map<std::string, ShortPosition> shorts;
+    if (resumed) {
+        for (const auto& saved : resumed->shorts) {
+            const auto held = resumed->balances.find(saved.base_asset);
+            if (!mOptions.allow_short || held == resumed->balances.end() ||
+                !held->second.IsNegative()) {
+                return MakeError(
+                    ErrorCategory::kInvalidArgument,
+                    "paper: the saved account's short of " + saved.symbol +
+                        (mOptions.allow_short ? " has no negative balance"
+                                              : " needs allow_short"));
+            }
+            if (!mDataSource) {
+                return MakeError(ErrorCategory::kInvalidArgument,
+                                 "paper venue has no data source");
+            }
+            auto info = mDataSource->GetSymbolInfo(saved.symbol);
+            if (!info) {
+                return std::unexpected(info.error());
+            }
+            shorts[saved.base_asset] =
+                ShortPosition{saved.symbol,           *info,
+                              saved.quote_asset,      saved.collateral,
+                              saved.unsettled_borrow, saved.borrow_carry,
+                              saved.last_accrual,     saved.last_mark};
+        }
+        for (const auto& position : resumed->positions) {
+            const auto parts = types::SplitSymbol(position.symbol);
+            if (position.quantity.IsNegative() &&
+                (!parts || !shorts.contains(parts->base))) {
+                return MakeError(ErrorCategory::kInvalidArgument,
+                                 "paper: the saved account is short of " +
+                                     position.symbol + " with no collateral");
+            }
+        }
+    }
+    {
+        std::lock_guard lock(mMutex);
+        if (resumed) {
+            mTotal = resumed->balances;
+            mLocked.clear();
+            mShorts = std::move(shorts);
+            for (const auto& [base, pos] : mShorts) {
+                Adjust(mLocked, pos.quote_asset, pos.collateral);
+            }
+            mPnl.Restore(resumed->positions);
+            mRecentFills.assign(resumed->recent_fills.begin(),
+                                resumed->recent_fills.end());
+            mNextOrder = resumed->next_order;
+            mNextOco = resumed->next_oco;
+            mNextFill = resumed->next_fill;
+        }
+        mLastSave = mClock();
+    }
+    mAccount = std::move(store);
+    return {};
+}
+
+Result<void> PaperTradingVenue::ClaimAccount() {
+    if (!mAccount) {
+        return {};
+    }
+    std::uint64_t version = 0;
+    {
+        std::lock_guard lock(mMutex);
+        version = ++mAccountVersion;
+    }
+    SaveAccount(/*now_or_never=*/true, /*claiming=*/true);
+    if (mSavedVersion < version) {
+        // Not tried again, by a quote or the destructor: the run is over.
+        if (mAccountLost.exchange(true)) {
+            return MakeError(ErrorCategory::kRejected, kAccountLost);
+        }
+        std::lock_guard save(mSaveMutex);
+        return MakeError(ErrorCategory::kRejected,
+                         "cannot save the paper account: " + mSaveError);
+    }
+    return {};
+}
+
+void PaperTradingVenue::KeepAccount() {
+    if (!mAccount || mAccountLost || mSavedVersion == 0) {
+        return;
+    }
+    std::lock_guard save(mSaveMutex);
+    if (mAccountLost) {
+        return;  // found out while this waited
+    }
+    if (const auto kept = mAccount->Keep(); !kept) {
+        if (!mKeepFailing) {
+            spdlog::warn("paper: cannot check the account, will retry: {}",
+                         kept.error().ToString());
+        }
+        mKeepFailing = true;
+        return;
+    }
+    mKeepFailing = false;
+    if (mAccount->Lost()) {
+        mAccountLost = true;
+        util::Notice(std::string("paper: ") + kAccountLost);
+    }
+}
+
+PaperAccountState PaperTradingVenue::Account() const {
+    std::lock_guard lock(mMutex);
+    return AccountLocked();
+}
+
+std::optional<types::Quote> PaperTradingVenue::LastQuote(
+    const types::Symbol& symbol) const {
+    const types::Symbol norm = types::NormalizeSymbol(symbol).value_or(symbol);
+    std::lock_guard lock(mMutex);
+    const auto it = mQuotes.find(norm);
+    if (it == mQuotes.end()) {
+        return std::nullopt;
+    }
+    // Feeds send the bid and the ask apart: one side fills only one way.
+    for (const Side side : {Side::kBuy, Side::kSell}) {
+        const auto price = ReferencePrice(it->second, side);
+        if (!price || price->Sign() <= 0) {
+            return std::nullopt;
+        }
+    }
+    return it->second;
+}
+
+PaperAccountState PaperTradingVenue::AccountLocked() const {
+    PaperAccountState state;
+    state.balances = mTotal;
+    for (const auto& [base, pos] : mShorts) {
+        const auto held = mTotal.find(base);
+        if (held == mTotal.end() || !held->second.IsNegative()) {
+            continue;  // covered; AccrueShorts drops it
+        }
+        state.shorts.push_back({base, pos.symbol, pos.quote_asset,
+                                pos.collateral, pos.unsettled_borrow,
+                                pos.borrow_carry, pos.last_accrual,
+                                pos.last_mark});
+    }
+    state.positions = mPnl.Positions();
+    state.recent_fills.assign(mRecentFills.begin(), mRecentFills.end());
+    state.next_order = mNextOrder;
+    state.next_oco = mNextOco;
+    state.next_fill = mNextFill;
+    return state;
+}
+
+void PaperTradingVenue::KeepFill(types::Fill fill) {
+    if (mAccount) {
+        mRecentFills.push_back(fill);
+        if (mRecentFills.size() > PaperAccountState::kRecentFills) {
+            mRecentFills.pop_front();
+        }
+        mUnsavedFills.push_back({fill, RunIdForLocked(fill.symbol)});
+        ++mAccountVersion;
+    }
+    mFills.push_back(std::move(fill));
+    if (mOptions.max_fills > 0 && mFills.size() > mOptions.max_fills) {
+        mFills.pop_front();
+    }
+}
+
+void PaperTradingVenue::SaveAccount(bool now_or_never, bool claiming) {
+    if (!mAccount || mAccountLost ||
+        (mSavedVersion == mAccountVersion && !mBorrowUnsaved)) {
+        return;
+    }
+    std::lock_guard save(mSaveMutex);
+    if (mAccountLost) {
+        return;  // found out while this waited
+    }
+    PaperAccountState state;
+    std::vector<PaperAccountStore::NewFill> fills;
+    std::uint64_t version = 0;
+    {
+        std::lock_guard lock(mMutex);
+        const auto now = mClock();
+        version = mAccountVersion;
+        const bool due =
+            version != mSavedVersion ||
+            // Not before this run has made the account its own.
+            (mBorrowUnsaved && mSavedVersion > 0 &&
+             (now_or_never || now - mLastSave >= kBorrowSaveInterval));
+        if (!due || (!now_or_never && mSaveRetry && now < *mSaveRetry)) {
+            return;
+        }
+        state = AccountLocked();
+        fills = mUnsavedFills;
+        mBorrowUnsaved = false;
+    }
+    // Called from destructors: nothing may be thrown.
+    Result<void> saved;
+    try {
+        saved = mAccount->Save(state, fills);
+    } catch (const std::exception& e) {
+        saved = MakeError(ErrorCategory::kInternal, e.what());
+    }
+    bool first_failure = false;
+    bool recovered = false;
+    {
+        std::lock_guard lock(mMutex);
+        const auto now = mClock();
+        if (saved) {
+            mSavedVersion = version;
+            mLastSave = now;
+            recovered = mSaveRetry.has_value();
+            mSaveRetry.reset();
+            mUnsavedFills.erase(mUnsavedFills.begin(),
+                                mUnsavedFills.begin() +
+                                    static_cast<std::ptrdiff_t>(fills.size()));
+        } else {
+            // A claim that fails is ClaimAccount's to tell.
+            first_failure = !mSaveRetry && !claiming;
+            mSaveError = saved.error().ToString();
+            mSaveRetry = now + kSaveRetry;
+            mBorrowUnsaved = true;
+            mAccountLost = mAccount->Lost();
+        }
+    }
+    if (mAccountLost) {
+        util::Notice(std::string("paper: ") + kAccountLost);
+    } else if (first_failure) {
+        util::Notice(
+            "paper: cannot save the account, trying again; a restart before "
+            "it is saved would undo the trades since: " +
+            saved.error().ToString());
+    } else if (recovered) {
+        spdlog::info("paper: the account is being saved again");
+    }
+}
 
 PaperTradingVenue::FeeRates PaperTradingVenue::FeesAt(
     const types::Symbol& symbol, types::Timestamp now) const {
@@ -445,6 +695,8 @@ void PaperTradingVenue::Deliver() {
                 return;
             }
         }
+        // Queued by another thread, perhaps, that has not saved it yet.
+        SaveAccount();
 
         // Decrements mUndeliveredNotices only after every callback for `batch`
         // finishes, so no caller on another thread can observe 0 and return
@@ -989,10 +1241,7 @@ bool PaperTradingVenue::Execute(Order& order, const Candidate& candidate,
                Reserve(order, order.Remaining()));
     }
     CloseLinked(order, OrderState::kExpired);
-    mFills.push_back(std::move(fill));
-    if (mOptions.max_fills > 0 && mFills.size() > mOptions.max_fills) {
-        mFills.pop_front();
-    }
+    KeepFill(std::move(fill));
     if (gap_partial && types::IsActive(order.status.state)) {
         Close(order, OrderState::kCancelled, "insufficient funds at fill time");
     }
@@ -1082,6 +1331,7 @@ void PaperTradingVenue::AccrueShorts(types::Timestamp now) {
                     Adjust(mLocked, pos.quote_asset, -eroded);
                 }
                 pos.unsettled_borrow += booked;
+                mBorrowUnsaved = true;
             }
         }
         ++it;
@@ -1238,10 +1488,7 @@ void PaperTradingVenue::CheckMarginCall(const types::Symbol& symbol,
     fill.time = now;
     mPnl.Apply(fill);
     Notice(order_it->second, fill);
-    mFills.push_back(std::move(fill));
-    if (mOptions.max_fills > 0 && mFills.size() > mOptions.max_fills) {
-        mFills.pop_front();
-    }
+    KeepFill(std::move(fill));
     if (mOptions.max_closed_orders > 0) {
         mClosed.push_back(std::move(forced_id));
         while (mClosed.size() > mOptions.max_closed_orders) {
@@ -1266,6 +1513,10 @@ void PaperTradingVenue::CheckMarginCall(const types::Symbol& symbol,
 }
 
 void PaperTradingVenue::ProcessPending() {
+    if (mAccountLost) {
+        mInFlight.clear();  // the process that has the account trades it now
+        return;
+    }
     const auto now = mClock();
     while (!mInFlight.empty() && mInFlight.front().due <= now) {
         const InFlight action = std::move(mInFlight.front());
@@ -1344,6 +1595,9 @@ void PaperTradingVenue::Enter(Order& order, types::Quote* book) {
 void PaperTradingVenue::OnQuote(const types::Quote& quote) {
     DeliverOnExit deliver{*this};
     std::lock_guard lock(mMutex);
+    if (mAccountLost) {
+        return;  // another process trades the account now
+    }
     AccrueShorts(mClock());
     // What arrived before this quote met the book as it was.
     ProcessPending();
@@ -1774,6 +2028,9 @@ class PaperTradingVenue::Prologue {
 
 Result<types::OrderAcknowledgement> PaperTradingVenue::PlaceOrder(
     const types::OrderRequest& raw) {
+    if (mAccountLost) {
+        return MakeError(ErrorCategory::kRejected, kAccountLost);
+    }
     auto prepared = Prepare(raw);
     if (!prepared) {
         return std::unexpected(prepared.error());
@@ -1842,6 +2099,9 @@ Result<types::OrderAcknowledgement> PaperTradingVenue::PlaceOrder(
 
 Result<types::OcoAcknowledgement> PaperTradingVenue::PlaceOco(
     const types::OcoRequest& raw) {
+    if (mAccountLost) {
+        return MakeError(ErrorCategory::kRejected, kAccountLost);
+    }
     const bool sell = raw.side == Side::kSell;
     if (raw.limit_price.Sign() <= 0 || raw.stop_price.Sign() <= 0 ||
         (sell ? raw.limit_price <= raw.stop_price

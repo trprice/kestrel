@@ -98,6 +98,13 @@ void PnlTracker::Reset(const std::vector<types::Position>& positions) {
     }
 }
 
+void PnlTracker::Restore(const std::vector<types::Position>& positions) {
+    Reset(positions);
+    for (const auto& position : positions) {
+        mHoldings[position.symbol].realized = position.realized_pnl;
+    }
+}
+
 void PnlTracker::ResetRealized() {
     for (auto& [symbol, holding] : mHoldings) {
         holding.realized = Decimal();

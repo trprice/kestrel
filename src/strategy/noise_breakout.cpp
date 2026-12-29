@@ -206,7 +206,17 @@ void NoiseBreakout::OnStart(Context& context) {
                            value.error().ToString());
         return;
     }
+    // A saved paper account's position is this strategy's whatever its own
+    // saved state says: that can be a fill behind.
+    const auto account = ResumedPosition(context, mParams.symbol);
+    const Decimal account_held = account ? account->quantity : Decimal();
     if (!*value) {
+        if (!account_held.IsZero()) {
+            Log(context).Error(
+                "the saved account holds {} with no saved trade; not trading",
+                account_held.ToString());
+            return;
+        }
         mReady = true;
         return;
     }
@@ -225,8 +235,8 @@ void NoiseBreakout::OnStart(Context& context) {
         }
         return *parsed;
     };
-    const Decimal held = decimal("held");
-    const Decimal entry_price = decimal("entry_price");
+    Decimal held = decimal("held");
+    Decimal entry_price = decimal("entry_price");
     const Decimal entry_atr = decimal("entry_atr");
     const Decimal stop = decimal("stop");
     const Decimal best = decimal("best");
@@ -241,12 +251,47 @@ void NoiseBreakout::OnStart(Context& context) {
         readable = t.is_number_integer() && t.get<std::int64_t>() >= 0;
         traded = readable ? t.get<std::int64_t>() : 0;
     }
+    bool entering = false;
+    if (readable && json->contains("entering")) {
+        readable = (*json)["entering"].is_boolean();
+        entering = readable && (*json)["entering"].get<bool>();
+    }
+    std::optional<types::Timestamp> last_bar;
+    if (readable && json->contains("last_bar")) {
+        const auto& t = (*json)["last_bar"];
+        readable = t.is_number_integer();
+        if (readable) {
+            last_bar = types::FromEpochSeconds(t.get<std::int64_t>());
+        }
+    }
     if (!readable) {
         Log(context).Error("the saved state is not readable ({}); not trading",
                            **value);
         return;
     }
     mTradedSession = traded;
+    // The entry filled, but the run ended before the trade was saved.
+    bool from_entry = false;
+    const Decimal saved_held = held;
+    if (!account_held.IsZero()) {
+        // Nothing of it saved, or only a part before the first bar: the stop
+        // follows the price paid, as in OnFill.
+        from_entry =
+            (held.IsZero() && entering) ||
+            (held.Sign() > 0 && best.IsZero() && account_held.Abs() > held);
+        if ((held.IsZero() && !entering) ||
+            account_held.IsNegative() != is_short) {
+            Log(context).Error(
+                "the saved account holds {}, which the saved trade ({}) does "
+                "not explain; not trading",
+                account_held.ToString(), **value);
+            return;
+        }
+        if (account_held.Abs() > held) {
+            entry_price = account->average_price;  // more of the entry filled
+        }
+        held = account_held.Abs();
+    }
     if (held.IsZero()) {
         mReady = true;
         return;
@@ -272,17 +317,80 @@ void NoiseBreakout::OnStart(Context& context) {
     if (best.Sign() > 0) {
         mBest = mSide.Price(best);
     }
+    if (from_entry) {
+        StopFromEntry(context);
+        PlaceStop(context);
+        if (!mPosition.InPosition()) {
+            return;  // the stop filled as it was placed
+        }
+    }
     Log(context).Info("took up the {} {} from before the restart, stop {}",
                       mSide.Name(), mPosition.Held().ToString(),
                       mPosition.StopPrice().ToString());
-    if (mPosition.Held() != held || mPosition.StopPrice() != stop) {
+    if (from_entry || mPosition.Held() != saved_held ||
+        mPosition.StopPrice() != stop) {
         SyncState(context);
+    }
+    if (account && context.MarketOpen() && !mPosition.Busy() &&
+        FromEarlierSession(context)) {
+        Close(context, "held from an earlier session");
+        return;
+    }
+    if (account && last_bar) {
+        TrailMissedBars(context, *last_bar);
+    }
+}
+
+void NoiseBreakout::TrailMissedBars(Context& context, types::Timestamp last) {
+    const auto bars =
+        SessionBars(context.Bars(mParams.symbol, mParams.timeframe));
+    if (bars.empty() || bars.back().open_time <= last || mPosition.Busy() ||
+        !context.MarketOpen() || FromEarlierSession(context)) {
+        return;  // none missed, or the trade is about to be closed anyway
+    }
+    for (const auto& bar : bars) {
+        if (bar.open_time > last) {
+            const Decimal high = mSide.Mirror(bar).high;
+            mBest = mBest ? std::max(*mBest, high) : high;
+        }
+    }
+    const types::Bar newest = bars.back();
+    Trail(context, bars, newest);
+}
+
+void NoiseBreakout::NoteLastBar(Context& context, nlohmann::json& json) const {
+    const auto bars = context.Bars(mParams.symbol, mParams.timeframe);
+    if (context.AccountState() && !bars.empty()) {
+        json["last_bar"] = types::ToEpochSeconds(bars.back().open_time);
+    }
+}
+
+void NoiseBreakout::SaveEntry(Context& context) {
+    StateStore* store = context.State();
+    if (!store || !context.AccountState()) {
+        return;
+    }
+    nlohmann::json json = {{"traded_session", mTradedSession},
+                           {"entering", true},
+                           {"short", mSide.Short()},
+                           {"entry_atr", mEntryAtr.Normalized().ToString()}};
+    NoteLastBar(context, json);
+    auto saved = store->Save(StateKey(), json.dump());
+    mStateDirty = !saved;
+    if (!saved) {
+        Log(context).Warn("cannot save the entry: {}",
+                          saved.error().ToString());
     }
 }
 
 void NoiseBreakout::SyncState(Context& context) {
     StateStore* store = context.State();
     if (!store || !mReady) {
+        return;
+    }
+    if (context.AccountState() && !mPosition.InPosition() && mPosition.Busy() &&
+        mEntryAtr.Sign() > 0) {
+        SaveEntry(context);  // still out: it may have filled unseen
         return;
     }
     nlohmann::json json = {{"traded_session", mTradedSession}};
@@ -295,6 +403,7 @@ void NoiseBreakout::SyncState(Context& context) {
         if (mBest) {
             json["best"] = mSide.Price(*mBest).Normalized().ToString();
         }
+        NoteLastBar(context, json);
     }
     auto saved = store->Save(StateKey(), json.dump());
     mStateDirty = !saved;
@@ -449,6 +558,7 @@ void NoiseBreakout::LookForEntry(Context& context,
         return;
     }
     mEntryAtr = *atr;
+    SaveEntry(context);
     const bool placed = mSide.Short() ? mPosition.EnterShort(context, quantity)
                                       : mPosition.EnterLong(context, quantity);
     if (mPosition.InPosition()) {

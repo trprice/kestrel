@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <map>
 #include <memory>
+#include <nlohmann/json_fwd.hpp>
 #include <optional>
 #include <span>
 #include <string>
@@ -100,6 +101,7 @@ class NoiseBreakout : public Strategy {
             {mParams.symbol, mPosition.SignedHeld()}};
     }
     bool BusyWithOrders() const override { return mPosition.Busy(); }
+    bool ContinuesAccount() const override { return true; }
 
    private:
     LogContext Log(Context& context) const {
@@ -144,6 +146,14 @@ class NoiseBreakout : public Strategy {
 
     // Saves the trade (or, flat, the session last traded).
     void SyncState(Context& context);
+    // With a saved paper account: saves what the entry about to be placed
+    // would open, so that a crash between its fill and SyncState leaves
+    // enough to take the position up.
+    void SaveEntry(Context& context);
+    // With a saved paper account: the newest bar the saved trade has seen,
+    // and after a restart the trail over the bars since.
+    void NoteLastBar(Context& context, nlohmann::json& json) const;
+    void TrailMissedBars(Context& context, types::Timestamp last);
 
     NoiseBreakoutParams mParams;
     SingleOrderPosition mPosition;

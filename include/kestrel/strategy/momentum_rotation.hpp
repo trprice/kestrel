@@ -62,6 +62,7 @@ class MomentumRotation : public Strategy {
         return mBook.Adopted();
     }
     bool MayAdopt() const override { return mParams.adopt_holdings; }
+    bool ContinuesAccount() const override { return true; }
     bool BusyWithOrders() const override { return mBook.OrdersOut(); }
 
    private:

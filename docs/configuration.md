@@ -138,6 +138,7 @@ Used in paper mode, by `run` and by `backtest`.
 
 | Key | Meaning |
 |---|---|
+| `account` | a name for the account, so that `run` keeps it in the `[database]` and goes on with it after a restart; see [running.md](running.md#paper-runs-that-survive-a-restart). Unset (the default), a paper run starts afresh each time. A backtest ignores it |
 | `initial_balances` | starting balances by asset, e.g. `{ USDT = "50", ZEC = "0.041" }` |
 | `maker_fee_bps`, `taker_fee_bps` | fees in basis points |
 | `fee_changes` | later fees, as `[[paper.fee_changes]]` tables; see [below](#fees-that-change-on-a-date) |

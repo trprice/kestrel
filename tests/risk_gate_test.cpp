@@ -1197,6 +1197,31 @@ TEST_F(RiskGateTest, DrawdownCloseStillRunsAtTheOpenAfterTheFallEases) {
     EXPECT_EQ(venue->orders.size(), 1u);
 }
 
+// A close waiting for the open is still sent by a run that takes over before
+// it, though the fall has eased.
+TEST_F(RiskGateTest, DrawdownCloseWaitingForTheOpenSurvivesARestart) {
+    limits.max_drawdown_close = D("50");
+    const std::vector<types::Position> held = {HoldingOf("2", "100")};
+    venue->positions = held;
+    now = kPreMarket;
+    BuildWithHours();
+    ASSERT_OK(gate->ResetDailyBaseline());
+    gate->NoteReferencePrice(kSymbol, D("74"));  // -52 while shut
+    const std::string saved = gate->SaveCounters();
+
+    BuildWithHours();
+    ASSERT_OK(gate->ResetDailyBaseline());
+    ASSERT_OK(gate->ResumeCounters(saved, held, {}));
+    EXPECT_TRUE(gate->IsHalted());
+    gate->NoteReferencePrice(kSymbol, D("95"));
+    EXPECT_TRUE(venue->orders.empty());
+    now = kOpen;
+    gate->SendPendingClose();
+    ASSERT_EQ(venue->orders.size(), 1u);
+    EXPECT_EQ(venue->orders[0].side, Side::kSell);
+    EXPECT_EQ(venue->orders[0].quantity, D("2"));
+}
+
 TEST_F(RiskGateTest, DrawdownCloseAtTheOpenDoesNotWaitForTheFills) {
     limits.max_drawdown_close = D("50");
     venue->positions = {HoldingOf("2", "100")};
@@ -3462,6 +3487,100 @@ TEST_F(RiskGateMultiSlotTest,
     ExpectRejected(Market(Side::kBuy, "1", "SPY"));
     EXPECT_EQ(notices.Count("slot spy_mr: 2 orders today (limit 2)"), 2u);
     EXPECT_EQ(notices.Count("orders today (limit 2)"), 3u);
+}
+
+types::Fill CounterFill(const char* id, Side side, const char* price,
+                        types::Timestamp time) {
+    types::Fill fill;
+    fill.fill_id = id;
+    fill.order_id = std::string("o-") + id;
+    fill.symbol = kSymbol;
+    fill.side = side;
+    fill.quantity = D("1");
+    fill.price = D(price);
+    fill.time = time;
+    return fill;
+}
+
+// A run on a saved paper account goes on counting where the last one was,
+// with the fills the counters had not seen, each once.
+TEST_F(RiskGateTest, SavedCountersGoOnAfterARestart) {
+    limits.max_daily_loss = D("100");
+    limits.max_consecutive_losses = 3;
+    Build();
+    gate->ResetDailyBaseline({}, now);
+    const std::vector<types::Fill> fills = {
+        CounterFill("1", Side::kBuy, "100", now),
+        CounterFill("2", Side::kSell, "60", now),  // a loss of 40
+        CounterFill("3", Side::kBuy, "100", now),
+        CounterFill("4", Side::kSell, "45", now),  // 55 more
+        CounterFill("5", Side::kBuy, "100", now),
+    };
+    gate->ResetDailyBaseline({}, now);
+    const std::string opened = gate->SaveCounters();
+
+    // From counters as old as the opening, and from their own saves.
+    std::string saved = opened;
+    const std::vector<types::Position> held = {
+        types::Position{kSymbol, D("1"), D("100"), {}}};
+    for (int round = 0; round < 3; ++round) {
+        Build();
+        gate->ResetDailyBaseline(held, now);
+        ASSERT_OK(gate->ResumeCounters(saved, held, fills));
+        saved = gate->SaveCounters();
+        EXPECT_NE(saved.find("\"total_realized\":\"-95.00000000\""),
+                  std::string::npos)
+            << saved;
+        EXPECT_NE(saved.find("\"consecutive_losses\":2"), std::string::npos)
+            << saved;
+    }
+    venue->positions = held;
+    gate->NoteReferencePrice(kSymbol, D("100"));
+    ASSERT_OK(gate->PlaceOrder(Market(Side::kBuy, "1")));
+    // One more loss of 5 reaches the limit.
+    auto more = fills;
+    more.push_back(CounterFill("6", Side::kSell, "95", now));
+    Build();
+    gate->ResetDailyBaseline({}, now);
+    ASSERT_OK(gate->ResumeCounters(saved, {}, more));
+    venue->positions.clear();
+    gate->NoteReferencePrice(kSymbol, D("100"));
+    ExpectRejected(Market(Side::kBuy, "1"));
+
+    // The next day's count starts from nothing.
+    now += std::chrono::hours(24);
+    gate->NoteReferencePrice(kSymbol, D("100"));
+    ASSERT_OK(gate->PlaceOrder(Market(Side::kBuy, "1")));
+}
+
+TEST_F(RiskGateTest, AHaltIsTheAccountsAndOutlivesTheRun) {
+    limits.max_daily_loss = D("100");
+    Build();
+    gate->ResetDailyBaseline({}, now);
+    ASSERT_OK(gate->Halt("test"));
+    const std::string saved = gate->SaveCounters();
+    Build();
+    gate->ResetDailyBaseline({}, now);
+    EXPECT_FALSE(gate->IsHalted());
+    ASSERT_OK(gate->ResumeCounters(saved, {}, {}));
+    EXPECT_TRUE(gate->IsHalted());
+}
+
+TEST_F(RiskGateTest, CountersThatCannotBeReadChangeNothing) {
+    limits.max_daily_loss = D("100");
+    Build();
+    gate->ResetDailyBaseline({}, now);
+    const std::string before = gate->SaveCounters();
+    std::string garbled = before;
+    garbled.replace(garbled.find("\"total_realized\":\"0\""), 20,
+                    "\"total_realized\":\"x\"");
+    for (const std::string& bad :
+         {std::string(""), std::string("{}"), garbled}) {
+        const auto resumed = gate->ResumeCounters(bad, {}, {});
+        ASSERT_FALSE(resumed) << bad;
+        EXPECT_EQ(resumed.error().category, ErrorCategory::kParse);
+        EXPECT_EQ(gate->SaveCounters(), before);
+    }
 }
 
 }  // namespace

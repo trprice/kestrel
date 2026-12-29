@@ -2,12 +2,15 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdint>
+#include <nlohmann/json.hpp>
 #include <stdexcept>
 #include <utility>
 
 #include "kestrel/strategy/orders.hpp"
 #include "kestrel/strategy/patterns.hpp"
 #include "kestrel/types/timeframe.hpp"
+#include "kestrel/util/json.hpp"
 
 namespace kestrel::strategy {
 
@@ -16,6 +19,8 @@ using types::Rounding;
 using types::Side;
 
 namespace {
+
+constexpr const char* kSignalsKey = "trend_ensemble/traded_long";
 
 Decimal Count(std::size_t n) {
     return Decimal::FromInt(static_cast<std::int64_t>(n));
@@ -130,10 +135,74 @@ Requirements TrendEnsemble::Needs() const {
 }
 
 void TrendEnsemble::OnStart(Context& context) {
-    mBook.AdoptHoldings(context, mParams.adopt_holdings);
+    if (const auto* account = context.ResumedAccount()) {
+        // What it holds is this strategy's own, adopt_holdings or not.
+        mBook.ResumeAccount(context, *account);
+        LoadSignals(context);
+    } else {
+        mBook.AdoptHoldings(context, mParams.adopt_holdings);
+    }
     for (const auto& symbol : mParams.symbols) {
         Advance(context, symbol);
     }
+}
+
+void TrendEnsemble::LoadSignals(Context& context) {
+    StateStore* store = context.AccountState();
+    if (!store) {
+        return;
+    }
+    // Without them the next rebalance trades each symbol to its target even
+    // within the threshold: worth a warning, not a stop.
+    auto saved = store->Load(kSignalsKey);
+    if (!saved) {
+        context.Log().Warn("cannot read the saved signals: {}",
+                           saved.error().ToString());
+        return;
+    }
+    if (!*saved) {
+        return;
+    }
+    const auto json = util::ParseJson(**saved);
+    if (!json || !json->is_object()) {
+        context.Log().Warn("the saved signals are not readable ({})", **saved);
+        return;
+    }
+    for (auto& [symbol, state] : mState) {
+        const auto it = json->find(symbol);
+        if (it == json->end()) {
+            continue;
+        }
+        if (!it->is_number_integer() || it->get<std::int64_t>() < 0) {
+            context.Log().Warn("the saved signal of {} is not readable",
+                               symbol);
+            continue;
+        }
+        state.traded_long = it->get<std::size_t>();
+    }
+}
+
+void TrendEnsemble::SaveSignals(Context& context) {
+    StateStore* store = context.AccountState();
+    if (!store) {
+        return;
+    }
+    nlohmann::json json = nlohmann::json::object();
+    for (const auto& [symbol, state] : mState) {
+        if (state.traded_long) {
+            json[symbol] = *state.traded_long;
+        }
+    }
+    std::string text = json.dump();
+    if (text == mSavedSignals) {
+        return;
+    }
+    if (auto saved = store->Save(kSignalsKey, text); !saved) {
+        context.Log().Warn("cannot save the signals: {}",
+                           saved.error().ToString());
+        return;  // tried again at the next bar
+    }
+    mSavedSignals = std::move(text);
 }
 
 std::chrono::seconds TrendEnsemble::MaxGap() const {
@@ -266,11 +335,13 @@ void TrendEnsemble::OnBar(Context& context, const types::Symbol& symbol,
         }
         Rebalance(context, period);
     }
+    SaveSignals(context);
 }
 
 void TrendEnsemble::OnSessionOpen(Context& context) {
     if (const auto due = std::exchange(mDue, std::nullopt)) {
         Rebalance(context, *due);
+        SaveSignals(context);
     }
 }
 
@@ -463,6 +534,7 @@ void TrendEnsemble::OnFill(Context& context, const types::Fill& fill) {
         TryEnter(context);
     }
     RunPending(context);
+    SaveSignals(context);
 }
 
 void TrendEnsemble::RunPending(Context& context) {
@@ -512,6 +584,7 @@ void TrendEnsemble::OnOrderUpdate(Context& context,
         TryEnter(context);
     }
     RunPending(context);
+    SaveSignals(context);
 }
 
 }  // namespace kestrel::strategy

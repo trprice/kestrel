@@ -134,13 +134,19 @@ std::string Symbols(const ReportedRun& run) {
     return out;
 }
 
-// "#41 trend_ensemble BTC/USD (binanceus paper)"
+// "#41 trend_ensemble BTC/USD (binanceus paper)", with ", continues #40"
+// for a run on the saved paper account of an earlier one.
 std::string Title(const ReportedRun& run) {
     std::string out = "#" + std::to_string(run.run_id) + " " + run.strategy;
     if (const auto symbols = Symbols(run); !symbols.empty()) {
         out += " " + symbols;
     }
-    return out + " (" + run.venue + " " + run.mode + ")";
+    out += " (" + run.venue + " " + run.mode;
+    // The same paper account: the P&L is of all of these runs.
+    if (!run.continues.empty()) {
+        out += ", continues #" + std::to_string(run.continues.back());
+    }
+    return out + ")";
 }
 
 // The position at the newest snapshot: "at end" for an ended run, since what

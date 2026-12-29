@@ -80,8 +80,12 @@ std::optional<types::Timestamp> RunRecorder::AccountSyncDue(
 }
 
 void RunRecorder::Start(const std::vector<types::Position>& positions,
-                        types::Timestamp now) {
-    mPnl.Reset(positions);
+                        types::Timestamp now, bool keep_realized) {
+    if (keep_realized) {
+        mPnl.Restore(positions);
+    } else {
+        mPnl.Reset(positions);
+    }
     // The first sync is an interval away: a live spot run has just synced
     // at startup (to work out `positions`). A Schwab run has not, but its
     // positions come from the venue, so nothing waits on that sync.

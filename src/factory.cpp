@@ -22,6 +22,7 @@
 #include "kestrel/data/schwab_auth.hpp"
 #include "kestrel/data/schwab_data_source.hpp"
 #include "kestrel/db/account_fill_store.hpp"
+#include "kestrel/db/paper_account_store.hpp"
 #include "kestrel/db/strategy_state_store.hpp"
 #include "kestrel/db/trade_store.hpp"
 #include "kestrel/net/timed_http_client.hpp"
@@ -38,6 +39,7 @@
 #include "kestrel/trading/paper_trading_venue.hpp"
 #include "kestrel/trading/schwab_trading_venue.hpp"
 #include "kestrel/util/hmac.hpp"
+#include "kestrel/util/notice.hpp"
 
 namespace kestrel {
 
@@ -1589,6 +1591,44 @@ Result<std::shared_ptr<strategy::StateStore>> OpenStateStore(
             venue + "/" + std::string(config::ToString(cfg.GetMode())) + "/"));
 }
 
+Result<OpenedPaperAccount> OpenPaperAccount(
+    const config::Configuration& cfg, const std::string& venue,
+    const std::vector<std::string>& strategies) {
+    const auto& options = cfg.GetDatabase();
+    if (!options) {
+        return MakeError(ErrorCategory::kInvalidArgument,
+                         "[paper] account needs a [database] section");
+    }
+    auto connected = db::Database::Connect(*options);
+    if (!connected) {
+        return std::unexpected(connected.error());
+    }
+    std::shared_ptr<db::Database> database = std::move(*connected);
+    if (auto migrated = database->Migrate(); !migrated) {
+        return std::unexpected(migrated.error());
+    }
+    const auto& paper = cfg.GetPaperOptions();
+    auto opened = db::PaperAccountStore::Open(
+        *options, cfg.GetPaperAccount(),
+        {venue, strategies, paper.initial_balances, paper.default_quote_asset,
+         paper.allow_short});
+    if (!opened) {
+        return std::unexpected(opened.error());
+    }
+    std::shared_ptr<db::PaperAccountStore> store = std::move(*opened);
+    OpenedPaperAccount account;
+    account.resumed = store->Resumed();
+    // On the connection of its own: the store's holds transactions open.
+    account.state = std::make_shared<db::PaperAccountStateStore>(
+        std::make_shared<db::StrategyStateStore>(
+            std::move(database),
+            "account/" + std::to_string(store->AccountId()) + "/"),
+        store);
+    account.link_run = [store](std::int64_t run_id) { store->LinkRun(run_id); };
+    account.store = std::move(store);
+    return account;
+}
+
 Result<strategy::RunnerOptions::StartingFillsLoader> OpenAccountFills(
     const config::Configuration& cfg, const std::string& /*venue*/) {
     const auto& options = cfg.GetDatabase();
@@ -1661,6 +1701,101 @@ Result<strategy::RunnerOptions::AccountSync> OpenAccountSync(
 
 namespace {
 
+// A strategy of a run, as [paper] account needs to know it.
+struct AccountUser {
+    std::string label;
+    const strategy::Strategy* strategy = nullptr;
+};
+
+// [paper] account: opens the account and hands it to the paper venue. An
+// account with no store when the run has none ([paper] account unset, or a
+// live run).
+Result<OpenedPaperAccount> TakeUpPaperAccount(
+    const config::Configuration& cfg, const Components& components,
+    const std::vector<AccountUser>& users,
+    const PaperAccountFactory& make_account, strategy::RunnerOptions& options) {
+    const std::string& name = cfg.GetPaperAccount();
+    if (name.empty() || cfg.GetMode() != config::Mode::kPaper) {
+        return OpenedPaperAccount{};
+    }
+    auto* paper =
+        dynamic_cast<trading::PaperTradingVenue*>(components.venue.get());
+    if (!paper) {
+        return MakeError(ErrorCategory::kInvalidArgument,
+                         "[paper] account needs the paper venue");
+    }
+    std::vector<std::string> labels;
+    std::set<types::Symbol> traded;
+    for (const auto& user : users) {
+        if (!user.strategy->ContinuesAccount()) {
+            return MakeError(
+                ErrorCategory::kInvalidArgument,
+                "[paper] account: " + std::string(user.strategy->Name()) +
+                    " cannot go on with a trade after a restart");
+        }
+        // Another strategy under the same label is another strategy.
+        const std::string kind(user.strategy->Name());
+        labels.push_back(user.label == kind ? kind : user.label + "=" + kind);
+        for (const auto& symbol : user.strategy->Needs().symbols) {
+            traded.insert(types::NormalizeSymbol(symbol).value_or(symbol));
+        }
+    }
+    // Coins it began with came by no fill: with no cost, neither the positions
+    // nor the limits could take them up again.
+    const auto& balances = cfg.GetPaperOptions().initial_balances;
+    for (const auto& symbol : traded) {
+        const auto parts = types::SplitSymbol(symbol);
+        const auto held = parts ? balances.find(parts->base) : balances.end();
+        if (held != balances.end() && !held->second.IsZero()) {
+            return MakeError(ErrorCategory::kInvalidArgument,
+                             "[paper] account starts from cash: "
+                             "initial_balances holds " +
+                                 held->first + ", which this run trades");
+        }
+    }
+    auto account =
+        make_account(cfg, std::string(components.data_source->Name()), labels);
+    if (!account) {
+        return std::unexpected(account.error());
+    }
+    if (account->resumed) {
+        for (const auto& position : account->resumed->positions) {
+            if (!position.quantity.IsZero() &&
+                !traded.contains(position.symbol)) {
+                return MakeError(ErrorCategory::kInvalidArgument,
+                                 "paper account '" + name + "' holds " +
+                                     position.symbol +
+                                     ", which this run does not trade");
+            }
+        }
+    }
+    if (auto used = paper->UseAccount(
+            account->store, account->resumed ? &*account->resumed : nullptr);
+        !used) {
+        return std::unexpected(used.error());
+    }
+    options.account_state = account->state;
+    options.state_store = account->state;
+    options.account_resumed = account->resumed.has_value();
+    if (account->resumed) {
+        std::string held;
+        for (const auto& position : account->resumed->positions) {
+            if (!position.quantity.IsZero()) {
+                held +=
+                    (held.empty() ? ", holding " : " and ") + position.symbol;
+            }
+        }
+        util::Notice("paper account '" + name + "' resumed" +
+                     (held.empty() ? ", flat" : held));
+    } else {
+        spdlog::info(
+            "paper account '{}' opened: starting from the initial "
+            "balances",
+            name);
+    }
+    return account;
+}
+
 using SlotTradeLogFactory =
     std::function<Result<std::shared_ptr<trading::TradeLog>>(
         const config::Configuration&, const std::string& label,
@@ -1672,7 +1807,8 @@ Result<std::unique_ptr<strategy::Runner>> BuildMultiSlotRunner(
     const SlotTradeLogFactory& make_slot_log,
     const StateStoreFactory& make_state,
     const AccountFillsFactory& make_account_fills,
-    const AccountSyncFactory& make_account_sync) {
+    const AccountSyncFactory& make_account_sync,
+    const PaperAccountFactory& make_account) {
     if (session.slots.empty()) {
         return MakeError(ErrorCategory::kInvalidArgument,
                          "config has no [[strategies]] entries");
@@ -1723,6 +1859,17 @@ Result<std::unique_ptr<strategy::Runner>> BuildMultiSlotRunner(
         }
     }
 
+    std::vector<AccountUser> users;
+    users.reserve(session.slots.size());
+    for (const auto& slot : session.slots) {
+        users.push_back({slot.label, slot.strategy.get()});
+    }
+    auto account =
+        TakeUpPaperAccount(cfg, *components, users, make_account, options);
+    if (!account) {
+        return WithContext(account.error(), "paper account");
+    }
+
     std::vector<std::shared_ptr<trading::TradeLog>> slot_logs(
         session.slots.size());
     bool any_trade_log = false;
@@ -1747,6 +1894,9 @@ Result<std::unique_ptr<strategy::Runner>> BuildMultiSlotRunner(
             if (slot_logs[i]) {
                 any_trade_log = true;
                 if (const auto run_id = slot_logs[i]->RunId()) {
+                    if (account->link_run) {
+                        account->link_run(*run_id);
+                    }
                     for (const auto& sym : slot.symbols) {
                         if (binance) {
                             binance->SetSymbolRunId(sym, *run_id);
@@ -1775,7 +1925,7 @@ Result<std::unique_ptr<strategy::Runner>> BuildMultiSlotRunner(
             any_may_adopt = true;
         }
     }
-    if (!stateful_labels.empty()) {
+    if (!stateful_labels.empty() && !options.state_store) {
         auto store =
             make_state(cfg, std::string(components->data_source->Name()));
         if (store) {
@@ -1878,14 +2028,15 @@ Result<std::unique_ptr<strategy::Runner>> CreateRunner(
            const std::string& venue, const std::vector<types::Symbol>& syms) {
             return OpenTradeLog(c, label, venue, syms);
         },
-        OpenStateStore, OpenAccountFills, OpenAccountSync);
+        OpenStateStore, OpenAccountFills, OpenAccountSync, OpenPaperAccount);
 }
 
 Result<std::unique_ptr<strategy::Runner>> CreateRunner(
     const config::Configuration& cfg, const ComponentsFactory& make_components,
     const TradeLogFactory& make_log, const StateStoreFactory& make_state,
     const AccountFillsFactory& make_account_fills,
-    const AccountSyncFactory& make_account_sync) {
+    const AccountSyncFactory& make_account_sync,
+    const PaperAccountFactory& make_account) {
     auto session = BuildConfiguredSession(cfg);
     if (!session) {
         return std::unexpected(session.error());
@@ -1904,7 +2055,7 @@ Result<std::unique_ptr<strategy::Runner>> CreateRunner(
         };
     return BuildMultiSlotRunner(cfg, std::move(*session), make_components,
                                 slot_log, make_state, make_account_fills,
-                                make_account_sync);
+                                make_account_sync, make_account);
 }
 
 Result<std::unique_ptr<strategy::Runner>> CreateRunner(
@@ -1912,7 +2063,8 @@ Result<std::unique_ptr<strategy::Runner>> CreateRunner(
     const ComponentsFactory& make_components, const TradeLogFactory& make_log,
     const StateStoreFactory& make_state,
     const AccountFillsFactory& make_account_fills,
-    const AccountSyncFactory& make_account_sync) {
+    const AccountSyncFactory& make_account_sync,
+    const PaperAccountFactory& make_account) {
     if (cfg.HasMultiStrategies()) {
         if (!strategy_name.empty()) {
             return MakeError(ErrorCategory::kInvalidArgument,
@@ -1920,7 +2072,8 @@ Result<std::unique_ptr<strategy::Runner>> CreateRunner(
                                  "' when [[strategies]] is configured");
         }
         return CreateRunner(cfg, make_components, make_log, make_state,
-                            make_account_fills, make_account_sync);
+                            make_account_fills, make_account_sync,
+                            make_account);
     }
     auto limits = ResolveRiskLimits(strategy_name, cfg);
     if (!limits) {
@@ -1935,7 +2088,7 @@ Result<std::unique_ptr<strategy::Runner>> CreateRunner(
     }
     return CreateRunner(strategy_name, cfg, std::move(*strategy), *limits,
                         make_components, make_log, make_state,
-                        make_account_fills, make_account_sync);
+                        make_account_fills, make_account_sync, make_account);
 }
 
 Result<std::unique_ptr<strategy::Runner>> CreateRunner(
@@ -1945,7 +2098,8 @@ Result<std::unique_ptr<strategy::Runner>> CreateRunner(
     const ComponentsFactory& make_components, const TradeLogFactory& make_log,
     const StateStoreFactory& make_state,
     const AccountFillsFactory& make_account_fills,
-    const AccountSyncFactory& make_account_sync) {
+    const AccountSyncFactory& make_account_sync,
+    const PaperAccountFactory& make_account) {
     if (!strategy) {
         return MakeError(ErrorCategory::kInvalidArgument,
                          "strategy: null strategy");
@@ -1976,6 +2130,12 @@ Result<std::unique_ptr<strategy::Runner>> CreateRunner(
             options.fill_poll_interval = kKrakenFillPollInterval;
         }
     }
+    auto account =
+        TakeUpPaperAccount(cfg, *components, {{strategy_name, strategy.get()}},
+                           make_account, options);
+    if (!account) {
+        return WithContext(account.error(), "paper account");
+    }
     if (cfg.GetRecording().enabled) {
         // A paper run is recorded under the provider whose data it trades on
         // (the paper venue's own name is "paper"), so `runs.venue` tells
@@ -1990,6 +2150,9 @@ Result<std::unique_ptr<strategy::Runner>> CreateRunner(
         options.trade_log = *log;
         if (options.trade_log) {
             if (const auto run_id = options.trade_log->RunId()) {
+                if (account->link_run) {
+                    account->link_run(*run_id);
+                }
                 if (auto* binance =
                         dynamic_cast<trading::BinanceUSTradingVenue*>(
                             components->venue.get())) {
@@ -2010,7 +2173,7 @@ Result<std::unique_ptr<strategy::Runner>> CreateRunner(
             options.latency_interval = cfg.GetRecording().latency_interval;
         }
     }
-    if (strategy->Needs().state) {
+    if (strategy->Needs().state && !options.state_store) {
         // Scoped by the provider (the paper venue's own name is "paper").
         auto store =
             make_state(cfg, std::string(components->data_source->Name()));

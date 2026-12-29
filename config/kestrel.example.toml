@@ -9,6 +9,7 @@ symbols  = ["BTC/USD", "ETH/USD"]
 
 [paper]                        # only used in paper mode
 initial_balances = { USD = "10000" }
+# account = "btc"             # keep the account in [database] over restarts
 maker_fee_bps = 40             # 0.40%: Kraken's tier at zero 30-day volume
 taker_fee_bps = 80             # 0.80%
 slippage_bps  = 5              # market orders fill 0.05% through the touch

@@ -734,5 +734,23 @@ TEST(SpotBook, AllocationShrinksOnLossesCapsProfitsAndCountsAdoptedHoldings) {
     EXPECT_EQ(*xbook.Equity(xctx), D("400"));
 }
 
+// A saved paper account: what its fills left held is the book's, and the
+// cash they spent, the losses included, is off the allocation.
+TEST(SpotBook, ResumeAccountCountsItsHoldingsAndWhatTheySpent) {
+    BookContext context;
+    context.Price("A/USD", "10");
+    context.venue.balances = {{"USD", D("1000"), D("1000"), D("0")}};
+    trading::PaperAccountState account;
+    account.positions = {{"A/USD", D("3"), D("10"), D("-4")},
+                         {"B/USD", D("0"), D("0"), D("-6")},
+                         {"Z/USD", D("5"), D("1"), D("0")}};
+    SpotBook book({"A/USD", "B/USD"}, Timeframe::kD1, "USD", D("100"));
+    book.ResumeAccount(context, account);
+    EXPECT_EQ(book.Held("A/USD"), D("3"));
+    EXPECT_EQ(book.Held("B/USD"), D("0"));
+    // 30 held at cost and 10 lost: 60 of the 100 left.
+    EXPECT_EQ(*book.FreeCash(context), D("60"));
+}
+
 }  // namespace
 }  // namespace kestrel::strategy

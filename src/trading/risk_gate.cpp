@@ -3,7 +3,9 @@
 #include <spdlog/spdlog.h>
 
 #include <algorithm>
+#include <stdexcept>
 
+#include "kestrel/util/json.hpp"
 #include "kestrel/util/notice.hpp"
 
 namespace kestrel::trading {
@@ -367,6 +369,190 @@ void RiskGatedVenue::ResetDailyBaseline(
     ResetBaseline(positions, since, seen_fill_ids, lead);
 }
 
+std::string RiskGatedVenue::SaveCounters() const {
+    std::lock_guard lock(mMutex);
+    const auto day = [](std::chrono::sys_days d) {
+        return d.time_since_epoch().count();
+    };
+    nlohmann::json json = {
+        {"day", day(mDay)},
+        {"consecutive_losses", mConsecutiveLosses},
+        {"total_realized", mTotalRealized.ToString()},
+        {"peak_equity", mPeakEquity.ToString()},
+        {"orders_today", mOrdersToday},
+        {"order_day", day(mOrderDay)},
+        {"halted", mHalted.load()},
+        {"counted_to", types::ToEpochMillis(mFillCursor)},
+        {"counted", nlohmann::json::array()},
+        {"positions", nlohmann::json::array()},
+        {"stopped", nlohmann::json::object()},
+        {"slots", nlohmann::json::object()},
+    };
+    if (mPendingDrawdownClose) {
+        json["close_at_open"] = *mPendingDrawdownClose;
+    }
+    for (const auto& [id, time] : mSeenFills) {
+        json["counted"].push_back(id);
+    }
+    for (const auto& position : mPnl.Positions()) {
+        json["positions"].push_back(
+            {{"symbol", position.symbol},
+             {"quantity", position.quantity.ToString()},
+             {"average_price", position.average_price.ToString()},
+             {"realized", position.realized_pnl.ToString()}});
+    }
+    for (const auto& [symbol, stopped] : mStopped) {
+        json["stopped"][symbol] = day(stopped);
+    }
+    for (const auto& slot : mSlots) {
+        json["slots"][slot.label] = {
+            {"consecutive_losses", slot.consecutive_losses},
+            {"orders_today", slot.orders_today},
+            {"order_day", day(slot.order_day)}};
+    }
+    return json.dump();
+}
+
+types::Result<void> RiskGatedVenue::ResumeCounters(
+    std::string_view saved, const std::vector<types::Position>& positions,
+    std::span<const types::Fill> recent_fills) {
+    auto json = util::ParseJson(saved);
+    if (!json) {
+        return std::unexpected(json.error());
+    }
+    // Read whole before any of it is taken: a state half read is worse than
+    // none.
+    const auto day = [](const nlohmann::json& value) {
+        return std::chrono::sys_days(
+            std::chrono::days(value.get<std::int64_t>()));
+    };
+    const auto decimal = [](const nlohmann::json& value) {
+        auto parsed = util::JsonDecimal(value);
+        if (!parsed) {
+            throw std::invalid_argument(parsed.error().message);
+        }
+        return *parsed;
+    };
+    struct Slot {
+        std::size_t consecutive_losses = 0;
+        std::size_t orders_today = 0;
+        std::chrono::sys_days order_day{};
+    };
+    std::chrono::sys_days count_day;
+    std::chrono::sys_days order_day;
+    std::size_t losses = 0;
+    std::size_t orders_today = 0;
+    Decimal total_realized;
+    Decimal peak_equity;
+    bool halted = false;
+    std::optional<std::string> close_at_open;
+    types::Timestamp counted_to;
+    std::set<std::string> counted;
+    std::vector<types::Position> held;
+    std::map<types::Symbol, std::chrono::sys_days> stopped;
+    std::map<std::string, Slot> slots;
+    try {
+        count_day = day(json->at("day"));
+        order_day = day(json->at("order_day"));
+        losses = json->at("consecutive_losses").get<std::size_t>();
+        orders_today = json->at("orders_today").get<std::size_t>();
+        total_realized = decimal(json->at("total_realized"));
+        peak_equity = decimal(json->at("peak_equity"));
+        halted = json->at("halted").get<bool>();
+        if (json->contains("close_at_open")) {
+            close_at_open = json->at("close_at_open").get<std::string>();
+        }
+        counted_to =
+            types::FromEpochMillis(json->at("counted_to").get<std::int64_t>());
+        for (const auto& id : json->at("counted")) {
+            counted.insert(id.get<std::string>());
+        }
+        for (const auto& p : json->at("positions")) {
+            held.push_back(
+                {p.at("symbol").get<std::string>(), decimal(p.at("quantity")),
+                 decimal(p.at("average_price")), decimal(p.at("realized"))});
+        }
+        for (const auto& [symbol, value] : json->at("stopped").items()) {
+            stopped[symbol] = day(value);
+        }
+        for (const auto& [label, value] : json->at("slots").items()) {
+            slots[label] =
+                Slot{value.at("consecutive_losses").get<std::size_t>(),
+                     value.at("orders_today").get<std::size_t>(),
+                     day(value.at("order_day"))};
+        }
+    } catch (const std::exception& e) {
+        return MakeError(ErrorCategory::kParse,
+                         std::string("the saved risk counters: ") + e.what());
+    }
+
+    std::lock_guard lock(mMutex);
+    mPnl.Restore(held);
+    mDay = count_day;
+    mConsecutiveLosses = losses;
+    mTotalRealized = total_realized;
+    mPeakEquity = peak_equity;
+    mOrdersToday = orders_today;
+    mOrderDay = order_day;
+    mStopped = std::move(stopped);
+    mPendingDrawdownClose = std::move(close_at_open);
+    for (auto& slot : mSlots) {
+        if (const auto it = slots.find(slot.label); it != slots.end()) {
+            slot.consecutive_losses = it->second.consecutive_losses;
+            slot.orders_today = it->second.orders_today;
+            slot.order_day = it->second.order_day;
+        }
+    }
+    mCatchUpNow = mClock();
+    for (const auto& fill : recent_fills) {
+        if (fill.time >= counted_to && !counted.contains(fill.fill_id)) {
+            CountFill(fill);
+        }
+        // Counted now, one way or the other: SaveCounters must say so, or the
+        // restart after this one would count it again.
+        mSeenFills.emplace(fill.fill_id, fill.time);
+    }
+    // The account is what counts. The two differ only if the counters were
+    // not being kept (no loss limit until now) or fell far behind it.
+    std::map<types::Symbol, types::Position> actual;
+    for (const auto& position : positions) {
+        actual[position.symbol] = position;
+    }
+    std::vector<types::Position> taken = mPnl.Positions();
+    bool differs = false;
+    for (auto& position : taken) {
+        const auto it = actual.find(position.symbol);
+        const Decimal quantity =
+            it == actual.end() ? Decimal() : it->second.quantity;
+        differs = differs || quantity != position.quantity;
+        position.quantity = quantity;
+        position.average_price =
+            it == actual.end() ? Decimal() : it->second.average_price;
+        actual.erase(position.symbol);
+    }
+    for (auto& [symbol, position] : actual) {
+        differs = differs || position.quantity.Sign() != 0;
+        position.realized_pnl = Decimal();
+        taken.push_back(position);
+    }
+    if (differs) {
+        if (mHasLossCounting) {
+            spdlog::warn(
+                "risk: the saved counters are behind the account; its "
+                "positions are used, and losses since they were saved are not "
+                "counted");
+        }
+        mPnl.Restore(taken);
+    }
+    if (halted) {
+        mHalted = true;
+        mDrawdownNoticed = true;
+        util::Notice(
+            "risk: trading was halted before the restart and still is");
+    }
+    return {};
+}
+
 types::Result<void> RiskGatedVenue::AdoptPositions(
     const std::vector<types::Position>& positions) {
     std::lock_guard lock(mMutex);
@@ -610,33 +796,7 @@ types::Result<void> RiskGatedVenue::CatchUpFills(types::Timestamp now) {
         if (!mSeenFills.emplace(fill.fill_id, fill.time).second) {
             continue;
         }
-        // A fill from a new day starts that day's count before it is applied.
-        // The day never goes back: a fill of yesterday reported after
-        // midnight, or one stamped before the start (clock skew), counts
-        // towards the current day rather than restarting it.
-        if (const auto day = std::max(DayOf(fill.time), mDay); day != mDay) {
-            NewDay(day);
-        }
-        const Decimal before = mPnl.Realized(fill.symbol);
-        const Decimal held = mPnl.Held(fill.symbol);
-        mPnl.Apply(fill);
-        const types::Symbol fill_norm =
-            types::NormalizeSymbol(fill.symbol).value_or(fill.symbol);
-        NoteFillOfCloseLocked(fill, fill_norm);
-        const Decimal gained = mPnl.Realized(fill.symbol) - before;
-        mTotalRealized += gained;
-        // With shorts, the fills that close a position: a sell of a long, a
-        // buy of a short (a short sale realizes only its fee).
-        const bool closing = fill.side == Side::kSell
-                                 ? !mLimits.shorts || held.Sign() > 0
-                                 : mLimits.shorts && held.IsNegative();
-        if (closing) {
-            mConsecutiveLosses = gained.Sign() < 0 ? mConsecutiveLosses + 1 : 0;
-            if (auto* slot = FindSlot(fill_norm)) {
-                slot->consecutive_losses =
-                    gained.Sign() < 0 ? slot->consecutive_losses + 1 : 0;
-            }
-        }
+        CountFill(fill);
         if (!mHeldEntries.empty() && !fill.order_id.empty() &&
             fill.quantity.Sign() > 0) {
             const types::Symbol norm =
@@ -672,6 +832,36 @@ types::Result<void> RiskGatedVenue::CatchUpFills(types::Timestamp now) {
         NewDay(DayOf(now));
     }
     return {};
+}
+
+void RiskGatedVenue::CountFill(const types::Fill& fill) {
+    // A fill from a new day starts that day's count before it is applied.
+    // The day never goes back: a fill of yesterday reported after
+    // midnight, or one stamped before the start (clock skew), counts
+    // towards the current day rather than restarting it.
+    if (const auto day = std::max(DayOf(fill.time), mDay); day != mDay) {
+        NewDay(day);
+    }
+    const Decimal before = mPnl.Realized(fill.symbol);
+    const Decimal held = mPnl.Held(fill.symbol);
+    mPnl.Apply(fill);
+    const types::Symbol fill_norm =
+        types::NormalizeSymbol(fill.symbol).value_or(fill.symbol);
+    NoteFillOfCloseLocked(fill, fill_norm);
+    const Decimal gained = mPnl.Realized(fill.symbol) - before;
+    mTotalRealized += gained;
+    // With shorts, the fills that close a position: a sell of a long, a
+    // buy of a short (a short sale realizes only its fee).
+    const bool closing = fill.side == Side::kSell
+                             ? !mLimits.shorts || held.Sign() > 0
+                             : mLimits.shorts && held.IsNegative();
+    if (closing) {
+        mConsecutiveLosses = gained.Sign() < 0 ? mConsecutiveLosses + 1 : 0;
+        if (auto* slot = FindSlot(fill_norm)) {
+            slot->consecutive_losses =
+                gained.Sign() < 0 ? slot->consecutive_losses + 1 : 0;
+        }
+    }
 }
 
 void RiskGatedVenue::DropPreStartFill(const types::Fill& fill) {

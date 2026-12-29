@@ -96,6 +96,7 @@ add_library(kestrel
   src/db/bar_store.cpp
   src/db/quote_store.cpp
   src/db/account_fill_store.cpp
+  src/db/paper_account_store.cpp
   src/db/screen_store.cpp
   src/db/databento_import_store.cpp
   src/db/market_trade_store.cpp
@@ -348,6 +349,7 @@ if(KESTREL_BUILD_TESTS)
     tests/screen_store_test.cpp
     tests/fixture_data_test.cpp
     tests/paper_trading_venue_test.cpp
+    tests/paper_account_test.cpp
     tests/pnl_tracker_test.cpp
     tests/timed_http_client_test.cpp
     tests/cpr_http_client_test.cpp
@@ -399,7 +401,7 @@ if(KESTREL_BUILD_TESTS)
   endif()
   include(GoogleTest)
   string(CONCAT _kestrel_db_test_filter "MigrateTest.*:"
-    "AccountFillStoreTest.*:BacktestDbTest.*:BarStoreTest.*:CompressedQuoteStoreTest.*:DatabentoDbTest.*:FixtureDataTest.*:MarketTradeStoreTest.*:QuoteStoreTest.*:ScreenStoreTest.*:StrategyStateStoreTest.*:TradeStoreTest.*")
+    "AccountFillStoreTest.*:BacktestDbTest.*:BarStoreTest.*:CompressedQuoteStoreTest.*:DatabentoDbTest.*:FixtureDataTest.*:MarketTradeStoreTest.*:QuoteStoreTest.*:ScreenStoreTest.*:PaperAccountStoreTest.*:StrategyStateStoreTest.*:TradeStoreTest.*")
   string(APPEND _kestrel_db_test_filter ":RunReportDbTest.*")
   gtest_discover_tests(kestrel_tests
     DISCOVERY_MODE PRE_TEST

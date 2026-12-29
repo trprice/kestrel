@@ -55,6 +55,21 @@ Decimal RoundDownToLot(Context& context, const types::Symbol& symbol,
     return quantity;
 }
 
+std::optional<types::Position> ResumedPosition(const Context& context,
+                                               const types::Symbol& symbol) {
+    const auto* account = context.ResumedAccount();
+    if (!account) {
+        return std::nullopt;
+    }
+    const types::Symbol norm = types::NormalizeSymbol(symbol).value_or(symbol);
+    for (const auto& position : account->positions) {
+        if (position.symbol == norm) {
+            return position;
+        }
+    }
+    return std::nullopt;
+}
+
 bool MayHavePlaced(const trading::TradingVenue& venue,
                    const types::Error& error) {
     if (!error.MayHaveTakenEffect() || trading::IsAckMismatch(error)) {

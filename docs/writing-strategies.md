@@ -62,6 +62,14 @@ Every hook gets a `Context&`, valid only during that call:
   key) kept across restarts, when `Requirements::state` asked for one and
   the run has a database; null otherwise. The market maker keeps its halt
   and loss-cap P&L there.
+- `ResumedAccount()` and `AccountState()`: for a paper run with `[paper]
+  account`. The first is the account as the run took it up (null when it
+  starts afresh), whose positions are all the strategies' own; the second a
+  store kept with the account. A strategy that takes its trades up from them
+  overrides `ContinuesAccount()` to return true, and one that does not is
+  refused with `account`. The account is saved at each fill, before `OnFill`,
+  so a crash can leave the strategy's own state a fill behind: save what an
+  entry would open *before* placing it, and at the start believe the account.
 - `MarketOpen()`: whether the market can be traded now, and
   `CurrentOrNextSession()`: the session open now, or the next one. Always open
   (and no session) on a crypto venue.

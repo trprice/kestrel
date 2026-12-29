@@ -1350,4 +1350,79 @@ TEST_F(RunReportDbTest, ALongSilentRunIsOnlyCounted) {
                             std::to_string(*crashed->RunId()));
 }
 
+// The runs on one saved paper account are one line, the newest's, with the
+// P&L, marks and fills of them all. A run on the account under another label
+// (another [[strategies]] slot) is not among them.
+TEST_F(RunReportDbTest, RunsOnOnePaperAccountAreReportedAsOne) {
+    auto account = mDatabase->Query(
+        "INSERT INTO paper_accounts (name, terms) VALUES ($1, '{}') "
+        "ON CONFLICT (name) DO UPDATE SET terms = '{}' RETURNING account_id",
+        {mStrategy});
+    ASSERT_OK(account);
+    const std::string id = *account->front()[0];
+    const auto link = [&](const db::TradeStore& store) {
+        ASSERT_OK(mDatabase->Query(
+            "UPDATE runs SET paper_account_id = $2 WHERE run_id = $1",
+            {std::to_string(*store.RunId()), id}));
+    };
+    auto first = Start("paper", T("2021-05-30T00:00:00Z"));
+    auto second = Start("paper", T("2021-06-01T12:00:00Z"));
+    auto apart = Start("paper", T("2021-06-01T12:00:00Z"));
+    ASSERT_TRUE(first && second && apart);
+    link(*first);
+    link(*second);
+    ASSERT_OK(first->WritePnl(T("2021-05-30T00:01:00Z"),
+                              Rows{Row("BTC/USD", "0", "80", "0", "0")}));
+    ASSERT_OK(first->WritePnl(T("2021-05-31T23:59:00Z"),
+                              Rows{Row("BTC/USD", "1", "110", "-1", "10")}));
+    ASSERT_OK(first->WriteFills(
+        Fills{FillAt("a", types::Side::kBuy, "2021-06-01T01:00:00Z")}));
+    ASSERT_OK(second->WriteFills(
+        Fills{FillAt("b", types::Side::kSell, "2021-06-01T20:00:00Z")}));
+    // Killed and restarted, not yet with a snapshot of its own: alive since
+    // its start, not stale since the first run's last snapshot.
+    auto options = Options();
+    options.now = T("2021-06-01T12:30:00Z");
+    auto early = db::LoadReportedRuns(*mDatabase, options);
+    ASSERT_OK(early);
+    for (const auto& run : *early) {
+        if (run.run_id == *second->RunId()) {
+            EXPECT_EQ(db::ClassifyRun(run, options), db::RunState::kGoing);
+        }
+        EXPECT_NE(run.run_id, *first->RunId());
+    }
+    ASSERT_OK(second->WritePnl(T("2021-06-01T23:30:00Z"),
+                               Rows{Row("BTC/USD", "0", "121", "4", "0")}));
+
+    const auto runs = Report();
+    ASSERT_EQ(runs.size(), 2u);
+    ASSERT_TRUE(runs.contains(*second->RunId()));
+    EXPECT_TRUE(runs.at(*apart->RunId()).continues.empty());
+    const auto& run = runs.at(*second->RunId());
+    EXPECT_EQ(run.continues, std::vector<std::int64_t>{*first->RunId()});
+    EXPECT_EQ(run.first_snapshot, T("2021-05-30T00:01:00Z"));
+    ASSERT_TRUE(run.day_start && run.latest);
+    EXPECT_EQ(run.day_start->at("USD").realized, D("-1"));
+    EXPECT_EQ(run.latest->at("USD").realized, D("4"));
+    EXPECT_EQ(run.buys, 1u);
+    EXPECT_EQ(run.sells, 1u);
+    ASSERT_EQ(run.symbols.size(), 1u);
+    EXPECT_EQ(run.symbols[0].first_mark, D("80"));
+    EXPECT_EQ(run.symbols[0].day_start_mark, D("110"));
+    const auto lines = reporting::FormatRunReport({run}, Options());
+    ASSERT_GE(lines.size(), 2u);
+    EXPECT_TRUE(Contains(lines[1],
+                         "continues #" + std::to_string(*first->RunId()) + ")"))
+        << lines[1];
+    // Before the second started, the first is reported as it stood.
+    options.now = T("2021-06-01T00:00:00Z");
+    auto then = db::LoadReportedRuns(*mDatabase, options);
+    ASSERT_OK(then);
+    EXPECT_EQ(
+        std::ranges::count(*then, *first->RunId(), &db::ReportedRun::run_id),
+        1);
+    ASSERT_OK(mDatabase->Query(
+        "DELETE FROM paper_accounts WHERE account_id = $1", {id}));
+}
+
 }  // namespace

@@ -14,6 +14,7 @@
 #include <vector>
 
 #include "kestrel/data/data_source.hpp"
+#include "kestrel/trading/paper_account.hpp"
 #include "kestrel/trading/pnl_tracker.hpp"
 #include "kestrel/trading/trading_venue.hpp"
 
@@ -237,6 +238,34 @@ class PaperTradingVenue : public TradingVenue {
     // recorded paper runs do not overwrite each other's `run_orders` rows.
     void SetRunId(std::int64_t run_id);
     void SetSymbolRunId(const types::Symbol& symbol, std::int64_t run_id);
+    // Keeps the account in `store` from now on, starting from `resumed` (in
+    // place of PaperOptions::initial_balances) when it is not null. Every
+    // fill is saved before any listener or caller hears of it, so whatever
+    // a killed process was seen to do is in the store. Borrow fees between
+    // fills are saved once a minute; those since are worked out again from
+    // the last accrual, the time nothing ran included. A Save that fails is
+    // tried again every few seconds while trading goes on (raising a
+    // notice), and once another process has the account, nothing fills and
+    // every order is refused. Nothing is saved before ClaimAccount or the
+    // first fill. Call it once, before anything trades.
+    types::Result<void> UseAccount(std::shared_ptr<PaperAccountStore> store,
+                                   const PaperAccountState* resumed);
+    // Saves the account now, which makes it this process's, and fails if that
+    // fails; nothing is saved after that. For when the run is ready to trade:
+    // one that fails to start before it leaves the account as it was. Nothing
+    // without an account.
+    types::Result<void> ClaimAccount();
+    // Checks that the account is still this process's, for a run that may not
+    // trade, and so save, for days. Call it now and then; nothing before
+    // ClaimAccount.
+    void KeepAccount();
+
+    // The account as it stands, as UseAccount saves it.
+    PaperAccountState Account() const;
+    // The newest quote of `symbol`, nullopt until one has a price to buy at
+    // and one to sell at (so that a market order either way can fill).
+    std::optional<types::Quote> LastQuote(const types::Symbol& symbol) const;
+
     bool AllowsShort() const { return mOptions.allow_short; }
     const std::string& DefaultQuoteAsset() const {
         return mOptions.default_quote_asset;
@@ -284,9 +313,14 @@ class PaperTradingVenue : public TradingVenue {
     class ExecutionSubscription;
     // Runs Deliver() when it goes out of scope. Declare it before the
     // lock_guard, so it runs once the lock is released.
+    // The account is saved first: neither a listener nor the caller hears of
+    // a fill that a crash would undo.
     struct DeliverOnExit {
         PaperTradingVenue& venue;
-        ~DeliverOnExit() { venue.Deliver(); }
+        ~DeliverOnExit() {
+            venue.SaveAccount();
+            venue.Deliver();
+        }
     };
     class Prologue;
     struct Candidate;
@@ -308,6 +342,11 @@ class PaperTradingVenue : public TradingVenue {
     // Hands the updates queued by Notice() to the listeners. Must be called
     // without mMutex.
     void Deliver();
+
+    // Saves the account if it changed since the last save, waiting for a save
+    // under way on another thread. With `now_or_never`, also what would
+    // otherwise wait (borrow fees, a retry). Must be called without mMutex.
+    void SaveAccount(bool now_or_never = false, bool claiming = false);
 
     // Checks and rounds an order; without mMutex (it may fetch symbol info).
     types::Result<Prepared> Prepare(const types::OrderRequest& raw) const;
@@ -375,6 +414,9 @@ class PaperTradingVenue : public TradingVenue {
 
     void TryMatch(Order& order, types::Quote& quote, bool placing,
                   std::optional<Trade>& trade);
+    PaperAccountState AccountLocked() const;
+    // Keeps `fill` in the history, and for the next SaveAccount.
+    void KeepFill(types::Fill fill);
     void ExpireDayOrders();
     void AccrueShorts(types::Timestamp now);
     void UpdateShortMark(const types::Symbol& symbol,
@@ -441,6 +483,22 @@ class PaperTradingVenue : public TradingVenue {
     // after it.
     void Schedule(InFlight action);
     const std::shared_ptr<Listeners> mListeners = std::make_shared<Listeners>();
+
+    // UseAccount. mAccount is set before trading starts and never changes.
+    std::shared_ptr<PaperAccountStore> mAccount;
+    std::mutex mSaveMutex;  // one Save at a time; taken before mMutex
+    // Counts the changes to save: raised under mMutex, read without.
+    std::atomic<std::uint64_t> mAccountVersion{0};
+    std::atomic<std::uint64_t> mSavedVersion{0};
+    std::atomic<bool> mBorrowUnsaved{false};
+    std::atomic<bool> mAccountLost{false};
+    bool mKeepFailing = false;  // under mSaveMutex, as mSaveError
+    std::string mSaveError;     // the last failed Save's
+    // The rest under mMutex.
+    std::deque<types::Fill> mRecentFills;
+    std::vector<PaperAccountStore::NewFill> mUnsavedFills;
+    types::Timestamp mLastSave{};
+    std::optional<types::Timestamp> mSaveRetry;  // after a failed Save
 
     std::unique_ptr<data::Subscription> mSubscription;  // last: destroyed first
 };

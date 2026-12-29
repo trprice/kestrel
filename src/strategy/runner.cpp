@@ -3610,6 +3610,14 @@ class Runner::SlotContext final : public Context {
     }
     bool MarketOpen() const override { return mRunner.MarketOpen(); }
     StateStore* State() override { return mSlot.state.get(); }
+    StateStore* AccountState() override { return mSlot.account_state.get(); }
+    const trading::PaperAccountState* ResumedAccount() const override {
+        return mRunner.ResumedAccount();
+    }
+    std::optional<types::Quote> PaperQuote(
+        const types::Symbol& symbol) const override {
+        return mRunner.PaperQuote(symbol);
+    }
     std::optional<types::MarketHours::Session> CurrentOrNextSession()
         const override {
         return mRunner.CurrentOrNextSession();
@@ -3982,7 +3990,126 @@ bool Runner::AnyRecorder() const {
         mSlots, [](const StrategySlot& s) { return s.recorder != nullptr; });
 }
 
+std::optional<types::Quote> Runner::PaperQuote(
+    const types::Symbol& symbol) const {
+    return mPaper ? mPaper->LastQuote(symbol) : std::nullopt;
+}
+
+std::optional<Decimal> Runner::ResumedMark(const types::Symbol& symbol) const {
+    if (auto price = CurrentPriceFor(symbol)) {
+        return price;
+    }
+    const types::Bar* newest = nullptr;
+    for (const auto& [series, bars] : mBars) {
+        if (types::NormalizeSymbol(series.first).value_or(series.first) ==
+                symbol &&
+            !bars.empty() &&
+            (!newest || bars.back().open_time > newest->open_time)) {
+            newest = &bars.back();
+        }
+    }
+    return newest ? std::optional(newest->close) : std::nullopt;
+}
+
+void Runner::TakeResumedAccount() {
+    mResumedAccount.reset();
+    if (!mOptions.account_resumed || !mPaper) {
+        return;
+    }
+    mResumedAccount = mPaper->Account();
+    if (!mHours->IsOpen(mClock())) {
+        return;  // nothing fills before the open, when quotes come anyway
+    }
+    constexpr std::chrono::milliseconds kPoll{20};
+    auto left = mOptions.resume_quote_wait;
+    for (const auto& slot : mSlots) {
+        for (const auto& symbol : slot.symbols) {
+            while (!mPaper->LastQuote(symbol) &&
+                   left > std::chrono::milliseconds::zero()) {
+                std::this_thread::sleep_for(kPoll);
+                left -= kPoll;
+            }
+            if (!mPaper->LastQuote(symbol)) {
+                mLog.Warn(
+                    "no quote for {} yet: an exit due since the last run "
+                    "waits for the next bar, and an entry is dropped",
+                    symbol);
+            }
+        }
+    }
+    // Again: those quotes may have called a short's margin.
+    mResumedAccount = mPaper->Account();
+}
+
+types::Result<void> Runner::ResumeCounters(
+    const std::vector<types::Position>& positions) {
+    if (!mGate || !mOptions.account_state) {
+        return {};
+    }
+    if (mResumedAccount) {
+        auto saved = mOptions.account_state->Load(kCountersKey);
+        if (!saved) {
+            types::Error error = saved.error();
+            error.message = "the saved risk counters: " + error.message;
+            return std::unexpected(std::move(error));
+        }
+        if (*saved) {
+            if (auto ok = mGate->ResumeCounters(**saved, positions,
+                                                mResumedAccount->recent_fills);
+                !ok) {
+                return ok;
+            }
+        } else {
+            mLog.Info(
+                "the saved account has no risk counters: the limits count "
+                "from now");
+        }
+    }
+    return {};
+}
+
+void Runner::SaveCounters(bool now) {
+    if (!mGate || !mOptions.account_state) {
+        return;
+    }
+    const types::Timestamp time = mClock();
+    if (!now && time >= mCountersSaved &&
+        time - mCountersSaved < kCountersInterval) {
+        return;
+    }
+    mCountersSaved = time;
+    std::string counters = mGate->SaveCounters();
+    if (counters == mSavedCounters) {
+        return;
+    }
+    if (auto saved = mOptions.account_state->Save(kCountersKey, counters);
+        !saved) {
+        if (!mCountersFailing) {
+            mLog.Warn("cannot save the risk counters, will retry: {}",
+                      saved.error().ToString());
+        }
+        mCountersFailing = true;
+        return;
+    }
+    mCountersFailing = false;
+    mSavedCounters = std::move(counters);
+}
+
+void Runner::KeepAccount() {
+    if (!mPaper) {
+        return;
+    }
+    const types::Timestamp time = mClock();
+    if (time >= mAccountKept && time - mAccountKept < kAccountKeepInterval) {
+        return;
+    }
+    mAccountKept = time;
+    mPaper->KeepAccount();
+}
+
 void Runner::FlushRecorders() {
+    KeepAccount();
+    SaveCounters();
     for (auto& slot : mSlots) {
         if (slot.recorder) {
             slot.recorder->Flush();
@@ -4423,6 +4550,11 @@ types::Result<void> Runner::Begin() {
         if (!mMultiSlot && i == 0) {
             mState = slot.state;
         }
+        slot.account_state = mOptions.account_state;
+        if (mMultiSlot && slot.account_state) {
+            slot.account_state = std::make_shared<ScopedStateStore>(
+                mOptions.account_state, "slot/" + slot.label + "/");
+        }
 
         slot.venue->SetNormSymbols(slot.norm_symbols);
         if (slot.run_id && *slot.run_id > 0) {
@@ -4629,6 +4761,7 @@ types::Result<void> Runner::Begin() {
         return ready;
     }
 
+    TakeResumedAccount();
     auto basis = LoadStartingBasis(quote_stream);
     if (!basis) {
         clear_subscriptions();
@@ -4649,7 +4782,21 @@ types::Result<void> Runner::Begin() {
     if (mGate) {
         mGate->ResetDailyBaseline(basis->venue_positions, basis->since,
                                   basis->seen_fill_ids, kFillStartLead);
+        if (auto resumed = ResumeCounters(basis->venue_positions); !resumed) {
+            clear_subscriptions();
+            return resumed;
+        }
     }
+    // Last of what can fail: a run that does not start leaves the account to
+    // the one before it.
+    if (mPaper) {
+        if (auto claimed = mPaper->ClaimAccount(); !claimed) {
+            clear_subscriptions();
+            return claimed;
+        }
+        mAccountKept = mClock();
+    }
+    SaveCounters(/*now=*/true);
     mPendingAdoption.reset();
     if (mGate) {
         mPendingAdoption = PrepareAdoption(*basis, quote_stream);
@@ -4763,18 +4910,33 @@ types::Result<void> Runner::Begin() {
         if (!slot.recorder) {
             continue;
         }
+        // A saved account's are all its symbols', the flat ones' realized
+        // P&L included.
+        const bool keep_realized = mResumedAccount.has_value();
+        const auto& starting =
+            keep_realized ? mResumedAccount->positions : basis->positions;
         if (!mMultiSlot) {
-            slot.recorder->Start(basis->positions, rec_start);
+            slot.recorder->Start(starting, rec_start, keep_realized);
         } else {
             std::vector<types::Position> slot_positions;
-            for (const auto& pos : basis->positions) {
+            for (const auto& pos : starting) {
                 const types::Symbol norm =
                     types::NormalizeSymbol(pos.symbol).value_or(pos.symbol);
                 if (slot.norm_symbols.contains(norm)) {
                     slot_positions.push_back(pos);
                 }
             }
-            slot.recorder->Start(slot_positions, rec_start);
+            slot.recorder->Start(slot_positions, rec_start, keep_realized);
+        }
+        if (keep_realized) {
+            // Until a quote comes, over a weekend say, what is held is worth
+            // the last close, not nothing.
+            for (const auto& pos : starting) {
+                if (const auto price = ResumedMark(pos.symbol);
+                    price && !pos.quantity.IsZero()) {
+                    slot.recorder->NotePrice(pos.symbol, *price);
+                }
+            }
         }
     }
 
@@ -5697,6 +5859,7 @@ void Runner::End() {
     if (mLiveSkewSampling) {
         mLiveSkewSampling->store(false, std::memory_order_relaxed);
     }
+    SaveCounters(/*now=*/true);
     const types::Timestamp finish_now = mClock();
     for (auto& slot : mSlots) {
         if (slot.recorder) {
@@ -5847,6 +6010,8 @@ types::Result<void> Runner::Run() {
                 slot.recorder->Tick(tick_now);
             }
         }
+        KeepAccount();
+        SaveCounters();
         if (running && mOnLoopTurn) {
             mOnLoopTurn();
         }

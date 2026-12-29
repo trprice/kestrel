@@ -119,6 +119,25 @@ void SpotBook::AdoptHoldings(Context& context, bool adopt) {
     }
 }
 
+void SpotBook::ResumeAccount(Context& context,
+                             const trading::PaperAccountState& account) {
+    for (const auto& position : account.positions) {
+        if (!mBase.contains(position.symbol)) {
+            continue;
+        }
+        // Spent less got back is what is held at cost, less what has been
+        // realized (which has every fee off it).
+        mNetQuoteSpent +=
+            position.quantity * position.average_price - position.realized_pnl;
+        if (position.quantity.Sign() > 0) {
+            mHeld[position.symbol] = position.quantity;
+            context.Log().Info("took up {} {} from before the restart",
+                               position.quantity.Normalized().ToString(),
+                               position.symbol);
+        }
+    }
+}
+
 std::vector<SpotBook::Closed> SpotBook::Reconcile(Context& context) {
     std::vector<Closed> closed;
     for (auto it = mOrders.begin(); it != mOrders.end();) {

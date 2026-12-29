@@ -278,7 +278,12 @@ class FakeContext : public Context {
         venue.balances = {{"USD", D(usd), D(usd), D("0")}};
     }
 
+    const trading::PaperAccountState* ResumedAccount() const override {
+        return resumed ? &*resumed : nullptr;
+    }
+
     kestrel::testing::RecordingVenue venue;
+    std::optional<trading::PaperAccountState> resumed;  // [paper] account
     std::map<types::Symbol, std::vector<types::Bar>> bars;
     int day = 0;
 };
@@ -325,6 +330,26 @@ TEST(MomentumRotation, ReportsWhatItAdoptsForTheRiskGate) {
             EXPECT_TRUE(strategy.AdoptedPositions().empty());
         }
     }
+}
+
+// On a saved paper account what the last run bought is its own without
+// adopt_holdings, and sold when it is ranked out.
+TEST(MomentumRotation, TakesUpWhatASavedAccountHolds) {
+    MomentumRotation strategy(Params());
+    FakeContext context;
+    context.Set(Rotating());
+    context.day = 3;
+    context.Cash("0");
+    context.resumed.emplace();
+    context.resumed->balances = {{"USD", D("0")}, {"A", D("4")}};
+    context.resumed->positions = {{"A/USD", D("4"), D("100"), D("0")}};
+    strategy.OnStart(context);
+    EXPECT_TRUE(context.venue.orders.empty());
+    context.Close(strategy, 4);  // B is first now
+    ASSERT_EQ(context.venue.orders.size(), 1u);
+    EXPECT_EQ(context.venue.orders[0].symbol, "A/USD");
+    EXPECT_EQ(context.venue.orders[0].side, Side::kSell);
+    EXPECT_EQ(context.venue.orders[0].quantity, D("4"));
 }
 
 // Days 0-6 of Rotating(), A first on days 2 and 3, B first from day 4.

@@ -20,6 +20,9 @@ mode     = "paper"
 symbols  = ["NQ"]
 
 [paper]
+# Keeps the account in the [database], so that a restart goes on with it
+# (docs/running.md). A name not used before starts a new account.
+# account = "nq-noise-breakout"
 # Index points, not dollars. The paper venue checks cash as for a stock: a
 # contract bought at 28,000 reserves 28,000, and a short locks 1.5 times
 # its price as collateral.

@@ -3,6 +3,7 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <functional>
 #include <map>
 #include <memory>
 #include <span>
@@ -136,7 +137,14 @@ class FakeContext : public Context {
         return Decimal();
     }
 
+    StateStore* AccountState() override { return account_state; }
+    const trading::PaperAccountState* ResumedAccount() const override {
+        return resumed ? &*resumed : nullptr;
+    }
+
     kestrel::testing::RecordingVenue venue;
+    StateStore* account_state = nullptr;  // [paper] account
+    std::optional<trading::PaperAccountState> resumed;
     std::map<types::Symbol, std::vector<types::Bar>> bars;
     std::map<types::Symbol, types::Timestamp> delivered;
     int day = 0;
@@ -148,11 +156,15 @@ struct Live {
     std::size_t filled = 0;  // orders filled so far
 
     explicit Live(const std::vector<Series>& series,
-                  TrendEnsembleParams params = Params(), int start = 0)
+                  TrendEnsembleParams params = Params(), int start = 0,
+                  const std::function<void(FakeContext&)>& prepare = {})
         : strategy(std::move(params)) {
         context.Set(series);
         context.SetBalance("USD", D("1000"));
         context.day = start;
+        if (prepare) {
+            prepare(context);
+        }
         strategy.OnStart(context);
     }
     // Fills order `i` at the day's close, as a venue would, and moves cash.
@@ -786,6 +798,80 @@ TEST(TrendEnsemble, AllocationShrinksOnRealizedLossesWithoutRefillingFromCash) {
     const Decimal b_notional = b_buy.quantity * D("16");
     EXPECT_LE(b_notional, expected_half + D("0.5"));
     EXPECT_LT(b_notional, D("150"));
+}
+
+class MemoryState : public StateStore {
+   public:
+    types::Result<std::optional<std::string>> Load(
+        const std::string& key) override {
+        const auto it = values.find(key);
+        return it == values.end() ? std::optional<std::string>()
+                                  : std::optional(it->second);
+    }
+    types::Result<void> Save(const std::string& key,
+                             const std::string& value) override {
+        values[key] = value;
+        return {};
+    }
+    types::Result<void> Erase(const std::string& key) override {
+        values.erase(key);
+        return {};
+    }
+    std::map<std::string, std::string> values;
+};
+
+// With [paper] account, a run restarted after any day trades from then on as
+// the one that never stopped: it counts the coins the account holds as its
+// own, and remembers the signal each was last traded on (without it, a
+// holding within the threshold would be resized).
+TEST(TrendEnsemble, ARunOnASavedAccountGoesOnAsIfItNeverStopped) {
+    const auto traded = [](const Live& live) {
+        std::vector<std::string> out;
+        out.reserve(live.context.venue.orders.size());
+        for (const auto& order : live.context.venue.orders) {
+            out.push_back(order.symbol + " " +
+                          std::string(types::ToString(order.side)) + " " +
+                          order.quantity.Normalized().ToString());
+        }
+        return out;
+    };
+    Live whole(Trending());
+    std::vector<std::vector<std::string>> by_day(1);
+    for (int d = 1; d < 10; ++d) {
+        whole.CloseDay(d);
+        by_day.push_back(traded(whole));
+    }
+    const auto all = traded(whole);
+    ASSERT_GE(all.size(), 3u);
+    for (int stop = 3; stop < 9; ++stop) {
+        MemoryState state;
+        Live before(Trending());
+        before.context.account_state = &state;
+        for (int d = 1; d <= stop; ++d) {
+            before.CloseDay(d);
+        }
+
+        Live resumed(Trending(), Params(), stop, [&](FakeContext& context) {
+            context.account_state = &state;
+            context.venue.balances = before.context.venue.balances;
+            context.resumed.emplace().positions = {
+                {"A/USD",
+                 before.strategy.HeldPositions()->at("A/USD"),
+                 D("11"),
+                 {}}};
+        });
+        EXPECT_EQ(resumed.strategy.HeldPositions()->at("A/USD"),
+                  before.strategy.HeldPositions()->at("A/USD"));
+        for (int d = stop + 1; d < 10; ++d) {
+            resumed.CloseDay(d);
+        }
+        const auto done = by_day[static_cast<std::size_t>(stop)].size();
+        EXPECT_EQ(
+            traded(resumed),
+            std::vector<std::string>(
+                all.begin() + static_cast<std::ptrdiff_t>(done), all.end()))
+            << "stopped after day " << stop;
+    }
 }
 
 }  // namespace

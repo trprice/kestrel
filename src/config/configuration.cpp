@@ -696,9 +696,17 @@ class ConfigParser {
                      "cap_limit_fills_at_quote_size", "order_latency_ms",
                      "report_latency_ms", "limit_fill_model", "allow_short",
                      "short_margin", "short_maintenance_margin",
-                     "short_borrow_bps", "fee_changes"});
+                     "short_borrow_bps", "fee_changes", "account"});
                 !ok) {
                 return std::unexpected(ok.error());
+            }
+            if (const auto* account = paper->get("account")) {
+                const auto name = account->value_exact<std::string>();
+                if (!name || name->empty()) {
+                    return MakeError(ErrorCategory::kInvalidArgument,
+                                     "[paper] account must be a name");
+                }
+                c.paper_account = *name;
             }
             auto& p = c.paper;
             if (const auto* balances =

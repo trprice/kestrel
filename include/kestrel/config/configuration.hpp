@@ -117,6 +117,9 @@ struct CommonSettings {
     Mode mode = Mode::kPaper;
     std::vector<types::Symbol> symbols;
     trading::PaperOptions paper;
+    // [paper] account: the saved account a paper `run` trades; empty for one
+    // that lasts as long as the process. Backtests ignore it.
+    std::string paper_account;
     std::optional<db::ConnectionOptions> database;  // absent: no [database]
     std::optional<trading::RiskLimits> risk;        // absent: no [risk]
     // [risk.<name>]: per-strategy (or per-slot label) limits that replace the
@@ -132,7 +135,8 @@ struct CommonSettings {
 // Base class for per-provider configuration, loaded from a TOML file:
 //
 //   [general]
-//   provider = "kraken"          # schwab | kraken | binanceus | databento | ibkr
+//   provider = "kraken"          # schwab | kraken | binanceus | databento
+//                                # or ibkr
 //   mode     = "paper"           # paper | live
 //   symbols  = ["BTC/USD"]
 //
@@ -156,6 +160,8 @@ struct CommonSettings {
 //   short_maintenance_margin = 1 # margin call below this multiple
 //   short_borrow_bps = 0         # annualized borrow fee on open shorts
 //   order_latency_ms  = 0        # orders and cancels reach the book later
+//   account = "btc-breakout"     # `run` keeps the account in [database] and
+//                                # goes on with it after a restart
 //   report_latency_ms = 0        # fills and order states are pushed later
 //
 //   [risk]                       # optional; see RiskLimits. Required for live
@@ -224,6 +230,7 @@ class Configuration {
     const trading::PaperOptions& GetPaperOptions() const {
         return mCommon.paper;
     }
+    const std::string& GetPaperAccount() const { return mCommon.paper_account; }
     const StrategyParams& GetStrategyParams() const { return mCommon.strategy; }
     const std::vector<StrategySpec>& GetStrategies() const {
         return mCommon.strategies;

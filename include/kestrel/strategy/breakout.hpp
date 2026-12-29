@@ -115,6 +115,7 @@ class Breakout : public Strategy {
 
     std::string_view Name() const override { return "breakout"; }
     Requirements Needs() const override;
+    void OnStart(Context& context) override;
     void OnBar(Context& context, const types::Symbol& symbol,
                types::Timeframe timeframe, const types::Bar& bar) override;
     void OnFill(Context& context, const types::Fill& fill) override;
@@ -136,6 +137,8 @@ class Breakout : public Strategy {
                mUnansweredCloser != UnansweredCloser::kNone ||
                mUnansweredExit || !mStrays.empty();
     }
+
+    bool ContinuesAccount() const override { return true; }
 
    private:
     // context.Log() with symbol=<symbol>, which the runner's has already;
@@ -180,6 +183,56 @@ class Breakout : public Strategy {
         types::Decimal risk;
         std::optional<types::Decimal> max_notional;
     };
+
+    // The hooks, each followed by SaveTrade.
+    void HandleBar(Context& context, const types::Symbol& symbol,
+                   types::Timeframe timeframe, const types::Bar& raw);
+    void HandleFill(Context& context, const types::Fill& raw);
+    void HandleOrderUpdate(Context& context, const types::OrderStatus& status);
+    void HandleSessionOpen(Context& context);
+    void HandleSessionClosing(Context& context);
+
+    // With a saved paper account ([paper] account), the trade or setup in
+    // progress is kept beside it (Context::AccountState) and taken up again
+    // after a restart. Any other run keeps nothing, as before.
+    //
+    // Saves it if it changed. SaveEntry saves what the entry about to be
+    // placed would open, so that a crash after its fill, and before the next
+    // SaveTrade, leaves enough to take the position up.
+    void SaveTrade(Context& context);
+    void SaveEntry(Context& context, const Levels& levels, Due due);
+    std::string TradeJson(const char* state, const Levels* levels,
+                          Due due) const;
+    void SaveText(Context& context, std::string text);
+    struct SavedTrade;
+    // Throws std::exception if `text` cannot be read.
+    static SavedTrade ReadTrade(const std::string& text);
+    // Holding `held` (above zero): long again with the saved trade, its stop
+    // or a due exit placed. False if the saved trade does not explain it.
+    bool ResumeHeld(Context& context, const SavedTrade& saved,
+                    const types::Position& position);
+    // Whether `bar` closed after `last`, the newest bar the last run saw, and
+    // after the entry.
+    bool ClosedUnseen(const types::Bar& bar, types::Timestamp last) const;
+    // The price a market order on `side` would now fill at, in the trade's
+    // terms (mSide); nullopt without a quote.
+    std::optional<types::Decimal> PaperPrice(Context& context,
+                                             types::Side side) const;
+    // Whether the price is where the resting target would have sold; not by
+    // a quote older than `max_age`.
+    bool TargetPassed(Context& context,
+                      types::Timestamp::duration max_age =
+                          types::Timestamp::duration::max()) const;
+    // The breakeven move a bar missed since `last` would have made.
+    void RaiseMissedBreakeven(Context& context, types::Timestamp last);
+    // Why the entry a saved setup waited for can no longer be had at its
+    // price, null while it can. Uses the side in mSide.
+    const char* EntryPassed(Context& context, const SavedTrade& saved,
+                            std::size_t missed);
+    // Flat: a setup that still has bars left is armed (or watched) again.
+    void ResumeSetup(Context& context, const SavedTrade& saved);
+    // The bars closed since `last`, as far as the history shows.
+    std::size_t BarsSince(Context& context, types::Timestamp last) const;
 
     std::optional<Levels> FindSetup(Context& context,
                                     std::span<const types::Bar> bars) const;
@@ -254,7 +307,8 @@ class Breakout : public Strategy {
     // entering if the cancel failed or the venue says it filled.
     void Disarm(Context& context);
     // On the entry's (whole or partial) fill: long mHeld, the stop placed.
-    void GoLong(Context& context);
+    // With `protect`, places its stop (or its exit, if one is due) too.
+    void GoLong(Context& context, bool protect = true);
     // A bar in each state; whether the bar may also arm a new setup.
     bool ArmedBar(Context& context);
     bool WatchingBar(Context& context, const types::Bar& bar);
@@ -276,8 +330,9 @@ class Breakout : public Strategy {
     types::OrderRequest ToVenueTerms(types::OrderRequest request) const;
     // Places an order; the ID if the venue took it and it is still active.
     // `request` is in the trade's terms: mirrored for a short.
+    // Saves the entry first (SaveEntry), opening on `levels`.
     Submission PlaceEntry(Context& context, types::OrderRequest request,
-                          const char* what);
+                          const char* what, const Levels& levels, Due due);
     std::optional<std::string> Place(Context& context,
                                      types::OrderRequest request,
                                      const char* what);
@@ -374,12 +429,17 @@ class Breakout : public Strategy {
     std::map<std::string, const char*> mClosers;
     bool mTargetHit = false;       // the target has sold some of the position
     bool mTargetRefused = false;   // refused this trade: the close checks it
+    bool mTargetAtOpen = false;    // taken up while closed: TargetPassed then
     bool mExitPartFilled = false;  // kExiting without mExitId: part filled
     bool mPlacingExit = false;     // inside Exit's PlaceOrder call
     std::optional<types::OrderState> mExitClosedInPlace;
     // Bars spent in kExiting waiting for an unanswered exit's fill.
     std::size_t mUnansweredExitBars = 0;
     bool mNoOco = false;  // the venue has no one-cancels-other
+    // The saved account holds what no saved trade explains: not trading.
+    bool mBlocked = false;
+    std::optional<types::Timestamp> mLastBar;  // the newest bar handled
+    std::string mSavedText;                    // SaveTrade's last
 };
 
 }  // namespace kestrel::strategy

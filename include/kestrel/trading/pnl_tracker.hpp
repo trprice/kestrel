@@ -93,6 +93,9 @@ class PnlTracker {
     // at its average price. Realized P&L restarts at zero.
     void Reset(const std::vector<types::Position>& positions);
 
+    // As Reset, but each symbol goes on from its position's realized P&L.
+    void Restore(const std::vector<types::Position>& positions);
+
     // Zeroes the realized P&L but keeps the cost basis, for a new day.
     void ResetRealized();
 

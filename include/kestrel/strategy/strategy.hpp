@@ -12,6 +12,7 @@
 
 #include "kestrel/strategy/log_context.hpp"
 #include "kestrel/strategy/state_store.hpp"
+#include "kestrel/trading/paper_account.hpp"
 #include "kestrel/trading/trading_venue.hpp"
 #include "kestrel/types/error.hpp"
 #include "kestrel/types/market.hpp"
@@ -91,6 +92,27 @@ class Context {
     // for it and the run has a store (`run` with a [database]); null
     // otherwise, as in a backtest, where every run starts afresh.
     virtual StateStore* State() { return nullptr; }
+
+    // With [paper] account, where to keep what goes with the saved account
+    // (which orders are not part of), so the strategy can carry its trade on
+    // after a restart; null for every other run, whose behaviour across
+    // restarts is State()'s alone.
+    virtual StateStore* AccountState() { return nullptr; }
+    // The saved account this run continues, as it stood at the start; null
+    // when there is none (a new account, any other run). All it holds and
+    // has realized is its strategies' own doing, by fills: more to be relied
+    // on than the strategy's saved state, which a crash can leave a fill
+    // behind.
+    virtual const trading::PaperAccountState* ResumedAccount() const {
+        return nullptr;
+    }
+    // On a paper run, the newest quote of `symbol` the venue fills from;
+    // nullopt before the first, and on any other venue.
+    virtual std::optional<types::Quote> PaperQuote(
+        const types::Symbol& symbol) const {
+        (void)symbol;
+        return std::nullopt;
+    }
 
     // Starts tracking an active order the strategy adopted from GetOpenOrders
     // (after an unanswered placement), so its later state changes reach
@@ -225,6 +247,11 @@ class Strategy {
     // balances read, and the startup prices needed only for adopted holdings.
     // Default: false.
     virtual bool MayAdopt() const { return false; }
+    // Whether the strategy carries its trades on when a run continues a saved
+    // paper account (Context::ResumedAccount). The factory refuses [paper]
+    // account for one that does not: it would leave what the account holds
+    // unmanaged.
+    virtual bool ContinuesAccount() const { return false; }
     // True while an immediate order or unconfirmed fill is actively settling,
     // so holdings reconciliation waits rather than comparing mid-settlement.
     virtual bool BusyWithOrders() const { return false; }

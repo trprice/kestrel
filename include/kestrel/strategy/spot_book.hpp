@@ -43,9 +43,15 @@ class SpotBook {
     // them (and the Runner's risk gate counts them, through Adopted);
     // without, warns that they are neither counted nor sold.
     void AdoptHoldings(Context& context, bool adopt);
-    // What AdoptHoldings took over, for Strategy::AdoptedPositions. No two
-    // symbols share a base asset (the constructor refuses it), so a balance
-    // is adopted once.
+    // For OnStart, when the run continues a saved paper account
+    // (Context::ResumedAccount): counts what the account's fills left held of
+    // the universe's symbols, and the quote cash they spent, gains and losses
+    // included, so `allocation` goes on where it was.
+    void ResumeAccount(Context& context,
+                       const trading::PaperAccountState& account);
+    // What AdoptHoldings took over, for Strategy::AdoptedPositions.
+    // No two symbols share a base asset (the constructor refuses it), so a
+    // balance is adopted once.
     const std::map<types::Symbol, types::Decimal>& Adopted() const {
         return mAdopted;
     }

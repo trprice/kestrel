@@ -7,6 +7,7 @@
 #include "kestrel/strategy/orders.hpp"
 #include "kestrel/strategy/patterns.hpp"
 #include "kestrel/types/timeframe.hpp"
+#include "kestrel/util/json.hpp"
 
 namespace kestrel::strategy {
 
@@ -14,6 +15,12 @@ using types::Decimal;
 using types::OrderState;
 using types::Rounding;
 using types::Side;
+
+namespace {
+// The oldest quote the open may be judged by: an older one says where the
+// price was, and the paper venue would sell there.
+constexpr std::chrono::minutes kOpenQuoteAge{1};
+}  // namespace
 
 Breakout::Breakout(BreakoutParams params)
     : mParams(std::move(params)),
@@ -329,11 +336,463 @@ std::optional<Breakout::Levels> Breakout::FindSetup(
     return levels;
 }
 
+// ---------------------------------------------------------------------------
+// The hooks
+// ---------------------------------------------------------------------------
+
 void Breakout::OnBar(Context& context, const types::Symbol& symbol,
-                     types::Timeframe timeframe, const types::Bar& raw) {
+                     types::Timeframe timeframe, const types::Bar& bar) {
+    if (!mBlocked) {
+        HandleBar(context, symbol, timeframe, bar);
+        SaveTrade(context);
+    }
+}
+
+void Breakout::OnFill(Context& context, const types::Fill& fill) {
+    if (!mBlocked) {
+        HandleFill(context, fill);
+        SaveTrade(context);
+    }
+}
+
+void Breakout::OnOrderUpdate(Context& context,
+                             const types::OrderStatus& status) {
+    if (!mBlocked) {
+        HandleOrderUpdate(context, status);
+        SaveTrade(context);
+    }
+}
+
+void Breakout::OnSessionOpen(Context& context) {
+    if (!mBlocked) {
+        HandleSessionOpen(context);
+        SaveTrade(context);
+    }
+}
+
+void Breakout::OnSessionClosing(Context& context, types::Timestamp) {
+    if (!mBlocked) {
+        HandleSessionClosing(context);
+        SaveTrade(context);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// A saved paper account
+// ---------------------------------------------------------------------------
+
+struct Breakout::SavedTrade {
+    std::string state;
+    bool is_short = false;
+    bool reversal = false;
+    std::optional<Levels> levels;
+    Due due = Due::kStop;
+    std::size_t bars_left = 0;
+    std::size_t closes = 0;
+    std::optional<types::Timestamp> last_bar;
+    // Holding only.
+    std::size_t bars_held = 0;
+    types::Timestamp entry_time;
+    Decimal entry_price;
+    Decimal first_stop;
+    Decimal risk;
+    std::optional<Decimal> target;
+    bool exit_due = false;
+    bool flatten = false;
+};
+
+std::string Breakout::TradeJson(const char* state, const Levels* levels,
+                                Due due) const {
+    nlohmann::json json = {
+        {"state", state},         {"short", mSide.Short()},
+        {"reversal", mReversal},  {"due", static_cast<int>(due)},
+        {"bars_left", mBarsLeft}, {"closes", mCloses}};
+    if (mLastBar) {
+        json["last_bar"] = types::ToEpochMillis(*mLastBar);
+    }
+    if (levels) {
+        json["trigger"] = levels->trigger.ToString();
+        json["stop"] = levels->stop.ToString();
+        json["height"] = levels->height.ToString();
+        json["high"] = levels->high.ToString();
+    }
+    if (mState == State::kLong || mState == State::kExiting) {
+        json["bars_held"] = mBarsHeld;
+        json["entry_time"] = types::ToEpochMillis(mEntryTime);
+        json["entry_price"] = mEntryPrice.ToString();
+        json["first_stop"] = mFirstStop.ToString();
+        json["risk"] = mRisk.ToString();
+        if (mTarget) {
+            json["target"] = mTarget->ToString();
+        }
+        // What the target has started, the exit finishes.
+        json["exit_due"] =
+            mExitDue != nullptr || mTargetHit || mState == State::kExiting;
+        json["flatten"] = mFlattenTrade;
+    }
+    return json.dump();
+}
+
+Breakout::SavedTrade Breakout::ReadTrade(const std::string& text) {
+    const auto json = util::ParseJson(text);
+    if (!json) {
+        throw std::invalid_argument(json.error().message);
+    }
+    const auto decimal = [&](const char* key) {
+        auto parsed = util::JsonDecimal(json->at(key));
+        if (!parsed) {
+            throw std::invalid_argument(parsed.error().message);
+        }
+        return *parsed;
+    };
+    const auto time = [&](const char* key) {
+        return types::FromEpochMillis(json->at(key).get<std::int64_t>());
+    };
+    SavedTrade saved;
+    saved.state = json->at("state").get<std::string>();
+    saved.is_short = json->at("short").get<bool>();
+    saved.reversal = json->at("reversal").get<bool>();
+    const int due = json->at("due").get<int>();
+    if (due < 0 || due > static_cast<int>(Due::kThrowback)) {
+        throw std::invalid_argument("unknown entry " + std::to_string(due));
+    }
+    saved.due = static_cast<Due>(due);
+    saved.bars_left = json->at("bars_left").get<std::size_t>();
+    saved.closes = json->at("closes").get<std::size_t>();
+    if (json->contains("last_bar")) {
+        saved.last_bar = time("last_bar");
+    }
+    if (json->contains("trigger")) {
+        saved.levels = Levels{decimal("trigger"), decimal("stop"),
+                              decimal("height"), decimal("high")};
+    }
+    if (saved.state == "long" || saved.state == "exiting") {
+        saved.bars_held = json->at("bars_held").get<std::size_t>();
+        saved.entry_time = time("entry_time");
+        saved.entry_price = decimal("entry_price");
+        saved.first_stop = decimal("first_stop");
+        saved.risk = decimal("risk");
+        if (json->contains("target")) {
+            saved.target = decimal("target");
+        }
+        saved.exit_due = json->at("exit_due").get<bool>();
+        saved.flatten = json->at("flatten").get<bool>();
+    }
+    return saved;
+}
+
+void Breakout::SaveText(Context& context, std::string text) {
+    StateStore* store = context.AccountState();
+    if (text == mSavedText) {
+        return;
+    }
+    if (auto saved = store->Save("breakout/" + mParams.symbol, text); !saved) {
+        Log(context).Warn("cannot save the trade: {}",
+                          saved.error().ToString());
+        mSavedText.clear();
+        return;  // tried again at the next hook
+    }
+    mSavedText = std::move(text);
+}
+
+void Breakout::SaveTrade(Context& context) {
+    if (context.AccountState()) {
+        SaveText(context,
+                 TradeJson(StateName(), mLevels ? &*mLevels : nullptr, mDue));
+    }
+}
+
+void Breakout::SaveEntry(Context& context, const Levels& levels, Due due) {
+    if (context.AccountState()) {
+        SaveText(context, TradeJson("entering", &levels, due));
+    }
+}
+
+std::size_t Breakout::BarsSince(Context& context, types::Timestamp last) const {
+    const auto bars = context.Bars(mParams.symbol, mParams.timeframe);
+    const auto newer = static_cast<std::size_t>(std::ranges::count_if(
+        bars, [&](const types::Bar& bar) { return bar.open_time > last; }));
+    const auto length = types::FixedDuration(mParams.timeframe);
+    if (newer < bars.size() || bars.empty() || !length ||
+        !context.Hours()->IsAlwaysOpen()) {
+        return newer;
+    }
+    // Longer than the history kept: by the clock.
+    return std::max(newer, static_cast<std::size_t>(
+                               (bars.back().open_time - last) / *length));
+}
+
+void Breakout::OnStart(Context& context) {
+    if (!context.ResumedAccount()) {
+        return;
+    }
+    const types::Position position =
+        ResumedPosition(context, mParams.symbol).value_or(types::Position{});
+    // Spent less got back: what is held at cost, less what was realized.
+    mVolSizer.Budget().Resume(position.quantity * position.average_price -
+                              position.realized_pnl);
+    // Any failure to make out the trade blocks trading only while something
+    // is held: a second trade must not open beside it.
+    std::string why = "no trade was saved";
+    std::optional<SavedTrade> saved;
+    StateStore* store = context.AccountState();
+    auto text = store ? store->Load("breakout/" + mParams.symbol)
+                      : types::Result<std::optional<std::string>>{};
+    if (!text) {
+        why = text.error().ToString();
+    } else if (*text) {
+        try {
+            saved = ReadTrade(**text);
+        } catch (const std::exception& e) {
+            why = std::string("the saved trade is not readable: ") + e.what();
+        }
+    }
+    if (saved) {
+        mLastBar = saved->last_bar;
+    }
+    mSide.SetShort(position.quantity.IsNegative());
+    mHeld = position.quantity.Abs();
+    if (mHeld.IsZero() || IsHeldDust(context)) {
+        mHeld = Decimal();
+        GoFlat();
+        if (saved) {
+            ResumeSetup(context, *saved);
+        } else if (!text || *text) {
+            Log(context).Warn("{}; flat, looking for a setup", why);
+        }
+    } else if (!saved || !ResumeHeld(context, *saved, position)) {
+        Log(context).Error(
+            "the saved account holds {} and {}; not trading",
+            position.quantity.ToString(),
+            saved ? std::string("the saved trade does not explain it") : why);
+        mBlocked = true;
+        return;
+    }
+    if (const auto bars = context.Bars(mParams.symbol, mParams.timeframe);
+        !bars.empty()) {
+        mLastBar = bars.back().open_time;
+    }
+    SaveTrade(context);
+}
+
+bool Breakout::ResumeHeld(Context& context, const SavedTrade& saved,
+                          const types::Position& position) {
+    const bool was_held = saved.state == "long" || saved.state == "exiting";
+    const bool was_entering =
+        saved.state == "entering" || saved.state == "armed";
+    if (!saved.levels || saved.is_short != mSide.Short() ||
+        (!was_held && !was_entering)) {
+        return false;
+    }
+    mLevels = saved.levels;
+    mReversal = saved.reversal;
+    mEntryFilled = mEntryQuantity = mHeld;
+    if (was_held) {
+        mState = State::kLong;
+        mBarsHeld = saved.bars_held;
+        mEntryTime = saved.entry_time;
+        mEntryPrice = saved.entry_price;
+        mFirstStop = saved.first_stop;
+        mRisk = saved.risk;
+        mTarget = saved.target;
+        mFlattenTrade = saved.flatten;
+        if (saved.exit_due) {
+            mExitDue = "an exit due before the restart";
+        }
+        Log(context).Info("took up the {} {} from before the restart, stop {}",
+                          mSide.Name(), mHeld.ToString(), Price(mLevels->stop));
+    } else {
+        // Its entry filled, and the run ended before the trade was saved.
+        mState = State::kEntering;
+        mEntryPrice = Mirror(position.average_price);
+        mEntryTime = context.Now();
+        for (const auto& fill : context.ResumedAccount()->recent_fills) {
+            if (fill.symbol == position.symbol) {
+                mEntryTime = fill.time;  // the newest: the entry's
+            }
+        }
+        GoLong(context, /*protect=*/false);  // below, once it is known where
+        if (mState != State::kLong) {
+            return true;  // dust
+        }
+    }
+    if (mParams.flatten_at_close) {
+        const auto session = context.CurrentOrNextSession();
+        if (mFlattenTrade || (session && mEntryTime < session->start)) {
+            mFlattenTrade = true;
+            mExitDue = "held past the session's close";
+        }
+    }
+    // A target cannot rest where the price already is.
+    if (!context.MarketOpen()) {
+        mTargetAtOpen = true;
+    } else if (!mExitDue && TargetPassed(context)) {
+        mExitDue = "the target, passed while down";
+    }
+    // The bars that closed meanwhile count as held, but for the one the entry
+    // filled in; the newest then decides as it would have. Without one, the
+    // stop or the due exit goes out now, or at the open (OnSessionOpen).
+    const types::Timestamp last = saved.last_bar.value_or(mEntryTime);
+    const auto bars = Bars(context);
+    if (!bars.empty() && ClosedUnseen(bars.back(), last)) {
+        const std::size_t whole =
+            BarsSince(context, std::max(mEntryTime, last));
+        mBarsHeld += whole > 0 ? whole - 1 : 0;  // LongBar counts the newest
+        RaiseMissedBreakeven(context, last);
+        const types::Bar newest = bars.back();
+        LongBar(context, newest);
+    } else if (context.MarketOpen()) {
+        if (mExitDue) {
+            Exit(context, std::exchange(mExitDue, nullptr));
+        } else if (mStopId.empty()) {
+            PlaceStop(context);
+        }
+    }
+    if (mState == State::kLong && mParams.max_hold_bars > 0 &&
+        mBarsHeld >= mParams.max_hold_bars && !mExitDue) {
+        mExitDue = "held long enough";  // refused just now: at the next chance
+    }
+    return true;
+}
+
+bool Breakout::ClosedUnseen(const types::Bar& bar,
+                            types::Timestamp last) const {
+    const auto length = types::FixedDuration(mParams.timeframe);
+    return bar.open_time > last &&
+           (!length || bar.open_time + *length > mEntryTime);
+}
+
+std::optional<Decimal> Breakout::PaperPrice(Context& context, Side side) const {
+    const auto quote = context.PaperQuote(mParams.symbol);
+    if (!quote) {
+        return std::nullopt;
+    }
+    const auto& touch =
+        mSide.OrderSide(side) == Side::kBuy ? quote->ask : quote->bid;
+    const auto& price = touch ? touch : quote->last;
+    return price ? std::optional(Mirror(*price)) : std::nullopt;
+}
+
+bool Breakout::TargetPassed(Context& context,
+                            types::Timestamp::duration max_age) const {
+    const auto quote = context.PaperQuote(mParams.symbol);
+    if (!mParams.resting_target || !mTarget || !quote ||
+        context.Now() - quote->received_time > max_age) {
+        return false;
+    }
+    const auto price = PaperPrice(context, Side::kSell);
+    return price && *price >= *mTarget;
+}
+
+void Breakout::RaiseMissedBreakeven(Context& context, types::Timestamp last) {
+    const auto info = context.SymbolInfo(mParams.symbol);
+    if (!info || mParams.breakeven_r.Sign() <= 0 || mRisk.Sign() <= 0) {
+        return;
+    }
+    // The newest bar is LongBar's, and the trail reads its own history.
+    const auto bars = Bars(context);
+    const bool reached = std::ranges::any_of(
+        bars.first(bars.size() - 1), [&](const types::Bar& bar) {
+            return ClosedUnseen(bar, last) &&
+                   bar.close >= mEntryPrice + mParams.breakeven_r * mRisk;
+        });
+    const Decimal even =
+        mEntryPrice.RoundToIncrement(info->tick_size, Rounding::kDown);
+    if (reached && even > mLevels->stop) {
+        Log(context).Info("stop moved from {} to {} (breakeven while down)",
+                          Price(mLevels->stop), Price(even));
+        mLevels->stop = even;
+        mStopMoved = true;
+    }
+}
+
+const char* Breakout::EntryPassed(Context& context, const SavedTrade& saved,
+                                  std::size_t missed) {
+    const bool open = context.MarketOpen();
+    if (saved.due == Due::kMarket) {
+        // Only ever waits for an open, which has then come and gone.
+        return open || missed > 0 ? "the open it waited for has passed"
+                                  : nullptr;
+    }
+    const auto bars = Bars(context);
+    const Levels& levels = *saved.levels;
+    for (const auto& bar : bars.last(std::min(missed, bars.size()))) {
+        if (saved.due == Due::kStop ? bar.high >= levels.trigger
+                                    : bar.low <= levels.high) {
+            return "the price reached its entry";
+        }
+    }
+    if (saved.due == Due::kStop && open) {
+        // A stop at a price already passed buys at any price, with a size
+        // meant for the trigger's.
+        const auto price = PaperPrice(context, Side::kBuy);
+        if (!price) {
+            return "there is no quote to check its entry against";
+        }
+        if (*price >= levels.trigger) {
+            return "the price is past its entry";
+        }
+    }
+    return nullptr;
+}
+
+void Breakout::ResumeSetup(Context& context, const SavedTrade& saved) {
+    const bool armed = saved.state == "armed" || saved.state == "pending";
+    if ((!armed && saved.state != "watching") || !saved.levels) {
+        if (saved.state != "flat") {
+            Log(context).Info("flat: the trade {} before the restart is over",
+                              saved.state);
+        }
+        return;
+    }
+    const std::size_t missed =
+        saved.last_bar ? BarsSince(context, *saved.last_bar) : 0;
+    if (missed >= saved.bars_left || (!armed && missed > 0)) {
+        // Too old, or closes it needed to see have passed unseen.
+        Log(context).Info(
+            "the setup {} before the restart is dropped: {} bar(s) missed",
+            saved.state, missed);
+        return;
+    }
+    if (const auto session = context.CurrentOrNextSession();
+        session && !CarriesOver() &&
+        (!saved.last_bar || *saved.last_bar < session->start)) {
+        // As OnSessionClosing would have.
+        Log(context).Info(
+            "the setup {} before the restart is dropped: its session is over",
+            saved.state);
+        return;
+    }
+    mSide.SetShort(saved.is_short);
+    if (const char* why =
+            armed ? EntryPassed(context, saved, missed) : nullptr) {
+        Log(context).Info("the setup {} before the restart is dropped: {}",
+                          saved.state, why);
+        GoFlat();
+        return;
+    }
+    mReversal = saved.reversal;
+    mLevels = saved.levels;
+    const std::size_t left = saved.bars_left - missed;
+    if (!armed) {
+        mState = State::kWatching;
+        mCloses = saved.closes;
+        mBarsLeft = left;
+        return;
+    }
+    // As an entry waiting for the open.
+    Pend(saved.due, left);
+    if (context.MarketOpen()) {
+        HandleSessionOpen(context);
+    }
+}
+
+void Breakout::HandleBar(Context& context, const types::Symbol& symbol,
+                         types::Timeframe timeframe, const types::Bar& raw) {
     if (symbol != mParams.symbol || timeframe != mParams.timeframe) {
         return;
     }
+    mLastBar = raw.open_time;
     RetryStrays(context);
     SettlePartFilledExit(context);
     AwaitUnansweredExitFill(context);
@@ -638,7 +1097,8 @@ void Breakout::Arm(Context& context, const Levels& levels) {
     request.type = types::OrderType::kStop;
     request.quantity = *size;
     request.stop_price = levels.trigger;
-    const auto sub = PlaceEntry(context, request, "entry stop");
+    const auto sub =
+        PlaceEntry(context, request, "entry stop", levels, Due::kStop);
     if (sub.outcome == SubmitOutcome::kRefused) {
         return;
     }
@@ -695,7 +1155,8 @@ void Breakout::ArmThrowback(Context& context) {
     // throwback came and went; on daily bars, an open below the level), where a
     // buy-stop would be placed again.
     request.post_only = true;
-    const auto sub = PlaceEntry(context, request, "throwback limit");
+    const auto sub = PlaceEntry(context, request, "throwback limit", *mLevels,
+                                Due::kThrowback);
     if (sub.outcome == SubmitOutcome::kRefused) {
         mLevels.reset();
         mState = State::kFlat;
@@ -740,7 +1201,8 @@ void Breakout::EnterAtMarket(Context& context,
     request.side = Side::kBuy;
     request.type = types::OrderType::kMarket;
     request.quantity = *size;
-    const auto sub = PlaceEntry(context, request, "entry");
+    const auto sub =
+        PlaceEntry(context, request, "entry", *mLevels, Due::kMarket);
     if (sub.outcome == SubmitOutcome::kRefused) {
         return;
     }
@@ -762,7 +1224,7 @@ void Breakout::EnterAtMarket(Context& context,
     mEntryId = sub.ack->order_id;
 }
 
-void Breakout::GoLong(Context& context) {
+void Breakout::GoLong(Context& context, bool protect) {
     if (DropDustToFlat(context)) {
         return;
     }
@@ -789,6 +1251,9 @@ void Breakout::GoLong(Context& context) {
                       mHeld.ToString(), Price(mEntryPrice),
                       Price(mLevels->stop),
                       mTarget ? Price(*mTarget) : std::string("none"));
+    if (!protect) {
+        return;
+    }
     if (mFlattenTrade && context.MarketOpen()) {
         Exit(context, std::exchange(mExitDue, nullptr));
         return;
@@ -821,6 +1286,7 @@ void Breakout::GoFlat() {
     mReconcileFailures = 0;
     mTargetHit = false;
     mTargetRefused = false;
+    mTargetAtOpen = false;
     mExitPartFilled = false;
     mExitClosedInPlace.reset();
     mUnansweredExitBars = 0;
@@ -1184,6 +1650,12 @@ Breakout::StopPlacement Breakout::PlaceStop(Context& context, bool known_held) {
             mTargetId = ack->limit.order_id;
             mClosers[mStopId] = "the protective stop";
             mClosers[mTargetId] = "the target";
+            return StopPlacement::kPlaced;
+        }
+        if (ack && ack->stop.state == OrderState::kFilled) {
+            // Through the stop already: as a stop alone that fills at once.
+            mStopId = ack->stop.order_id;
+            mClosers[mStopId] = "the protective stop";
             return StopPlacement::kPlaced;
         }
         if (ack) {
@@ -1760,7 +2232,9 @@ types::OrderRequest Breakout::ToVenueTerms(types::OrderRequest request) const {
 }
 
 Submission Breakout::PlaceEntry(Context& context, types::OrderRequest request,
-                                const char* what) {
+                                const char* what, const Levels& levels,
+                                Due due) {
+    SaveEntry(context, levels, due);
     return SubmitOrder(context, ToVenueTerms(std::move(request)), what);
 }
 
@@ -1773,7 +2247,7 @@ std::optional<std::string> Breakout::Place(Context& context,
     return std::nullopt;
 }
 
-void Breakout::OnFill(Context& context, const types::Fill& raw) {
+void Breakout::HandleFill(Context& context, const types::Fill& raw) {
     if (raw.symbol != mParams.symbol) {
         return;
     }
@@ -2089,8 +2563,8 @@ std::span<const types::Bar> Breakout::Bars(Context& context) const {
     return mSide.Mirror(context.Bars(mParams.symbol, mParams.timeframe));
 }
 
-void Breakout::OnOrderUpdate(Context& context,
-                             const types::OrderStatus& status) {
+void Breakout::HandleOrderUpdate(Context& context,
+                                 const types::OrderStatus& status) {
     if (mUnansweredEntry &&
         (status.symbol.empty() || status.symbol == mParams.symbol) &&
         (status.order_id.empty() ||
@@ -2306,7 +2780,7 @@ void Breakout::OnOrderUpdate(Context& context,
     }
 }
 
-void Breakout::OnSessionOpen(Context& context) {
+void Breakout::HandleSessionOpen(Context& context) {
     mClosingSession = false;
     SettlePartFilledExit(context);
     if (mState == State::kPending) {
@@ -2337,6 +2811,10 @@ void Breakout::OnSessionOpen(Context& context) {
         if (ReconcileUnansweredClosers(context) != ReconcileOutcome::kClear) {
             return;
         }
+        if (std::exchange(mTargetAtOpen, false) && mStopId.empty() &&
+            !mExitDue && TargetPassed(context, kOpenQuoteAge)) {
+            mExitDue = "the target, passed by the open";
+        }
         if (mStopId.empty() && !mExitDue) {
             // A stop the open has gapped through is refused (see MoveStop):
             // it said to be out, so sell.
@@ -2352,7 +2830,7 @@ void Breakout::OnSessionOpen(Context& context) {
     }
 }
 
-void Breakout::OnSessionClosing(Context& context, types::Timestamp) {
+void Breakout::HandleSessionClosing(Context& context) {
     if (mParams.flatten_at_close) {
         mClosingSession = true;
         if (mUnansweredEntry) {

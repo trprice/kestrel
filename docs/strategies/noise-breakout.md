@@ -108,7 +108,9 @@ position still open at a session's open is closed then.
 
 After a restart it takes the trade up again, adopting the resting stop or
 placing one, and does not trade a second time in a session. A saved state
-that cannot be read stops it from trading.
+that cannot be read stops it from trading. On a saved paper account
+(`[paper] account`) the size comes from the account, an entry that filled just
+before a crash is taken up too, and the bars missed move the trail.
 
 The market must have sessions: on an always-open market (crypto) there is no
 noise area, and it logs an error and does not trade.
