@@ -90,6 +90,7 @@ Sections in priority order: safety first, then what is in use.
 - [#71](https://github.com/trprice/kestrel/issues/71) Binance.US: check a pushed-execution stream reconnect on a real account
 - [#72](https://github.com/trprice/kestrel/issues/72) Binance.US: check a key without the user-data stream permission is refused cleanly
 - [#74](https://github.com/trprice/kestrel/issues/74) Databento: re-import SPY, QQQ and IWM under a venue per dataset (the `[databento] venue` setting is in)
+- [#96](https://github.com/trprice/kestrel/issues/96) IBKR trading venue for futures (NQ, MNQ), pending the `noise_breakout` paper run
 
 ### Operations
 - [#11](https://github.com/trprice/kestrel/issues/11) A live Schwab run and the quote recorder cannot stream at once
