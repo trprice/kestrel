@@ -18,7 +18,8 @@ run above all, are the work in hand, so what keeps them going and what judges
 them come first. Each step's details are in its issues, labelled
 `priority: N`; every other open issue is `priority: low`.
 
-1. Backtests that match the paper runs: stops on the bid and ask ([#90]), the
+1. A real run on a saved paper account, killed and restarted ([#100]), then
+   backtests that match the paper runs: stops on the bid and ask ([#90]), the
    first bar after `--from` ([#77]), and Schwab's distorted daily history
    ([#95]).
 2. Judging the paper runs: orders' final state and strategy decisions in the
@@ -50,6 +51,7 @@ Waiting: the IBKR trading venue ([#96]) on the NQ paper run, and options
 [#94]: https://github.com/trprice/kestrel/issues/94
 [#95]: https://github.com/trprice/kestrel/issues/95
 [#96]: https://github.com/trprice/kestrel/issues/96
+[#100]: https://github.com/trprice/kestrel/issues/100
 
 Not now: new strategies, MSVC.
 
@@ -122,6 +124,9 @@ Sections in priority order: safety first, then what is in use.
 - [#22](https://github.com/trprice/kestrel/issues/22) Run-environment `Dockerfile`
 - [#63](https://github.com/trprice/kestrel/issues/63) Clock skew: check the venue's server time at startup (Binance.US, Kraken)
 - [#64](https://github.com/trprice/kestrel/issues/64) Runner: quote subscription for the clock-skew check in runs that need no quotes
+- [#98](https://github.com/trprice/kestrel/issues/98) Paper account: a run that lost its lock can overwrite the strategies' notes until it notices
+- [#99](https://github.com/trprice/kestrel/issues/99) Paper account: a run that fails late in its start has already claimed the account
+- [#100](https://github.com/trprice/kestrel/issues/100) Paper account: check a real run through a kill and a restart
 
 ### Backtesting and research
 - [#23](https://github.com/trprice/kestrel/issues/23) Review the paper runs once each has a few weeks of trades
