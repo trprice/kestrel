@@ -753,17 +753,19 @@ TEST(IbkrDataSource, StreamsResubscribeWhenTheGatewayLosesTheirData) {
         return gw.RequestsWithId(ibkr::out::kRequestHistoricalData).size();
     };
     ASSERT_TRUE(gw.WaitFor([&] { return requests() == 1; }));
-    // Data kept (1102): nothing to do.
+    // Data kept (1102): asked for again too, for what closed meanwhile.
     gw.Reply(ibkr::in::kErrorMessage,
              ibkr::reply::ErrorMessage(
                  {.id = -1, .code = 1102, .message = "restored, data kept"}));
+    ASSERT_TRUE(gw.WaitFor([&] { return requests() == 2; }));
+    ASSERT_TRUE(gw.WaitFor([&] { return (*sub)->ReconnectCount() == 1; }));
     // Data lost (1101): the stream asks again on the same connection.
     gw.Reply(ibkr::in::kErrorMessage,
              ibkr::reply::ErrorMessage(
                  {.id = -1, .code = 1101, .message = "restored, data lost"}));
-    ASSERT_TRUE(gw.WaitFor([&] { return requests() == 2; }));
+    ASSERT_TRUE(gw.WaitFor([&] { return requests() == 3; }));
     EXPECT_EQ(gw.Connections(), 1);
-    ASSERT_TRUE(gw.WaitFor([&] { return (*sub)->ReconnectCount() == 1; }));
+    ASSERT_TRUE(gw.WaitFor([&] { return (*sub)->ReconnectCount() == 2; }));
     (*sub)->Stop();
 }
 
@@ -1453,6 +1455,71 @@ TEST(IbkrDataSource, ACrossedQuoteIsHeldUntilTheOtherSideMoves) {
     EXPECT_EQ(got.back().bid, Decimal::FromInt(21001));
 }
 
+// The gateway kept the subscription through an outage and sends only what
+// changes: nothing from before it may go out with the new prices.
+TEST(IbkrDataSource, ABookFromBeforeALostConnectionIsNotDeliveredAgain) {
+    FakeGateway gw;
+    std::atomic<std::int32_t> quote_id{0};
+    gw.OnRequest([&](FakeGateway& g, const FakeGateway::Request& r) {
+        AnswerContracts(g, r);
+        if (r.id == ibkr::out::kRequestMarketData) {
+            quote_id = ibkr::request::MarketDataRequest(r.body)->req_id;
+        }
+    });
+    auto clock = std::make_shared<ManualClock>();
+    IbkrDataSource source(SourceOptions(gw, clock));
+    std::mutex mutex;
+    std::vector<types::Quote> got;
+    auto sub = source.StreamQuotes({"NQ"}, [&](const types::Quote& q) {
+        std::lock_guard lock(mutex);
+        got.push_back(q);
+    });
+    ASSERT_TRUE(sub);
+    ASSERT_TRUE(gw.WaitFor([&] { return quote_id.load() != 0; }));
+    const auto id = quote_id.load();
+    namespace tick = ibkr::tick;
+    const auto price = [&gw](std::int32_t request, int type, double at) {
+        gw.Reply(ibkr::in::kTickPrice,
+                 ibkr::reply::TickPrice({request, type, at, "3"}));
+    };
+    const auto connection = [&gw](int code) {
+        gw.Reply(ibkr::in::kErrorMessage,
+                 ibkr::reply::ErrorMessage(
+                     {.id = -1, .code = code, .message = "connection"}));
+    };
+    const auto bid_is = [&](int bid) {
+        return gw.WaitFor([&] {
+            std::lock_guard lock(mutex);
+            return !got.empty() && got.back().bid == Decimal::FromInt(bid);
+        });
+    };
+    price(id, tick::kBid, 21000);
+    price(id, tick::kAsk, 21001);
+    price(id, tick::kLast, 21000);
+    connection(1100);
+    price(id, tick::kBid, 20900);  // before the gateway says it is back
+    ASSERT_TRUE(bid_is(20900));
+    {
+        std::lock_guard lock(mutex);
+        EXPECT_FALSE(got.back().ask);
+        EXPECT_FALSE(got.back().last);
+        EXPECT_TRUE(got.back().full_book);
+    }
+    price(id, tick::kAsk, 20901);
+    connection(1102);
+    price(id, tick::kBid, 20800);  // the old request's: ignored
+    ASSERT_TRUE(gw.WaitFor([&] { return quote_id.load() != id; }));
+    EXPECT_EQ(gw.Connections(), 1);
+    price(quote_id.load(), tick::kBid, 20700);
+    ASSERT_TRUE(bid_is(20700));
+    (*sub)->Stop();
+    std::lock_guard lock(mutex);
+    EXPECT_FALSE(got.back().ask);
+    for (const auto& q : got) {
+        EXPECT_NE(q.bid, Decimal::FromInt(20800));
+    }
+}
+
 TEST(IbkrDataSource, ATradeIsDeliveredWhileTheBookIsCrossed) {
     FakeGateway gw;
     std::atomic<std::int32_t> quote_id{0};
@@ -1501,6 +1568,83 @@ TEST(IbkrDataSource, ATradeIsDeliveredWhileTheBookIsCrossed) {
         EXPECT_EQ(q.bid, Decimal::FromInt(21001));
         EXPECT_FALSE(q.ask);
     }
+}
+
+// The gateway's own link to IBKR drops with a bar half formed: the clock must
+// not close it as it stands. It comes whole once the link is back.
+TEST(IbkrDataSource, ABarCutShortByALostConnectionIsNotDelivered) {
+    FakeGateway gw;
+    std::atomic<int> history_count{0};
+    std::atomic<std::int32_t> bars_id{0};
+    std::atomic<std::int32_t> quote_id{0};
+    gw.OnRequest([&](FakeGateway& g, const FakeGateway::Request& r) {
+        AnswerContracts(g, r);
+        if (r.id == ibkr::out::kRequestMarketData) {
+            quote_id = ibkr::request::MarketDataRequest(r.body)->req_id;
+        }
+        if (r.id != ibkr::out::kRequestHistoricalData) {
+            return;
+        }
+        const auto req = ibkr::request::HistoricalDataRequest(r.body);
+        ASSERT_TRUE(req);
+        bars_id = req->req_id;
+        ibkr::HistoricalData data{req->req_id, {RawBar(kT0, 2)}};
+        if (history_count.load() > 0) {
+            data.bars = {RawBar(kT0, 7), RawBar(kT0 + 300, 8)};
+        }
+        g.Reply(ibkr::in::kHistoricalData, ibkr::reply::HistoricalData(data));
+        history_count.fetch_add(1);
+    });
+    auto clock = std::make_shared<ManualClock>();
+    clock->Set(kT0 + 30);
+    IbkrDataSource source(AllHoursOptions(gw, clock));
+    std::mutex mutex;
+    std::vector<types::Bar> got;
+    auto bars = source.StreamBars(
+        {"NQ"}, types::Timeframe::kM5,
+        [&](const types::Symbol&, types::Timeframe, const types::Bar& bar) {
+            std::lock_guard lock(mutex);
+            got.push_back(bar);
+        });
+    ASSERT_TRUE(bars);
+    ASSERT_TRUE(gw.WaitFor([&] { return history_count.load() == 1; }));
+    std::atomic<int> quotes_seen{0};
+    auto quotes = source.StreamQuotes(
+        {"NQ"}, [&](const types::Quote&) { quotes_seen.fetch_add(1); });
+    ASSERT_TRUE(quotes);
+    ASSERT_TRUE(gw.WaitFor([&] { return quote_id.load() != 0; }));
+    const auto connection = [&gw](int code) {
+        gw.Reply(ibkr::in::kErrorMessage,
+                 ibkr::reply::ErrorMessage(
+                     {.id = -1, .code = code, .message = "connection"}));
+    };
+    connection(1100);
+    gw.Reply(
+        ibkr::in::kHistoricalDataUpdate,
+        ibkr::reply::HistoricalDataUpdate({bars_id.load(), RawBar(kT0, 3)}));
+    // A quote behind them: once it is seen, they have been handled.
+    gw.Reply(ibkr::in::kTickPrice,
+             ibkr::reply::TickPrice(
+                 {quote_id.load(), ibkr::tick::kBid, 21000, "3"}));
+    ASSERT_TRUE(gw.WaitFor([&] { return quotes_seen.load() == 1; }));
+    clock->Set(kT0 + 330);               // past the bar's close and the grace
+    std::this_thread::sleep_for(100ms);  // some ticks of the stream
+    {
+        std::lock_guard lock(mutex);
+        EXPECT_TRUE(got.empty());
+    }
+    connection(1102);
+    ASSERT_TRUE(gw.WaitFor([&] {
+        std::lock_guard lock(mutex);
+        return !got.empty();
+    }));
+    EXPECT_EQ(gw.Connections(), 1);
+    (*bars)->Stop();
+    (*quotes)->Stop();
+    std::lock_guard lock(mutex);
+    ASSERT_EQ(got.size(), 1U);
+    EXPECT_EQ(got[0].open_time, At(kT0));
+    EXPECT_EQ(got[0].close, Decimal::FromInt(7));
 }
 
 TEST(IbkrDataSource, TheFormingBarSurvivesACatchUp) {

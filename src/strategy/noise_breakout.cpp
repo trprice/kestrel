@@ -138,6 +138,17 @@ std::optional<types::MarketHours::Session> NoiseBreakout::SessionAt(
     return mRegular->SessionContaining(t);
 }
 
+bool NoiseBreakout::LaterSessionBegun(
+    Context& context, const types::MarketHours::Session& session) const {
+    const auto now = context.Now();
+    if (const auto regular = SessionAt(now)) {
+        return regular->start != session.start;
+    }
+    // With extended_hours the next one is under way before its regular open.
+    const auto trading = context.CurrentOrNextSession();
+    return trading && now >= trading->start && session.end <= trading->start;
+}
+
 std::span<const types::Bar> NoiseBreakout::SessionBars(
     std::span<const types::Bar> bars) {
     // Sessions are looked up once each, from the newest bar back: a bar
@@ -435,7 +446,9 @@ void NoiseBreakout::OnBar(Context& context, const types::Symbol& symbol,
     const auto bar_end = bar.open_time + BarLength(mParams.timeframe);
     if (bar_end + std::chrono::minutes(mParams.exit_before_close_minutes) >=
         session->end) {
-        mClosing = true;
+        // A bar missed in a disconnect can come sessions later: an earlier
+        // session's close says nothing about the one under way.
+        mClosing = mClosing || !LaterSessionBegun(context, *session);
     }
     if (mPosition.Busy()) {
         return;
@@ -445,7 +458,8 @@ void NoiseBreakout::OnBar(Context& context, const types::Symbol& symbol,
     if (mPosition.InPosition()) {
         if (mClosing) {
             Close(context, "the session's end");
-        } else if (types::ToEpochSeconds(session->start) != mTradedSession) {
+        } else if (types::ToEpochSeconds(session->start) != mTradedSession ||
+                   FromEarlierSession(context)) {
             // Intraday only: a trade from an earlier session (busy at the
             // open, or taken up after a restart) is closed once it can be.
             Close(context, "held from an earlier session");
@@ -542,6 +556,19 @@ void NoiseBreakout::LookForEntry(Context& context,
     }
     // One signal a session, taken or not, as the rule was tested.
     mTradedSession = session_id;
+    // Bars missed in a disconnect come late, all at once. A signal is for the
+    // price at its bar's close: once the next bar has closed too, it is gone.
+    if (context.Now() >= bar_end + BarLength(mParams.timeframe)) {
+        Log(context).Warn(
+            "{} signal missed: its bar closed at {} {} s ago; no entry this "
+            "session",
+            TradeSide(down).Name(), close.ToString(),
+            std::chrono::duration_cast<std::chrono::seconds>(context.Now() -
+                                                             bar_end)
+                .count());
+        SyncState(context);
+        return;
+    }
     mSide = TradeSide(down);
     const Decimal quantity = EntryQuantity(context, *atr);
     Log(context).Info(

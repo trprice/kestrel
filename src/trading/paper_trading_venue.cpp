@@ -40,15 +40,6 @@ Decimal ToBookScale(const Decimal& d, Rounding mode) {
     return d.Rescale(kBookScale, mode);
 }
 
-// Price the order would trade at: the ask for buys, the bid for sells. Falls
-// back to the last trade when that side of the book is missing.
-std::optional<Decimal> ReferencePrice(const types::Quote& q, Side side) {
-    if (side == Side::kBuy) {
-        return q.ask ? q.ask : q.last;
-    }
-    return q.bid ? q.bid : q.last;
-}
-
 std::optional<Decimal> QuoteMark(const types::Quote& q) {
     if (q.bid && q.ask && q.bid->Sign() > 0 && q.ask->Sign() > 0) {
         return (*q.bid + *q.ask) * Decimal(5, 1);
@@ -364,7 +355,7 @@ std::optional<types::Quote> PaperTradingVenue::LastQuote(
     }
     // Feeds send the bid and the ask apart: one side fills only one way.
     for (const Side side : {Side::kBuy, Side::kSell}) {
-        const auto price = ReferencePrice(it->second, side);
+        const auto price = it->second.PriceFor(side);
         if (!price || price->Sign() <= 0) {
             return std::nullopt;
         }
@@ -805,7 +796,7 @@ std::optional<PaperTradingVenue::Candidate> PaperTradingVenue::Evaluate(
         return std::nullopt;  // nothing trades while the market is closed
     }
     const Side side = order.status.side;
-    const auto ref = ReferencePrice(quote, side);
+    const auto ref = quote.PriceFor(side);
     if (!ref || ref->Sign() <= 0) {
         return std::nullopt;
     }
@@ -1388,7 +1379,7 @@ void PaperTradingVenue::CheckMarginCall(const types::Symbol& symbol,
         return;
     }
     AccrueShorts(now);
-    const auto ref = ReferencePrice(quote, Side::kBuy);
+    const auto ref = quote.PriceFor(Side::kBuy);
     if (!ref || ref->Sign() <= 0) {
         return;
     }
@@ -1528,23 +1519,25 @@ void PaperTradingVenue::ProcessPending() {
         if (action.cancel) {
             Close(it->second, OrderState::kCancelled, "cancelled by user");
         } else {
-            Arrive(it->second);
+            Arrive(it->second, action.due);
         }
     }
 }
 
-void PaperTradingVenue::Arrive(Order& order) {
+void PaperTradingVenue::Arrive(Order& order, types::Timestamp due) {
     order.arrived = true;
     // A held order (deferred_fill_delay) of any time in force is decided at
     // the quote that finds it due, like a deferred one, not against the book
     // before that quote.
-    order.deferred = order.deferred || order.held;
-    if (order.deferred) {
-        return;  // checked and entered at the next quote, in OnQuote
-    }
     const auto quote_it = mQuotes.find(order.status.symbol);
     const types::Quote* quote =
         quote_it == mQuotes.end() ? nullptr : &quote_it->second;
+    order.deferred =
+        order.deferred || order.held ||
+        AwaitsQuote(order.status.symbol, order.status.side, quote, due);
+    if (order.deferred) {
+        return;  // checked and entered at the next quote, in OnQuote
+    }
     if (WouldTake(order, quote)) {
         Close(order, OrderState::kRejected,
               "post-only order would take liquidity at " +
@@ -1601,6 +1594,13 @@ void PaperTradingVenue::OnQuote(const types::Quote& quote) {
     AccrueShorts(mClock());
     // What arrived before this quote met the book as it was.
     ProcessPending();
+    const auto now = mClock();
+    if (QuoteStale(quote.symbol, now)) {
+        // Start again from this quote: it may carry one side only, and the
+        // other side and the last trade are from before the feed stopped.
+        mQuotes.erase(quote.symbol);
+    }
+    mQuoteTime[quote.symbol] = now;
     const bool seen_before = mQuotes.contains(quote.symbol);
     types::Quote& latest = mQuotes[quote.symbol];
     // Only the trade fields are compared, so keep those, not a copy of the
@@ -1636,8 +1636,11 @@ void PaperTradingVenue::OnQuote(const types::Quote& quote) {
             continue;
         }
         if (order->deferred) {
-            if (!market_open) {
-                continue;  // waits for a quote while the market is open
+            const auto price = latest.PriceFor(order->status.side);
+            if (!market_open || !price || price->Sign() <= 0) {
+                // Waits for a quote while the market is open, with its side:
+                // feeds send the bid and the ask apart.
+                continue;
             }
             // Its first open quote: checked and matched as on placement, so a
             // marketable limit takes the touch, and a post-only order that
@@ -1655,8 +1658,8 @@ void PaperTradingVenue::OnQuote(const types::Quote& quote) {
                 continue;
             }
             if (order->status.time_in_force == types::TimeInForce::kFok) {
-                // Only a held one gets here (others are decided on
-                // placement or arrival).
+                // Only a held one, or one placed on a stale quote, gets
+                // here (others are decided on placement or arrival).
                 const auto c = Evaluate(*order, book, /*placing=*/true);
                 if (!c || c->quantity < order->Remaining()) {
                     Close(*order, OrderState::kExpired,
@@ -1677,6 +1680,30 @@ void PaperTradingVenue::OnQuote(const types::Quote& quote) {
 void PaperTradingVenue::SetDeferMatching(bool defer) {
     std::lock_guard lock(mMutex);
     mDeferMatching = defer;
+}
+
+void PaperTradingVenue::SetMaxQuoteAge(const types::Symbol& symbol,
+                                       std::chrono::milliseconds max_age) {
+    const types::Symbol norm = types::NormalizeSymbol(symbol).value_or(symbol);
+    std::lock_guard lock(mMutex);
+    mMaxQuoteAge[norm] = max_age;
+}
+
+bool PaperTradingVenue::QuoteStale(const types::Symbol& symbol,
+                                   types::Timestamp now) const {
+    const auto limit = mMaxQuoteAge.find(symbol);
+    const auto last = mQuoteTime.find(symbol);
+    // Open time is at most the time passed, which is cheaper to work out.
+    return limit != mMaxQuoteAge.end() && last != mQuoteTime.end() &&
+           now - last->second >= limit->second &&
+           mHours->OpenDuration(last->second, now) >= limit->second;
+}
+
+bool PaperTradingVenue::AwaitsQuote(const types::Symbol& symbol, Side side,
+                                    const types::Quote* quote,
+                                    types::Timestamp now) const {
+    return QuoteStale(symbol, now) ||
+           (quote && mMaxQuoteAge.contains(symbol) && !quote->PriceFor(side));
 }
 
 std::vector<Decimal> PaperTradingVenue::RestingPrices(
@@ -1773,9 +1800,10 @@ Result<PaperTradingVenue::Order> PaperTradingVenue::Build(
     const types::OrderRequest& request = prepared.request;
     Order order;
     order.post_only = request.post_only;
-    order.deferred = mDeferMatching &&
-                     request.time_in_force != types::TimeInForce::kIoc &&
-                     request.time_in_force != types::TimeInForce::kFok;
+    order.deferred =
+        AwaitsQuote(request.symbol, request.side, quote, now) ||
+        (mDeferMatching && request.time_in_force != types::TimeInForce::kIoc &&
+         request.time_in_force != types::TimeInForce::kFok);
     order.held = mDeferMatching && mOptions.deferred_fill_delay.count() > 0;
     order.info = prepared.info;
     order.base_asset = prepared.base_asset;
@@ -1809,8 +1837,7 @@ Result<PaperTradingVenue::Order> PaperTradingVenue::Build(
                                               Rounding::kUp)
                        : raw;
         }
-        const auto ref =
-            quote ? ReferencePrice(*quote, request.side) : std::nullopt;
+        const auto ref = quote ? quote->PriceFor(request.side) : std::nullopt;
         if (!ref) {
             return MakeError(ErrorCategory::kNotFound,
                              "no quote available yet for " + request.symbol);
@@ -1886,7 +1913,7 @@ bool PaperTradingVenue::WouldTake(const Order& order,
     if (!order.post_only || !limit || !quote) {
         return false;
     }
-    const auto ref = ReferencePrice(*quote, order.status.side);
+    const auto ref = quote->PriceFor(order.status.side);
     if (!ref) {
         return false;
     }
@@ -2064,8 +2091,9 @@ Result<types::OrderAcknowledgement> PaperTradingVenue::PlaceOrder(
     order.status.order_id = NextOrderId(order.status.symbol);
 
     // Fill-or-kill: all or nothing, decided before anything is booked (or,
-    // delayed, when it arrives).
-    if (!delayed && order.status.time_in_force == types::TimeInForce::kFok) {
+    // delayed, when it arrives; on a stale quote, at the next one).
+    if (!delayed && !order.deferred &&
+        order.status.time_in_force == types::TimeInForce::kFok) {
         const auto c =
             quote ? Evaluate(order, *quote, /*placing=*/true) : std::nullopt;
         if (!c || c->quantity < order.Remaining()) {

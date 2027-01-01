@@ -233,6 +233,17 @@ class PaperTradingVenue : public TradingVenue {
     // unless held by PaperOptions::deferred_fill_delay.
     // Thread-safe.
     void SetDeferMatching(bool defer);
+    // How long (of open market) `symbol`'s last quote is a price to fill at;
+    // without it, always. Past it, an order placed (or arriving, with
+    // order_latency) of any time in force waits for the next quote that has
+    // its side, and that quote replaces all of the last one: it may carry one
+    // side only, and the rest is from before the feed stopped. Between the
+    // two sides, a market order that must reserve money (a buy that covers no
+    // short, a short sale) is refused: it has no price yet. Runner::Run
+    // sets it to the risk gate's max_quote_age (a backtest's quotes come as
+    // its bars do). Thread-safe.
+    void SetMaxQuoteAge(const types::Symbol& symbol,
+                        std::chrono::milliseconds max_age);
 
     // Scopes generated order IDs to `runs.run_id` (`PAPER-<run_id>-O000001`) so
     // recorded paper runs do not overwrite each other's `run_orders` rows.
@@ -380,7 +391,8 @@ class PaperTradingVenue : public TradingVenue {
     void ProcessPending();
     // A delayed order reaching the book: the post-only and fill-or-kill
     // checks, then Enter().
-    void Arrive(Order& order);
+    // The order enters the market at `due`, when it was to arrive.
+    void Arrive(Order& order, types::Timestamp due);
     // Cancels now, or sends the cancel on its way (order_latency).
     void Cancel(Order& order);
     // Matches an order that has reached the book against it (`book`, or a
@@ -431,6 +443,14 @@ class PaperTradingVenue : public TradingVenue {
         types::Decimal taker;
     };
     FeeRates FeesAt(const types::Symbol& symbol, types::Timestamp now) const;
+    // Whether the last quote is too old to fill at (SetMaxQuoteAge). Requires
+    // mMutex.
+    bool QuoteStale(const types::Symbol& symbol, types::Timestamp now) const;
+    // Requires mMutex: whether an order on `side` waits for the next quote
+    // with a max quote age set: the last one is stale, or its side is still
+    // to come (after a gap the bid and the ask can come apart).
+    bool AwaitsQuote(const types::Symbol& symbol, types::Side side,
+                     const types::Quote* quote, types::Timestamp now) const;
     types::Decimal Reserve(const Order& order,
                            const types::Decimal& remaining) const;
     void Adjust(std::map<std::string, types::Decimal>& book,
@@ -445,6 +465,10 @@ class PaperTradingVenue : public TradingVenue {
     mutable std::mutex mMutex;
     std::mutex mDeliveryMutex;    // serializes cross-thread Deliver()
     bool mDeferMatching = false;  // under mMutex
+    // By normalized symbol, under mMutex: SetMaxQuoteAge's limits, and when
+    // the last quote of each symbol that has one came.
+    std::map<types::Symbol, std::chrono::milliseconds> mMaxQuoteAge;
+    std::map<types::Symbol, types::Timestamp> mQuoteTime;
     std::atomic<std::size_t> mUndeliveredNotices{0};
     std::map<std::string, Order>
         mOrders;  // by order id; ids sort in creation order

@@ -112,6 +112,12 @@ that cannot be read stops it from trading. On a saved paper account
 (`[paper] account`) the size comes from the account, an entry that filled just
 before a crash is taken up too, and the bars missed move the trail.
 
+**Missed bars.** Bars missed in a disconnect come late, all at once. They
+update the indicators and the trail. A signal from one of them is not traded
+if the time for the bar after it to close has already passed: it is logged as
+missed and uses up its session's trade. A trade still held from an
+earlier session is closed.
+
 The market must have sessions: on an always-open market (crypto) there is no
 noise area, and it logs an error and does not trade.
 

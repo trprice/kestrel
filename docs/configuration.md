@@ -205,7 +205,7 @@ omit one to leave it unchecked. Amounts are in the quote asset.
 | `max_drawdown` | fall from peak equity (realized + unrealized), measured at each order and each price (at most once a second; every 10 seconds in live mode, or 30 seconds on Kraken, where each measurement reads the venue's fills); then only position-reducing orders. Does not reset at midnight |
 | `max_drawdown_close` | the same fall, at which the gate halts, cancels every open order and closes every position at market; trading stays halted until the next run, and what is still held is closed again each minute while the fall stands. Set it above `max_drawdown`, or alone |
 | `max_loss_per_position` | one position's unrealized loss from its average cost, measured the same way; the gate cancels that symbol's orders, closes the position at market, and refuses new positions in the symbol for the rest of the UTC day. A backstop for the strategy's own stop |
-| `max_quote_age_ms` | refuse new positions in a symbol whose quotes have stopped this long while its market is open, until they return (checked every 10 s; strategies that take quotes) |
+| `max_quote_age_ms` | refuse new positions in a symbol whose quotes have stopped this long while its market is open, or have had no bid or no ask for this long, until there are both again (a last trade stands in for a missing one, except on IBKR, whose quotes say when a side is empty) (checked every 10 s; for strategies on bars alone too). In paper mode a closing order, which is still allowed, waits for the next quote with its side instead of filling at the last one, whatever its time in force. Unset, or for a shorter gap, the last quote stands |
 
 `[risk.<strategy>]` lays keys over `[risk]` for that strategy only (a section
 naming an unknown strategy is an error). With `[[strategies]]` the section
@@ -243,8 +243,11 @@ for the gate even when the strategy takes only bars, so a loss limit follows
 the market between a bar strategy's closes. The strategy does not see those
 quotes; on a market that closes, the gate takes them only in the hours the
 strategy's bars cover (regular, or extended when configured), so with the
-regular session alone a pre-market print does not pause or halt it. `run` does not start if the subscription is
-refused, but a stream that goes quiet is not warned of. A backtest of a bar
+regular session alone a pre-market print does not pause or halt it. `run` does not
+start if the subscription is refused, and logs an error when no symbol has had
+a quote for 5 minutes of regular open market time. One symbol's quotes going
+quiet are warned of only with `max_quote_age_ms`, which pauses entries too (not
+in a backtest). A backtest of a bar
 strategy has no quotes: there the gate sees each bar's close only, so a limit
 acts up to a bar later than it would in `run`.
 

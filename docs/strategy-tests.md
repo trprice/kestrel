@@ -113,8 +113,43 @@ tested cost, with a line at which the run stops early.
     settings are the same, but for a saved account (`[paper] account`), so
     that a restart goes on with the account and an open trade
     ([running.md](running.md#paper-runs-that-survive-a-restart)). Its first
-    session is Dec 30. A later start on the same account is part of this
+    session was to be Dec 30. A later start on the same account is part of this
     run, though it gets a run number of its own.
+  - **No data from Dec 29 2026, 23:45 UTC, to Dec 31, 17:10 UTC.** IB
+    Gateway restarted itself and its automatic login was refused. The run
+    missed all of the Dec 30 session and Dec 31's up to 12:10 New York, and
+    could not enter for the rest of that day: a late bar from the end of
+    Dec 30's session was taken for the end of Dec 31's (fixed too). Neither
+    session is one the run traded: the comparison with the backtest leaves
+    both out.
+  - **One trade is not the rule's** (Dec 31, 17:10:52 UTC): short at
+    27,989.25, covered at 27,990.50 within the second, −1.50 points with
+    fees. When the data came back, Kestrel took the missed Dec 30 session's
+    signal as if it were new and filled it at the last quote it had, from
+    Dec 29; the market was near 27,364. It is a fault of Kestrel, not a
+    difference in the rule. So it is reported here and left out of the
+    trade count, the matching, the cost, the R and the dollar result (it
+    lost $30). The account and the database keep it. This was decided on
+    Dec 31 2026, when it was the run's only trade.
+  - **The fix:** a signal whose next bar has closed is not traded and is
+    logged as missed, `max_quote_age_ms` now covers this strategy too, and
+    an exit waits for a new quote. A signal missed this way in a session
+    the run does trade counts as a difference in the matching. The run's
+    recorded P&L also counted the cover as a new long; its rows from Dec 31
+    were corrected.
+  - **Run 89** (Dec 31 2026, 20:01 UTC, to Jan 1 2027, 09:05 UTC) went on
+    with run 88's account, which was flat, on a build with that fix, made
+    before a second review of it. It was started after Dec 31's last entry
+    time and stopped on a market holiday, so it covered no session and
+    placed no order.
+  - **Run 90** (from Jan 1 2027, 09:05 UTC) goes on with the same account,
+    still flat, and the same settings, on a build with what that review
+    added: it handles a first quote with one side only, does not take a
+    missed bar's close for the current price, does not fill at the last
+    trade when IBKR says a side is empty, and asks for quotes and bars
+    again when the gateway's own link to IBKR comes back (error 1102). Its
+    build was made just before its code was committed, unchanged. Its first
+    session is Jan 4 2027.
 
 ## Pre-registered tests
 
@@ -6654,7 +6689,7 @@ data at a 2 bps taker fee and 5 bps of slippage unless a run says
 otherwise. Each records its fills and P&L to the database (`runs`,
 `fills`, `pnl_snapshots`), and `kestrel_app report` gives a line for each.
 
-**Running now** (Dec 29 2026):
+**Running now** (Jan 1 2027):
 
 | Runs | Strategy | Account | Continues | Judged against |
 |---|---|---|---|---|
@@ -6662,7 +6697,7 @@ otherwise. Each records its fills and P&L to the database (`runs`,
 | 83 | `breakout` BTC/USDT, long-only 20/10 Turtle | 100 USDT | 79 | holding BTC |
 | 84 | `breakout` BTC/USDT, 10-day high, sold after a day | 100 USDT | 80 | holding BTC |
 | 85 | `trend_ensemble`, the paper's defaults, the same 11 coins against USD on **Kraken**, at 40 bps maker, 80 taker and 5 bps of slippage | 1,000 USD | 81 | run 82, and BTC and cash as for it |
-| 88 | `noise_breakout` on NQ, IBKR's paper account and data | one NQ contract | 87 | its plan, under [Upcoming tests](#noise_breakout-on-nq-a-paper-run-on-ibkrs-data-planned-dec-19-2026) |
+| 90 | `noise_breakout` on NQ, IBKR's paper account and data | one NQ contract | 89 | its plan, under [Upcoming tests](#noise_breakout-on-nq-a-paper-run-on-ibkrs-data-planned-dec-19-2026) |
 
 Runs 82–85 started at 17:55 UTC on Dec 23 2026, with the same build and
 settings as the runs they continue (commit 0bfb1bc plus the dated paper
@@ -6671,7 +6706,7 @@ Runs 82–84 pay 2 bps taker until 12:00 UTC on Jan 15 2027, then
 [Binance.US's new
 fees](https://support.binance.us/en/articles/19013181-updates-to-advanced-spot-trading-fees-effective-january-15-2027)
 at its lowest volume tier: maker and taker 1.5 and 2.5 bps on BTC, 25 and 40
-on ETH, SOL, BNB and XRP, 50 and 90 on the rest. Runs 86–88 are recorded
+on ETH, SOL, BNB and XRP, 50 and 90 on the rest. Runs 86–90 are recorded
 under their plan.
 
 **Runs 78–81 ended about 05:27 UTC on Dec 23 2026**, when the machine

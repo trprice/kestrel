@@ -49,7 +49,8 @@ max_orders_per_day     = 100       # an entry, its stop, a new stop each time
                                    # the trail moves (up to one a bar), and the
                                    # exit; stops still pass past the limit, by
                                    # a slower path
-max_quote_age_ms       = 120000    # no entry while IBKR's quotes have stopped
+max_quote_age_ms       = 120000    # no entry without a recent bid and ask;
+                                   # an exit waits for a new quote
 
 [recording]
 enabled = true                 # fills and P&L in [database]

@@ -75,6 +75,10 @@ class FakeContext : public strategy::Context {
     std::shared_ptr<const types::MarketHours> Hours() const override {
         return hours;
     }
+    std::optional<types::MarketHours::Session> CurrentOrNextSession()
+        const override {
+        return trading_hours ? trading_hours->CurrentOrNext(now) : std::nullopt;
+    }
     std::string Contract(const types::Symbol&) const override {
         return contract;
     }
@@ -110,6 +114,8 @@ class FakeContext : public strategy::Context {
 
     RecordingVenue venue;
     std::shared_ptr<const types::MarketHours> hours;
+    // When the venue trades, extended hours included.
+    std::shared_ptr<const types::MarketHours> trading_hours;
     std::vector<types::Bar> bars;
     types::Timestamp now;
     bool market_open = true;
@@ -444,6 +450,112 @@ TEST(NoiseBreakoutTest, OneTradeASession) {
     Feed(strategy, context, 15, 9, 40, "102", "103", "101.5");
     Feed(strategy, context, 15, 9, 45, "108", "108.5", "98.5");
     EXPECT_EQ(context.venue.orders.size(), orders);
+}
+
+// Hands the strategy a bar missed in a disconnect: it closed long before
+// `now`.
+void FeedLate(NoiseBreakout& strategy, FakeContext& context,
+              types::Timestamp now, int day, int hour, int minute,
+              const char* close, const char* high, const char* low) {
+    const types::Bar bar = context.Add(day, hour, minute, close, high, low);
+    context.now = now;
+    strategy.OnBar(context, "QQQ", Timeframe::kM5, bar);
+}
+
+types::Timestamp NewYork(int day, int hour, int minute) {
+    using namespace std::chrono;
+    return types::Timestamp(sys_days{year{2026} / December / day} +
+                            hours(hour + 5) + minutes(minute));
+}
+
+TEST(NoiseBreakoutTest, ASignalWhoseNextBarHasClosedIsMissed) {
+    // The signal bar ends at 09:40, the one after it at 09:45.
+    for (const bool late : {false, true}) {
+        FakeContext context;
+        MemoryState state;
+        context.state = &state;
+        NoiseBreakout strategy(Params());
+        strategy.OnStart(context);
+        FlatDayThenOpen(strategy, context);
+        const auto now = NewYork(15, 9, 45);
+        FeedLate(strategy, context, late ? now : now - std::chrono::seconds(1),
+                 15, 9, 35, "103", "103.5", "99.5");
+        ASSERT_EQ(context.venue.orders.size(), late ? 0u : 1u);
+        if (!late) {
+            continue;
+        }
+        // It used up the session's trade: a later breakout is not taken.
+        EXPECT_NE(state.values["noise_breakout/QQQ"].find(std::to_string(
+                      types::ToEpochSeconds(NewYork(15, 9, 30)))),
+                  std::string::npos);
+        Feed(strategy, context, 15, 9, 40, "106", "106.5", "102.5");
+        EXPECT_TRUE(context.venue.orders.empty());
+    }
+}
+
+// The NQ paper run of Dec 30 2026: the data was gone for a session, came back
+// during the next, and the missed session's signal was traded there, its
+// closing bars then blocking the new session's own entry.
+TEST(NoiseBreakoutTest, AMissedSessionsBarsNeitherTradeNorEndTheNextSession) {
+    FakeContext context;
+    NoiseBreakout strategy(Params());
+    strategy.OnStart(context);
+    FlatDayThenOpen(strategy, context);
+    context.now = NewYork(16, 9, 30);
+    strategy.OnSessionOpen(context);
+    const auto back = NewYork(16, 9, 36);
+    // Tuesday's bars: a breakout at 11:00, then flat to the close.
+    for (int k = 1; k < 78; ++k) {
+        const int minutes = 30 + 5 * k;
+        const bool before = k < 18;
+        const bool signal = k == 18;
+        FeedLate(strategy, context, back, 15, 9 + minutes / 60, minutes % 60,
+                 before ? "100" : "103", before ? "100.5" : "103.5",
+                 before || signal ? "99.5" : "102.5");
+    }
+    FeedLate(strategy, context, back, 16, 9, 30, "103", "103.5", "102.5");
+    EXPECT_TRUE(context.venue.orders.empty());
+    // Wednesday's own breakout, as it closes.
+    Feed(strategy, context, 16, 9, 35, "106", "106.5", "102.5");
+    ASSERT_EQ(context.venue.orders.size(), 1u);
+    EXPECT_EQ(context.venue.orders[0].side, Side::kBuy);
+}
+
+// With extended hours the session opens, and OnSessionOpen comes, before the
+// regular open: a bar of the day before that comes in between must not end it.
+TEST(NoiseBreakoutTest, AMissedCloseInThePreMarketDoesNotEndTheDay) {
+    FakeContext context;
+    context.trading_hours = std::make_shared<types::MarketHours>(
+        std::make_shared<types::UsEquityCalendar>(), true);
+    NoiseBreakout strategy(Params());
+    strategy.OnStart(context);
+    FlatDayThenOpen(strategy, context);
+    context.now = NewYork(16, 8, 0);
+    strategy.OnSessionOpen(context);
+    for (int k = 1; k < 78; ++k) {
+        const int minutes = 30 + 5 * k;
+        FeedLate(strategy, context, NewYork(16, 8, 30), 15, 9 + minutes / 60,
+                 minutes % 60, "100", "100.5", "99.5");
+    }
+    Feed(strategy, context, 16, 9, 30, "100", "100.5", "99.5");
+    Feed(strategy, context, 16, 9, 35, "103", "103.5", "99.5");
+    EXPECT_EQ(context.venue.orders.size(), 1u);
+}
+
+TEST(NoiseBreakoutTest, AMissedBarClosesATradeHeldIntoALaterSession) {
+    FakeContext context;
+    NoiseBreakout strategy(Params());
+    strategy.OnStart(context);
+    FlatDayThenOpen(strategy, context);
+    Feed(strategy, context, 15, 9, 35, "103", "103.5", "99.5");
+    strategy.OnFill(context, FillOf(Side::kBuy, "103", "10", "order-1"));
+    ASSERT_EQ(context.venue.orders.size(), 2u);  // the entry and its stop
+    // The next bar arrives a day late: closed, not trailed.
+    FeedLate(strategy, context, NewYork(16, 10, 0), 15, 9, 40, "106", "106.5",
+             "102.5");
+    ASSERT_EQ(context.venue.orders.size(), 3u);
+    EXPECT_EQ(context.venue.orders[2].side, Side::kSell);
+    EXPECT_EQ(context.venue.orders[2].type, OrderType::kMarket);
 }
 
 TEST(NoiseBreakoutTest, NoSignalBarEndsAfterTheWindow) {

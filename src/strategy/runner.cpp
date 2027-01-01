@@ -3880,7 +3880,7 @@ void Runner::InitVenuesAndSlots(
                                                           mClientTag4));
             }
             slot.recorder = std::make_shared<RunRecorder>(
-                slot.trade_log, mOptions.pnl_interval, slot.log);
+                slot.trade_log, mOptions.pnl_interval, slot.log, allow_short);
             slot.recorder->SetDefaultQuoteAsset(mDefaultQuoteAsset);
             slot.recorder->SetPriceLookup(
                 [fee_prices](const types::Symbol& symbol) {
@@ -4411,6 +4411,11 @@ types::Result<void> Runner::Begin() {
     mSeriesWindow.clear();
     mLateBars.clear();
     mLastQuote.clear();
+    mQuotedAt.clear();
+    {
+        std::lock_guard lock(mMutex);
+        mQuoteArrivals.clear();
+    }
     mStaleQuotes.clear();
     mGateStale.clear();
     mState.reset();
@@ -4579,9 +4584,18 @@ types::Result<void> Runner::Begin() {
 
         if (slot.needs.quotes) {
             mStrategyQuotes = true;
-            const types::Timestamp now = mClock();
-            for (const auto& symbol : slot.symbols) {
-                mLastQuote[symbol] = now;
+        }
+        // A strategy on bars alone still trades at the quotes: with
+        // max_quote_age they are watched for it too.
+        const types::Timestamp watched_from = mClock();
+        for (const auto& symbol : slot.norm_symbols) {
+            const auto max_age =
+                mGate ? mGate->MaxQuoteAgeFor(symbol) : std::nullopt;
+            if (slot.needs.quotes || max_age) {
+                const QuoteTimes times{watched_from, watched_from};
+                mLastQuote[symbol] = times;
+                std::lock_guard lock(mMutex);
+                mQuoteArrivals[symbol] = QuoteArrival{times, max_age};
             }
         }
 
@@ -4725,6 +4739,7 @@ types::Result<void> Runner::Begin() {
                 if (const auto price = QuotePrice(quote)) {
                     NoteLastPrice(quote.symbol, *price);
                 }
+                NoteQuoteArrival(quote);
                 if (mPaper) {
                     mPaper->OnQuote(quote);
                 }
@@ -5152,29 +5167,36 @@ void Runner::CheckSession(types::Timestamp now) {
     }
 }
 
-void Runner::NoteQuote(const types::Symbol& symbol, types::Timestamp now) {
-    auto it = mLastQuote.find(symbol);
-    if (it == mLastQuote.end()) {
-        const types::Symbol norm =
-            types::NormalizeSymbol(symbol).value_or(symbol);
-        it = mLastQuote.find(norm);
-        if (it == mLastQuote.end()) {
+void Runner::NoteQuoteArrival(const types::Quote& quote) {
+    const types::Timestamp now = mClock();
+    std::lock_guard lock(mMutex);
+    auto it = mQuoteArrivals.find(quote.symbol);
+    if (it == mQuoteArrivals.end()) {
+        it = mQuoteArrivals.find(
+            types::NormalizeSymbol(quote.symbol).value_or(quote.symbol));
+        if (it == mQuoteArrivals.end()) {
             return;
         }
     }
-    const auto* slot = FindSlot(it->first);
-    const LogContext& log = (mMultiSlot && slot) ? slot->log : mLog;
-    if (mGateStale.erase(it->first) > 0) {
-        mGate->SetQuotesStale(it->first, false);
-        log.Info("quotes for {} again; entries allowed", it->first);
+    QuoteArrival& arrival = it->second;
+    // Open time is at most the time passed, which is cheaper to work out.
+    if (arrival.max_age && now - arrival.times.seen >= *arrival.max_age &&
+        mHours->OpenDuration(arrival.times.seen, now) >= *arrival.max_age) {
+        arrival.buy = arrival.sell = false;
     }
-    if (mStaleQuotes.erase(it->first) > 0) {
-        log.Info("quotes for {} again, after {} s of open market", it->first,
-                 std::chrono::duration_cast<std::chrono::seconds>(
-                     mHours->OpenDuration(it->second, now))
-                     .count());
+    const auto priced = [&quote](types::Side side) {
+        const auto price = quote.PriceFor(side);
+        return price && price->Sign() > 0;
+    };
+    // A side missing from the whole book is gone; from a partial update, only
+    // unchanged.
+    const bool whole = quote.full_book;
+    arrival.buy = priced(types::Side::kBuy) || (arrival.buy && !whole);
+    arrival.sell = priced(types::Side::kSell) || (arrival.sell && !whole);
+    arrival.times.seen = now;
+    if (arrival.buy && arrival.sell) {
+        arrival.times.usable = now;
     }
-    it->second = now;
 }
 
 void Runner::NoteQuoteClockSkew(const QuoteEvent& event) {
@@ -5348,32 +5370,89 @@ void Runner::CheckQuoteFeeds(types::Timestamp now) {
     // The gate's limits: a venue passed in already gated has no
     // mOptions.risk.
     const bool any_pause = mGate && mGate->HasMaxQuoteAge();
-    if (mLastQuote.empty() || (!warn && !any_pause) || !mHours->IsOpen(now)) {
+    const auto log_for = [this](const types::Symbol& symbol) -> const auto& {
+        const auto* slot = mMultiSlot ? FindSlot(symbol) : nullptr;
+        return slot ? slot->log : mLog;
+    };
+    const auto seconds = [](types::Timestamp::duration d) {
+        return std::chrono::duration_cast<std::chrono::seconds>(d).count();
+    };
+    // The quotes that came since the last check, whatever the market's hours.
+    // This runs before every event, so what ends a gap is only noted under
+    // the lock, and the calendar is asked only when a limit may have passed.
+    struct Back {
+        types::Symbol symbol;
+        QuoteTimes before;
+        QuoteTimes now;
+    };
+    std::vector<Back> back;
+    {
+        std::lock_guard lock(mMutex);
+        for (auto& [symbol, last] : mLastQuote) {
+            const QuoteTimes arrived = mQuoteArrivals.at(symbol).times;
+            if ((arrived.usable > last.usable && mGateStale.contains(symbol)) ||
+                (arrived.seen > last.seen && mStaleQuotes.contains(symbol))) {
+                back.push_back({symbol, last, arrived});
+            }
+            last = arrived;
+        }
+    }
+    for (const auto& [symbol, before, arrived] : back) {
+        const LogContext& log = log_for(symbol);
+        if (arrived.usable > before.usable && mGateStale.erase(symbol) > 0) {
+            mGate->SetQuotesStale(symbol, false);
+            log.Info("quotes for {} again; entries allowed", symbol);
+        }
+        if (arrived.seen > before.seen && mStaleQuotes.erase(symbol) > 0) {
+            log.Info("quotes for {} again, after {} s of open market", symbol,
+                     seconds(mHours->OpenDuration(before.seen, arrived.seen)));
+        }
+    }
+    if (!warn && !any_pause) {
         return;
     }
-    // Only open time counts: quiet from the close to the open is normal.
-    for (const auto& [symbol, last] : mLastQuote) {
-        const auto quiet = mHours->OpenDuration(last, now);
-        const auto pause = mGate ? mGate->MaxQuoteAgeFor(symbol) : std::nullopt;
-        const auto* slot = FindSlot(symbol);
-        const LogContext& log = (mMultiSlot && slot) ? slot->log : mLog;
-        if (pause && quiet >= *pause && mGateStale.insert(symbol).second) {
-            mGate->SetQuotesStale(symbol, true);
-            log.Warn(
-                "no quote for {} for {} s of open market; the risk gate "
-                "refuses new positions in it until quotes return",
-                symbol,
-                std::chrono::duration_cast<std::chrono::seconds>(quiet)
-                    .count());
+    // Only open time counts: quiet from the close to the open is normal. It
+    // is at most the time passed, which is cheaper to work out.
+    const auto open_for = [&](types::Timestamp since,
+                              std::chrono::milliseconds limit)
+        -> std::optional<types::Timestamp::duration> {
+        if (now - since < limit || !mHours->IsOpen(now)) {
+            return std::nullopt;
         }
-        if (warn && quiet >= mOptions.stale_quote_warning &&
-            mStaleQuotes.insert(symbol).second) {
-            log.Warn(
-                "no quote for {} for {} s of open market; the feed may be "
-                "stale",
-                symbol,
-                std::chrono::duration_cast<std::chrono::seconds>(quiet)
-                    .count());
+        const auto open = mHours->OpenDuration(since, now);
+        return open >= limit ? std::optional(open) : std::nullopt;
+    };
+    for (const auto& [symbol, last] : mLastQuote) {
+        if (any_pause && !mGateStale.contains(symbol)) {
+            const auto pause = mGate->MaxQuoteAgeFor(symbol);
+            const auto unusable =
+                pause ? open_for(last.usable, *pause) : std::nullopt;
+            if (unusable) {
+                mGateStale.insert(symbol);
+                mGate->SetQuotesStale(symbol, true);
+                log_for(symbol).Warn(
+                    "no {} for {} for {} s of open market; the risk gate "
+                    "refuses new positions in it until quotes return",
+                    last.seen > last.usable ? "quote with both a bid and an ask"
+                                            : "quote",
+                    symbol, seconds(*unusable));
+            }
+        }
+        if (warn && !mStaleQuotes.contains(symbol)) {
+            const auto quiet =
+                open_for(last.seen, mOptions.stale_quote_warning);
+            if (!quiet) {
+                continue;
+            }
+            // For a strategy that takes quotes; max_quote_age says the rest.
+            const auto* slot = FindSlot(symbol);
+            if (slot ? slot->needs.quotes : mStrategyQuotes) {
+                mStaleQuotes.insert(symbol);
+                log_for(symbol).Warn(
+                    "no quote for {} for {} s of open market; the feed may be "
+                    "stale",
+                    symbol, seconds(*quiet));
+            }
         }
     }
 }
@@ -5895,6 +5974,14 @@ types::Result<void> Runner::Run() {
     if (mQuoteFeed) {
         mQuoteFeed->Start(mClock());
     }
+    if (mPaper) {
+        std::lock_guard lock(mMutex);
+        for (const auto& [symbol, arrival] : mQuoteArrivals) {
+            if (arrival.max_age) {
+                mPaper->SetMaxQuoteAge(symbol, *arrival.max_age);
+            }
+        }
+    }
     mWatchingStreams = true;
     mNextBarDue = NextBarDue();
     if (mReconcileHoldings) {
@@ -6266,8 +6353,13 @@ bool Runner::Handle(const Event& event) {
     } else if (const auto* polled = std::get_if<PolledEvent>(&event)) {
         DeliverPolled(*polled);
     } else if (const auto* quote = std::get_if<QuoteEvent>(&event)) {
-        NoteQuote(quote->quote.symbol, mClock());
         NoteQuoteClockSkew(*quote);
+        if (mHours->IsOpen(mClock()) && QuotePrice(quote->quote)) {
+            mQuotedAt[quote->quote.symbol] =
+                quote->quote.received_time > types::Timestamp{}
+                    ? quote->quote.received_time
+                    : mClock();
+        }
         auto* slot = FindSlot(quote->quote.symbol);
         if (auto price = QuotePrice(quote->quote)) {
             NoteLastPrice(quote->quote.symbol, *price);
@@ -6857,7 +6949,7 @@ void Runner::HandleBar(const BarEvent& event) {
                     if (mOptions.fail_on_hook_exception && mHookError) {
                         return;
                     }
-                    DeliverBar(event.symbol, event.timeframe, bar);
+                    DeliverBar(event.symbol, event.timeframe, bar, false);
                 }
             } else {
                 mLog.Warn("could not backfill {} {} bars: {}", event.symbol,
@@ -6869,11 +6961,11 @@ void Runner::HandleBar(const BarEvent& event) {
     if (mOptions.fail_on_hook_exception && mHookError) {
         return;
     }
-    DeliverBar(event.symbol, event.timeframe, event.bar);
+    DeliverBar(event.symbol, event.timeframe, event.bar, true);
 }
 
 void Runner::DeliverBar(const types::Symbol& symbol, types::Timeframe timeframe,
-                        const types::Bar& bar) {
+                        const types::Bar& bar, bool newest) {
     auto& window = mBars[{symbol, timeframe}];
     if (!window.empty() && bar.open_time <= window.back().open_time) {
         return;
@@ -6897,13 +6989,22 @@ void Runner::DeliverBar(const types::Symbol& symbol, types::Timeframe timeframe,
             mNextBarDue = NextBarDue();
         }
     }
-    NoteLastPrice(symbol, bar.close);
-    if (mGate) {
-        mGate->NoteReferencePrice(symbol, bar.close);
-    }
+    // A bar missed in a disconnect comes late: its close must not stand in
+    // for the market's price now, which a loss limit would act on.
+    const auto closed = BarCloseTime(bar, timeframe);
+    const auto quoted = mQuotedAt.find(symbol);
+    const bool current =
+        newest && (!step || mClock() < closed + *step) &&
+        (quoted == mQuotedAt.end() || quoted->second <= closed);
     auto* slot = FindSlot(symbol);
-    if (slot && slot->recorder) {
-        slot->recorder->NotePrice(symbol, bar.close);
+    if (current) {
+        NoteLastPrice(symbol, bar.close);
+        if (mGate) {
+            mGate->NoteReferencePrice(symbol, bar.close);
+        }
+        if (slot && slot->recorder) {
+            slot->recorder->NotePrice(symbol, bar.close);
+        }
     }
     if (slot && !slot->faulted &&
         (!mMultiSlot ||

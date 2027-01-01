@@ -592,8 +592,11 @@ class Runner : private Context {
     void HandleBar(const BarEvent& event);
     // Records the bar in its window and hands it to the strategy; ignores
     // bars at or before the newest one already seen (reconnect duplicates).
+    // `newest`: false for a backfilled bar that a later one follows. The
+    // close of such a bar, or of one that comes after the next has closed
+    // too, or after a later quote, is no current price.
     void DeliverBar(const types::Symbol& symbol, types::Timeframe timeframe,
-                    const types::Bar& bar);
+                    const types::Bar& bar, bool newest);
     // The poll's venue calls. Thread-safe, so the poller thread can make
     // them: they read the published fill cursor and the order tracker, and
     // touch nothing else of the runner's.
@@ -642,11 +645,14 @@ class Runner : private Context {
     void CheckTimer(types::Timestamp now);
     // Adopts a restriction the calendar learned of since mSession was read.
     void RefreshSession(types::Timestamp now);
-    // Logs the quote streams that have gone quiet while the market is open
-    // (options.stale_quote_warning). Run() thread only.
+    // Takes in the quotes that have arrived, and logs the quote streams that
+    // have gone quiet while the market is open (options.stale_quote_warning)
+    // and pauses entries in them (max_quote_age). Run() thread only.
     void CheckQuoteFeeds(types::Timestamp now);
-    // A quote arrived for `symbol` at `now`.
-    void NoteQuote(const types::Symbol& symbol, types::Timestamp now);
+    // Records a watched symbol's quote in mQuoteArrivals. Called on the quote
+    // stream's thread before the paper venue sees the quote, so a fill it
+    // causes is never handled before the quote itself is counted.
+    void NoteQuoteArrival(const types::Quote& quote);
     void NoteQuoteClockSkew(const QuoteEvent& event);
     void NoteExecutionClockSkew(const types::Fill& fill,
                                 types::Timestamp received);
@@ -725,9 +731,28 @@ class Runner : private Context {
     // OnQuote is not called.
     bool mStrategyQuotes = false;
     // The stale-quote check (Run() thread only): when each quoted symbol's
-    // last quote came (or the run began), and which are reported stale. Only
-    // for a strategy that takes quotes.
-    std::map<types::Symbol, types::Timestamp> mLastQuote;
+    // last quote came (or the run began), and which are reported stale. For
+    // a strategy that takes quotes, or a symbol with a max_quote_age.
+    struct QuoteTimes {
+        types::Timestamp seen;
+        // The last by which both a buy and a sell had a price: feeds send the
+        // bid and the ask apart, and after a gap one side is not enough.
+        types::Timestamp usable;
+    };
+    std::map<types::Symbol, QuoteTimes> mLastQuote;
+    // The same as the quote thread notes it, under mMutex; its symbols are
+    // fixed by Begin().
+    struct QuoteArrival {
+        QuoteTimes times;
+        std::optional<std::chrono::milliseconds> max_age;
+        // Whether there is a price to buy at, and one to sell at: it has
+        // come since the last gap, and no whole book since was without it.
+        bool buy = false;
+        bool sell = false;
+    };
+    std::map<types::Symbol, QuoteArrival> mQuoteArrivals;
+    // When the last quote taken while the market was open came.
+    std::map<types::Symbol, types::Timestamp> mQuotedAt;
     std::set<types::Symbol> mStaleQuotes;
     // Those the risk gate has been told are stale (RiskLimits::max_quote_age).
     std::set<types::Symbol> mGateStale;

@@ -44,6 +44,11 @@ void Quote::MergeFrom(const Quote& update) {
     }
 }
 
+std::optional<Decimal> Quote::PriceFor(Side side) const {
+    const auto& touch = side == Side::kBuy ? ask : bid;
+    return touch || full_book ? touch : last;
+}
+
 std::optional<SymbolInfo::Dust> SymbolInfo::CheckDust(
     const Decimal& quantity, std::optional<Decimal> price) const {
     if (quantity.Sign() <= 0) {

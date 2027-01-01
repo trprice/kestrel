@@ -285,6 +285,211 @@ TEST(PaperMarket, DeferredMatchingWaitsForTheNextQuote) {
     EXPECT_EQ((*fills)[1].price, D("50100.0"));  // the next quote's ask
 }
 
+TEST(PaperMarket, AnOrderOnAStaleQuoteFillsAtTheNextOne) {
+    for (const auto tif : {types::TimeInForce::kGtc, types::TimeInForce::kIoc,
+                           types::TimeInForce::kFok}) {
+        Fixture f;
+        f.options.slippage = D("0");
+        auto venue = f.Make();
+        auto buy = Order(Side::kBuy, OrderType::kMarket, "0.01");
+        buy.time_in_force = tif;
+        venue->SetMaxQuoteAge("btc/usd", std::chrono::seconds(60));
+        venue->OnQuote(Q("49990.0", "50000.0"));
+        f.clock_seconds += 59;
+        auto ack = venue->PlaceOrder(buy);
+        ASSERT_OK(ack);
+        EXPECT_EQ(ack->state, OrderState::kFilled);
+
+        f.clock_seconds += 1;
+        ack = venue->PlaceOrder(buy);
+        ASSERT_OK(ack);
+        EXPECT_TRUE(types::IsActive(ack->state));
+        venue->OnQuote(Q("48990.0", "49000.0"));
+        auto fills = venue->GetFills(types::FromEpochSeconds(0));
+        ASSERT_OK(fills);
+        ASSERT_EQ(fills->size(), 2u);
+        EXPECT_EQ((*fills)[1].price, D("49000.0"));
+        // That quote ended it.
+        ack = venue->PlaceOrder(buy);
+        ASSERT_OK(ack);
+        EXPECT_EQ(ack->state, OrderState::kFilled);
+    }
+}
+
+TEST(PaperMarket, AnOrderBetweenTheSidesOfTheFirstQuoteWaitsForItsOwn) {
+    for (const auto tif : {types::TimeInForce::kGtc, types::TimeInForce::kIoc,
+                           types::TimeInForce::kFok}) {
+        Fixture f;
+        f.options.slippage = D("0");
+        f.options.initial_balances = {{"BTC", D("1")}};
+        auto venue = f.Make();
+        venue->SetMaxQuoteAge("BTC/USD", std::chrono::seconds(60));
+        venue->OnQuote(Q("49990.0", "50000.0"));
+        f.clock_seconds += 60;
+        auto ask_only = Q("48990.0", "49000.0");
+        ask_only.bid.reset();
+        ask_only.bid_size.reset();
+        venue->OnQuote(ask_only);
+        auto sell = Order(Side::kSell, OrderType::kLimit, "0.01");
+        sell.limit_price = D("48000.0");
+        sell.time_in_force = tif;
+        const auto ack = venue->PlaceOrder(sell);
+        ASSERT_OK(ack);
+        EXPECT_TRUE(types::IsActive(ack->state));
+        venue->OnQuote(Q("48990.0", "49000.0"));
+        const auto fills = venue->GetFills(types::FromEpochSeconds(0));
+        ASSERT_OK(fills);
+        ASSERT_EQ(fills->size(), 1u);
+        EXPECT_EQ((*fills)[0].price, D("48990.0"));
+        EXPECT_EQ((*fills)[0].liquidity, types::Liquidity::kTaker);
+    }
+}
+
+// With latency, the quote's age when the order arrives counts.
+TEST(PaperMarket, AnOrderArrivingOnAStaleQuoteFillsAtTheNextOne) {
+    Fixture f;
+    f.options.slippage = D("0");
+    f.options.order_latency = std::chrono::seconds(5);
+    auto venue = f.Make();
+    venue->SetMaxQuoteAge("BTC/USD", std::chrono::seconds(60));
+    venue->OnQuote(Q("49990.0", "50000.0"));
+    f.clock_seconds += 57;
+    ASSERT_OK(venue->PlaceOrder(Order(Side::kBuy, OrderType::kMarket, "0.01")));
+    f.clock_seconds += 60;
+    venue->OnQuote(Q("48990.0", "49000.0"));
+    const auto fills = venue->GetFills(types::FromEpochSeconds(0));
+    ASSERT_OK(fills);
+    ASSERT_EQ(fills->size(), 1u);
+    EXPECT_EQ((*fills)[0].price, D("49000.0"));
+}
+
+// The quote it finds on arrival ended a gap, with the other side only.
+TEST(PaperMarket, AnOrderArrivingBetweenTheSidesWaitsForItsOwn) {
+    Fixture f;
+    f.options.slippage = D("0");
+    f.options.order_latency = std::chrono::seconds(5);
+    auto venue = f.Make();
+    venue->SetMaxQuoteAge("BTC/USD", std::chrono::seconds(60));
+    venue->OnQuote(Q("49990.0", "50000.0"));
+    f.clock_seconds += 57;
+    auto fok = Order(Side::kBuy, OrderType::kLimit, "0.01", "49500.0");
+    fok.time_in_force = types::TimeInForce::kFok;
+    const auto ack = venue->PlaceOrder(fok);
+    ASSERT_OK(ack);
+    f.clock_seconds += 4;
+    auto bid_only = Q("48990.0", "49000.0");
+    bid_only.ask.reset();
+    bid_only.ask_size.reset();
+    venue->OnQuote(bid_only);
+    f.clock_seconds += 2;
+    auto now = venue->GetOrder("BTC/USD", ack->order_id);
+    ASSERT_OK(now);
+    EXPECT_TRUE(types::IsActive(now->state));
+    venue->OnQuote(Q("48990.0", "49000.0"));
+    now = venue->GetOrder("BTC/USD", ack->order_id);
+    ASSERT_OK(now);
+    EXPECT_EQ(now->state, OrderState::kFilled);
+}
+
+// A side missing from the whole book is empty: nothing trades there, least of
+// all at the last trade, which may be from before an outage or a halt.
+TEST(PaperMarket, AnEmptySideOfTheBookIsNotTheLastTrade) {
+    Fixture f;
+    f.options.slippage = D("0");
+    auto venue = f.Make();
+    auto both = Q("49990.0", "50000.0");
+    both.last = D("51000.0");
+    venue->OnQuote(both);
+    auto stop = Order(Side::kBuy, OrderType::kStop, "0.01");
+    stop.stop_price = D("50500.0");
+    const auto ack = venue->PlaceOrder(stop);
+    ASSERT_OK(ack);
+    auto bid_only = Q("48990.0", "49000.0");
+    bid_only.ask.reset();
+    bid_only.ask_size.reset();
+    bid_only.full_book = true;
+    venue->OnQuote(bid_only);
+    EXPECT_FALSE(
+        venue->PlaceOrder(Order(Side::kBuy, OrderType::kMarket, "0.01")));
+    venue->OnQuote(Q("48990.0", "49000.0"));
+    auto now = venue->GetOrder("BTC/USD", ack->order_id);
+    ASSERT_OK(now);
+    EXPECT_TRUE(types::IsActive(now->state));
+    venue->OnQuote(Q("50590.0", "50600.0"));
+    const auto fills = venue->GetFills(types::FromEpochSeconds(0));
+    ASSERT_OK(fills);
+    ASSERT_EQ(fills->size(), 1u);
+    EXPECT_EQ((*fills)[0].price, D("50600.0"));
+}
+
+TEST(PaperMarket, WithoutAMaxQuoteAgeTheLastQuoteStands) {
+    Fixture f;
+    auto venue = f.Make();
+    venue->SetMaxQuoteAge("ETH/USD", std::chrono::seconds(60));  // another's
+    venue->OnQuote(Q("49990.0", "50000.0"));
+    f.clock_seconds += 3600;
+    const auto ack =
+        venue->PlaceOrder(Order(Side::kBuy, OrderType::kMarket, "0.01"));
+    ASSERT_OK(ack);
+    EXPECT_EQ(ack->state, OrderState::kFilled);
+}
+
+// The first quote after a gap may have one side only. What it lacks is not
+// filled in from before the gap, neither the other side nor the last trade,
+// and an order waits for its own side to be checked and matched as placed.
+TEST(PaperMarket, AOneSidedQuoteAfterAGapIsNotEnoughForTheOtherSide) {
+    struct Case {
+        types::OrderRequest order;
+        OrderState state =
+            OrderState::kNew;  // once its side is quoted, at 49,000
+    };
+    const auto market = Order(Side::kBuy, OrderType::kMarket, "0.01");
+    auto limit = Order(Side::kBuy, OrderType::kLimit, "0.01");
+    limit.limit_price = D("49500.0");
+    auto post_only = limit;
+    post_only.post_only = true;
+    auto fok = limit;
+    fok.time_in_force = types::TimeInForce::kFok;
+    for (const auto& [order, state] :
+         {Case{market, OrderState::kFilled}, Case{limit, OrderState::kFilled},
+          Case{post_only, OrderState::kRejected},
+          Case{fok, OrderState::kFilled}}) {
+        for (const bool full_book : {true, false}) {
+            Fixture f;
+            f.options.slippage = D("0");
+            auto venue = f.Make();
+            venue->SetMaxQuoteAge("BTC/USD", std::chrono::seconds(60));
+            auto before = Q("49990.0", "50000.0");
+            before.last = D("49995.0");
+            venue->OnQuote(before);
+            f.clock_seconds += 60;
+            // Nothing told the venue of the gap before the quote ending it.
+            auto bid_only = Q("48990.0", "49000.0");
+            bid_only.ask.reset();
+            bid_only.ask_size.reset();
+            bid_only.full_book = full_book;
+            const auto ack = venue->PlaceOrder(order);
+            ASSERT_OK(ack);
+            venue->OnQuote(bid_only);
+            EXPECT_FALSE(venue->LastQuote("BTC/USD"));
+            auto now = venue->GetOrder("BTC/USD", ack->order_id);
+            ASSERT_OK(now);
+            EXPECT_TRUE(types::IsActive(now->state));
+
+            venue->OnQuote(Q("48990.0", "49000.0"));
+            now = venue->GetOrder("BTC/USD", ack->order_id);
+            ASSERT_OK(now);
+            EXPECT_EQ(now->state, state);
+            const auto fills = venue->GetFills(types::FromEpochSeconds(0));
+            ASSERT_OK(fills);
+            for (const auto& fill : *fills) {
+                EXPECT_EQ(fill.price, D("49000.0"));
+                EXPECT_EQ(fill.liquidity, types::Liquidity::kTaker);
+            }
+        }
+    }
+}
+
 TEST(PaperMarket, ADeferredMarketableLimitTakesTheNextTouch) {
     Fixture f;
     auto venue = f.Make();

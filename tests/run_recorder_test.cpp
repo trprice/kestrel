@@ -92,6 +92,31 @@ TEST(RunRecorderTest, SnapshotsRealizedAndUnrealizedPnl) {
     EXPECT_EQ(row.unrealized, D("4"));
 }
 
+// On a venue that shorts, a sale from flat opens a short, and the buy that
+// covers it leaves nothing held. Without shorts the cover read as a new long.
+TEST(RunRecorderTest, RecordsAShortAndItsCover) {
+    const auto log = std::make_shared<FakeTradeLog>();
+    RunRecorder recorder(log, std::chrono::seconds(60),
+                         strategy::LogContext("test"), /*shorts=*/true);
+    recorder.Start({}, At(0));
+    recorder.NoteFill(FillOf("a", Side::kSell, "2", "100", "0.5"));
+    recorder.NotePrice(kSymbol, D("97"));
+    recorder.Tick(At(60));
+    ASSERT_EQ(log->snapshots.size(), 1u);
+    const auto& held = log->snapshots[0].second.at(0);
+    EXPECT_EQ(held.quantity, D("-2"));
+    EXPECT_EQ(held.average_price, D("100"));
+    EXPECT_EQ(held.unrealized, D("6"));
+
+    recorder.NoteFill(FillOf("b", Side::kBuy, "2", "98"));
+    recorder.Tick(At(120));
+    ASSERT_EQ(log->snapshots.size(), 2u);
+    const auto& flat = log->snapshots[1].second.at(0);
+    EXPECT_EQ(flat.quantity, D("0"));
+    EXPECT_EQ(flat.realized, D("3.5"));  // 4 on the short, less the 0.5 fee
+    EXPECT_EQ(flat.unrealized, D("0"));
+}
+
 TEST(RunRecorderTest, SnapshotsOnlyWhenTheIntervalHasPassed) {
     Fixture f;
     f.recorder.NotePrice(kSymbol, D("100"));

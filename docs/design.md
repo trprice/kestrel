@@ -110,7 +110,8 @@ provider; the providers know nothing about strategies.
 ## Threads
 
 - **WebSocket thread** (one per stream): runs the data source's callbacks. The
-  runner's callbacks only enqueue, and `QuoteWriter` only buffers. Do not call
+  runner's callbacks only enqueue (and note when a quote came, for
+  `max_quote_age_ms`), and `QuoteWriter` only buffers. Do not call
   `Stop()` or destroy a subscription from inside a callback. The paper venue
   pushes executions from here too (a resting order filled by a quote), or
   from the Run() thread when an order fills or closes inside `PlaceOrder` /
@@ -173,7 +174,10 @@ provider; the providers know nothing about strategies.
   open, and `short_borrow_bps` annualized borrow fees). Market orders fill at
   ask/bid ± slippage (taker fee); marketable limits take the touch; resting
   limits fill at their price (maker fee); stops become market orders when
-  triggered.
+  triggered. Without a bid or an ask the last trade stands in, unless the
+  quote is the whole book (`Quote::full_book`): then that side is empty and
+  nothing fills there. In `run`, with `[risk] max_quote_age_ms`, an order on
+  a quote older than that waits for the next one with its side.
   Buys reserve funds including worst-case fees (`Balance::locked`). Supports
   GTC/IOC/FOK/Day and optional partial fills from quote size. Positions only
   track quantity bought through the venue (initial holdings have no cost basis).

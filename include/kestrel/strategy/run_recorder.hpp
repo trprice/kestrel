@@ -57,9 +57,12 @@ class RunRecorder {
         std::function<std::vector<types::OrderLatency>()>;
     using AccountSync = types::AccountSync;
 
+    // With `shorts`, a sale of more than is held opens a short, as in the
+    // venue's own figures; without, the excess has no cost basis (spot).
     RunRecorder(std::shared_ptr<trading::TradeLog> log,
                 std::chrono::milliseconds interval,
-                LogContext log_context = LogContext("run_recorder"));
+                LogContext log_context = LogContext("run_recorder"),
+                bool shorts = false);
     ~RunRecorder();
     RunRecorder(const RunRecorder&) = delete;
     RunRecorder& operator=(const RunRecorder&) = delete;

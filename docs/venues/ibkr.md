@@ -141,8 +141,10 @@ them.
   regular session the NQ strategies trade), or 07:00 to 20:00 with
   `extended_hours = true`. CME's nearly round-the-clock futures session is not
   modelled yet: with `extended_hours = true`, the 17:00-18:00 daily break
-  counts as open, and the paper venue, finding no bid or ask then, would fill
-  a market order at the last trade. Overnight bars (20:00-07:00) are streamed
+  counts as open. The paper venue, told there is no bid or ask then, does not
+  fill a market order at the last trade: one that must reserve money is
+  refused, and any other waits for its side to come back. Overnight bars
+  (20:00-07:00) are streamed
   but fall outside the hours, so the runner does not backfill gaps there.
 
 Both streams reconnect with backoff (1 s, doubling to 60 s) when the gateway
@@ -155,7 +157,14 @@ bar); bars that closed before it started are left to the caller's backfill.
 At a roll, the symbols that did not roll are asked for again too, so the
 stream waits out the 15 s resend gap first. They also subscribe again when the
 gateway reports that its own link to IBKR came back with the subscriptions
-lost (error 1101); after error 1102 (subscriptions kept) nothing is needed.
+lost (error 1101) or kept (error 1102), since a kept one sends only what
+changes. When the gateway reports the link lost (error 1100), the data source
+drops its quote book and the bar then forming, so that bar is not delivered cut
+short: the history asked for afterwards has it whole, with any that closed
+meanwhile. A bar that closes after the link fails, but before the gateway
+reports the failure, can still be short. The paper venue can still fill at
+the last quote it was sent until that quote is older than `[risk]
+max_quote_age_ms` or, with no limit set, until a new one replaces it.
 An error on a stream's own request (no market data permission, another
 session taking the market data, a pacing violation) ends it, and it
 subscribes again with the same backoff; a subscription that ends within a

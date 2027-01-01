@@ -465,6 +465,13 @@ class StreamBase : public Subscription {
     virtual void Reset() {}
     // A notice naming request `id` (on the reader thread; logged already).
     virtual void OnNotice(std::int32_t /*id*/, const ibkr::ErrorMessage& /*e*/) {}
+    // The gateway lost touch with IBKR (1100) or has it back with request
+    // `id` kept (1102), on the reader thread. True ends the subscription, so
+    // it is asked for again.
+    virtual bool OnConnection(std::int32_t /*id*/,
+                              const ibkr::ErrorMessage& /*e*/) {
+        return false;
+    }
     virtual std::string_view Kind() const = 0;
     // How long after sending a subscription the same requests may be sent
     // again (IBKR refuses identical historical requests within 15 s).
@@ -503,8 +510,14 @@ class StreamBase : public Subscription {
                 [this, generation](const types::Error&) {
                     NoteEnded(generation);
                 },
-            .on_notice =
-                [this, id](const ibkr::ErrorMessage& e) { OnNotice(id, e); },
+            .on_notice = [this,
+                          id](const ibkr::ErrorMessage& e) { OnNotice(id, e); },
+            .on_connection =
+                [this, id, generation](const ibkr::ErrorMessage& e) {
+                    if (OnConnection(id, e)) {
+                        NoteEnded(generation);
+                    }
+                },
         };
     }
 
@@ -770,6 +783,9 @@ class BarStream final : public StreamBase {
         // The gateway said its bars are delayed (notice 2188: no market data
         // subscription): none are delivered, stale and cut short as they are.
         bool delayed = false;
+        // The gateway lost touch with IBKR (error 1100): what this request
+        // says from then on may be cut short, so it is ignored.
+        bool lost = false;
     };
 
     std::string_view Kind() const override { return "bars"; }
@@ -804,7 +820,7 @@ class BarStream final : public StreamBase {
                     it != mLastEmitted.end()) {
                     last = it->second;
                 }
-                mStates[request.req_id] = State{symbol, {}, last, false, false};
+                mStates[request.req_id] = State{symbol, {}, last};
             }
             if (!mCore->PaceHistory([this] { return Stopping(); })) {
                 return MakeError(ErrorCategory::kInternal, "IBKR: stopped");
@@ -841,11 +857,26 @@ class BarStream final : public StreamBase {
                      it->second.symbol);
     }
 
+    // The bar forming when the connection was lost is missing its trades
+    // since, so it must not be delivered as closed by the clock (Tick). Once
+    // IBKR is back the bars are asked for again: the history that answers
+    // has it whole, and any that closed meanwhile.
+    bool OnConnection(std::int32_t id, const ibkr::ErrorMessage& e) override {
+        std::lock_guard lock(mStateMutex);
+        const auto it = mStates.find(id);
+        if (it == mStates.end()) {
+            return false;
+        }
+        it->second.lost = true;
+        it->second.forming.reset();
+        return e.code == 1102;
+    }
+
     void OnMessage(std::int32_t id, const ibkr::Message& m) {
         const auto now = mCore->options.clock();
         std::lock_guard lock(mStateMutex);
         auto it = mStates.find(id);
-        if (it == mStates.end() || it->second.delayed) {
+        if (it == mStates.end() || it->second.delayed || it->second.lost) {
             return;
         }
         State& state = it->second;
@@ -1022,6 +1053,29 @@ class QuoteStream final : public StreamBase {
             }
         }
         return {};
+    }
+
+    // The book from before the connection was lost is not the market's now,
+    // and a kept request sends only what changes: a new bid would go out with
+    // the old ask. So it is forgotten, and asked for again once IBKR is back;
+    // ticks of the old request are ignored from then on.
+    bool OnConnection(std::int32_t id, const ibkr::ErrorMessage& e) override {
+        std::lock_guard lock(mQuoteMutex);
+        mDelivered.erase(id);
+        const auto it = mQuotes.find(id);
+        if (it == mQuotes.end()) {
+            return false;
+        }
+        if (e.code == 1102) {
+            mQuotes.erase(it);
+            return true;
+        }
+        types::Quote empty;
+        empty.symbol = it->second.symbol;
+        empty.venue = it->second.venue;
+        empty.full_book = true;
+        it->second = std::move(empty);
+        return false;
     }
 
     void OnMessage(std::int32_t id, const ibkr::Message& m) {

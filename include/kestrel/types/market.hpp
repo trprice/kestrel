@@ -55,6 +55,11 @@ struct Quote {
     // side never sticks to the next. An update with full_book replaces the
     // book fields (and an unset one clears the side).
     void MergeFrom(const Quote& update);
+
+    // The price an order on `side` would trade at: the ask for a buy, the bid
+    // for a sell. Without one, the last trade, unless this is the whole book:
+    // then that side is empty, and there is nothing to trade at.
+    std::optional<Decimal> PriceFor(Side side) const;
 };
 
 // One public trade on the venue (anyone's, not the account's), with the side

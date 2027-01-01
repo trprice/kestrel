@@ -498,6 +498,20 @@ void Session::Dispatch(const Message& message) {
             EndRequests(NetworkError(
                 "IBKR: the gateway's connection to IBKR was restored with "
                 "its market data subscriptions lost (error 1101)"));
+        } else if (error->id < 0 &&
+                   (error->code == 1100 || error->code == 1102)) {
+            std::vector<std::shared_ptr<Handlers>> all;
+            {
+                std::lock_guard lock(mHandlersMutex);
+                for (const auto& [id, h] : mHandlers) {
+                    all.push_back(h);
+                }
+            }
+            for (const auto& h : all) {
+                if (h->on_connection) {
+                    h->on_connection(*error);
+                }
+            }
         }
         return;
     }

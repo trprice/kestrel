@@ -25,8 +25,8 @@ them come first. Each step's details are in its issues, labelled
    database ([#17]), the review of the runs ([#23]), and more checks of the
    backtest against live ones ([#26]).
 3. Small fixes: sizing refused on a coarse tick ([#89]), a live Schwab run
-   against the recorder ([#11]), the overflow on a huge balance ([#76]), and
-   the clock-skew checks ([#63], [#64]).
+   against the recorder ([#11]), the overflow on a huge balance ([#76]), the
+   clock-skew checks ([#63], [#64]), and entries on late bars ([#102]).
 4. Data: quote retention by venue ([#13]), then continuous crypto recording
    ([#12]); the paid Databento re-import ([#74]).
 
@@ -50,6 +50,7 @@ Waiting: the IBKR trading venue ([#96]) on the NQ paper run, and options
 [#94]: https://github.com/trprice/kestrel/issues/94
 [#95]: https://github.com/trprice/kestrel/issues/95
 [#96]: https://github.com/trprice/kestrel/issues/96
+[#102]: https://github.com/trprice/kestrel/issues/102
 
 Not now: new strategies, MSVC.
 
@@ -255,8 +256,9 @@ the header of the code concerned.
   shorter than that can be missed. Only the last two close positions; the
   other loss limits block entries.
 - The Runner streams quotes for the gate and the recorder when the strategy
-  takes only bars; those quotes get no stale-feed warning and no
-  `max_quote_age` check. A backtest of a bar strategy still feeds the gate
+  takes only bars; those quotes get no stale-feed warning for a
+  single symbol, except the one that comes with `max_quote_age`. A backtest of
+  a bar strategy still feeds the gate
   bar closes only: the prices the venue walks inside a bar do not reach it,
   so a limit acts up to a bar late there. With `--fill-delay`, a follow-up
   order placed when a held order fills is checked against that last
@@ -287,6 +289,12 @@ the header of the code concerned.
   symbol): a coin traded against another quote is left out of equity.
 - `max_quote_age` relies on the runner's check every 10 seconds, so an entry
   can pass up to 10 s after the age is reached; backtests do not check it.
+  During an outage shorter than it, or with none set, paper orders can still
+  fill at the last quote from before the outage.
+- The bar strategies other than `noise_breakout` (`breakout`, `ma_crossover`,
+  `mean_reversion`, `momentum_rotation`, `squeeze_breakout` and
+  `trend_ensemble`) can still trade signals from bars that arrive late after
+  an outage ([#102](https://github.com/trprice/kestrel/issues/102)).
 - `max_consecutive_losses` counts losing sell fills, so a sell that fills in
   several pieces counts each losing piece.
 - Daily loss counts only fills at or after the baseline call, or, from the

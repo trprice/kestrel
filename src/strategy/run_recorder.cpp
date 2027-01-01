@@ -30,10 +30,11 @@ types::Result<types::FillSync> Caught(F&& sync) {
 
 RunRecorder::RunRecorder(std::shared_ptr<trading::TradeLog> log,
                          std::chrono::milliseconds interval,
-                         LogContext log_context)
+                         LogContext log_context, bool shorts)
     : mLog(std::move(log)),
       mInterval(interval),
-      mLogContext(std::move(log_context)) {}
+      mLogContext(std::move(log_context)),
+      mPnl(shorts) {}
 
 RunRecorder::~RunRecorder() {
     if (mAccountSyncThread.joinable()) {

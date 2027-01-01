@@ -532,9 +532,14 @@ TEST(PaperAccountRun, AStopOfAPairPassedWhileDownReverses) {
     }
     disk->die_after.reset();
     market->first_quote = market->Quote("10.90", "10.91");
+    setup.log = std::make_shared<kestrel::testing::FakeTradeLog>();
     Session run(disk, market, setup);
     EXPECT_EQ(run.Held(), D("-1"));
     EXPECT_FALSE(run.Closers().empty());
+    // The recorded P&L has the short too.
+    run.runner->End();
+    ASSERT_FALSE(setup.log->snapshots.empty());
+    EXPECT_EQ(setup.log->snapshots.back().second.at(0).quantity, D("-1"));
 }
 
 // The bar the entry filled in closed while down: its close moves the stop to

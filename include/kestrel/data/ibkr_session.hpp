@@ -56,6 +56,9 @@ class Session {
         // A notice naming this request (logged too), such as 2188: the
         // historical data is delayed.
         std::function<void(const ErrorMessage&)> on_notice = {};
+        // The gateway lost touch with IBKR (error 1100), or has it back with
+        // the request kept (1102): what came before it may be out of date.
+        std::function<void(const ErrorMessage&)> on_connection = {};
     };
 
     // Connects, completes the handshake and starts the API, then waits for

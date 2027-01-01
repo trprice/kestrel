@@ -362,6 +362,27 @@ TEST_F(RunnerTest, BackfillsBarsMissedWhileDisconnected) {
     EXPECT_EQ(data->get_bars_ranges[1].second, Hour(8));
 }
 
+// The close of a bar missed in a disconnect is no price for a loss limit now:
+// the market has moved on since.
+TEST_F(RunnerTest, ABackfilledBarsCloseIsNotTheCurrentPrice) {
+    using kestrel::testing::D;
+    options.fill_poll_interval = std::chrono::milliseconds(0);
+    options.risk = trading::RiskLimits{};
+    options.risk->max_loss_per_position = D("1.5");
+    options.risk->watch_interval = std::chrono::milliseconds(0);
+    venue->balances = {types::Balance{"BTC", D("2"), D("2"), {}}};
+    strategy->adopted =
+        std::map<types::Symbol, types::Decimal>{{kSymbol, D("2")}};
+    data->history[6].close = D("1");  // a dip, while the stream was down
+    Build();                          // the warmup's newest close is 4
+    ASSERT_OK(runner->Begin());
+    data->Close(8);
+    EXPECT_TRUE(runner->Drain());
+    EXPECT_EQ(strategy->bars.size(), 4u);
+    EXPECT_TRUE(venue->orders.empty());
+    runner->End();
+}
+
 // A market open from 00:00 to 06:00 UTC on 1970-01-01 only.
 class MorningCalendar : public types::TradingCalendar {
    public:
@@ -3921,6 +3942,12 @@ class SessionStrategy : public strategy::Strategy {
             on_open();
         }
     }
+    void OnBar(strategy::Context&, const types::Symbol&, types::Timeframe,
+               const types::Bar&) override {
+        if (on_bar) {
+            on_bar();
+        }
+    }
     void OnSessionClosing(strategy::Context& context,
                           types::Timestamp close) override {
         hooks.push_back("closing");
@@ -3930,6 +3957,7 @@ class SessionStrategy : public strategy::Strategy {
 
     bool quotes = true;              // false: a bar strategy
     std::function<void()> on_open;   // after an open is recorded
+    std::function<void()> on_bar;
     std::function<void()> on_start;  // first thing in OnStart
     std::vector<std::string> hooks;
     std::vector<types::Timestamp> times;
@@ -4269,19 +4297,322 @@ TEST_F(RunnerSessionTest, StaleQuotesPauseEntriesThroughTheRiskGate) {
     buy.type = types::OrderType::kMarket;
     buy.quantity = kestrel::testing::D("1");
 
+    // Both sides, before the gap: they do not count after it.
+    types::Quote before;
+    before.symbol = kSymbol;
+    before.bid = kestrel::testing::D("99");
+    before.ask = kestrel::testing::D("100");
+    settle();
+    data->quote_callback(before);
+    settle();
     set(Hour(1) + std::chrono::seconds(70));
     settle();
     EXPECT_TRUE(log.Saw("risk gate refuses new positions in it"));
     EXPECT_FALSE(runner->RiskGate()->PlaceOrder(buy));
 
+    // The bid alone is no price to buy at.
     types::Quote quote;
     quote.symbol = kSymbol;
+    quote.bid = kestrel::testing::D("99");
+    data->quote_callback(quote);
+    settle();
+    EXPECT_FALSE(log.Saw("entries allowed"));
+    EXPECT_FALSE(runner->RiskGate()->PlaceOrder(buy));
+
+    quote.bid.reset();
+    quote.ask = kestrel::testing::D("100");
     data->quote_callback(quote);
     settle();
     EXPECT_TRUE(log.Saw("quotes for BTC/USD again; entries allowed"));
     EXPECT_TRUE(runner->RiskGate()->PlaceOrder(buy));
     runner->Stop();
     thread.join();
+}
+
+// One side gone while the other still ticks pauses them too. A partial update
+// without a side says only that it has not changed.
+TEST_F(RunnerSessionTest, AnEmptySideOfTheBookPausesEntries) {
+    using kestrel::testing::D;
+    LogCapture log;
+    std::atomic<std::int64_t> clock_ms{types::ToEpochMillis(Hour(1))};
+    options.fill_poll_interval = std::chrono::milliseconds(10);
+    options.stale_quote_warning = std::chrono::milliseconds::zero();
+    options.risk = trading::RiskLimits{};
+    options.risk->max_quote_age = std::chrono::minutes(1);
+    std::promise<void> started;
+    strategy->on_start = [&started] { started.set_value(); };
+    runner = std::make_unique<strategy::Runner>(
+        data, venue, std::move(strategy_owner), options,
+        [&clock_ms] { return types::FromEpochMillis(clock_ms.load()); });
+    std::thread thread([this] { EXPECT_TRUE(runner->Run()); });
+    started.get_future().wait();
+    types::Quote quote;
+    quote.symbol = kSymbol;
+    quote.last = D("99.5");
+    const auto send = [&](int second, bool ask, bool whole) {
+        clock_ms = types::ToEpochMillis(Hour(1) + std::chrono::seconds(second));
+        quote.bid = D("99");
+        quote.ask = ask ? std::optional(D("100")) : std::nullopt;
+        quote.full_book = whole;
+        data->quote_callback(quote);
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    };
+    send(0, true, true);
+    for (const int second : {20, 40, 60, 80}) {
+        send(second, false, false);
+    }
+    EXPECT_FALSE(log.Saw("risk gate refuses"));
+    for (const int second : {100, 120}) {
+        send(second, false, true);
+    }
+    EXPECT_FALSE(log.Saw("risk gate refuses"));
+    send(141, false, true);
+    EXPECT_TRUE(log.Saw("no quote with both a bid and an ask for BTC/USD"));
+    EXPECT_FALSE(log.Saw("entries allowed"));
+    send(142, true, true);
+    EXPECT_TRUE(log.Saw("quotes for BTC/USD again; entries allowed"));
+    runner->Stop();
+    thread.join();
+}
+
+// The same for a strategy that takes bars only: its orders still trade at the
+// quotes. What it may still place, an exit, waits on the paper venue for the
+// next quote instead of filling at the last one.
+TEST_F(RunnerSessionTest, StaleQuotesPauseABarStrategyAndHoldItsPaperExits) {
+    LogCapture log;
+    std::atomic<std::int64_t> clock_ms{types::ToEpochMillis(Hour(1))};
+    const auto clock = [&clock_ms] {
+        return types::FromEpochMillis(clock_ms.load());
+    };
+    options.fill_poll_interval = std::chrono::milliseconds(10);
+    // For strategies that take quotes: not said of this one as well.
+    options.stale_quote_warning = std::chrono::minutes(1);
+    options.risk = trading::RiskLimits{};
+    options.risk->max_quote_age = std::chrono::minutes(1);
+    strategy->quotes = false;
+    std::atomic<int> bars_seen{0};
+    strategy->on_bar = [&bars_seen] {
+        ++bars_seen;
+        bars_seen.notify_all();
+    };
+    std::promise<void> started;
+    strategy->on_start = [&started] { started.set_value(); };
+    trading::PaperOptions paper_options;
+    paper_options.initial_balances = {{"USD", kestrel::testing::D("1000")}};
+    auto paper = std::make_shared<trading::PaperTradingVenue>(
+        data, paper_options, clock);
+    runner = std::make_unique<strategy::Runner>(
+        data, paper, std::move(strategy_owner), options, clock);
+    types::Result<void> ran;
+    std::thread thread([this, &ran] { ran = runner->Run(); });
+    started.get_future().wait();
+    const auto wait_for = [&log](const char* text) {
+        for (int i = 0; i < 500 && !log.Saw(text); ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        return log.Saw(text);
+    };
+    const auto quote = [this](const char* bid, const char* ask) {
+        types::Quote q;
+        q.symbol = kSymbol;
+        q.bid = kestrel::testing::D(bid);
+        q.ask = kestrel::testing::D(ask);
+        data->quote_callback(q);
+    };
+    const auto send_bar = [this](types::Timestamp open) {
+        types::Bar bar;
+        bar.open_time = open;
+        bar.open = bar.high = bar.low = bar.close = kestrel::testing::D("100");
+        data->bar_callback(kSymbol, types::Timeframe::kH1, bar);
+    };
+    types::OrderRequest order;
+    order.symbol = kSymbol;
+    order.side = types::Side::kBuy;
+    order.type = types::OrderType::kMarket;
+    order.quantity = kestrel::testing::D("1");
+    quote("99", "100");
+    EXPECT_TRUE(runner->RiskGate()->PlaceOrder(order));
+    // A bar behind the quote in the queue: once it is handled, so is the
+    // quote, and the clock can move on.
+    send_bar(Hour(0));
+    bars_seen.wait(0);
+
+    clock_ms = types::ToEpochMillis(Hour(1) + std::chrono::seconds(70));
+    send_bar(Hour(1));  // wakes the loop, which else checks every 10 s
+    EXPECT_TRUE(wait_for("risk gate refuses new positions in it"));
+    EXPECT_FALSE(runner->RiskGate()->PlaceOrder(order));
+    order.side = types::Side::kSell;
+    const auto exit = runner->RiskGate()->PlaceOrder(order);
+    quote("90", "91");
+    EXPECT_TRUE(wait_for("quotes for BTC/USD again; entries allowed"));
+    runner->Stop();
+    thread.join();
+    ASSERT_OK(ran);
+    ASSERT_TRUE(exit);
+    EXPECT_TRUE(types::IsActive(exit->state));
+    const auto fills = paper->GetFills(types::Timestamp{});
+    ASSERT_TRUE(fills);
+    ASSERT_EQ(fills->size(), 2u);
+    EXPECT_LE((*fills)[1].price, kestrel::testing::D("90"));
+    EXPECT_FALSE(log.Saw("the feed may be stale"));
+}
+
+// A backtest (Begin and Drain, never Run) replays quotes as far apart as its
+// bars: there the last one stands, whatever max_quote_age says.
+TEST_F(RunnerSessionTest, ABacktestsQuotesDoNotAge) {
+    using kestrel::testing::D;
+    options.fill_poll_interval = std::chrono::milliseconds(0);
+    options.risk = trading::RiskLimits{};
+    options.risk->max_quote_age = std::chrono::minutes(1);
+    now = Hour(1);
+    const auto clock = [this] { return now; };
+    trading::PaperOptions paper_options;
+    paper_options.initial_balances = {{"USD", D("1000")}};
+    auto paper = std::make_shared<trading::PaperTradingVenue>(
+        data, paper_options, clock);
+    runner = std::make_unique<strategy::Runner>(
+        data, paper, std::move(strategy_owner), options, clock);
+    ASSERT_OK(runner->Begin());
+    types::Quote quote;
+    quote.symbol = kSymbol;
+    quote.bid = D("99");
+    quote.ask = D("100");
+    paper->OnQuote(quote);
+    now += std::chrono::minutes(30);
+    types::OrderRequest order;
+    order.symbol = kSymbol;
+    order.side = types::Side::kBuy;
+    order.type = types::OrderType::kMarket;
+    order.quantity = D("1");
+    const auto ack = paper->PlaceOrder(order);
+    ASSERT_OK(ack);
+    EXPECT_EQ(ack->state, types::OrderState::kFilled);
+    runner->End();
+}
+
+// Buys on the first bar, sells on the second, and buys again once sold.
+class ReenteringStrategy : public strategy::Strategy {
+   public:
+    std::string_view Name() const override { return "reentering"; }
+    Requirements Needs() const override {
+        Requirements r;
+        r.symbols = {kSymbol};
+        r.bar_timeframes = {types::Timeframe::kH1};
+        return r;
+    }
+    void OnStart(strategy::Context&) override { started.set_value(); }
+    void OnBar(strategy::Context& context, const types::Symbol&,
+               types::Timeframe, const types::Bar&) override {
+        const bool first = bars == 0;
+        EXPECT_TRUE(
+            Place(context, first ? types::Side::kBuy : types::Side::kSell));
+        ++bars;
+        bars.notify_all();
+    }
+    void OnFill(strategy::Context& context, const types::Fill& fill) override {
+        if (fill.side == types::Side::kSell) {
+            reentered.set_value(Place(context, types::Side::kBuy));
+        }
+    }
+    static bool Place(strategy::Context& context, types::Side side) {
+        types::OrderRequest order;
+        order.symbol = kSymbol;
+        order.side = side;
+        order.type = types::OrderType::kMarket;
+        order.quantity = kestrel::testing::D("1");
+        return context.Venue().PlaceOrder(order).has_value();
+    }
+
+    std::promise<void> started;
+    std::promise<bool> reentered;
+    std::atomic<int> bars{0};
+};
+
+// An exit that waited for quotes fills at the first one, and what the
+// strategy does on that fill is not refused for want of quotes.
+TEST_F(RunnerSessionTest, AFillAtTheFirstQuoteAfterAGapCanBeFollowedByAnEntry) {
+    std::atomic<std::int64_t> clock_ms{types::ToEpochMillis(Hour(1))};
+    const auto clock = [&clock_ms] {
+        return types::FromEpochMillis(clock_ms.load());
+    };
+    options.risk = trading::RiskLimits{};
+    options.risk->max_quote_age = std::chrono::minutes(1);
+    auto owner = std::make_unique<ReenteringStrategy>();
+    ReenteringStrategy* reentering = owner.get();
+    trading::PaperOptions paper_options;
+    paper_options.initial_balances = {{"USD", kestrel::testing::D("1000")}};
+    auto paper = std::make_shared<trading::PaperTradingVenue>(
+        data, paper_options, clock);
+    runner = std::make_unique<strategy::Runner>(data, paper, std::move(owner),
+                                                options, clock);
+    types::Result<void> ran;
+    std::thread thread([this, &ran] { ran = runner->Run(); });
+    reentering->started.get_future().wait();
+    types::Quote quote;
+    quote.symbol = kSymbol;
+    quote.bid = kestrel::testing::D("99");
+    quote.ask = kestrel::testing::D("100");
+    data->quote_callback(quote);
+    data->Close(0);
+    reentering->bars.wait(0);
+    clock_ms = types::ToEpochMillis(Hour(1) + std::chrono::seconds(70));
+    data->Close(1);
+    reentering->bars.wait(1);
+    auto reentered = reentering->reentered.get_future();
+    EXPECT_EQ(reentered.wait_for(std::chrono::milliseconds(0)),
+              std::future_status::timeout);
+    data->quote_callback(quote);
+    const bool heard = reentered.wait_for(std::chrono::seconds(5)) ==
+                       std::future_status::ready;
+    runner->Stop();
+    thread.join();
+    ASSERT_OK(ran);
+    ASSERT_TRUE(heard);
+    EXPECT_TRUE(reentered.get());
+}
+
+// A bar's close is the current price only until the next bar closes or a
+// later quote comes.
+TEST_F(RunnerSessionTest, ALateBarsCloseIsNotTheCurrentPrice) {
+    using kestrel::testing::D;
+    options.risk = trading::RiskLimits{};
+    options.risk->max_loss_per_position = D("10");
+    options.risk->watch_interval = std::chrono::milliseconds(0);
+    venue->positions = {types::Position{kSymbol, D("1"), D("100"), {}}};
+    strategy->quotes = false;
+    Build();
+    now = Hour(1);
+    ASSERT_OK(runner->Begin());
+    const auto send = [this](int hour) {
+        types::Bar bar;
+        bar.open_time = Hour(hour);
+        bar.open = bar.high = bar.low = bar.close = D("80");  // down 20
+        data->bar_callback(kSymbol, types::Timeframe::kH1, bar);
+        runner->Drain();
+    };
+    // The gate's closes; the strategy buys at the open.
+    const auto closes = [this] {
+        return std::ranges::count_if(venue->orders, [](const auto& order) {
+            return order.side == types::Side::kSell;
+        });
+    };
+    now = Hour(3);  // the bar of hour 2 has closed too
+    send(1);
+    EXPECT_EQ(closes(), 0);
+
+    now = Hour(3) + std::chrono::seconds(5);
+    types::Quote quote;
+    quote.symbol = kSymbol;
+    quote.last = D("100");
+    data->quote_callback(quote);
+    now += std::chrono::seconds(5);
+    send(2);
+    EXPECT_EQ(closes(), 0);
+
+    now = Hour(4);
+    send(3);
+    EXPECT_EQ(closes(), 1);
+    runner->End();
 }
 
 TEST_F(RunnerSessionTest, ASessionSleptThroughGetsNoHooks) {

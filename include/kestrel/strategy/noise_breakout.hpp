@@ -139,6 +139,10 @@ class NoiseBreakout : public Strategy {
     // Whether now is outside the session of the trade's signal
     // (mTradedSession): after its close, or in a later session.
     bool FromEarlierSession(Context& context) const;
+    // Whether a session after `session` (a regular one) is under way, its
+    // pre-market included when the market's hours are extended.
+    bool LaterSessionBegun(Context& context,
+                           const types::MarketHours::Session& session) const;
     // Closes the position at market (`why` for the log).
     void Close(Context& context, const char* why);
     // Takes up what the position reports: entered or exited.

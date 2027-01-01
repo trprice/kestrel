@@ -502,9 +502,11 @@ screen beside a busy run can draw a 429, which is retried.
   Binance.US and Kraken client order IDs with `run_id` and a 4-character
   per-process tag (`kst-<run_id>-<tag4>-<n>`); see
   [database.md](database.md#recording-a-run).
-- `run` warns when a symbol's quote feed has gone quiet for 2 minutes of open
-  market time (nights and weekends do not count; `[risk] max_quote_age_ms`
-  also refuses new positions in that symbol until quotes return), warns when a
+- `run` warns when the quotes of a symbol whose strategy takes quotes have gone
+  quiet for 2 minutes of open market time (nights and weekends do not count).
+  For any strategy, `[risk] max_quote_age_ms` refuses new positions in a symbol
+  without usable quotes, and has paper orders wait for a new one (see
+  [configuration.md](configuration.md)). `run` also warns when a
   live venue timestamp (an advancing quote `exchange_time`, or a quote
   timestamp in the local future, or a pushed execution fill) is more than 5 s
   ahead of or behind local receipt time (the fill poll and the daily-loss
